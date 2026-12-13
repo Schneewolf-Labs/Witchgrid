@@ -169,4 +169,29 @@ On Linux 7.2.10-sabre+ with Rust and Cargo 1.94.0 and Python 3.10.12, `cargo fmt
 
 Both numeric scenarios stopped before agent startup in that sandbox. The independent run above supersedes the sandbox limitation and establishes HTTP, SQLite, listing hash and process handoff results for these four requests. The canonical input bytes and rounding explanations come from the probes.
 
-The next stage is the smallest pinned corpus that characterizes malformed JSON syntax, lone Unicode surrogates and out-of-range numbers. Milestone 2 remains open, and duplicate-key and escaped-NUL policy remains unapproved.
+## Raw JSON boundary characterization
+
+Both creators matched the expected `POST /services` statuses for all [five raw requests](tests/json_boundary_cases.json).
+
+| Raw case | Packaged v0.9.7 status | Rust status |
+| --- | --- | --- |
+| Trailing comma in the profile | 500 | 400 |
+| Lone `\uD800` or `\uDC00` in an intent value | 500 for each | 422 for each |
+| Top-level `1e309` | 500 | 400 |
+| `[1e-400,-1e-400]` in `intent.values` | 201 | 201 |
+
+The four rejections left no extra listing entries, SQLite service rows or workload process markers in either run. Each creator stored the exact underflow bytes `{"binary":"local","local_service":"fake","intent":{"values":[0,-0]}}` and listed hash `e3092d43f7cb37da` with a live worker. These five cases exercised creation only. Handoff was untested for this corpus.
+
+For top-level overflow, the compiled Hemlock source converts the token to infinity and throws when the create handler reads a field from it. Rust rejects the token during decoding. The scalar keeps the request on a pre-launch path. Overflow nested in a launchable profile remains untested and was excluded because v0.9.7 spawns before serializing `profile_json`, so a serialization failure could occur after launch.
+
+The first independent harness attempt stopped at `cargo fmt --check` because rustup could not find its default toolchain with a scratch `HOME` and without `CARGO_HOME` and `RUSTUP_HOME`. The corrected `env -i` invocation supplied both paths with a scratch `HOME` and required no config changes. [Initial harness log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-malformed-independent-env-error.log)
+
+The corrected independent run passed `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline`, `cargo build --offline --locked` and the full sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` suite (16 passed) against the checksum-pinned packaged v0.9.7 Linux x86-64 agent. The Rust log counts 15 suite tests plus the temporary `json_boundary_probe`. A subsequent `cargo clean -p witchgrid-rust-agent` eliminated the stale probe artifact; rebuilding and rerunning fmt, strict Clippy, all 15 Rust tests, the locked build and all 16 packaged-oracle Python tests passed (clean-run exit 0). [Independent run](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-malformed-independent.log) · [Exit status (0)](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-malformed-independent.rc) · [Clean Rust run](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-malformed-clean.log)
+
+A socket-free probe built with Hemlock v2.16.0 at `c139c6c186002dbcd40616a5e24e729c6679e30c` called the v0.9.7 `dispatch` and create handler for the rejected inputs. It returned 500 with `{"error":"internal"}` in all four cases. The probe checked the accepted case through parse, stringify and fingerprint after reparse. The matching Rust probe used Axum `Json<Start>::from_bytes` and checked the underflow serialization and reloaded hash. Both probes exited 0.
+
+On Linux 7.2.10-sabre+ with Rust and Cargo 1.94.0, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (15 passed) and `cargo build --offline --locked` exited 0 with a sanitized temporary HOME and explicit `CARGO_HOME` and `RUSTUP_HOME`.
+
+In the earlier sandbox, the sanitized Python 3.10.12 subset `OracleValidation FingerprintCorpus FixtureRegressions.test_request_uses_http_connection_and_closes_it` passed all 5 tests. `JsonBoundaryRelease` exited 1 (2 errors), and the full suite exited 1 (5 passed, 11 errors). The fixture verified the oracle checksum, then hit `EPERM` opening the fake CP socket before either agent started. The independent packaged run supersedes this limitation.
+
+Gate 2 remains open. The next stage requires an explicit compatibility decision for duplicate keys, escaped NUL and the observed rejection-status differences. Any intentional deviation requires approval.

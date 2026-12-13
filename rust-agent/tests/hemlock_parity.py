@@ -30,6 +30,7 @@ RUST = CRATE / "target/debug/witchgrid-rust-agent"
 FINGERPRINT_CORPUS = Path(__file__).with_name("fingerprint_corpus.json")
 FINGERPRINT_KEY_CASES = Path(__file__).with_name("fingerprint_key_cases.json")
 FINGERPRINT_NUMERIC_CASES = Path(__file__).with_name("fingerprint_numeric_cases.json")
+JSON_BOUNDARY_CASES = Path(__file__).with_name("json_boundary_cases.json")
 NODE = "offline-fixture"
 LITERAL = "space ; $(touch shell-was-used) *"
 
@@ -562,9 +563,10 @@ class RawFingerprintRelease(unittest.TestCase):
                 port = available_port()
                 lab.declare(port, self.device)
                 # Preserve the raw tokens, including numbers, escapes and duplicate keys.
-                raw = (f'{{"port":{port},"gpus":[],'
-                       + case["request_json"][1:]).encode("utf-8")
-                status, body = request(lab.agent_port, "POST", "/services", raw,
+                raw = case["request_json"]
+                if raw.startswith("{"):
+                    raw = f'{{"port":{port},"gpus":[],' + raw[1:]
+                status, body = request(lab.agent_port, "POST", "/services", raw.encode("utf-8"),
                                        timeout=8, raw_response=True)
                 print(json.dumps({"case": name, "origin": origin, "post_status": status}), flush=True)
                 self.assertEqual(status, case[origin]["status"], (name, origin, body))
@@ -644,6 +646,17 @@ class FingerprintNumericRelease(RawFingerprintRelease):
 
     def test_rust_create_hemlock_takeover_rust_handback(self):
         self.check_raw_cases(("rust", "hemlock", "rust"))
+
+
+class JsonBoundaryRelease(RawFingerprintRelease):
+    corpus = JSON_BOUNDARY_CASES
+    device = "json-boundaries"
+
+    def test_hemlock_create(self):
+        self.check_raw_cases(("hemlock",))
+
+    def test_rust_create(self):
+        self.check_raw_cases(("rust",))
 
 
 class ReleaseParity(unittest.TestCase):
