@@ -28,6 +28,7 @@ ORACLE_ENV = "WITCHGRID_HEMLOCK_ORACLE"
 SHA256 = "9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb"
 RUST = CRATE / "target/debug/witchgrid-rust-agent"
 FINGERPRINT_CORPUS = Path(__file__).with_name("fingerprint_corpus.json")
+FINGERPRINT_KEY_CASES = Path(__file__).with_name("fingerprint_key_cases.json")
 NODE = "offline-fixture"
 LITERAL = "space ; $(touch shell-was-used) *"
 
@@ -59,7 +60,7 @@ def deadline(check, *, limit=14):
     raise AssertionError(f"deadline exceeded for {check}, last error: {failure}")
 
 
-def request(port, method, path, payload=None, *, timeout=4):
+def request(port, method, path, payload=None, *, timeout=4, raw_response=False):
     # HTTPConnection uses the given literal host directly and no proxy config.
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
@@ -69,6 +70,8 @@ def request(port, method, path, payload=None, *, timeout=4):
         connection.request(method, path, body, {"Content-Type": "application/json", "Connection": "close"})
         response = connection.getresponse()
         data = response.read()
+        if raw_response:
+            return response.status, data
         return response.status, json.loads(data) if data else None
     finally:
         connection.close()
@@ -343,9 +346,12 @@ class Fixture:
             return body if status == 200 else None
         return deadline(read)
 
-    def row(self, service_id):
+    def read_db(self):
         path = self.root / "state/witchgrid-agent.db"
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        return contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2))
+
+    def row(self, service_id):
+        with self.read_db() as db:
             db.row_factory = sqlite3.Row
             return dict(db.execute("select * from services where id = ?", (service_id,)).fetchone())
 
@@ -445,6 +451,14 @@ class FixtureRegressions(unittest.TestCase):
             self.assertIs(connection.request.call_args.args[2], raw)
             self.assertEqual(connection.close.call_count, 3)
 
+            raw = br'{"profile_name":"first","profile_name":"second","profile":{"a\u0000b":true}}'
+            response.status = 422
+            response.read.return_value = b"duplicate field"
+            self.assertEqual(request(4321, "POST", "/services", raw, raw_response=True),
+                             (422, b"duplicate field"))
+            self.assertIs(connection.request.call_args.args[2], raw)
+            self.assertEqual(connection.close.call_count, 4)
+
     def test_close_reaps_sentinel_when_inspect_fails_before_markers(self):
         popen = subprocess.Popen
 
@@ -531,6 +545,81 @@ class FingerprintRelease(unittest.TestCase):
                         }), flush=True)
                         self.assertEqual(row["profile_fp"], case["expected_profile_fp"])
                         self.assertEqual(stored, case["stored_profile_json"])
+
+
+class FingerprintKeyRelease(unittest.TestCase):
+    def test_hemlock_create_rust_takeover_hemlock_handback(self):
+        self.check_key_cases(("hemlock", "rust", "hemlock"))
+
+    def test_rust_create_hemlock_takeover_rust_handback(self):
+        self.check_key_cases(("rust", "hemlock", "rust"))
+
+    def check_key_cases(self, owners):
+        cases = json.loads(FINGERPRINT_KEY_CASES.read_text(encoding="utf-8"))
+        self.assertTrue(cases)
+        origin = owners[0]
+        with fixture() as lab:
+            lab.agent(origin)
+            created = {}
+            for case in cases:
+                name = case["name"]
+                port = available_port()
+                lab.declare(port, "fingerprint-keys")
+                # Keep duplicate keys and literal JSON escapes on the wire.
+                raw = (f'{{"port":{port},"gpus":[],'
+                       + case["request_json"][1:]).encode("utf-8")
+                status, body = request(lab.agent_port, "POST", "/services", raw,
+                                       timeout=8, raw_response=True)
+                print(json.dumps({"case": name, "origin": origin, "post_status": status}), flush=True)
+                self.assertEqual(status, case[origin]["status"], (name, origin, body))
+                if status == 201:
+                    record = json.loads(body)
+                    self.assertEqual((record["profile"], record["port"]), (name, port))
+                    worker = lab.inspect(port)
+                    self.assertEqual(worker["pgid"], record["pid"])
+                    leader_identity = stat(record["pid"])[1:]
+                    self.assertEqual(leader_identity[:2], (record["pid"], record["pid"]))
+                    created[name] = (record, leader_identity, worker, stat(worker["pid"])[1:])
+
+            expected_ids = [record["id"] for record, *_ in created.values()]
+            for phase, owner in zip(("created", "takeover", "handback"), owners):
+                if phase != "created":
+                    previous = lab.owner
+                    lab.handoff()
+                    self.assertIsNotNone(previous.returncode)
+                    lab.agent(owner)
+                status, rows = lab.call("GET", "/services")
+                self.assertEqual(status, 200, rows)
+                self.assertCountEqual([row["id"] for row in rows], expected_ids)
+                with lab.read_db() as db:
+                    stored = dict(db.execute("select id, cast(profile_json as blob) from services"))
+                self.assertCountEqual(stored, expected_ids)
+                self.assertEqual(len(list(lab.markers())), 2 * len(created))
+                by_id = {row["id"]: row for row in rows}
+                for case in cases:
+                    name = case["name"]
+                    if name not in created:
+                        continue
+                    with self.subTest(case=name, origin=origin, phase=phase):
+                        record, leader, worker, worker_identity = created[name]
+                        service_id, pid = record["id"], record["pid"]
+                        row = by_id[service_id]
+                        actual_leader = stat(pid)[1:]
+                        actual_worker = lab.inspect(record["port"])
+                        actual_worker_identity = stat(actual_worker["pid"])[1:]
+                        print(json.dumps({
+                            "case": name, "origin": origin, "phase": phase, "owner": owner,
+                            "profile_fp": row["profile_fp"],
+                            "stored_profile_json": stored[service_id].decode("utf-8"),
+                            "leader": [pid, *actual_leader],
+                            "worker": [actual_worker["pid"], *actual_worker_identity],
+                        }), flush=True)
+                        self.assertEqual((row["pid"], row["state"], row["alive"]), (pid, "running", True))
+                        self.assertEqual((actual_leader, actual_worker, actual_worker_identity),
+                                         (leader, worker, worker_identity))
+                        expected = case[origin]
+                        self.assertEqual(stored[service_id], expected["stored_profile_json"].encode("utf-8"))
+                        self.assertEqual(row["profile_fp"], expected["profile_fp"][owner])
 
 
 class ReleaseParity(unittest.TestCase):

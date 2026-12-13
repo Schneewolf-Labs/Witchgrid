@@ -86,4 +86,42 @@ PY
 - From `rust-agent/`, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (15 passed) and `cargo build --offline --locked` exited **0**. Tests used an empty environment with a temporary HOME and explicit Cargo and Rustup cache paths.
 - The sanitized Python 3.10.12 command above with `OracleValidation FingerprintCorpus FixtureRegressions.test_request_uses_http_connection_and_closes_it` exited **0** (5 passed). The full `/usr/bin/python3 -I tests/hemlock_parity.py` with the same pinned packaged oracle exited **1** (5 passed, 5 errors). The fake CP's first loopback socket failed with `EPERM` in each socket-dependent case, including the new Rust HTTP create, Rust reopen, Hemlock takeover and Rust handback. Neither agent was started by the blocked cases.
 
-Independent post-implementation review (2026-12-13): `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, sanitized `cargo test --offline` (15 passed), `cargo build --offline --locked`, and sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` with the pinned packaged oracle (10 passed) all exited 0. Log: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-fingerprint-compat-independent.log`. The new HTTP corpus test passed Rust create/reopen → Hemlock takeover → Rust handback with identical hashes, exact stored profile JSON and process identities. This supersedes the sandbox-only HTTP limitation above and in PARITY.md. Milestone 2 remains conservatively unchecked for broader numeric boundary and malformed-input coverage; duplicate keys, lone surrogates, out-of-range exponents and CP consumers remain outside the verified corpus.
+Independent post-implementation review (2026-12-13): `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, sanitized `cargo test --offline` (15 passed), `cargo build --offline --locked`, and sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` with the pinned packaged oracle (10 passed) all exited 0. Log: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-fingerprint-compat-independent.log`. The new HTTP corpus test passed Rust create/reopen → Hemlock takeover → Rust handback with identical hashes, exact stored profile JSON and process identities. This supersedes the sandbox-only HTTP limitation above and in PARITY.md. That run covered the four-case corpus. The subsequent key-case review is recorded below.
+
+## Duplicate and escaped NUL key characterization
+
+The [three raw-request fixtures](tests/fingerprint_key_cases.json) pin expected HTTP statuses, exact SQLite `profile_json` bytes and `GET /services` fingerprints by creating and listing engine. `FingerprintKeyRelease` uses the checksum-pinned v0.9.7 agent and current Rust binary, and checks both takeover and handback. For accepted requests it checks the same row, live endpoint, leader and worker PID, group, session and start ticks throughout. Database IDs and process markers also check for a row or launch from a rejected request.
+
+| Raw case | Packaged v0.9.7 result | Current Rust result |
+| --- | --- | --- |
+| Duplicate `profile_name` in the request envelope | 201, first name used | 422 |
+| Duplicate key in `profile.intent` | 201, both members stored in wire order, fingerprint repeats the first value | 201, only the last member stored and hashed |
+| Plain key and a key with the same prefix followed by `\u0000` | 201, both members stored under the plain key, fingerprint repeats the first value | 201, both distinct keys stored and hashed |
+
+The supervisor independently reproduced the source-derived expectations on 2026-12-13 against the checksum-pinned packaged v0.9.7 agent. `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, sanitized `cargo test --offline` (15 passed), `cargo build --offline --locked` and the sanitized Python suite (12 passed) all exited **0**. [Review log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-key-independent.log) · [Exit status](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-key-independent.rc)
+
+For each accepted case, the SQLite profile bytes and leader and worker PID, process group, session and start ticks stayed the same through takeover and handback.
+
+| Raw case | Creator | `profile_fp` at create → takeover → handback |
+| --- | --- | --- |
+| Duplicate key in `profile.intent` | Hemlock | `f02d5320fdc16df0` → `1f79e389128ee69c` → `f02d5320fdc16df0` |
+| Duplicate key in `profile.intent` | Rust | `1f79e389128ee69c` throughout |
+| Escaped NUL key collision | Hemlock | `dcfcb38cde6ee9b1` → `8608a501b988b157` → `dcfcb38cde6ee9b1` |
+| Escaped NUL key collision | Rust | `923d75d6f8bab646` → `dcfcb38cde6ee9b1` → `923d75d6f8bab646` |
+| Duplicate `profile_name` | Hemlock | `08761aa9ec0effa8` throughout |
+
+Milestone 2 remains unchecked and parity policy remains unapproved. The next bounded stage expands the pinned oracle corpus for numeric rounding, decimal/exponent cutovers and malformed JSON. Scope is corpus characterization only.
+
+In the earlier sandbox run on Python 3.10.12 and Linux 7.2.10-sabre+, the offline locked Rust build exited **0**. The full Python suite exited **1** with **5 passed and 7 errors**. Each error was `EPERM` opening the fake CP's first loopback socket, before either agent started in those cases. Append `FingerprintKeyRelease` to the Python command below to run only the two key-case tests.
+
+```sh
+cd /home/nbeerbower/Projects/Witchgrid/rust-agent
+scratch=$(mktemp -d /tmp/witchgrid-key-review.XXXXXX) || exit
+trap 'rmdir "$scratch"' EXIT
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+env -i HOME="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+  CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+  cargo build --offline --locked &&
+env -i HOME="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py
+```
