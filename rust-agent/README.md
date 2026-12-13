@@ -1,0 +1,39 @@
+# Experimental Witchgrid Rust agent
+
+This development-branch prototype exercises the offline `local` service lifecycle with disposable state and fake services. It covers declaration loading, spawn, list, stop, restart, and sequential handoff with the agent from Witchgrid v0.9.7, built with Hemlock. The loopback API exposes `/healthz`, `/local-services`, `/services`, `/services/stop`, and `/settings`. Deployment, production adoption, control-plane integration, readiness probing, GPU measurement, and nonlocal engines are outside this milestone.
+
+## Requirements and checks
+
+Use Linux 6.9 or later with mounted, readable procfs and permitted `pidfd_open` and `pidfd_send_signal` syscalls. The process-group flag lets Rust signal the group tied to a verified pidfd even after its leader exits and is reaped, avoiding numeric PID reuse during stop. The version floor is for upstream Linux. Sandbox filters can still deny the syscalls. [Linux `pidfd_send_signal(2)` manual](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html)
+
+Rust and Cargo 1.94.0 were tested. Install system SQLite development files and a linker. The fake workers use `/usr/bin/python3` (3.10+).
+
+From `rust-agent/`, run the socket-free Rust checks and build the debug binary for the Python suite.
+
+```sh
+cargo fmt --check
+cargo clippy -- -D warnings
+cargo test
+cargo build --locked
+```
+
+## Release parity fixture
+
+Manually retrieve the `witchgrid-agent-linux-x86_64` asset from the Witchgrid v0.9.7 release (commit `bf54c615694463ba42e10b794ae2649388003ecb`). Store it outside the checkout and set `WITCHGRID_HEMLOCK_ORACLE` to its absolute path. The fixture checks the private copy against the pinned SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb` before making it executable. The explicit Python suite runs that copy with a fake loopback control plane, fake HTTP workers, and temporary state. Cargo checks and the Python oracle validation tests need no release binary. [Witchgrid v0.9.7 release](https://github.com/Schneewolf-Labs/Witchgrid/releases/tag/v0.9.7)
+
+```sh
+oracle="${WITCHGRID_HEMLOCK_ORACLE:?Set the absolute path to the v0.9.7 Linux x86-64 release binary}"
+fixture=$(mktemp -d)
+trap 'rmdir -- "$fixture"' EXIT
+env -i HOME="$fixture" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/python3 -I tests/hemlock_parity.py
+```
+
+The full suite requires loopback sockets. To check the oracle path and checksum handling without sockets, run `/usr/bin/python3 -I tests/hemlock_parity.py OracleValidation`.
+
+## Limits and stop criteria
+
+- Use trusted, private scratch directories for `HOME`, `WITCHGRID_DATA_DIR`, and `WITCHGRID_LOCAL_SERVICES`. Rust requires these absolute paths and a nonempty `WITCHGRID_NODE_ID`. Its file lock excludes a second Rust owner only. Reap the old owner and resolve pending stops before a handoff.
+- A legacy adoption requires a live, verifiable leader and a TCP listener in its group. Wrappers that rewrite argv or move the listener out of the original group can fail that check. Descendants that leave the group and unpublished workers left by an agent crash are outside supervision.
+- Treat missing group pidfd support, denied process inspection, `identity_error`, or a `202` stop with `gone: false` as reasons to halt a handoff. A healthy `/healthz` response only confirms the HTTP agent is up. On an unsupported kernel a start can launch briefly, then fail with HTTP 502 during the pidfd check and attempt bounded cleanup. Review any unresolved group before continuing.
+- Stop the experiment if parity changes the service identity or durable row across handoff, leaves an unexpected listener or worker, or affects the unrelated sentinel. See the verification record and compatibility details in [PROGRESS.md](PROGRESS.md).

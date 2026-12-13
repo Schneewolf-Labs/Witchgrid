@@ -1,0 +1,452 @@
+use super::*;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+const PORT: u16 = 49171;
+const OTHER: u16 = 49172;
+const WORKER: &str = r#"
+import json, os, signal, sys, time
+from pathlib import Path
+mode = os.environ["MODE"]
+if mode == "crash":
+    sys.exit(17)
+if mode == "ignore":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = 0
+else:
+    def drain(*_):
+        time.sleep(0.12)
+        Path("drained").write_text("done")
+        sys.exit(0)
+    child = os.fork()
+    if child == 0:
+        signal.signal(signal.SIGTERM, drain)
+    else:
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        signal.alarm(20)
+        os.waitpid(child, 0)
+        sys.exit(0)
+signal.alarm(20)
+data = {"pid": os.getpid(), "pgid": os.getpgrp(), "cwd": os.getcwd(), "argv": sys.argv[1:],
+        "port": os.environ["PORT"], "cuda": os.environ["CUDA_VISIBLE_DEVICES"],
+        "home": os.environ["HOME"], "device": os.environ["DEVICE"]}
+Path("ready-tmp").write_text(json.dumps(data))
+Path("ready-tmp").rename("ready")
+while True:
+    signal.pause()
+"#;
+
+struct Lab {
+    root: PathBuf,
+    agent: Option<Supervisor>,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "witchgrid-rust-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).expect("fresh private fixture");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for sub in ["data", "declarations", "home", "service", "sentinel"] {
+            let path = root.join(sub);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut lab = Self { root, agent: None };
+        lab.open();
+        lab
+    }
+
+    fn open(&mut self) {
+        assert!(self.agent.is_none());
+        self.agent = Some(
+            Supervisor::open(
+                self.root.join("data"),
+                self.root.join("declarations"),
+                self.root.join("home"),
+                "offline-fixture".into(),
+                49001,
+            )
+            .unwrap(),
+        );
+    }
+
+    fn agent(&mut self) -> &mut Supervisor {
+        self.agent.as_mut().unwrap()
+    }
+
+    fn declare(&self, name: &str, port: u16, mode: &str, device: &str) {
+        let root = &self.root;
+        let work = root.join(name);
+        // Declarations reject CR/LF in argv. Use a temporary Python fixture file.
+        let script = root.join("worker.py");
+        fs::write(&script, format!("#!/usr/bin/python3 -I\n{WORKER}")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let decl = json!({
+            "name": name, "argv": [script, "port={port}", "x ; $(touch shell-used) *"],
+            "cwd": work, "port": port,
+            "env": {"HOME": root.join("home"), "MODE": mode, "DEVICE": device}, "health_path": "/fixture",
+        });
+        let path = root.join("declarations").join(format!("{name}.json"));
+        fs::write(&path, decl.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn service(&mut self, service: &str, port: u16, gpus: &[u32]) -> Value {
+        self.agent().start(start(service, port, gpus)).unwrap()
+    }
+
+    fn read_ready(&self, service: &str) -> Value {
+        let data = wait_file(&self.root.join(service).join("ready"));
+        serde_json::from_slice(&data).unwrap()
+    }
+
+    fn hard_stop(&mut self, row: &Value) {
+        let id = id(row);
+        // Tests call this on the fixture whose leader has no descendants.
+        assert!(force_gone(self.agent().managed.get_mut(id).unwrap()).unwrap());
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        if let Some(agent) = self.agent.as_mut() {
+            for managed in agent.managed.values_mut() {
+                // Give fixture wrappers a chance to reap their descendants.
+                let _ = managed.group.signal(libc::SIGTERM);
+                if !process::wait_gone(
+                    &managed.group,
+                    &mut managed.child,
+                    Duration::from_millis(350),
+                )
+                .unwrap_or(false)
+                {
+                    let _ = force_gone(managed);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn wait_file(path: &Path) -> Vec<u8> {
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(bytes) = fs::read(path) {
+            return bytes;
+        }
+        assert!(Instant::now() < until, "fixture did not write {path:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn start(name: &str, port: u16, gpus: &[u32]) -> Start {
+    serde_json::from_value(json!({
+        "profile_name": name,
+        "profile": {"binary": "local", "local_service": name, "__version": 3,
+            "argv": ["/bin/false"], "pin": {"node_id": "offline-fixture", "port": port, "gpus": gpus}},
+    })).unwrap()
+}
+
+fn id(row: &Value) -> &str {
+    row["id"].as_str().unwrap()
+}
+
+fn stop(row: &Value, grace_s: f64) -> Stop {
+    Stop {
+        id: id(row).to_owned(),
+        grace_s: Some(grace_s),
+        report: true,
+    }
+}
+
+#[test]
+fn declaration_validation_and_unsupported_engine() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "drain", "first");
+    let public = lab.agent().declarations();
+    assert_eq!(public["services"][0]["health_path"], "/fixture");
+    assert!(!public.to_string().contains("first"));
+    let path = lab.root.join("declarations/service.json");
+    let original = fs::read_to_string(&path).unwrap();
+    let mut unicode: Value = serde_json::from_str(&original).unwrap();
+    let description = "é".repeat(512);
+    unicode["description"] = json!(description);
+    unicode["argv"][1] = json!("é".repeat(4096));
+    unicode["env"]["LABEL"] = json!("é".repeat(4096));
+    unicode["health_path"] = json!(format!("/{}", "é".repeat(255)));
+    fs::write(&path, unicode.to_string()).unwrap();
+    assert_eq!(
+        lab.agent().declarations()["services"][0]["description"],
+        description
+    );
+    for (key, value) in [
+        ("env", json!({"PORT": "1"})),
+        ("inherit_env", json!(["CUDA_VISIBLE_DEVICES"])),
+        ("inherit_env", json!(["WITCHGRID_SHARED_SECRET"])),
+        ("argv", json!(["python3"])),
+        ("argv", json!(["/usr/bin/python3", "a\nb"])),
+        ("port", json!(1)),
+        ("health_path", json!("not/a/path")),
+        ("description", json!("é".repeat(513))),
+        ("arbitrary", json!(true)),
+    ] {
+        let mut invalid: Value = serde_json::from_str(&original).unwrap();
+        invalid[key] = value;
+        fs::write(&path, invalid.to_string()).unwrap();
+        assert_eq!(
+            lab.agent()
+                .start(start("service", PORT, &[]))
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN,
+            "{key}"
+        );
+    }
+    fs::write(&path, original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    let listing = lab.agent().declarations();
+    assert_eq!(listing["services"], json!([]));
+    assert_eq!(listing["errors"][0]["file"], "service.json");
+    let mut payload = start("service", PORT, &[]);
+    payload.profile["binary"] = json!("llama-server");
+    assert_eq!(
+        lab.agent().start(payload).unwrap_err().status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[test]
+fn decimal_zero_gpu_layers_hides_unpinned_gpus() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "cpu");
+    let path = lab.root.join("declarations/service.json");
+    let mut decl: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    decl["vram_mb"] = json!(1024);
+    fs::write(&path, decl.to_string()).unwrap();
+    let mut request = start("service", PORT, &[]);
+    request.profile["intent"]["gpu_layers"] = json!(0.0);
+    let service = lab.agent().start(request).unwrap();
+    assert_eq!(lab.read_ready("service")["cuda"], "");
+    assert!(lab.agent().stop(stop(&service, 0.0)).unwrap().gone);
+}
+
+#[test]
+fn graceful_stop_drains_the_descendant_and_leaves_the_other_group_alive() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "drain", "old");
+    lab.declare("service", PORT, "drain", "reloaded");
+    lab.declare("sentinel", OTHER, "ignore", "sentinel");
+    let service = lab.service("service", PORT, &[2, 4]);
+    let sentinel = lab.service("sentinel", OTHER, &[]);
+    let child = lab.read_ready("service");
+    assert_eq!(child["pgid"], service["pid"]);
+    assert_ne!(child["pid"], service["pid"]);
+    assert_eq!(
+        child["argv"],
+        json!(["port=49171", "x ; $(touch shell-used) *"])
+    );
+    assert_eq!(child["port"], "49171");
+    assert_eq!(child["device"], "reloaded");
+    assert_eq!(child["cuda"], "2,4");
+    assert_eq!(child["home"], json!(lab.root.join("home")));
+    assert_eq!(child["cwd"], json!(lab.root.join("service")));
+    assert_eq!(lab.read_ready("sentinel")["cuda"], "");
+    assert_eq!(lab.agent().list().unwrap().as_array().unwrap().len(), 2);
+    assert_eq!(
+        lab.agent()
+            .start(start("service", PORT, &[2, 4]))
+            .unwrap_err()
+            .status,
+        StatusCode::CONFLICT
+    );
+    let report = lab.agent().stop(stop(&service, 1.0)).unwrap();
+    assert!(report.gone);
+    assert!(!report.killed);
+    assert_eq!(wait_file(&lab.root.join("service/drained")), b"done");
+    assert!(!lab.root.join("service/shell-used").exists());
+    assert_eq!(lab.agent().list().unwrap()[0]["id"], sentinel["id"]);
+    assert_eq!(lab.agent().list().unwrap()[0]["alive"], true);
+    let report = lab.agent().stop(stop(&sentinel, 0.05)).unwrap();
+    assert!(report.killed && report.gone);
+    assert!(report.sigterm_unreceivable);
+    assert_eq!(lab.agent().list().unwrap(), json!([]));
+}
+
+#[test]
+fn stale_identity_refuses_stop_before_changing_intent() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "live");
+    let service = lab.service("service", PORT, &[]);
+    let agent = lab.agent();
+    let real_id = id(&service);
+    for fake in ["reused", "legacy-stale"] {
+        agent.db.0.execute("insert into services (id, profile, model_path, pid, port, log_path,
+            args_json, started_at, profile_json, state)
+            select ?, ?, model_path, pid, port, log_path, args_json, '2001-01-01 00:00:00', profile_json,
+            'running' from services where id = ?", (fake, fake, real_id)).unwrap();
+    }
+    agent.db.0.execute("insert into rust_local_identity
+        select 'reused', boot_id, pid, start_ticks + 1 from rust_local_identity where service_id = ?",
+        [real_id]).unwrap();
+    agent
+        .db
+        .0
+        .execute(
+            "insert into services (id, profile, model_path, pid, port, log_path,
+        args_json, started_at, profile_json, state)
+        select 'legacy-no-listener', 'legacy-no-listener', model_path, pid, port, log_path,
+        args_json, started_at, profile_json, 'running' from services where id = ?",
+            [real_id],
+        )
+        .unwrap();
+    for (fake, reason) in [
+        ("reused", "start identity"),
+        ("legacy-stale", "launch"),
+        ("legacy-no-listener", "TCP listener"),
+    ] {
+        let request = Stop {
+            id: fake.to_owned(),
+            grace_s: Some(0.0),
+            report: true,
+        };
+        let error = agent.stop(request).err().unwrap();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert!(error.message.contains(reason), "{error}");
+        let list = agent.list().unwrap();
+        let stale = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == fake)
+            .unwrap();
+        assert_eq!(stale["alive"], false);
+        assert_eq!(stale["state"], "running");
+    }
+    agent.reconcile().unwrap();
+    assert!(agent.managed[real_id].group.leader_live().unwrap());
+    assert!(agent.stop(stop(&service, 0.0)).unwrap().gone);
+}
+
+#[test]
+fn boot_recovers_pin_and_watchdog_parks_repeated_failed_launches() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "before");
+    let first = lab.service("service", PORT, &[3]);
+    lab.read_ready("service");
+    lab.hard_stop(&first);
+    lab.agent.take();
+    fs::remove_file(lab.root.join("service/ready")).unwrap();
+    lab.declare("service", PORT, "ignore", "boot-reload");
+    lab.open();
+    lab.agent().reconcile().unwrap();
+    let new = lab.agent().list().unwrap()[0].clone();
+    assert_ne!(new["pid"], first["pid"]);
+    assert_ne!(new["id"], first["id"]);
+    assert_eq!(new["port"], first["port"]);
+    assert_eq!(new["gpus"], json!([3]));
+    assert_eq!(lab.read_ready("service")["device"], "boot-reload");
+    let previous_state: String = lab
+        .agent()
+        .db
+        .0
+        .query_row(
+            "select state from services where id = ?",
+            [id(&first)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(previous_state, "dead");
+    lab.hard_stop(&new);
+    lab.declare("service", PORT, "crash", "crash");
+    for _ in 0..6 {
+        lab.agent().reconcile().unwrap();
+    }
+    let list = lab.agent().list().unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], new["id"]);
+    assert_eq!(list[0]["state"], "failed");
+    assert_eq!(list[0]["alive"], false);
+    assert!(lab.agent().managed.is_empty());
+    assert!(lab.agent().rollback.is_empty());
+}
+
+#[test]
+fn boot_recovers_persisted_placement_when_pin_names_another_node() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "before");
+    let first = lab.service("service", PORT, &[3]);
+    lab.hard_stop(&first);
+
+    let mut request = start("service", OTHER, &[9]);
+    request.profile["pin"]["node_id"] = json!("other-node");
+    let profile_json = request.profile.to_string();
+    assert_eq!(
+        lab.agent().start(request).unwrap_err().status,
+        StatusCode::CONFLICT
+    );
+    // Model a v0.9.7 launch with an explicit placement and a foreign pin.
+    lab.agent()
+        .db
+        .0
+        .execute(
+            "update services set profile_json = ? where id = ?",
+            (profile_json, id(&first)),
+        )
+        .unwrap();
+    lab.agent.take();
+    lab.open();
+    lab.agent().reconcile().unwrap();
+
+    let list = lab.agent().list().unwrap();
+    assert_ne!(list[0]["id"], first["id"]);
+    assert_eq!(list[0]["port"], PORT);
+    assert_eq!(list[0]["gpus"], json!([3]));
+}
+
+#[test]
+fn immediate_exec_failure_does_not_publish_a_service() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "crash", "crash");
+    let error = lab.agent().start(start("service", PORT, &[])).unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(lab.agent().list().unwrap(), json!([]));
+    assert!(lab.agent().rollback.is_empty());
+    assert!(lab.agent().managed.is_empty());
+}
+
+#[test]
+fn rust_reopens_active_service_with_the_same_persisted_identity() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "before");
+    let created = lab.service("service", PORT, &[]);
+    let endpoint_before = lab.read_ready("service");
+    let mut previous = lab.agent.take().unwrap();
+    let mut managed = previous.managed.remove(id(&created)).unwrap();
+    let ticks = managed.group.ticks;
+    drop(previous);
+    lab.declare("service", PORT, "crash", "after");
+    lab.open();
+    let list = lab.agent().list();
+    // The two Supervisor instances never coexist. In this process-only test
+    // the Rust test runner stays the actual parent, so return its Child to
+    // the replacement supervisor for normal bounded reaping.
+    let Some(replacement) = lab.agent().managed.get_mut(id(&created)) else {
+        assert!(force_gone(&mut managed).unwrap());
+        panic!("replacement supervisor did not adopt: {list:?}");
+    };
+    replacement.child = managed.child.take();
+    assert_eq!(replacement.group.ticks, ticks);
+    let list = list.unwrap();
+    assert_eq!(list[0]["id"], created["id"]);
+    assert_eq!(list[0]["pid"], created["pid"]);
+    assert!(list[0]["alive"].as_bool().unwrap());
+    assert_eq!(lab.read_ready("service"), endpoint_before);
+    assert!(lab.agent().stop(stop(&created, 0.0)).unwrap().gone);
+}

@@ -1,0 +1,156 @@
+mod declaration;
+mod process;
+mod store;
+mod supervisor;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Deserialize;
+use serde_json::json;
+use std::error::Error;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use supervisor::{ApiError, Start, Stop, Supervisor};
+use tokio::sync::Mutex;
+
+type Shared = Arc<Mutex<Supervisor>>;
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+async fn run<T: Send + 'static>(
+    state: Shared,
+    operation: impl FnOnce(&mut Supervisor) -> std::result::Result<T, ApiError> + Send + 'static,
+) -> std::result::Result<T, ApiError> {
+    let mut agent = state.lock_owned().await;
+    tokio::task::spawn_blocking(move || operation(&mut agent))
+        .await
+        .map_err(ApiError::internal)?
+}
+
+async fn start(
+    State(state): State<Shared>,
+    Json(payload): Json<Start>,
+) -> std::result::Result<impl IntoResponse, ApiError> {
+    run(state, |agent| agent.start(payload))
+        .await
+        .map(|row| (StatusCode::CREATED, Json(row)))
+}
+
+async fn stop(
+    State(state): State<Shared>,
+    Json(payload): Json<Stop>,
+) -> std::result::Result<Response, ApiError> {
+    let requested = payload.report;
+    let report = run(state, |agent| agent.stop(payload)).await?;
+    if !report.gone {
+        return Ok((StatusCode::ACCEPTED, Json(report)).into_response());
+    }
+    if requested {
+        return Ok(Json(report).into_response());
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+struct Settings {
+    auto_restart: bool,
+}
+
+fn absolute_env(key: &str) -> Result<PathBuf> {
+    let path = std::env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{key} must be an absolute path"),
+            )
+        })?;
+    Ok(path)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let home = absolute_env("HOME")?;
+    let data = absolute_env("WITCHGRID_DATA_DIR")?;
+    let declarations = absolute_env("WITCHGRID_LOCAL_SERVICES")?;
+    let node = std::env::var("WITCHGRID_NODE_ID")?;
+    if node.trim().is_empty() {
+        return Err("WITCHGRID_NODE_ID must be nonempty".into());
+    }
+    let host: IpAddr = std::env::var("WITCHGRID_AGENT_HOST")
+        .unwrap_or_else(|_| "127.0.0.1".to_owned())
+        .parse()?;
+    if !host.is_loopback() {
+        return Err("the offline prototype accepts only a loopback agent bind".into());
+    }
+    let port: u16 = std::env::var("WITCHGRID_AGENT_PORT")
+        .unwrap_or_else(|_| "0".to_owned())
+        .parse()?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
+    let addr = listener.local_addr()?;
+    let mut agent = Supervisor::open(data, declarations, home, node, addr.port())?;
+    agent.reconcile()?;
+    let state = Shared::new(Mutex::new(agent));
+    let routes = Router::new()
+        .route(
+            "/healthz",
+            get(|| async { Json(json!({ "status": "ok" })) }),
+        )
+        .route(
+            "/local-services",
+            get(async |State(state): State<Shared>| {
+                run(state, |agent| Ok(agent.declarations())).await.map(Json)
+            }),
+        )
+        .route(
+            "/services",
+            get(async |State(state): State<Shared>| run(state, Supervisor::list).await.map(Json))
+                .post(start),
+        )
+        .route("/services/stop", post(stop))
+        .route(
+            "/settings",
+            get(async |State(state): State<Shared>| {
+                run(state, |agent| agent.settings(None)).await.map(Json)
+            })
+            .put(
+                async |State(state): State<Shared>, Json(settings): Json<Settings>| {
+                    run(state, move |agent| {
+                        agent.settings(Some(settings.auto_restart))
+                    })
+                    .await
+                    .map(Json)
+                },
+            ),
+        )
+        .with_state(state.clone());
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = run(state.clone(), Supervisor::reconcile).await {
+                eprintln!("[watchdog] {}", error.message);
+            }
+        }
+    });
+    eprintln!("witchgrid Rust prototype listening on {addr}");
+    axum::serve(listener, routes).await?;
+    Ok(())
+}

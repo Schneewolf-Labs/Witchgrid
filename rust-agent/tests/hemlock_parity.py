@@ -1,0 +1,556 @@
+#!/usr/bin/python3
+"""Release-binary acceptance suite. All agents, state and traffic are disposable."""
+
+import contextlib
+import ctypes
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
+
+
+CRATE = Path(__file__).resolve().parents[1]
+ORACLE_ENV = "WITCHGRID_HEMLOCK_ORACLE"
+SHA256 = "9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb"
+RUST = CRATE / "target/debug/witchgrid-rust-agent"
+NODE = "offline-fixture"
+LITERAL = "space ; $(touch shell-was-used) *"
+
+
+def copy_verified_oracle(destination):
+    source = Path(os.environ.get(ORACLE_ENV, ""))
+    if not source.is_absolute() or not source.is_file():
+        raise ValueError(f"set {ORACLE_ENV} to the absolute path of the v0.9.7 Linux x86-64 release binary")
+    # Verify the private copy we will execute, so replacement of the source
+    # path cannot swap in a different executable after the hash check.
+    shutil.copyfile(source, destination)
+    digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+    if digest != SHA256:
+        raise ValueError(f"v0.9.7 release SHA-256 mismatch (got {digest}, expected {SHA256})")
+    destination.chmod(0o700)
+
+
+def deadline(check, *, limit=14):
+    expires = time.monotonic() + limit
+    failure = None
+    while time.monotonic() < expires:
+        try:
+            value = check()
+            if value:
+                return value
+        except (OSError, http.client.HTTPException, sqlite3.OperationalError) as exc:
+            failure = exc
+        time.sleep(0.04)
+    raise AssertionError(f"deadline exceeded for {check}, last error: {failure}")
+
+
+def request(port, method, path, payload=None, *, timeout=4):
+    # HTTPConnection uses the given literal host directly and no proxy config.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        body = None if payload is None else json.dumps(payload)
+        connection.request(method, path, body, {"Content-Type": "application/json", "Connection": "close"})
+        response = connection.getresponse()
+        data = response.read()
+        return response.status, json.loads(data) if data else None
+    finally:
+        connection.close()
+
+
+def available_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def proc_stat(pid_or_path):
+    path = pid_or_path if isinstance(pid_or_path, Path) else Path(f"/proc/{pid_or_path}")
+    fields = (path / "stat").read_bytes().rsplit(b")", 1)[1].split()
+    return int(fields[1]), fields[0].decode("ascii"), int(fields[2]), int(fields[3]), int(fields[19])
+
+
+def stat(pid):
+    return proc_stat(pid)[1:]
+
+
+def marker_identity(rec):
+    return rec["pgid"], rec["pgid"], rec["ticks"]
+
+
+@contextlib.contextmanager
+def child_process(pid):
+    with contextlib.ExitStack() as files:
+        dirfd = os.open(f"/proc/{pid}", os.O_DIRECTORY | os.O_RDONLY)
+        files.callback(os.close, dirfd)
+        anchored = Path(f"/proc/self/fd/{dirfd}")
+        pidfd = os.pidfd_open(pid)
+        files.callback(os.close, pidfd)
+        # The anchored directory still has to refer to a child after opening
+        # the pidfd, so PID reuse between the two opens cannot retarget it.
+        parent, state, pgid, session, ticks = proc_stat(anchored)
+        if parent != os.getpid():
+            raise ChildProcessError
+        yield anchored, pidfd, state, (pgid, session, ticks)
+
+
+class FakeCP(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/register":
+            self.send_error(404)
+            return
+        record = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.registrations.append(record)
+        data = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(2)
+
+    def log_message(self, *args):
+        pass
+
+
+class Fixture:
+    def __init__(self, root):
+        self.root = root
+        self.owner = None
+        self.sentinel = None
+        self.sequence = 0
+        self.logs = []
+        for name in ("state", "home", "declarations", "work", "models", "bin", "sentinel"):
+            (root / name).mkdir(mode=0o700)
+        for name in ("hostname", "id", "df", "ss", "stat", "ps", "sh", "cat"):
+            utility = Path("/usr/bin") / name
+            if utility.is_file():
+                (root / "bin" / name).symlink_to(utility)
+        self.oracle = root / "hemlock-agent"
+        copy_verified_oracle(self.oracle)
+        if not RUST.is_file():
+            raise AssertionError(f"build the Rust binary first: {RUST}")
+
+        self.server = HTTPServer(("127.0.0.1", 0), FakeCP)
+        self.server.registrations = []
+        self.cp_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.reaper_stop = threading.Event()
+        self.reaper = threading.Thread(target=self.reap_workers, daemon=True)
+        self.cp_thread.start()
+        self.reaper.start()
+
+    def markers(self):
+        for directory in ("work", "sentinel"):
+            for marker in (self.root / directory).glob("process-*.json"):
+                with contextlib.suppress(FileNotFoundError):
+                    yield directory, json.loads(marker.read_text())
+
+    def reap_workers(self):
+        while not self.reaper_stop.wait(0.025):
+            for directory, rec in self.markers():
+                if directory != "work":
+                    continue  # Sentinel cleanup reaps its Popen and worker.
+                with contextlib.suppress(ChildProcessError, ProcessLookupError, FileNotFoundError):
+                    with child_process(rec["pid"]) as (_, pidfd, _, identity):
+                        if identity == marker_identity(rec):
+                            os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG)
+
+    def sweep_children(self, pending):
+        markers = {rec["pid"]: rec for _, rec in self.markers()}
+        directories = {self.root, self.root / "work", self.root / "sentinel"}
+        direct = {proc.pid for proc in (self.owner, self.sentinel) if proc is not None}
+        for path in Path("/proc").iterdir():
+            if not path.name.isdecimal():
+                continue
+            pid = int(path.name)
+            if pid in direct:
+                continue  # Popen owns these waits, including on a timeout.
+            if pid in pending:
+                continue
+            try:
+                parent = proc_stat(path)[0]
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            if parent != os.getpid():
+                continue
+            with contextlib.suppress(ChildProcessError, ProcessLookupError, FileNotFoundError):
+                with child_process(pid) as (anchored, pidfd, state, identity):
+                    dead = state in ("Z", "X", "x")
+                    if dead:
+                        # A zombie has no cwd. Its marker supplies its identity.
+                        rec = markers.get(pid)
+                        if rec is None or identity != marker_identity(rec):
+                            continue
+                    # A newly adopted child may not have written a marker yet.
+                    elif (anchored / "cwd").readlink() not in directories:
+                        continue
+                    pending[pid] = os.dup(pidfd)
+                    if not dead:
+                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        return all(not self.marker_alive(rec) for rec in markers.values())
+
+    def clean_children(self):
+        pending = {}
+        quiet_passes = 0
+
+        def children_gone():
+            nonlocal quiet_passes
+            marked_gone = self.sweep_children(pending)
+            # Keep the pidfd through reaping, including for children that die
+            # without writing a marker and lose their cwd on exit.
+            for pid, pidfd in list(pending.items()):
+                try:
+                    if os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG) is None:
+                        continue
+                except (ChildProcessError, ProcessLookupError):
+                    pass
+                os.close(pending.pop(pid))
+            # Recheck after a parent may have exited during the previous scan.
+            quiet_passes = quiet_passes + 1 if not pending and marked_gone else 0
+            return quiet_passes == 2
+
+        try:
+            deadline(children_gone, limit=4)
+        finally:
+            for pidfd in pending.values():
+                os.close(pidfd)
+        for _, rec in self.markers():
+            if re.fullmatch(r"/tmp/witchgrid-[0-9A-F]{32}\.log", rec["log"]):
+                Path(rec["log"]).unlink(missing_ok=True)
+
+    def stop_sentinel(self):
+        if self.sentinel is not None:
+            self.sentinel.kill()
+            self.sentinel.wait(timeout=4)
+            self.sentinel = None
+
+    def close(self):
+        try:
+            with contextlib.ExitStack() as cleanup:
+                cleanup.callback(self.clean_children)
+                cleanup.callback(self.stop_sentinel)
+                self.handoff()
+        finally:
+            self.reaper_stop.set()
+            self.reaper.join(timeout=2)
+            self.server.shutdown()
+            self.server.server_close()
+            self.cp_thread.join(timeout=2)
+
+    @staticmethod
+    def marker_alive(rec):
+        try:
+            return stat(rec["pid"])[1:] == marker_identity(rec)
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
+    def env(self):
+        return {
+            "HOME": str(self.root / "home"), "PATH": str(self.root / "bin"),
+            "XDG_CONFIG_HOME": str(self.root / "home"), "XDG_DATA_HOME": str(self.root / "home"),
+            "TMPDIR": str(self.root), "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1",
+            "WG_TEST_CANARY": "should stay with the agent", "WG_TEST_PASS": "allowlisted",
+            "PORT": "1", "CUDA_VISIBLE_DEVICES": "99",
+        }
+
+    def handoff(self):
+        if self.owner is None:
+            return
+        owner = self.owner
+        if owner.poll() is None:
+            owner.terminate()
+            try:
+                owner.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                owner.kill()
+                owner.wait(timeout=4)
+        self.owner = None
+
+    def agent(self, engine):
+        assert self.owner is None, "previous agent must be reaped before any handoff"
+        self.agent_port = available_port()
+        env = self.env() | {
+            "WITCHGRID_CP_URL": f"http://127.0.0.1:{self.server.server_port}",
+            "WITCHGRID_AGENT_URL": f"http://127.0.0.1:{self.agent_port}",
+            "WITCHGRID_AGENT_HOST": "127.0.0.1", "WITCHGRID_AGENT_PORT": str(self.agent_port),
+            "WITCHGRID_NODE_ID": NODE, "WITCHGRID_HEARTBEAT_SECONDS": "1",
+            "WITCHGRID_DATA_DIR": str(self.root / "state"),
+            "WITCHGRID_LOCAL_SERVICES": str(self.root / "declarations"),
+            "WITCHGRID_MODEL_DIR": str(self.root / "models"),
+        }
+        self.sequence += 1
+        path = self.root / f"{self.sequence}-{engine}.log"
+        self.logs.append(path)
+        with path.open("wb") as log:
+            self.owner = subprocess.Popen(
+                [self.oracle if engine == "hemlock" else RUST],
+                env=env, cwd=self.root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            )
+
+        def health():
+            if self.owner.poll() is not None:
+                raise AssertionError(f"{engine} exited early with {self.owner.returncode}")
+            return self.call("GET", "/healthz")[0] == 200
+
+        deadline(health)
+        if engine == "hemlock":
+            deadline(lambda: any(r.get("agent_url") == env["WITCHGRID_AGENT_URL"] and
+                                 r.get("agent_version") == "0.9.7" for r in self.server.registrations))
+
+    def declare(self, port, device):
+        declaration = {
+            "name": "fake", "argv": [str(CRATE / "tests/fake_service.py"), LITERAL, "port={port}"],
+            "cwd": str(self.root / "work"), "env": {"DEVICE": device, "DRAIN": "0.15"},
+            "inherit_env": ["WG_TEST_PASS"], "port": port, "health_path": "/ready-test",
+        }
+        path = self.root / "declarations/fake.json"
+        path.write_text(json.dumps(declaration))
+        path.chmod(0o600)
+
+    def start_sentinel(self, port):
+        with (self.root / "sentinel.log").open("wb") as log:
+            self.sentinel = subprocess.Popen(
+                [CRATE / "tests/fake_service.py", "sentinel"],
+                cwd=self.root / "sentinel", env=self.env() | {"PORT": str(port)},
+                start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            )
+        return self.inspect(port)
+
+    def call(self, method, path, payload=None):
+        return request(self.agent_port, method, path, payload, timeout=8)
+
+    def inspect(self, port):
+        def read():
+            status, body = request(port, "GET", "/inspect")
+            return body if status == 200 else None
+        return deadline(read)
+
+    def row(self, service_id):
+        path = self.root / "state/witchgrid-agent.db"
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.row_factory = sqlite3.Row
+            return dict(db.execute("select * from services where id = ?", (service_id,)).fetchone())
+
+
+@contextlib.contextmanager
+def fixture():
+    with tempfile.TemporaryDirectory(prefix="witchgrid-parity-", dir="/tmp") as directory:
+        lab = Fixture(Path(directory))
+        try:
+            yield lab
+        except Exception:
+            for log in lab.logs:
+                print(f"--- {log.name} ---\n{log.read_text(errors='replace')[-6000:]}", flush=True)
+            raise
+        finally:
+            lab.close()
+
+
+def placement(port, gpus):
+    return {
+        "profile_name": "fixture-pinned", "port": port, "gpus": gpus, "model": "/bin/false",
+        "profile": {
+            "binary": "local", "local_service": "fake", "__version": 7, "extra_flags": ["wrong"],
+            "pin": {"node_id": NODE, "port": port, "gpus": gpus},
+        },
+    }
+
+
+def durable_fields(row):
+    # Hemlock's heartbeat refreshes VRAM observations even on a CPU-only host.
+    return {key: value for key, value in row.items() if key not in ("vram_json", "vram_measured_at")}
+
+
+class OracleValidation(unittest.TestCase):
+    def test_requires_explicit_absolute_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination = root / "private-oracle"
+            for env in ({}, {ORACLE_ENV: "oracle"}, {ORACLE_ENV: directory},
+                        {ORACLE_ENV: str(root / "missing")}):
+                with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
+                    with self.assertRaisesRegex(ValueError, ORACLE_ENV):
+                        copy_verified_oracle(destination)
+                    self.assertFalse(destination.exists())
+
+    def test_rejects_bytes_that_do_not_match_the_pinned_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, destination = root / "source", root / "private-oracle"
+            source.write_bytes(b"wrong release")
+            with mock.patch.dict(os.environ, {ORACLE_ENV: str(source)}):
+                with self.assertRaisesRegex(ValueError, "release SHA-256 mismatch"):
+                    copy_verified_oracle(destination)
+            self.assertFalse(destination.stat().st_mode & 0o111)
+
+    def test_verified_copy_accepts_path_with_spaces_and_is_private(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, destination = root / "release binary", root / "private-oracle"
+            data = b"fixture bytes, never executed"
+            source.write_bytes(data)
+            source.chmod(0o600)
+            digest = hashlib.sha256(data).hexdigest()
+            with (mock.patch.dict(os.environ, {ORACLE_ENV: str(source)}),
+                  mock.patch(f"{__name__}.SHA256", digest)):
+                copy_verified_oracle(destination)
+            self.assertEqual(destination.read_bytes(), data)
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(source.stat().st_mode & 0o777, 0o600)
+
+
+class FixtureRegressions(unittest.TestCase):
+    def test_request_uses_http_connection_and_closes_it(self):
+        with mock.patch.object(http.client, "HTTPConnection") as connect:
+            connection = connect.return_value
+            response = connection.getresponse.return_value
+            response.status = 201
+            response.read.return_value = b'{"ok": true}'
+
+            self.assertEqual(request(4321, "POST", "/example", {"value": 1}, timeout=2),
+                             (201, {"ok": True}))
+            connect.assert_called_once_with("127.0.0.1", 4321, timeout=2)
+            connection.request.assert_called_once_with(
+                "POST", "/example", '{"value": 1}',
+                {"Content-Type": "application/json", "Connection": "close"},
+            )
+            connection.close.assert_called_once_with()
+
+            connection.getresponse.side_effect = OSError("response failed")
+            with self.assertRaisesRegex(OSError, "response failed"):
+                request(4321, "GET", "/example")
+            self.assertEqual(connection.close.call_count, 2)
+
+    def test_close_reaps_sentinel_when_inspect_fails_before_markers(self):
+        popen = subprocess.Popen
+
+        def start_without_markers(_argv, **kwargs):
+            # Keep a real child alive past the cleanup timeout without opening a socket.
+            return popen([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+
+        with self.assertRaisesRegex(RuntimeError, "inspect failed"):
+            with fixture() as lab:
+                with (
+                    mock.patch.object(subprocess, "Popen", side_effect=start_without_markers),
+                    mock.patch.object(lab, "inspect", side_effect=RuntimeError("inspect failed")),
+                ):
+                    try:
+                        lab.start_sentinel(1)
+                    finally:
+                        sentinel = lab.sentinel
+                        self.assertEqual(list(lab.markers()), [])
+        self.assertIsNotNone(sentinel.returncode)
+
+
+class ReleaseParity(unittest.TestCase):
+    def check_listing(self, lab, record, expected_fp=None):
+        status, rows = lab.call("GET", "/services")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(rows), 1, rows)
+        running = rows[0]
+        for key in ("id", "profile", "model_path", "pid", "port", "log_path", "started_at", "profile_version"):
+            self.assertEqual(running[key], record[key], key)
+        self.assertEqual((running["alive"], running["state"], running["binary"]), (True, "running", "local"))
+        if expected_fp is not None:
+            self.assertEqual(running["profile_fp"], expected_fp)
+        return running["profile_fp"]
+
+    def test_hemlock_rust_hemlock_handoff_then_rust_group_stop(self):
+        with fixture() as lab:
+            sentinel_port = available_port()
+            sentinel = lab.start_sentinel(sentinel_port)
+            port = available_port()
+            lab.declare(port, "hemlock-original")
+            lab.agent("hemlock")
+            status, record = lab.call("POST", "/services", placement(port, [2, 4]))
+            self.assertEqual(status, 201, record)
+            saved = lab.row(record["id"])
+            initial = lab.inspect(port)
+            leader = stat(record["pid"])
+            self.assertEqual(leader[1:3], (record["pid"], record["pid"]))
+            self.assertNotEqual(initial["pid"], record["pid"], "HTTP worker must be a descendant")
+            self.assertEqual(initial["pgid"], record["pid"])
+            self.assertEqual(initial["bind"], ["127.0.0.1", port])
+            self.assertEqual(initial["argv"], [LITERAL, f"port={port}"])
+            self.assertEqual(initial["cwd"], str(lab.root / "work"))
+            self.assertEqual(initial["PORT"], str(port))
+            self.assertEqual(initial["CUDA_VISIBLE_DEVICES"], "2,4")
+            self.assertEqual(initial["DEVICE"], "hemlock-original")
+            self.assertEqual(initial["PASSED"], "allowlisted")
+            self.assertFalse(initial["canary_leaked"])
+            fp = self.check_listing(lab, record)
+
+            for owner in ("rust", "hemlock", "rust"):
+                previous = lab.owner
+                lab.handoff()
+                self.assertIsNotNone(previous.returncode)
+                before_register = len(lab.server.registrations)
+                lab.agent(owner)
+                self.check_listing(lab, record, fp)
+                self.assertEqual(lab.inspect(port), initial)
+                self.assertEqual(stat(record["pid"])[1:], leader[1:])
+                self.assertEqual(durable_fields(lab.row(record["id"])), durable_fields(saved))
+                self.assertEqual(len(list((lab.root / "work").glob("process-*.json"))), 2)
+                if owner == "hemlock":
+                    deadline(lambda: len(lab.server.registrations) >= before_register + 2)
+
+            status, report = lab.call("POST", "/services/stop", {"id": record["id"], "grace_s": 1.5, "report": True})
+            self.assertEqual(status, 200, report)
+            self.assertTrue(report["gone"])
+            self.assertFalse(report["killed"])
+            self.assertEqual((lab.root / "work/drained").read_text(), "done")
+            self.assertFalse((lab.root / "work/shell-was-used").exists())
+            self.assertEqual(lab.call("GET", "/services"), (200, []))
+            self.assertEqual(lab.row(record["id"])["state"], "stopped")
+            self.assertEqual(lab.inspect(sentinel_port), sentinel)
+            with self.assertRaises(OSError):
+                request(port, "GET", "/inspect", timeout=0.7)
+
+    def test_rust_launch_can_be_readopted_and_stopped_by_hemlock(self):
+        with fixture() as lab:
+            port = available_port()
+            lab.declare(port, "before-edit")
+            lab.agent("rust")
+            lab.declare(port, "from-reloaded-declaration")
+            status, record = lab.call("POST", "/services", placement(port, []))
+            self.assertEqual(status, 201, record)
+            initial = lab.inspect(port)
+            self.assertEqual(initial["DEVICE"], "from-reloaded-declaration")
+            self.assertEqual(initial["CUDA_VISIBLE_DEVICES"], "")
+            saved = lab.row(record["id"])
+            leader = stat(record["pid"])
+            fp = self.check_listing(lab, record)
+            lab.handoff()
+            lab.agent("hemlock")
+            self.check_listing(lab, record, fp)
+            self.assertEqual(durable_fields(lab.row(record["id"])), durable_fields(saved))
+            self.assertEqual(lab.inspect(port), initial)
+            self.assertEqual(stat(record["pid"])[1:], leader[1:])
+            status, report = lab.call("POST", "/services/stop", {"id": record["id"], "grace_s": 2, "report": True})
+            self.assertEqual(status, 200, report)
+            self.assertTrue(report["gone"])
+            self.assertFalse(report["killed"])
+            self.assertEqual(lab.row(record["id"])["state"], "stopped")
+            self.assertEqual((lab.root / "work/drained").read_text(), "done")
+
+
+if __name__ == "__main__":
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "cannot enable fixture child reaping")
+    unittest.main(verbosity=2)

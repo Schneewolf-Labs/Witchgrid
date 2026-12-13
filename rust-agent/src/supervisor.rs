@@ -1,0 +1,666 @@
+use crate::declaration::{self, Declaration, gpu_csv};
+use crate::process::{self, Boot, Group};
+use crate::store::{Row, Store};
+use axum::http::StatusCode;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
+type Result<T> = std::result::Result<T, ApiError>;
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Display) -> Self {
+        Self {
+            status,
+            message: message.to_string(),
+        }
+    }
+
+    fn bad(message: impl Display) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn conflict(message: impl Display) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
+    pub fn internal(message: impl Display) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+}
+
+impl Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl From<rusqlite::Error> for ApiError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::internal(error)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Start {
+    profile_name: Option<String>,
+    profile: Value,
+    port: Option<u16>,
+    gpus: Option<Vec<u32>>,
+}
+
+#[derive(Deserialize)]
+pub struct Stop {
+    id: String,
+    grace_s: Option<f64>,
+    #[serde(default)]
+    pub report: bool,
+}
+
+#[derive(Serialize)]
+pub struct StopReport {
+    id: String,
+    pid: i32,
+    found: bool,
+    pub gone: bool,
+    killed: bool,
+    sigterm_unreceivable: bool,
+    waited_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Pin {
+    node_id: String,
+    port: Option<u16>,
+    gpus: Option<Vec<u32>>,
+}
+
+struct Launch {
+    name: String,
+    profile: Value,
+    declaration: Declaration,
+    port: u16,
+    gpus: Vec<u32>,
+}
+
+struct Managed {
+    group: Group,
+    child: Option<Child>,
+}
+
+enum Observed {
+    Live,
+    Lingering,
+    Gone,
+    Unverified(String),
+}
+
+pub struct Supervisor {
+    _lock: File,
+    db: Store,
+    boot: Boot,
+    declarations_dir: PathBuf,
+    data: PathBuf,
+    home: PathBuf,
+    node: String,
+    port: u16,
+    managed: HashMap<String, Managed>,
+    rollback: Vec<(u16, Managed)>,
+}
+
+const MAX_RAPID_RESTARTS: u32 = 5;
+const STABLE_SECONDS: i64 = 120;
+const KILL_WAIT: Duration = Duration::from_secs(2);
+const SPAWN_CHECK: Duration = Duration::from_secs(2);
+
+impl Supervisor {
+    pub fn open(
+        data: PathBuf,
+        declarations_dir: PathBuf,
+        home: PathBuf,
+        node: String,
+        port: u16,
+    ) -> Result<Self> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(data.join("rust-agent.lock"))
+            .map_err(ApiError::internal)?;
+        lock.try_lock().map_err(|error| {
+            ApiError::conflict(format!("cannot acquire Rust state directory lock: {error}"))
+        })?;
+        let db = Store::open(&data.join("witchgrid-agent.db"))?;
+        let boot = Boot::read().map_err(ApiError::internal)?;
+        Ok(Self {
+            _lock: lock,
+            db,
+            boot,
+            declarations_dir,
+            data,
+            home,
+            node,
+            port,
+            managed: HashMap::new(),
+            rollback: Vec::new(),
+        })
+    }
+
+    pub fn settings(&self, enabled: Option<bool>) -> Result<Value> {
+        if let Some(enabled) = enabled {
+            self.db.set_auto_restart(enabled)?;
+        }
+        Ok(json!({ "auto_restart": self.db.auto_restart()? }))
+    }
+
+    pub fn declarations(&self) -> Value {
+        declaration::list(&self.declarations_dir, &self.home)
+    }
+
+    fn declaration(&self, profile: &Value) -> Result<Declaration> {
+        if profile["binary"] != "local" {
+            return Err(ApiError::bad(
+                "unsupported engine; only binary 'local' is implemented",
+            ));
+        }
+        let name = profile["local_service"]
+            .as_str()
+            .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "local service is not declared"))?;
+        declaration::load(&self.declarations_dir, &self.home, name).map_err(|error| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("local service '{name}' is not declared: {error}"),
+            )
+        })
+    }
+
+    fn pin(&self, profile: &Value) -> Result<Option<Pin>> {
+        if profile["pin"].is_null() {
+            return Ok(None);
+        }
+        let pin: Pin = serde_json::from_value(profile["pin"].clone()).map_err(ApiError::bad)?;
+        if pin.node_id != self.node {
+            return Err(ApiError::conflict("profile pin names a different node"));
+        }
+        Ok(Some(pin))
+    }
+
+    pub fn start(&mut self, payload: Start) -> Result<Value> {
+        let declaration = self.declaration(&payload.profile)?;
+        let pin = self.pin(&payload.profile)?;
+        let pinned_port = pin.as_ref().and_then(|pin| pin.port);
+        let pinned_gpus = pin.and_then(|pin| pin.gpus);
+        if payload
+            .port
+            .zip(pinned_port)
+            .is_some_and(|(port, pinned)| port != pinned)
+            || payload
+                .gpus
+                .as_ref()
+                .zip(pinned_gpus.as_ref())
+                .is_some_and(|(gpus, pinned)| gpus != pinned)
+        {
+            return Err(ApiError::conflict(
+                "request placement conflicts with the profile pin",
+            ));
+        }
+        let port = match payload.port.or(pinned_port) {
+            Some(port) => port,
+            None if payload.profile["default_port"].is_null() => declaration.port,
+            None => serde_json::from_value(payload.profile["default_port"].clone())
+                .map_err(ApiError::bad)?,
+        };
+        let launch = Launch {
+            name: payload
+                .profile_name
+                .unwrap_or_else(|| "<unnamed>".to_owned()),
+            profile: payload.profile,
+            declaration,
+            port,
+            gpus: payload.gpus.or(pinned_gpus).unwrap_or_default(),
+        };
+        self.spawn(launch, None, 0)
+    }
+
+    fn observe(&mut self, row: &Row, profile: &Value) -> Result<Observed> {
+        if let Some(managed) = self.managed.get_mut(&row.id) {
+            if managed.group.pid != row.pid {
+                return Ok(Observed::Unverified(
+                    "stored PID changed during ownership".to_owned(),
+                ));
+            }
+            let observed = observe_group(managed).unwrap_or_else(unverified);
+            if matches!(observed, Observed::Gone) {
+                self.managed.remove(&row.id);
+            }
+            return Ok(observed);
+        }
+
+        // A missing leader with remaining group members is ambiguous across
+        // handoff until Rust has a pidfd for that exact group.
+        let capture = match Group::capture(row.pid) {
+            Ok(group) => group,
+            Err(error) => {
+                return Ok(if process::number_available(row.pid).unwrap_or(false) {
+                    Observed::Gone
+                } else {
+                    unverified(error)
+                });
+            }
+        };
+
+        if let Some((boot, pid, ticks)) = self.db.identity(&row.id)? {
+            if (boot.as_str(), pid, ticks) != (self.boot.id.as_str(), row.pid, capture.ticks) {
+                return Ok(Observed::Unverified(
+                    "boot ID or process start identity differs from the recorded service"
+                        .to_owned(),
+                ));
+            }
+        } else {
+            if process::number_available(row.pid).unwrap_or(false) {
+                return Ok(Observed::Gone);
+            }
+            let verified = (|| {
+                let argv: Vec<String> = serde_json::from_str(&row.argv).map_err(ApiError::bad)?;
+                let gpus = row.placement_gpus().map_err(ApiError::bad)?;
+                let decl = self.declaration(profile)?;
+                let cuda = if gpus.is_empty() {
+                    (cpu_only(profile) || decl.hides_gpus()).then(String::new)
+                } else {
+                    Some(gpu_csv(&gpus))
+                };
+                let timestamp = row
+                    .started_epoch
+                    .ok_or_else(|| ApiError::bad("legacy started_at is missing or malformed"))?;
+                capture
+                    .validate_legacy(&self.boot, timestamp, &argv, row.port, cuda.as_deref())
+                    .map_err(ApiError::conflict)?;
+                if !capture.cwd_matches(&decl.cwd).map_err(ApiError::conflict)? {
+                    return Err(ApiError::conflict(
+                        "legacy leader working directory differs from the declaration",
+                    ));
+                }
+                capture.signal(0).map_err(ApiError::conflict)?;
+                Ok(())
+            })();
+            if let Err(error) = verified {
+                return Ok(unverified(error));
+            }
+            Store::save_identity(&self.db.0, &row.id, &self.boot.id, row.pid, capture.ticks)?;
+        }
+
+        let mut managed = Managed {
+            group: capture,
+            child: None,
+        };
+        let observed = observe_group(&mut managed).unwrap_or_else(unverified);
+        if !matches!(observed, Observed::Gone) {
+            self.managed.insert(row.id.clone(), managed);
+        }
+        Ok(observed)
+    }
+
+    pub fn list(&mut self) -> Result<Value> {
+        let mut services = Vec::new();
+        for row in self.db.rows()? {
+            let Some(profile) = row.local_profile() else {
+                continue;
+            };
+            if row.state == "failed" {
+                services.push(row.public(&profile, "failed", false));
+                continue;
+            }
+            let observed = self.observe(&row, &profile)?;
+            match (row.state.as_str(), observed) {
+                ("stopped", Observed::Gone) => self.db.forget_identity(&row.id)?,
+                ("stopped", Observed::Unverified(reason)) => {
+                    // Legacy completed stops can leave stale PID numbers
+                    // behind. Leave their rows alone and withhold liveness.
+                    if self.db.identity(&row.id)?.is_some() {
+                        let mut value = row.public(&profile, "stopping", false);
+                        value["identity_error"] = json!(reason);
+                        services.push(value);
+                    }
+                }
+                ("stopped", _) => services.push(row.public(&profile, "stopping", false)),
+                (_, Observed::Unverified(reason)) => {
+                    let mut value = row.public(&profile, "running", false);
+                    value["identity_error"] = json!(reason);
+                    services.push(value);
+                }
+                (_, observed) => services.push(row.public(
+                    &profile,
+                    "running",
+                    matches!(observed, Observed::Live),
+                )),
+            }
+        }
+        Ok(json!(services))
+    }
+
+    fn check_placement(&mut self, launch: &Launch, previous: Option<&Row>) -> Result<()> {
+        if launch.port < 1024 {
+            return Err(ApiError::bad("service port must be in 1024–65535"));
+        }
+        if launch.port == self.port {
+            return Err(ApiError::conflict("port is reserved by the agent"));
+        }
+        if self.rollback.iter().any(|(port, _)| *port == launch.port) {
+            return Err(ApiError::conflict(
+                "port belongs to a launch awaiting rollback",
+            ));
+        }
+        for row in self.db.rows()? {
+            if previous.is_some_and(|old| old.id == row.id) {
+                continue;
+            }
+            if row.state == "running" && (row.port == launch.port || row.name == launch.name) {
+                return Err(ApiError::conflict(
+                    "port or profile already has a running row",
+                ));
+            }
+            if row.port == launch.port
+                && row.state == "stopped"
+                && let Some(profile) = row.local_profile()
+                && matches!(
+                    self.observe(&row, &profile)?,
+                    Observed::Live | Observed::Lingering
+                )
+            {
+                return Err(ApiError::conflict(
+                    "port is still held by a stopping service",
+                ));
+            }
+        }
+        if process::port_has_listener(launch.port).map_err(ApiError::internal)? {
+            return Err(ApiError::conflict("port already has a TCP listener"));
+        }
+        Ok(())
+    }
+
+    fn spawn(&mut self, launch: Launch, previous: Option<&Row>, restarts: u32) -> Result<Value> {
+        self.check_placement(&launch, previous)?;
+        let (mut command, argv) =
+            launch
+                .declaration
+                .command(launch.port, &launch.gpus, cpu_only(&launch.profile));
+        let (id, started_at): (String, String) =
+            self.db
+                .0
+                .query_row("select hex(randomblob(16)), datetime('now')", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+        let log_path = self.data.join(format!("witchgrid-{id}.log"));
+        let log = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&log_path)
+            .map_err(ApiError::internal)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(ApiError::internal)?)
+            .stderr(log);
+        let spawn_failed = |error: io::Error| {
+            ApiError::new(StatusCode::BAD_GATEWAY, format!("spawn failed: {error}"))
+        };
+        let mut child = process::spawn(&mut command).map_err(spawn_failed)?;
+        let pid = child.id() as i32;
+        let group = match Group::capture(pid) {
+            Ok(group) => group,
+            Err(error) => {
+                process::abort_owned_launch(&mut child);
+                return Err(spawn_failed(error));
+            }
+        };
+        if let Err(error) = group.signal(0) {
+            process::abort_owned_launch(&mut child);
+            return Err(spawn_failed(error));
+        }
+        let mut managed = Managed {
+            group,
+            child: Some(child),
+        };
+        let result = (|| {
+            let until = Instant::now() + SPAWN_CHECK;
+            loop {
+                if !managed.group.leader_live().map_err(spawn_failed)? {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "spawn died immediately; see service log",
+                    ));
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let model = format!("local:{}", launch.declaration.name);
+            let log = log_path
+                .to_str()
+                .ok_or_else(|| ApiError::bad("log path must be UTF-8"))?;
+            let version = launch.profile["__version"].as_i64();
+            let gpus = (!launch.gpus.is_empty()).then(|| json!(launch.gpus).to_string());
+            let tx = self.db.0.transaction()?;
+            tx.execute("insert into services (id, profile, model_path, pid, port, log_path, args_json, started_at,
+                profile_version, profile_json, gpus_json, restart_count, state)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')",
+                params![id, launch.name, model, pid, launch.port, log, json!(argv).to_string(), started_at,
+                    version, launch.profile.to_string(), gpus, restarts])?;
+            Store::save_identity(&tx, &id, &self.boot.id, pid, managed.group.ticks)?;
+            if let Some(row) = previous {
+                tx.execute(
+                    "update services set state = 'dead' where id = ? and state = 'running'",
+                    [&row.id],
+                )?;
+                tx.execute(
+                    "delete from rust_local_identity where service_id = ?",
+                    [&row.id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(
+                json!({ "id": id, "profile": launch.name, "model_path": model, "pid": pid, "port": launch.port,
+                "log_path": log, "started_at": started_at, "profile_version": version }),
+            )
+        })();
+        if result.is_ok() {
+            self.managed.insert(id, managed);
+        } else if !force_gone(&mut managed).unwrap_or(false) {
+            self.rollback.push((launch.port, managed));
+        }
+        result
+    }
+
+    pub fn stop(&mut self, payload: Stop) -> Result<StopReport> {
+        let requested = payload.grace_s.unwrap_or(-1.0);
+        let seconds = if requested < 0.0 { 10.0 } else { requested };
+        if !seconds.is_finite() || seconds > 60.0 {
+            return Err(ApiError::bad("grace_s must be at most 60 seconds"));
+        }
+        let missing = || ApiError::new(StatusCode::NOT_FOUND, "local service not found");
+        let row = self
+            .db
+            .rows()?
+            .into_iter()
+            .find(|row| row.id == payload.id && row.state != "failed")
+            .ok_or_else(missing)?;
+        let profile = row
+            .local_profile()
+            .ok_or_else(|| ApiError::bad("unsupported stored engine or profile"))?;
+        let observed = self.observe(&row, &profile)?;
+        if let Observed::Unverified(reason) = observed {
+            return Err(ApiError::conflict(format!(
+                "refusing to signal an unverified group: {reason}"
+            )));
+        }
+        if row.state == "stopped" && matches!(observed, Observed::Gone) {
+            return Err(missing());
+        }
+        self.db.stop_intent(&row.id)?;
+        let mut report = StopReport {
+            id: row.id.clone(),
+            pid: row.pid,
+            found: true,
+            gone: true,
+            killed: false,
+            sigterm_unreceivable: false,
+            waited_s: 0.0,
+            error: None,
+        };
+        if let Some(managed) = self.managed.get_mut(&row.id) {
+            report.sigterm_unreceivable = managed
+                .group
+                .leader_ignores_or_blocks_term()
+                .unwrap_or(false);
+            let start = Instant::now();
+            let outcome = (|| {
+                managed.group.signal(libc::SIGTERM)?;
+                if process::wait_gone(
+                    &managed.group,
+                    &mut managed.child,
+                    Duration::from_secs_f64(seconds),
+                )? {
+                    return Ok(true);
+                }
+                report.killed = managed.group.signal(libc::SIGKILL)?;
+                process::wait_gone(&managed.group, &mut managed.child, KILL_WAIT)
+            })();
+            report.waited_s = start.elapsed().as_secs_f64();
+            match outcome {
+                Ok(gone) => report.gone = gone,
+                Err(error) => {
+                    report.gone = false;
+                    report.error = Some(error.to_string());
+                }
+            }
+        }
+        if report.gone {
+            self.managed.remove(&row.id);
+            self.db.forget_identity(&row.id)?;
+        }
+        Ok(report)
+    }
+
+    pub fn reconcile(&mut self) -> Result<()> {
+        self.rollback
+            .retain_mut(|(_, managed)| !force_gone(managed).unwrap_or(false));
+        let auto_restart = self.db.auto_restart()?;
+        for row in self.db.rows()? {
+            let Some(profile) = row.local_profile() else {
+                continue;
+            };
+            if row.state == "stopped" {
+                // Keep known in-flight groups available for an explicit retry,
+                // and reap any child leader that finished after the HTTP wait.
+                if self.managed.contains_key(&row.id)
+                    && matches!(self.observe(&row, &profile)?, Observed::Gone)
+                {
+                    self.db.forget_identity(&row.id)?;
+                }
+                continue;
+            }
+            if row.state != "running" {
+                continue;
+            }
+            match self.observe(&row, &profile)? {
+                Observed::Live | Observed::Unverified(_) => continue,
+                Observed::Lingering => {
+                    let Some(managed) = self.managed.get_mut(&row.id) else {
+                        continue;
+                    };
+                    if !force_gone(managed).unwrap_or(false) {
+                        continue;
+                    }
+                    self.managed.remove(&row.id);
+                }
+                Observed::Gone => {}
+            }
+            if !auto_restart {
+                self.db.mark(&row.id, "dead")?;
+                continue;
+            }
+            let next = if row.uptime.is_some_and(|s| s >= STABLE_SECONDS) {
+                1
+            } else {
+                row.restarts.saturating_add(1)
+            };
+            if next > MAX_RAPID_RESTARTS {
+                self.db.mark(&row.id, "failed")?;
+                continue;
+            }
+            let result = (|| {
+                // Hemlock can persist a launch on this node with a pin for
+                // another node. Only a pin for this node overrides that row.
+                let pin = if profile["pin"]["node_id"] == self.node {
+                    self.pin(&profile)?
+                } else {
+                    None
+                };
+                let gpus = row.placement_gpus().map_err(ApiError::bad)?;
+                let declaration = self.declaration(&profile)?;
+                let launch = Launch {
+                    name: row.name.clone(),
+                    port: pin.as_ref().and_then(|p| p.port).unwrap_or(row.port),
+                    gpus: pin.and_then(|p| p.gpus).unwrap_or(gpus),
+                    profile,
+                    declaration,
+                };
+                self.spawn(launch, Some(&row), next)
+            })();
+            if let Err(error) = result {
+                eprintln!("[watchdog] {} attempt {next}: {error}", row.name);
+                self.db.record_failed_attempt(&row.id, next)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "supervisor_tests.rs"]
+mod tests;
+
+fn cpu_only(profile: &Value) -> bool {
+    profile["intent"]["gpu_layers"].as_f64() == Some(0.0)
+}
+
+fn unverified(error: impl Display) -> Observed {
+    Observed::Unverified(error.to_string())
+}
+
+fn observe_group(managed: &mut Managed) -> io::Result<Observed> {
+    process::reap(&mut managed.child)?;
+    if managed.group.leader_live()? {
+        return Ok(Observed::Live);
+    }
+    if managed.group.signal(0)? {
+        return Ok(Observed::Lingering);
+    }
+    Ok(Observed::Gone)
+}
+
+fn force_gone(managed: &mut Managed) -> io::Result<bool> {
+    managed.group.signal(libc::SIGKILL)?;
+    process::wait_gone(&managed.group, &mut managed.child, KILL_WAIT)
+}
