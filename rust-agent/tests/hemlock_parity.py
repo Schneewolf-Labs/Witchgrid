@@ -27,6 +27,7 @@ CRATE = Path(__file__).resolve().parents[1]
 ORACLE_ENV = "WITCHGRID_HEMLOCK_ORACLE"
 SHA256 = "9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb"
 RUST = CRATE / "target/debug/witchgrid-rust-agent"
+FINGERPRINT_CORPUS = Path(__file__).with_name("fingerprint_corpus.json")
 NODE = "offline-fixture"
 LITERAL = "space ; $(touch shell-was-used) *"
 
@@ -62,7 +63,9 @@ def request(port, method, path, payload=None, *, timeout=4):
     # HTTPConnection uses the given literal host directly and no proxy config.
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        body = None if payload is None else json.dumps(payload)
+        body = payload
+        if payload is not None and not isinstance(payload, bytes):
+            body = json.dumps(payload)
         connection.request(method, path, body, {"Content-Type": "application/json", "Connection": "close"})
         response = connection.getresponse()
         data = response.read()
@@ -129,7 +132,7 @@ class FakeCP(BaseHTTPRequestHandler):
 
 
 class Fixture:
-    def __init__(self, root):
+    def __init__(self, root, *, require_rust=True):
         self.root = root
         self.owner = None
         self.sentinel = None
@@ -143,7 +146,7 @@ class Fixture:
                 (root / "bin" / name).symlink_to(utility)
         self.oracle = root / "hemlock-agent"
         copy_verified_oracle(self.oracle)
-        if not RUST.is_file():
+        if require_rust and not RUST.is_file():
             raise AssertionError(f"build the Rust binary first: {RUST}")
 
         self.server = HTTPServer(("127.0.0.1", 0), FakeCP)
@@ -348,9 +351,9 @@ class Fixture:
 
 
 @contextlib.contextmanager
-def fixture():
+def fixture(*, require_rust=True):
     with tempfile.TemporaryDirectory(prefix="witchgrid-parity-", dir="/tmp") as directory:
-        lab = Fixture(Path(directory))
+        lab = Fixture(Path(directory), require_rust=require_rust)
         try:
             yield lab
         except Exception:
@@ -436,6 +439,12 @@ class FixtureRegressions(unittest.TestCase):
                 request(4321, "GET", "/example")
             self.assertEqual(connection.close.call_count, 2)
 
+            connection.getresponse.side_effect = None
+            raw = b'{"value":-0e0,"integer":9223372036854775808}'
+            self.assertEqual(request(4321, "POST", "/example", raw), (201, {"ok": True}))
+            self.assertIs(connection.request.call_args.args[2], raw)
+            self.assertEqual(connection.close.call_count, 3)
+
     def test_close_reaps_sentinel_when_inspect_fails_before_markers(self):
         popen = subprocess.Popen
 
@@ -455,6 +464,61 @@ class FixtureRegressions(unittest.TestCase):
                         sentinel = lab.sentinel
                         self.assertEqual(list(lab.markers()), [])
         self.assertIsNotNone(sentinel.returncode)
+
+
+class FingerprintCorpus(unittest.TestCase):
+    def test_source_bytes_match_pinned_hashes(self):
+        cases = json.loads(FINGERPRINT_CORPUS.read_text(encoding="utf-8"))
+        self.assertTrue(cases)
+        self.assertEqual(len({case["name"] for case in cases}), len(cases))
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                for canonical, fingerprint in (("canonical_input", "input_profile_fp"),
+                                               ("canonical_persisted", "expected_profile_fp")):
+                    digest = hashlib.sha256(case[canonical].encode("utf-8")).hexdigest()
+                    self.assertEqual(digest[:16], case[fingerprint], canonical)
+
+
+class FingerprintRelease(unittest.TestCase):
+    def test_release_create_list_and_reopen(self):
+        cases = json.loads(FINGERPRINT_CORPUS.read_text(encoding="utf-8"))
+        self.assertTrue(cases)
+        with fixture(require_rust=False) as lab:
+            lab.agent("hemlock")
+            created = {}
+            for case in cases:
+                name = case["name"]
+                with self.subTest(case=name):
+                    port = available_port()
+                    lab.declare(port, "fingerprint")
+                    envelope = json.dumps({"profile_name": name, "port": port, "gpus": []})
+                    raw = (envelope[:-1] + ',"profile":' + case["profile_json"] + "}").encode("utf-8")
+                    status, record = lab.call("POST", "/services", raw)
+                    self.assertEqual(status, 201, record)
+                    created[name] = record
+            self.assertEqual(len(created), len(cases))
+
+            for phase in ("created", "reopened"):
+                if phase == "reopened":
+                    lab.handoff()
+                    lab.agent("hemlock")
+                status, rows = lab.call("GET", "/services")
+                self.assertEqual(status, 200, rows)
+                self.assertCountEqual([row["id"] for row in rows], [r["id"] for r in created.values()])
+                by_id = {row["id"]: row for row in rows}
+                for case in cases:
+                    name = case["name"]
+                    with self.subTest(case=name, phase=phase):
+                        record = created[name]
+                        row = by_id[record["id"]]
+                        self.assertEqual((row["pid"], row["state"], row["alive"]), (record["pid"], "running", True))
+                        stored = lab.row(record["id"])["profile_json"]
+                        print(json.dumps({
+                            "case": name, "phase": phase, "release_profile_fp": row["profile_fp"],
+                            "release_stored_profile_json": stored,
+                        }), flush=True)
+                        self.assertEqual(row["profile_fp"], case["expected_profile_fp"])
+                        self.assertEqual(stored, case["stored_profile_json"])
 
 
 class ReleaseParity(unittest.TestCase):

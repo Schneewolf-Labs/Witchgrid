@@ -1,0 +1,38 @@
+[
+  {
+    "name": "zero_and_integral",
+    "profile_json": "{\"local_service\":\"fake\",\"intent\":{\"fractional_zero\":-0.0,\"integer_zero\":-0,\"exponent_zero\":-0e0,\"positive_zero\":0.0,\"integrals\":[1,1.0,1e0,-2.0,100000000000000.0]},\"binary\":\"local\"}",
+    "canonical_input": "{\"binary\":\"local\",\"intent\":{\"exponent_zero\":-0.0,\"fractional_zero\":-0.0,\"integer_zero\":0,\"integrals\":[1,1.0,1.0,-2.0,100000000000000.0],\"positive_zero\":0.0},\"local_service\":\"fake\"}",
+    "input_profile_fp": "17a87be5c0654bd2",
+    "stored_profile_json": "{\"local_service\":\"fake\",\"intent\":{\"fractional_zero\":-0,\"integer_zero\":0,\"exponent_zero\":-0,\"positive_zero\":0,\"integrals\":[1,1,1,-2,100000000000000]},\"binary\":\"local\"}",
+    "canonical_persisted": "{\"binary\":\"local\",\"intent\":{\"exponent_zero\":0,\"fractional_zero\":0,\"integer_zero\":0,\"integrals\":[1,1,1,-2,100000000000000],\"positive_zero\":0},\"local_service\":\"fake\"}",
+    "expected_profile_fp": "4dc54d43cac237c6"
+  },
+  {
+    "name": "exponents_and_precision",
+    "profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[1E-07,1e-6,1e-5,1e-4,1e14,1e15,1e16,0.12345678901234567,5e-324,1.7976931348623157e308]}}",
+    "canonical_input": "{\"binary\":\"local\",\"intent\":{\"values\":[1e-07,1e-06,1e-05,0.0001,100000000000000.0,1e+15,1e+16,0.123456789012346,4.94065645841247e-324,1.79769313486232e+308]},\"local_service\":\"fake\"}",
+    "input_profile_fp": "3d9e96fc6c4fffd4",
+    "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[1e-07,1e-06,1e-05,0.0001,100000000000000,1e+15,1e+16,0.12345678901234566,4.94065645841247e-324,1.7976931348623157e+308]}}",
+    "canonical_persisted": "{\"binary\":\"local\",\"intent\":{\"values\":[1e-07,1e-06,1e-05,0.0001,100000000000000,1e+15,1e+16,0.123456789012346,4.94065645841247e-324,1.79769313486232e+308]},\"local_service\":\"fake\"}",
+    "expected_profile_fp": "0cda71c14ec8576f"
+  },
+  {
+    "name": "integer_boundaries",
+    "profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[-2147483649,-2147483648,2147483647,2147483648,9007199254740991,9007199254740993,-9223372036854775809,-9223372036854775808,9223372036854775807,9223372036854775808,18446744073709551615,18446744073709551616]}}",
+    "canonical_input": "{\"binary\":\"local\",\"intent\":{\"values\":[-2147483649,-2147483648,2147483647,2147483648,9007199254740991,9007199254740993,-9.22337203685478e+18,-9223372036854775808,9223372036854775807,9.22337203685478e+18,1.84467440737096e+19,1.84467440737096e+19]},\"local_service\":\"fake\"}",
+    "input_profile_fp": "2b7d8b8c7d95815a",
+    "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[-2147483649,-2147483648,2147483647,2147483648,9007199254740991,9007199254740993,-9.223372036854776e+18,-9223372036854775808,9223372036854775807,9.223372036854776e+18,1.8446744073709552e+19,1.8446744073709552e+19]}}",
+    "canonical_persisted": "{\"binary\":\"local\",\"intent\":{\"values\":[-2147483649,-2147483648,2147483647,2147483648,9007199254740991,9007199254740993,-9.22337203685478e+18,-9223372036854775808,9223372036854775807,9.22337203685478e+18,1.84467440737096e+19,1.84467440737096e+19]},\"local_service\":\"fake\"}",
+    "expected_profile_fp": "2b7d8b8c7d95815a"
+  },
+  {
+    "name": "unicode_escapes_and_key_order",
+    "profile_json": "{\"local_service\":\"fake\",\"intent\":{\"z\":[{\"\ud83d\ude00\":\"astral\",\"\\ue000\":\"private\",\"\u00e9\":\"literal\",\"e\\u0301\":\"combining\",\"a\\n\":\"newline\",\"a\":null}],\"a\":{\"b\":{},\"a\":[]}},\"extra_flags\":[\"\u00e9/\ud83d\ude00\",\"\\u00e9\\/\\ud83d\\ude00\",\"e\\u0301\",\"\\u2028\\u2029\",\"quote:\\\" backslash:\\\\ slash:\\/\\n\\r\\t\\b\\f\\u0000\\u0001\\u001f\"],\"binary\":\"local\"}",
+    "canonical_input": "{\"binary\":\"local\",\"extra_flags\":[\"\u00e9/\ud83d\ude00\",\"\u00e9/\ud83d\ude00\",\"e\u0301\",\"\u2028\u2029\",\"quote:\\\" backslash:\\\\ slash:/\\n\\r\\t\\b\\f\\u0000\\u0001\\u001f\"],\"intent\":{\"a\":{\"a\":[],\"b\":{}},\"z\":[{\"a\":null,\"a\\n\":\"newline\",\"e\u0301\":\"combining\",\"\u00e9\":\"literal\",\"\ue000\":\"private\",\"\ud83d\ude00\":\"astral\"}]},\"local_service\":\"fake\"}",
+    "input_profile_fp": "698e1e287256062c",
+    "stored_profile_json": "{\"local_service\":\"fake\",\"intent\":{\"z\":[{\"\ud83d\ude00\":\"astral\",\"\ue000\":\"private\",\"\u00e9\":\"literal\",\"e\u0301\":\"combining\",\"a\\n\":\"newline\",\"a\":null}],\"a\":{\"b\":{},\"a\":[]}},\"extra_flags\":[\"\u00e9/\ud83d\ude00\",\"\u00e9/\ud83d\ude00\",\"e\u0301\",\"\u2028\u2029\",\"quote:\\\" backslash:\\\\ slash:/\\n\\r\\t\\b\\f\\u0000\\u0001\\u001f\"],\"binary\":\"local\"}",
+    "canonical_persisted": "{\"binary\":\"local\",\"extra_flags\":[\"\u00e9/\ud83d\ude00\",\"\u00e9/\ud83d\ude00\",\"e\u0301\",\"\u2028\u2029\",\"quote:\\\" backslash:\\\\ slash:/\\n\\r\\t\\b\\f\\u0000\\u0001\\u001f\"],\"intent\":{\"a\":{\"a\":[],\"b\":{}},\"z\":[{\"a\":null,\"a\\n\":\"newline\",\"e\u0301\":\"combining\",\"\u00e9\":\"literal\",\"\ue000\":\"private\",\"\ud83d\ude00\":\"astral\"}]},\"local_service\":\"fake\"}",
+    "expected_profile_fp": "698e1e287256062c"
+  }
+]

@@ -21,3 +21,62 @@ Nina approved the offline prototype on 2026-12-12 and development branch publica
 - The `services` and `agent_settings` columns match the v0.9.7 schema. `rust_local_identity` adds boot ID and process start ticks. Healthy imported rows retain their durable service fields. Finalization made boot and watchdog recovery use persisted port and GPU placement when a stored pin names another node. New starts enforce explicit pins and reject a port or profile name with a running row. Logs for Rust launches live under the scratch data directory.
 - Rust limits stop grace to 60 seconds, waits up to two seconds after KILL, and leaves a still-present group visible for an explicit retry. Hemlock v0.9.7 can shorten grace when the leader blocks or ignores TERM, waits up to 15 seconds after KILL, and retries via its watchdog. Its local liveness accepts an existing PID, and its group signaling can fall back to a numeric PID. Rust refuses unverified identities. The reviewed CP drops forwarded `grace_s`. The offline fixture calls the agent directly.
 - The startup check covers the agent's own process context. Identity and signal checks at launch, legacy verification and stop still matter for each service. A previously recorded Rust leader can appear live from procfs even if a later signal is denied. In that case a stop can record intent and then return HTTP 202 with a signaling error.
+
+## Fingerprint oracle discovery
+
+The [four-case corpus](tests/fingerprint_corpus.json) keeps raw profile JSON, canonical UTF-8 text before and after persistence, serialized profile text and 16-digit hash expectations. These values come from compiling the v0.9.7 `agent/fingerprint.hml` with Hemlock v2.16.0 source at `c139c6c186002dbcd40616a5e24e729c6679e30c`. The [source probe](tests/fingerprint_source.hml) models `parse → stringify → parse` from `finish_spawn` and `row_profile_fp`. The packaged agent exposes the persisted profile hash in `GET /services`. The canonical hash input bytes remain source-derived because the packaged release does not expose them directly.
+
+| Case | Persisted hash confirmed by the packaged release | Finding |
+| --- | --- | --- |
+| Signed zero and integral floats | `4dc54d43cac237c6` | Direct canonicalization keeps `-0.0` and `1.0` for floats. Storage spells negative float zero `-0` and integral floats as integers. Hemlock reparses these as integers, collapsing the sign of zero and the integral float distinction. Rust keeps float spellings for new rows and parses imported `-0` as float negative zero. |
+| Exponents and precision | `0cda71c14ec8576f` | Hemlock's scalar output uses 15 significant digits, including `1e-07`, `1e+15` and a rounded subnormal. Its storage formatter uses up to 17 digits to round-trip floats. Rust differs in precision, exponent padding and decimal cutovers. |
+| Integer boundaries | `2b7d8b8c7d95815a` | Hemlock preserves signed 64-bit integers, including integers above the exact binary64 range. Values outside signed 64-bit range become binary64. Rust retains positive integers through `u64::MAX`. |
+| Unicode, escaping and nested keys | `698e1e287256062c` | Literal and escaped Unicode decode to the same bytes. Combining sequences stay distinct, slash is literal, controls are escaped, keys are recursively sorted and arrays retain order. The current Rust formatter matches this case. |
+
+The code agent's temporary socket-free probe used `store.rs::fingerprint` and locked build artifacts for serde_json 1.0.154. It reported differences in the three numeric cases for both a simulated Rust create/reload and an import of the source probe's stored JSON. It reported a match for the string case on both paths. The probe did not exercise the Rust HTTP server or database, and the independent reviewer did not rerun it. Rust production code remained unchanged during fingerprint discovery and review.
+
+The original code-agent sandbox run used Python 3.10.12 and Linux 7.2.10-sabre+, a scratch HOME and the v0.9.7 binary from the staging path. From `rust-agent/` it ran the following commands.
+
+```sh
+fixture=$(mktemp -d /tmp/witchgrid-fp-suite.XXXXXX)
+trap 'rmdir -- "$fixture"' EXIT
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+env -i HOME="$fixture" PATH=/usr/bin:/bin LANG=C \
+  /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation FingerprintCorpus \
+  FixtureRegressions.test_request_uses_http_connection_and_closes_it
+env -i HOME="$fixture" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py FingerprintRelease
+env -i HOME="$fixture" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py
+```
+
+The original commands exited **0** (5 passed), **1** (socket denied before release startup) and **1** (5 passed, 4 socket errors), respectively. The sandbox verified the packaged binary's checksum and denied the fake CP's first socket creation, so that run captured no release fingerprints.
+
+The subsequent independent run of the full Python suite against the checksum-pinned packaged v0.9.7 agent exited **0** with all 9 tests passing, including both Hemlock/Rust handoffs. All four persisted `profile_fp` hashes and the exact SQLite `profile_json` text matched the corpus at create and after reopening the agent. The reviewer also passed all 13 Rust tests. `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (sanitized `HOME` with explicit `CARGO_HOME` and `RUSTUP_HOME`) and `cargo build --offline --locked` all exited **0**. [Independent review log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-fingerprint-independent.log)
+
+To reproduce the source capture with a local compiler built from the Hemlock commit above, set `HEMLOCKC` to its absolute path and run from the Witchgrid root. The source capture and JSON comparison exited 0 and matched all four cases.
+
+```sh
+scratch=$(mktemp -d /tmp/witchgrid-fp-source.XXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/home"
+git show v0.9.7:agent/fingerprint.hml > "$scratch/fingerprint.hml"
+cp rust-agent/tests/fingerprint_source.hml "$scratch/"
+corpus="$PWD/rust-agent/tests/fingerprint_corpus.json"
+(cd "$scratch" && env -i HOME="$scratch/home" PATH=/usr/bin:/bin LANG=C \
+  "$HEMLOCKC" fingerprint_source.hml -o fingerprint-source) &&
+env -i HOME="$scratch/home" PATH=/usr/bin:/bin LANG=C FINGERPRINT_CORPUS="$corpus" \
+  "$scratch/fingerprint-source" > "$scratch/replay.jsonl" &&
+/usr/bin/python3 -I - "$corpus" "$scratch/replay.jsonl" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+corpus = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+capture = [json.loads(line) for line in Path(sys.argv[2]).read_text(encoding="utf-8").split("\n") if line]
+expected = [{key: value for key, value in case.items() if key != "profile_json"} for case in corpus]
+assert capture == expected
+PY
+```
+
+Milestone 2 remains open. The next bounded stage is to implement exact Rust compatibility against the pinned corpus, including persisted profile round trips. Separate the canonical representation from the storage encoding as needed. Authentication remains in milestone 3. Duplicate keys, malformed JSON, lone surrogates, out-of-range exponents and CP consumers remain open.
