@@ -1,5 +1,6 @@
 mod declaration;
 mod process;
+mod profile;
 mod store;
 mod supervisor;
 

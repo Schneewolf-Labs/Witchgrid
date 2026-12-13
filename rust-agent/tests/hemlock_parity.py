@@ -481,11 +481,21 @@ class FingerprintCorpus(unittest.TestCase):
 
 class FingerprintRelease(unittest.TestCase):
     def test_release_create_list_and_reopen(self):
+        self.check_create_and_handoffs((("created", "hemlock"), ("reopened", "hemlock")))
+
+    def test_rust_create_reopen_and_hemlock_handoff(self):
+        self.check_create_and_handoffs((
+            ("created", "rust"), ("reopened", "rust"),
+            ("hemlock_handoff", "hemlock"), ("rust_handoff", "rust"),
+        ))
+
+    def check_create_and_handoffs(self, phases):
         cases = json.loads(FINGERPRINT_CORPUS.read_text(encoding="utf-8"))
         self.assertTrue(cases)
-        with fixture(require_rust=False) as lab:
-            lab.agent("hemlock")
+        with fixture(require_rust=any(engine == "rust" for _, engine in phases)) as lab:
+            lab.agent(phases[0][1])
             created = {}
+            identities = {}
             for case in cases:
                 name = case["name"]
                 with self.subTest(case=name):
@@ -496,12 +506,13 @@ class FingerprintRelease(unittest.TestCase):
                     status, record = lab.call("POST", "/services", raw)
                     self.assertEqual(status, 201, record)
                     created[name] = record
+                    identities[name] = stat(record["pid"])[1:]
             self.assertEqual(len(created), len(cases))
 
-            for phase in ("created", "reopened"):
-                if phase == "reopened":
+            for index, (phase, engine) in enumerate(phases):
+                if index:
                     lab.handoff()
-                    lab.agent("hemlock")
+                    lab.agent(engine)
                 status, rows = lab.call("GET", "/services")
                 self.assertEqual(status, 200, rows)
                 self.assertCountEqual([row["id"] for row in rows], [r["id"] for r in created.values()])
@@ -512,10 +523,11 @@ class FingerprintRelease(unittest.TestCase):
                         record = created[name]
                         row = by_id[record["id"]]
                         self.assertEqual((row["pid"], row["state"], row["alive"]), (record["pid"], "running", True))
+                        self.assertEqual(stat(record["pid"])[1:], identities[name])
                         stored = lab.row(record["id"])["profile_json"]
                         print(json.dumps({
-                            "case": name, "phase": phase, "release_profile_fp": row["profile_fp"],
-                            "release_stored_profile_json": stored,
+                            "case": name, "phase": phase, "engine": engine, "profile_fp": row["profile_fp"],
+                            "stored_profile_json": stored,
                         }), flush=True)
                         self.assertEqual(row["profile_fp"], case["expected_profile_fp"])
                         self.assertEqual(stored, case["stored_profile_json"])

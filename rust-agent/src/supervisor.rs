@@ -1,5 +1,6 @@
 use crate::declaration::{self, Declaration, gpu_csv};
 use crate::process::{self, Boot, Group, ProcessCapabilities};
+use crate::profile::Profile;
 use crate::store::{Row, Store};
 use axum::http::StatusCode;
 use rusqlite::params;
@@ -60,7 +61,7 @@ impl From<rusqlite::Error> for ApiError {
 #[derive(Deserialize)]
 pub struct Start {
     profile_name: Option<String>,
-    profile: Value,
+    profile: Profile,
     port: Option<u16>,
     gpus: Option<Vec<u32>>,
 }
@@ -96,6 +97,7 @@ struct Pin {
 struct Launch {
     name: String,
     profile: Value,
+    stored_profile: String,
     declaration: Declaration,
     port: u16,
     gpus: Vec<u32>,
@@ -206,8 +208,8 @@ impl Supervisor {
     }
 
     pub fn start(&mut self, payload: Start) -> Result<Value> {
-        let declaration = self.declaration(&payload.profile)?;
-        let pin = self.pin(&payload.profile)?;
+        let declaration = self.declaration(&payload.profile.value)?;
+        let pin = self.pin(&payload.profile.value)?;
         let pinned_port = pin.as_ref().and_then(|pin| pin.port);
         let pinned_gpus = pin.and_then(|pin| pin.gpus);
         if payload
@@ -226,15 +228,16 @@ impl Supervisor {
         }
         let port = match payload.port.or(pinned_port) {
             Some(port) => port,
-            None if payload.profile["default_port"].is_null() => declaration.port,
-            None => serde_json::from_value(payload.profile["default_port"].clone())
+            None if payload.profile.value["default_port"].is_null() => declaration.port,
+            None => serde_json::from_value(payload.profile.value["default_port"].clone())
                 .map_err(ApiError::bad)?,
         };
         let launch = Launch {
             name: payload
                 .profile_name
                 .unwrap_or_else(|| "<unnamed>".to_owned()),
-            profile: payload.profile,
+            profile: payload.profile.value,
+            stored_profile: payload.profile.stored,
             declaration,
             port,
             gpus: payload.gpus.or(pinned_gpus).unwrap_or_default(),
@@ -466,7 +469,7 @@ impl Supervisor {
                 profile_version, profile_json, gpus_json, restart_count, state)
                 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')",
                 params![id, launch.name, model, pid, launch.port, log, json!(argv).to_string(), started_at,
-                    version, launch.profile.to_string(), gpus, restarts])?;
+                    version, launch.stored_profile, gpus, restarts])?;
             Store::save_identity(&tx, &id, &self.boot.id, pid, managed.group.ticks)?;
             if let Some(row) = previous {
                 tx.execute(
@@ -619,10 +622,17 @@ impl Supervisor {
                 };
                 let gpus = row.placement_gpus().map_err(ApiError::bad)?;
                 let declaration = self.declaration(&profile)?;
+                // A respawn writes a new row, so serialize the reloaded profile
+                // again. The existing row's bytes stay visible across handoffs.
+                let stored = row.profile.as_deref().expect("local profile has JSON");
+                let stored_profile = serde_json::from_str::<Profile>(stored)
+                    .map_err(ApiError::bad)?
+                    .stored;
                 let launch = Launch {
                     name: row.name.clone(),
                     port: pin.as_ref().and_then(|p| p.port).unwrap_or(row.port),
                     gpus: pin.and_then(|p| p.gpus).unwrap_or(gpus),
+                    stored_profile,
                     profile,
                     declaration,
                 };

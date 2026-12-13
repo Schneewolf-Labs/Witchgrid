@@ -1,6 +1,6 @@
+use crate::profile::{fingerprint, read_stored};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const ROWS: &str = "select id, profile, model_path, pid, port, log_path, args_json, started_at,
@@ -32,7 +32,7 @@ pub struct Row {
 
 impl Row {
     pub fn local_profile(&self) -> Option<Value> {
-        let profile: Value = serde_json::from_str(self.profile.as_deref()?).ok()?;
+        let profile: Value = read_stored(self.profile.as_deref()?).ok()?;
         let service = profile["local_service"].as_str()?;
         (self.shared.is_none()
             && profile["binary"] == "local"
@@ -72,36 +72,6 @@ impl Row {
             "started_at": self.started_at, "profile_version": self.version,
         })
     }
-}
-
-fn fingerprint(profile: &Value) -> String {
-    let fields = [
-        "binary",
-        "intent",
-        "extra_flags",
-        "model_alias",
-        "default_model",
-        "lora",
-        "share_group",
-        "local_service",
-        "context",
-        "kv_type",
-    ];
-    let shaping: serde_json::Map<_, _> = fields
-        .into_iter()
-        .filter_map(|key| {
-            let value = profile.get(key)?;
-            if value.is_null()
-                || (key == "intent" && value.as_object().is_some_and(|m| m.is_empty()))
-                || (key == "extra_flags" && value.as_array().is_some_and(|v| v.is_empty()))
-            {
-                return None;
-            }
-            Some((key.to_owned(), value.clone()))
-        })
-        .collect();
-    let hash = Sha256::digest(Value::Object(shaping).to_string());
-    hash[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub struct Store(pub Connection);

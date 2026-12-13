@@ -147,12 +147,20 @@ fn wait_file(path: &Path) -> Vec<u8> {
     }
 }
 
-fn start(name: &str, port: u16, gpus: &[u32]) -> Start {
-    serde_json::from_value(json!({
+fn start_payload(name: &str, port: u16, gpus: &[u32]) -> Value {
+    json!({
         "profile_name": name,
         "profile": {"binary": "local", "local_service": name, "__version": 3,
             "argv": ["/bin/false"], "pin": {"node_id": "offline-fixture", "port": port, "gpus": gpus}},
-    })).unwrap()
+    })
+}
+
+fn decode_start(payload: &Value) -> Start {
+    serde_json::from_str(&payload.to_string()).unwrap()
+}
+
+fn start(name: &str, port: u16, gpus: &[u32]) -> Start {
+    decode_start(&start_payload(name, port, gpus))
 }
 
 fn id(row: &Value) -> &str {
@@ -215,10 +223,13 @@ fn declaration_validation_and_unsupported_engine() {
     let listing = lab.agent().declarations();
     assert_eq!(listing["services"], json!([]));
     assert_eq!(listing["errors"][0]["file"], "service.json");
-    let mut payload = start("service", PORT, &[]);
-    payload.profile["binary"] = json!("llama-server");
+    let mut payload = start_payload("service", PORT, &[]);
+    payload["profile"]["binary"] = json!("llama-server");
     assert_eq!(
-        lab.agent().start(payload).unwrap_err().status,
+        lab.agent()
+            .start(decode_start(&payload))
+            .unwrap_err()
+            .status,
         StatusCode::BAD_REQUEST
     );
 }
@@ -231,9 +242,9 @@ fn decimal_zero_gpu_layers_hides_unpinned_gpus() {
     let mut decl: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     decl["vram_mb"] = json!(1024);
     fs::write(&path, decl.to_string()).unwrap();
-    let mut request = start("service", PORT, &[]);
-    request.profile["intent"]["gpu_layers"] = json!(0.0);
-    let service = lab.agent().start(request).unwrap();
+    let mut request = start_payload("service", PORT, &[]);
+    request["profile"]["intent"]["gpu_layers"] = json!(0.0);
+    let service = lab.agent().start(decode_start(&request)).unwrap();
     assert_eq!(lab.read_ready("service")["cuda"], "");
     assert!(lab.agent().stop(stop(&service, 0.0)).unwrap().gone);
 }
@@ -385,11 +396,14 @@ fn boot_recovers_persisted_placement_when_pin_names_another_node() {
     let first = lab.service("service", PORT, &[3]);
     lab.hard_stop(&first);
 
-    let mut request = start("service", OTHER, &[9]);
-    request.profile["pin"]["node_id"] = json!("other-node");
-    let profile_json = request.profile.to_string();
+    let mut request = start_payload("service", OTHER, &[9]);
+    request["profile"]["pin"]["node_id"] = json!("other-node");
+    let profile_json = request["profile"].to_string();
     assert_eq!(
-        lab.agent().start(request).unwrap_err().status,
+        lab.agent()
+            .start(decode_start(&request))
+            .unwrap_err()
+            .status,
         StatusCode::CONFLICT
     );
     // Model a v0.9.7 launch with an explicit placement and a foreign pin.
@@ -428,26 +442,77 @@ fn rust_reopens_active_service_with_the_same_persisted_identity() {
     lab.declare("service", PORT, "ignore", "before");
     let created = lab.service("service", PORT, &[]);
     let endpoint_before = lab.read_ready("service");
-    let mut previous = lab.agent.take().unwrap();
-    let mut managed = previous.managed.remove(id(&created)).unwrap();
-    let ticks = managed.group.ticks;
-    drop(previous);
     lab.declare("service", PORT, "crash", "after");
-    lab.open();
-    let list = lab.agent().list();
-    // The two Supervisor instances never coexist. In this process-only test
-    // the Rust test runner stays the actual parent, so return its Child to
-    // the replacement supervisor for normal bounded reaping.
-    let Some(replacement) = lab.agent().managed.get_mut(id(&created)) else {
-        assert!(force_gone(&mut managed).unwrap());
-        panic!("replacement supervisor did not adopt: {list:?}");
-    };
-    replacement.child = managed.child.take();
-    assert_eq!(replacement.group.ticks, ticks);
-    let list = list.unwrap();
+    let list = reopen_and_list(&mut lab, &created);
     assert_eq!(list[0]["id"], created["id"]);
     assert_eq!(list[0]["pid"], created["pid"]);
     assert!(list[0]["alive"].as_bool().unwrap());
     assert_eq!(lab.read_ready("service"), endpoint_before);
     assert!(lab.agent().stop(stop(&created, 0.0)).unwrap().gone);
+}
+
+fn reopen_and_list(lab: &mut Lab, created: &Value) -> Value {
+    let mut previous = lab.agent.take().unwrap();
+    let mut managed = previous.managed.remove(id(created)).unwrap();
+    let ticks = managed.group.ticks;
+    drop(previous);
+    lab.open();
+    let list = lab.agent().list();
+    // The two Supervisor instances never coexist. In this process-only test
+    // the Rust test runner stays the actual parent, so return its Child to
+    // the replacement supervisor for normal bounded reaping.
+    let Some(replacement) = lab.agent().managed.get_mut(id(created)) else {
+        assert!(force_gone(&mut managed).unwrap());
+        panic!("replacement supervisor did not adopt: {list:?}");
+    };
+    replacement.child = managed.child.take();
+    assert_eq!(replacement.group.ticks, ticks);
+    list.unwrap()
+}
+
+#[test]
+fn corpus_profiles_persist_through_supervisor_reopen() {
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        profile_json: String,
+        stored_profile_json: String,
+        expected_profile_fp: String,
+    }
+
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("../tests/fingerprint_corpus.json")).unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let mut lab = Lab::new();
+        fs::create_dir(lab.root.join("fake")).unwrap();
+        lab.declare("fake", PORT, "ignore", "fingerprint");
+        let envelope = format!(r#"{{"profile":{}, "port":{PORT}}}"#, case.profile_json);
+        let axum::Json(request) = axum::Json::<Start>::from_bytes(envelope.as_bytes()).unwrap();
+        let created = lab.agent().start(request).unwrap();
+        for reopened in [false, true] {
+            let list = if reopened {
+                reopen_and_list(&mut lab, &created)
+            } else {
+                lab.agent().list().unwrap()
+            };
+            assert_eq!(list[0]["id"], created["id"], "{}", case.name);
+            assert_eq!(list[0]["pid"], created["pid"], "{}", case.name);
+            assert_eq!(list[0]["alive"], true, "{}", case.name);
+            assert_eq!(
+                list[0]["profile_fp"], case.expected_profile_fp,
+                "{}",
+                case.name
+            );
+            let rows = lab.agent().db.rows().unwrap();
+            assert_eq!(rows.len(), 1, "{}", case.name);
+            assert_eq!(
+                rows[0].profile.as_deref(),
+                Some(case.stored_profile_json.as_str()),
+                "{}",
+                case.name
+            );
+        }
+        assert!(lab.agent().stop(stop(&created, 0.0)).unwrap().gone);
+    }
 }
