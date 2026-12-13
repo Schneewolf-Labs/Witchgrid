@@ -29,6 +29,7 @@ SHA256 = "9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb"
 RUST = CRATE / "target/debug/witchgrid-rust-agent"
 FINGERPRINT_CORPUS = Path(__file__).with_name("fingerprint_corpus.json")
 FINGERPRINT_KEY_CASES = Path(__file__).with_name("fingerprint_key_cases.json")
+FINGERPRINT_NUMERIC_CASES = Path(__file__).with_name("fingerprint_numeric_cases.json")
 NODE = "offline-fixture"
 LITERAL = "space ; $(touch shell-was-used) *"
 
@@ -547,16 +548,11 @@ class FingerprintRelease(unittest.TestCase):
                         self.assertEqual(stored, case["stored_profile_json"])
 
 
-class FingerprintKeyRelease(unittest.TestCase):
-    def test_hemlock_create_rust_takeover_hemlock_handback(self):
-        self.check_key_cases(("hemlock", "rust", "hemlock"))
-
-    def test_rust_create_hemlock_takeover_rust_handback(self):
-        self.check_key_cases(("rust", "hemlock", "rust"))
-
-    def check_key_cases(self, owners):
-        cases = json.loads(FINGERPRINT_KEY_CASES.read_text(encoding="utf-8"))
+class RawFingerprintRelease(unittest.TestCase):
+    def check_raw_cases(self, owners):
+        cases = json.loads(self.corpus.read_text(encoding="utf-8"))
         self.assertTrue(cases)
+        self.assertEqual(len({case["name"] for case in cases}), len(cases))
         origin = owners[0]
         with fixture() as lab:
             lab.agent(origin)
@@ -564,8 +560,8 @@ class FingerprintKeyRelease(unittest.TestCase):
             for case in cases:
                 name = case["name"]
                 port = available_port()
-                lab.declare(port, "fingerprint-keys")
-                # Keep duplicate keys and literal JSON escapes on the wire.
+                lab.declare(port, self.device)
+                # Preserve the raw tokens, including numbers, escapes and duplicate keys.
                 raw = (f'{{"port":{port},"gpus":[],'
                        + case["request_json"][1:]).encode("utf-8")
                 status, body = request(lab.agent_port, "POST", "/services", raw,
@@ -576,10 +572,13 @@ class FingerprintKeyRelease(unittest.TestCase):
                     record = json.loads(body)
                     self.assertEqual((record["profile"], record["port"]), (name, port))
                     worker = lab.inspect(port)
+                    self.assertNotEqual(worker["pid"], record["pid"])
                     self.assertEqual(worker["pgid"], record["pid"])
                     leader_identity = stat(record["pid"])[1:]
                     self.assertEqual(leader_identity[:2], (record["pid"], record["pid"]))
-                    created[name] = (record, leader_identity, worker, stat(worker["pid"])[1:])
+                    worker_identity = stat(worker["pid"])[1:]
+                    self.assertEqual(worker_identity[:2], leader_identity[:2])
+                    created[name] = (record, leader_identity, worker, worker_identity)
 
             expected_ids = [record["id"] for record, *_ in created.values()]
             for phase, owner in zip(("created", "takeover", "handback"), owners):
@@ -592,7 +591,10 @@ class FingerprintKeyRelease(unittest.TestCase):
                 self.assertEqual(status, 200, rows)
                 self.assertCountEqual([row["id"] for row in rows], expected_ids)
                 with lab.read_db() as db:
+                    columns = {column[1] for column in db.execute("pragma table_info(services)")}
                     stored = dict(db.execute("select id, cast(profile_json as blob) from services"))
+                # The listing derives profile_fp from profile_json. SQLite has no profile_fp column.
+                self.assertNotIn("profile_fp", columns)
                 self.assertCountEqual(stored, expected_ids)
                 self.assertEqual(len(list(lab.markers())), 2 * len(created))
                 by_id = {row["id"]: row for row in rows}
@@ -609,7 +611,7 @@ class FingerprintKeyRelease(unittest.TestCase):
                         actual_worker_identity = stat(actual_worker["pid"])[1:]
                         print(json.dumps({
                             "case": name, "origin": origin, "phase": phase, "owner": owner,
-                            "profile_fp": row["profile_fp"],
+                            "list_status": status, "profile_fp": row["profile_fp"],
                             "stored_profile_json": stored[service_id].decode("utf-8"),
                             "leader": [pid, *actual_leader],
                             "worker": [actual_worker["pid"], *actual_worker_identity],
@@ -620,6 +622,28 @@ class FingerprintKeyRelease(unittest.TestCase):
                         expected = case[origin]
                         self.assertEqual(stored[service_id], expected["stored_profile_json"].encode("utf-8"))
                         self.assertEqual(row["profile_fp"], expected["profile_fp"][owner])
+
+
+class FingerprintKeyRelease(RawFingerprintRelease):
+    corpus = FINGERPRINT_KEY_CASES
+    device = "fingerprint-keys"
+
+    def test_hemlock_create_rust_takeover_hemlock_handback(self):
+        self.check_raw_cases(("hemlock", "rust", "hemlock"))
+
+    def test_rust_create_hemlock_takeover_rust_handback(self):
+        self.check_raw_cases(("rust", "hemlock", "rust"))
+
+
+class FingerprintNumericRelease(RawFingerprintRelease):
+    corpus = FINGERPRINT_NUMERIC_CASES
+    device = "fingerprint-numeric"
+
+    def test_hemlock_create_rust_takeover_hemlock_handback(self):
+        self.check_raw_cases(("hemlock", "rust", "hemlock"))
+
+    def test_rust_create_hemlock_takeover_rust_handback(self):
+        self.check_raw_cases(("rust", "hemlock", "rust"))
 
 
 class ReleaseParity(unittest.TestCase):

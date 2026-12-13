@@ -24,9 +24,9 @@ Nina approved the offline prototype on 2026-12-12 and development branch publica
 
 ## Fingerprint oracle discovery
 
-The [four-case corpus](tests/fingerprint_corpus.json) keeps raw profile JSON, canonical UTF-8 text before and after persistence, serialized profile text and 16-digit hash expectations. These values come from compiling the v0.9.7 `agent/fingerprint.hml` with Hemlock v2.16.0 source at `c139c6c186002dbcd40616a5e24e729c6679e30c`. The [source probe](tests/fingerprint_source.hml) models `parse → stringify → parse` from `finish_spawn` and `row_profile_fp`. The packaged agent exposes the persisted profile hash in `GET /services`. The canonical hash input bytes remain source-derived because the packaged release does not expose them directly.
+The [four-case corpus](tests/fingerprint_corpus.json) keeps raw profile JSON, canonical UTF-8 text before and after persistence, serialized profile text and 16-digit hash expectations. These values come from compiling the v0.9.7 `agent/fingerprint.hml` with Hemlock v2.16.0 source at `c139c6c186002dbcd40616a5e24e729c6679e30c`. The [source probe](tests/fingerprint_source.hml) models `parse → stringify → parse` from `finish_spawn` and `row_profile_fp`. The packaged agent computes the `profile_fp` in `GET /services` from the stored `profile_json`. The canonical hash input bytes remain source-derived because the packaged release does not expose them directly.
 
-| Case | Persisted hash confirmed by the packaged release | Finding |
+| Case | Listing hash confirmed by the packaged release | Finding |
 | --- | --- | --- |
 | Signed zero and integral floats | `4dc54d43cac237c6` | Direct canonicalization keeps `-0.0` and `1.0` for floats. Storage spells negative float zero `-0` and integral floats as integers. Hemlock reparses these as integers, collapsing the sign of zero and the integral float distinction. Rust keeps float spellings for new rows and parses imported `-0` as float negative zero. |
 | Exponents and precision | `0cda71c14ec8576f` | Hemlock's scalar output uses 15 significant digits, including `1e-07`, `1e+15` and a rounded subnormal. Its storage formatter uses up to 17 digits to round-trip floats. Rust differs in precision, exponent padding and decimal cutovers. |
@@ -52,7 +52,7 @@ env -i HOME="$fixture" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$orac
 
 The original commands exited **0** (5 passed), **1** (socket denied before release startup) and **1** (5 passed, 4 socket errors), respectively. The sandbox verified the packaged binary's checksum and denied the fake CP's first socket creation, so that run captured no release fingerprints.
 
-The subsequent independent run of the full Python suite against the checksum-pinned packaged v0.9.7 agent exited **0** with all 9 tests passing, including both Hemlock/Rust handoffs. All four persisted `profile_fp` hashes and the exact SQLite `profile_json` text matched the corpus at create and after reopening the agent. The reviewer also passed all 13 Rust tests. `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (sanitized `HOME` with explicit `CARGO_HOME` and `RUSTUP_HOME`) and `cargo build --offline --locked` all exited **0**. [Independent review log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-fingerprint-independent.log)
+The subsequent independent run of the full Python suite against the checksum-pinned packaged v0.9.7 agent exited **0** with all 9 tests passing, including both Hemlock/Rust handoffs. All four listed `profile_fp` hashes and the exact SQLite `profile_json` text matched the corpus at create and after reopening the agent. The reviewer also passed all 13 Rust tests. `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (sanitized `HOME` with explicit `CARGO_HOME` and `RUSTUP_HOME`) and `cargo build --offline --locked` all exited **0**. [Independent review log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-fingerprint-independent.log)
 
 To reproduce the source capture with a local compiler built from the Hemlock commit above, set `HEMLOCKC` to its absolute path and run from the Witchgrid root. The source capture and JSON comparison exited 0 and matched all four cases.
 
@@ -110,7 +110,7 @@ For each accepted case, the SQLite profile bytes and leader and worker PID, proc
 | Escaped NUL key collision | Rust | `923d75d6f8bab646` → `dcfcb38cde6ee9b1` → `923d75d6f8bab646` |
 | Duplicate `profile_name` | Hemlock | `08761aa9ec0effa8` throughout |
 
-Milestone 2 remains unchecked and parity policy remains unapproved. The next bounded stage expands the pinned oracle corpus for numeric rounding, decimal/exponent cutovers and malformed JSON. Scope is corpus characterization only.
+Milestone 2 remains unchecked. Duplicate-key and escaped-NUL compatibility policy remains unapproved.
 
 In the earlier sandbox run on Python 3.10.12 and Linux 7.2.10-sabre+, the offline locked Rust build exited **0**. The full Python suite exited **1** with **5 passed and 7 errors**. Each error was `EPERM` opening the fake CP's first loopback socket, before either agent started in those cases. Append `FingerprintKeyRelease` to the Python command below to run only the two key-case tests.
 
@@ -125,3 +125,48 @@ env -i HOME="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
 env -i HOME="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
   /usr/bin/python3 -I tests/hemlock_parity.py
 ```
+
+## Numeric rounding and exponent cutovers
+
+The [four raw requests](tests/fingerprint_numeric_cases.json) cover a binary64 parsing midpoint, two 15-significant-digit formatting ties with their adjacent binary64 values, and the decimal/exponent cutovers near `1e-4` and `1e15`. Each case includes both signs.
+
+### Independent packaged v0.9.7 run
+
+`cargo fmt --check`, `cargo clippy --offline -- -D warnings`, sanitized `cargo test --offline` (11 unit and 4 preflight tests), `cargo build --offline --locked`, and the sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` suite (14 passed) all exited **0**. The Python fixture used the checksum-pinned packaged v0.9.7 Linux x86-64 agent, the built Rust agent, disposable local services and the fake loopback CP. Both `FingerprintNumericRelease` tests passed. [Independent log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-numeric-independent.log) · [Exit status](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-numeric-independent.rc)
+
+Each of the four requests returned HTTP 201 from `POST /services` in both creation directions. `GET /services` returned HTTP 200 at create, takeover and handback in Hemlock → Rust → Hemlock and Rust → Hemlock → Rust. In all 24 observations, the SQLite `services` table stored `profile_json` and had no `profile_fp` column. Each listing computed `profile_fp` from `profile_json`. Both directions recorded byte-identical profile JSON and the same listing hash for each case at all three phases. The stored JSON was `{"binary":"local","local_service":"fake","intent":{"values":…}}` with the exact array text below in place of `…`.
+
+| Case | Observed listing hash in both directions and all phases | Exact stored `intent.values` array |
+| --- | --- | --- |
+| `binary64_midpoint` | `9891cdd64d64a062` | `[1,1,1.0000000000000002,-1,-1,-1.0000000000000002]` |
+| `significant_digit_ties` | `686fffeabd27b922` | `[1.0000305175781248,1.000030517578125,1.0000305175781252,1.0000915527343748,1.000091552734375,1.0000915527343752,-1.0000305175781248,-1.000030517578125,-1.0000305175781252,-1.0000915527343748,-1.000091552734375,-1.0000915527343752]` |
+| `small_exponent_cutover` | `dc882da2b7913a53` | `[9.99999999999999e-05,9.999999999999999e-05,0.0001,0.00010000000000000002,-9.99999999999999e-05,-9.999999999999999e-05,-0.0001,-0.00010000000000000002]` |
+| `large_exponent_cutover` | `eab6d6c961121158` | `[999999999999999.4,999999999999999.5,999999999999999.6,999999999999999.9,1e+15,1000000000000000.1,-999999999999999.4,-999999999999999.5,-999999999999999.6,-999999999999999.9,-1e+15,-1000000000000000.1]` |
+
+The passing fixture checks confirm the outgoing owner exited before its replacement started, the original service ID stayed running and alive, and the same direct endpoint answered with the original worker. The SQLite and listing ID sets and the launch markers stayed consistent with one launch per service. The log records the same leader and worker tuples at all three phases for each origin. Each tuple is ordered as PID, process group, session and start ticks.
+
+| Case | Hemlock → Rust → Hemlock, leader / worker | Rust → Hemlock → Rust, leader / worker |
+| --- | --- | --- |
+| `binary64_midpoint` | `3702816, 3702816, 3702816, 525834773` / `3702817, 3702816, 3702816, 525834778` | `3703532, 3703532, 3703532, 525835731` / `3703541, 3703532, 3703532, 525835734` |
+| `significant_digit_ties` | `3702948, 3702948, 3702948, 525834974` / `3702957, 3702948, 3702948, 525834978` | `3703586, 3703586, 3703586, 525835937` / `3703588, 3703586, 3703586, 525835941` |
+| `small_exponent_cutover` | `3703094, 3703094, 3703094, 525835174` / `3703096, 3703094, 3703094, 525835178` | `3703695, 3703695, 3703695, 525836144` / `3703715, 3703695, 3703695, 525836147` |
+| `large_exponent_cutover` | `3703216, 3703216, 3703216, 525835375` / `3703217, 3703216, 3703216, 525835379` | `3703730, 3703730, 3703730, 525836349` / `3703731, 3703730, 3703730, 525836353` |
+
+### Temporary probes and earlier sandbox run
+
+The socket-free [source probe](tests/fingerprint_source.hml) compiled against the v0.9.7 fingerprint source with Hemlock v2.16.0 at `c139c6c186002dbcd40616a5e24e729c6679e30c`. Its input used `name` and `profile_json` entries, with the profile text extracted directly from `request_json` to preserve the numeric tokens. A scratch Rust probe used `Profile`, `read_stored` and `fingerprint` from the branch with the locked dependencies. Both probes produced identical serialized bytes and identical hashes after reparsing in all four cases. The binary64 midpoint case changes from `6e0d638808c6c18a` before serialization to `9891cdd64d64a062` after reload in both probes. Values that round to exactly ±1 serialize as integer tokens, which change the canonical form on reload.
+
+| Case | Probe hash after reload | Probe behavior |
+| --- | --- | --- |
+| Binary64 midpoint | `9891cdd64d64a062` | The exact midpoint rounds to ±1. The token just beyond it in magnitude rounds to the next binary64 value. |
+| 15-digit formatting ties | `686fffeabd27b922` | The final retained digit rounds to even at both exact ties. Storage retains the precision needed to distinguish the adjacent values. |
+| Small exponent cutover | `dc882da2b7913a53` | At 15 digits, the immediate neighbor below `1e-4` rounds to decimal `0.0001` while the farther input stays in exponent notation. |
+| Large exponent cutover | `eab6d6c961121158` | At 15 digits, the tie at `999999999999999.5` rounds to `1e+15`. The adjacent value below the tie stays decimal. Storage uses additional decimal digits for some values whose canonical form uses an exponent. |
+
+In a disposable copy of the Rust crate, the source probe replay was supplied to the existing corpus tests. Both `cargo test --offline --locked --bin witchgrid-rust-agent pinned_fingerprint_corpus` and `cargo test --offline --locked --bin witchgrid-rust-agent corpus_profiles_persist_through_supervisor_reopen` exited **0**. This verified the canonical bytes and hashes, exact Rust SQLite profile bytes and same service PID through a Rust supervisor reopen for all four numeric cases.
+
+On Linux 7.2.10-sabre+ with Rust and Cargo 1.94.0 and Python 3.10.12, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (15 passed) and `cargo build --offline --locked` exited **0** using a scratch HOME and the sanitized Cargo environment above. The full Python command above verified the packaged oracle SHA-256 and exited **1** with **5 passed and 9 errors**. All nine errors were `EPERM` opening the fake CP's loopback socket. The targeted run with `FingerprintNumericRelease` exited **1** with two socket errors at the same step.
+
+Both numeric scenarios stopped before agent startup in that sandbox. The independent run above supersedes the sandbox limitation and establishes HTTP, SQLite, listing hash and process handoff results for these four requests. The canonical input bytes and rounding explanations come from the probes.
+
+The next stage is the smallest pinned corpus that characterizes malformed JSON syntax, lone Unicode surrogates and out-of-range numbers. Milestone 2 remains open, and duplicate-key and escaped-NUL policy remains unapproved.
