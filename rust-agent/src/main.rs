@@ -99,9 +99,10 @@ async fn main() -> Result<()> {
     let port: u16 = std::env::var("WITCHGRID_AGENT_PORT")
         .unwrap_or_else(|_| "0".to_owned())
         .parse()?;
+    let capabilities = process::ProcessCapabilities::preflight()?;
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
     let addr = listener.local_addr()?;
-    let mut agent = Supervisor::open(data, declarations, home, node, addr.port())?;
+    let mut agent = Supervisor::open(capabilities, data, declarations, home, node, addr.port())?;
     agent.reconcile()?;
     let state = Shared::new(Mutex::new(agent));
     let routes = Router::new()

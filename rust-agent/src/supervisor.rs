@@ -1,5 +1,5 @@
 use crate::declaration::{self, Declaration, gpu_csv};
-use crate::process::{self, Boot, Group};
+use crate::process::{self, Boot, Group, ProcessCapabilities};
 use crate::store::{Row, Store};
 use axum::http::StatusCode;
 use rusqlite::params;
@@ -133,6 +133,7 @@ const SPAWN_CHECK: Duration = Duration::from_secs(2);
 
 impl Supervisor {
     pub fn open(
+        capabilities: ProcessCapabilities,
         data: PathBuf,
         declarations_dir: PathBuf,
         home: PathBuf,
@@ -151,11 +152,10 @@ impl Supervisor {
             ApiError::conflict(format!("cannot acquire Rust state directory lock: {error}"))
         })?;
         let db = Store::open(&data.join("witchgrid-agent.db"))?;
-        let boot = Boot::read().map_err(ApiError::internal)?;
         Ok(Self {
             _lock: lock,
             db,
-            boot,
+            boot: capabilities.into_boot(),
             declarations_dir,
             data,
             home,

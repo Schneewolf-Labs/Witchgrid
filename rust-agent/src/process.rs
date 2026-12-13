@@ -31,7 +31,7 @@ pub struct Boot {
 }
 
 impl Boot {
-    pub fn read() -> io::Result<Self> {
+    fn read() -> io::Result<Self> {
         // SAFETY: sysconf and geteuid take no pointers and do not mutate Rust state.
         let (hz, uid) = unsafe { (libc::sysconf(libc::_SC_CLK_TCK), libc::geteuid()) };
         let hz = u64::try_from(hz)
@@ -43,20 +43,92 @@ impl Boot {
             .find_map(|line| line.strip_prefix("btime "))
             .and_then(|value| value.parse().ok())
             .ok_or_else(bad_proc)?;
-        Ok(Self {
-            id: fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-                .trim()
-                .to_owned(),
-            uid,
-            epoch,
-            hz,
-        })
+        let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .to_owned();
+        if id.is_empty() {
+            return Err(bad_proc());
+        }
+        Ok(Self { id, uid, epoch, hz })
     }
 
     fn start_epoch(&self, ticks: u64) -> io::Result<i64> {
         let seconds = i64::try_from(ticks / self.hz).map_err(|_| bad_proc())?;
         self.epoch.checked_add(seconds).ok_or_else(bad_proc)
     }
+}
+
+pub struct ProcessCapabilities(Boot);
+
+impl ProcessCapabilities {
+    pub fn preflight() -> io::Result<Self> {
+        let (boot, pgid, leader) = probe_proc_identity()
+            .map_err(|error| preflight_error("procfs identity access", error))?;
+        let pidfd = open_pidfd(pgid).map_err(|error| preflight_error("pidfd_open", error))?;
+        // The proc directory pins the inspected identity across pidfd_open.
+        // A vanished leader must not let a recycled PID pass the probe.
+        let current = stat(&proc_path(&leader))
+            .map_err(|error| preflight_error("procfs group leader recheck", error))?;
+        if current.pgid != pgid || !current.live() {
+            return Err(preflight_error("procfs group leader recheck", bad_proc()));
+        }
+        send_group_signal(&pidfd, 0)
+            .map_err(|error| preflight_error("pidfd_send_signal process-group signal 0", error))?;
+        Ok(Self(boot))
+    }
+
+    pub fn into_boot(self) -> Boot {
+        self.0
+    }
+}
+
+fn preflight_error(check: &str, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("runtime process capability preflight ({check}): {error}"),
+    )
+}
+
+fn probe_proc_identity() -> io::Result<(Boot, i32, File)> {
+    let pid = std::process::id();
+    // SAFETY: getpgrp takes no arguments and queries the calling process.
+    let pgid = unsafe { libc::getpgrp() };
+    let own = File::open(format!("/proc/{pid}"))?;
+    let path = proc_path(&own);
+    let status = fs::read_to_string(path.join("status"))?;
+    let namespace_pid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))
+        .and_then(|pids| pids.trim().parse().ok());
+    if namespace_pid != Some(pid) || !same_file(&path, Path::new("/proc/self"))? {
+        return Err(refused("procfs does not match the current PID namespace"));
+    }
+    let own_stat = stat(&path)?;
+    if pgid <= 0 || own_stat.pgid != pgid || !own_stat.live() {
+        return Err(refused("cannot verify the agent's current process group"));
+    }
+    // Exercise the procfs surfaces used for identity and legacy listener checks
+    // on the agent itself. The contents of argv and the environment are unused.
+    for name in ["cmdline", "environ"] {
+        io::copy(&mut File::open(path.join(name))?.take(1), &mut io::sink())?;
+    }
+    for name in ["cwd", "exe"] {
+        fs::metadata(path.join(name))?;
+    }
+    fs::read_dir(path.join("fd"))?.next().transpose()?;
+    fs::read_dir("/proc")?.next().transpose()?;
+    listeners(&path.join("net"), 0)?;
+
+    // A process-group pidfd signal needs the group's leader PID. When the
+    // agent is a member, use the leader of its own group with signal 0 only.
+    let leader = File::open(format!("/proc/{pgid}"))?;
+    let leader_stat = stat(&proc_path(&leader))?;
+    if leader_stat.pgid != pgid || leader_stat.session != own_stat.session || !leader_stat.live() {
+        return Err(refused(
+            "cannot verify a live leader of the agent's process group",
+        ));
+    }
+    Ok((Boot::read()?, pgid, leader))
 }
 
 fn bad_proc() -> io::Error {
@@ -100,6 +172,38 @@ pub struct Group {
     pidfd: OwnedFd,
 }
 
+fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a positive PID and zero flags, with no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful pidfd_open returns an owned, open file descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn send_group_signal(pidfd: &OwnedFd, signal: i32) -> io::Result<()> {
+    // Linux 6.9's process-group flag targets the kernel PID object held
+    // by the fd even after the leader is reaped or its number is recycled.
+    const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
+    // SAFETY: the caller supplies an owned pidfd for a verified group leader.
+    // A null siginfo requests the kernel-generated signal information.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            PIDFD_SIGNAL_PROCESS_GROUP,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 impl Group {
     pub fn capture(pid: i32) -> io::Result<Self> {
         if pid <= 1 || u32::try_from(pid).ok() == Some(std::process::id()) {
@@ -111,13 +215,7 @@ impl Group {
         if initial.pgid != pid || initial.session != pid {
             return Err(refused("service is not a session and process group leader"));
         }
-        // SAFETY: pidfd_open takes a positive PID and zero flags, with no pointers.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a successful pidfd_open returns an owned, open file descriptor.
-        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let pidfd = open_pidfd(pid)?;
         // The opened proc directory belongs to the old process even after
         // numeric PID reuse. Confirm it is still valid after acquiring the pidfd.
         let final_stat = stat(&path)?;
@@ -142,28 +240,11 @@ impl Group {
     }
 
     pub fn signal(&self, signal: i32) -> io::Result<bool> {
-        // Linux 6.9's process-group flag targets the kernel PID object held
-        // by the fd even after the leader is reaped or its number is recycled.
-        const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
-        // SAFETY: this is an owned pidfd captured for a verified group leader.
-        // A null siginfo requests the kernel-generated signal information.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.pidfd.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                PIDFD_SIGNAL_PROCESS_GROUP,
-            )
-        };
-        if result == 0 {
-            return Ok(true);
+        match send_group_signal(&self.pidfd, signal) {
+            Ok(()) => Ok(true),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+            Err(error) => Err(error),
         }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
-        }
-        Err(error)
     }
 
     pub fn cwd_matches(&self, cwd: &Path) -> io::Result<bool> {

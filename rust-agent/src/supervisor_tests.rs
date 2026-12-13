@@ -67,6 +67,7 @@ impl Lab {
         assert!(self.agent.is_none());
         self.agent = Some(
             Supervisor::open(
+                ProcessCapabilities::preflight().unwrap(),
                 self.root.join("data"),
                 self.root.join("declarations"),
                 self.root.join("home"),
