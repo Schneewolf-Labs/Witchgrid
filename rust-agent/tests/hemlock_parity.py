@@ -28,6 +28,7 @@ ORACLE_ENV = "WITCHGRID_HEMLOCK_ORACLE"
 SHA256 = "9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb"
 RUST = CRATE / "target/debug/witchgrid-rust-agent"
 FINGERPRINT_CORPUS = Path(__file__).with_name("fingerprint_corpus.json")
+FINGERPRINT_PROJECTION = Path(__file__).with_name("fingerprint_projection.json")
 FINGERPRINT_KEY_CASES = Path(__file__).with_name("fingerprint_key_cases.json")
 FINGERPRINT_NUMERIC_CASES = Path(__file__).with_name("fingerprint_numeric_cases.json")
 FINGERPRINT_NUMERIC_EXTREMES = Path(__file__).with_name("fingerprint_numeric_extremes.json")
@@ -551,6 +552,72 @@ class FingerprintRelease(unittest.TestCase):
                         }), flush=True)
                         self.assertEqual(row["profile_fp"], case["expected_profile_fp"])
                         self.assertEqual(stored, case["stored_profile_json"])
+
+
+class FingerprintProjectionRelease(unittest.TestCase):
+    def setUp(self):
+        self.corpus = json.loads(FINGERPRINT_PROJECTION.read_text(encoding="utf-8"))
+
+    def create_profile(self, lab, case):
+        port = available_port()
+        lab.declare(port, "fingerprint-projection")
+        envelope = json.dumps({"profile_name": case["name"], "port": port, "gpus": []})
+        raw = (envelope[:-1] + ',"profile":' + case["profile_json"] + "}").encode("utf-8")
+        status, record = lab.call("POST", "/services", raw)
+        self.assertEqual(status, 201, record)
+        self.assertEqual((record["profile"], record["port"]), (case["name"], port))
+        return record
+
+    def assert_storage(self, lab, expected):
+        with lab.read_db() as db:
+            stored = dict(db.execute("select id, cast(profile_json as blob) from services"))
+        self.assertEqual(stored, expected)
+
+    def assert_live_row(self, row, created, expected_fp):
+        self.assertEqual((row["id"], row["pid"], row["port"]),
+                         (created["id"], created["pid"], created["port"]))
+        self.assertEqual((row["state"], row["alive"]), ("running", True))
+        self.assertEqual(row["profile_fp"], expected_fp)
+
+    def test_projected_profiles_list_with_source_hashes(self):
+        cases = self.corpus["projection"]
+        self.assertEqual(len(cases), 3)
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine)
+                created = [self.create_profile(lab, case) for case in cases]
+                status, rows = lab.call("GET", "/services")
+                self.assertEqual(status, 200, rows)
+                self.assertCountEqual([row["id"] for row in rows], [r["id"] for r in created])
+                by_id = {row["id"]: row for row in rows}
+                self.assert_storage(lab, {
+                    record["id"]: case["stored_profile_json"].encode("utf-8")
+                    for case, record in zip(cases, created)
+                })
+                for case, record in zip(cases, created):
+                    self.assert_live_row(by_id[record["id"]], record, case["expected_profile_fp"])
+
+    def test_nested_keys_member_listing_differs(self):
+        case = self.corpus["keys_shadow"]
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine)
+                created = self.create_profile(lab, case)
+                status, body = request(lab.agent_port, "GET", "/services", timeout=8,
+                                       raw_response=True)
+                print(json.dumps({"case": case["name"], "engine": engine,
+                                  "list_status": status, "body": json.loads(body)}), flush=True)
+                if engine == "hemlock":
+                    self.assertEqual((status, body), (500, b'{"error":"internal"}'))
+                else:
+                    self.assertEqual(status, 200, body)
+                    rows = json.loads(body)
+                    self.assertEqual(len(rows), 1)
+                    self.assert_live_row(rows[0], created, case["rust_profile_fp"])
+                self.assert_storage(lab, {created["id"]: case["stored_profile_json"].encode("utf-8")})
+                worker = lab.inspect(created["port"])
+                self.assertNotEqual(worker["pid"], created["pid"])
+                self.assertEqual(worker["pgid"], created["pid"])
 
 
 class RawFingerprintRelease(unittest.TestCase):

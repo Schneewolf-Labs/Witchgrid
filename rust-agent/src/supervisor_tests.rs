@@ -754,6 +754,49 @@ fn corpus_profiles_persist_through_supervisor_reopen() {
 }
 
 #[test]
+fn nested_keys_member_lists_with_a_rust_fingerprint() {
+    #[derive(Deserialize)]
+    struct KeysCase {
+        name: String,
+        profile_json: String,
+        stored_profile_json: String,
+        rust_profile_fp: String,
+    }
+
+    #[derive(Deserialize)]
+    struct ProjectionCorpus {
+        keys_shadow: KeysCase,
+    }
+
+    let corpus: ProjectionCorpus =
+        serde_json::from_str(include_str!("../tests/fingerprint_projection.json")).unwrap();
+    let case = corpus.keys_shadow;
+    let mut lab = Lab::new();
+    fs::create_dir(lab.root.join("fake")).unwrap();
+    lab.declare("fake", PORT, "ignore", "fingerprint-projection");
+    let envelope = format!(
+        r#"{{"profile_name":"{}", "profile":{}, "port":{PORT}}}"#,
+        case.name, case.profile_json
+    );
+    let axum::Json(request) = axum::Json::<Start>::from_bytes(envelope.as_bytes()).unwrap();
+    let created = lab.agent().start(request).unwrap();
+
+    let list = lab.agent().list().unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], created["id"]);
+    assert_eq!(list[0]["pid"], created["pid"]);
+    assert_eq!(list[0]["alive"], true);
+    assert_eq!(list[0]["profile_fp"], case.rust_profile_fp);
+    let rows = lab.agent().db.rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].profile.as_deref(),
+        Some(case.stored_profile_json.as_str())
+    );
+    assert!(lab.agent().stop(stop(&created, 0.0)).unwrap().gone);
+}
+
+#[test]
 fn legacy_profile_hashes_and_bytes_survive_supervisor_reopen() {
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("../tests/fingerprint_key_cases.json")).unwrap();

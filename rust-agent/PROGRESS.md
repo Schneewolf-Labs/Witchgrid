@@ -499,3 +499,80 @@ On Linux 7.2.10-sabre+ with Rust and Cargo 1.94.0, all four Cargo checks and `gi
 Gate 2 remains open. The smallest next check is an independent run of `FingerprintStringValuesRelease` against the pinned package on a loopback-capable runner. The latest coordinator `git_pr_state` reported a clean trial merge against fetched main `bf54c6156`. Merged-tree execution remains unverified.
 
 Independent coordinator verification supersedes the sandbox limitation: `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (18 unit + 4 preflight), `cargo build --offline --locked`, and the full sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` against checksum-pinned packaged v0.9.7 passed (33 tests, 388.898 seconds, exit 0). Durable command, output and status: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-string-values-independent.sh`, `.log`, `.rc`. Exact UTF-8 storage/fingerprints and both-direction accepted-request healthy handoffs passed; Hemlock's literal U+001F request succeeds and its escaped stored row survives Rust takeover/handback, while Rust rejects the raw request with the pinned 400 body and no additional workload or service row. Reviewed four-file tests/docs increment; no production policy change. Starting-tip trial merge against fetched main bf54c6156 was clean; merged execution unverified. Next bounded milestone is a source-to-corpus Gate 2 closure audit, documenting concrete remaining canonical paths or required approved deviations; do not claim universal compatibility or open a replacement PR.
+
+## Profile projection and keys listing
+
+The [four-fixture corpus](tests/fingerprint_projection.json) starts from `7dceb0c` on `oxana/rust-agent-prototype`. The first three pin exact projected UTF-8, direct and reloaded hashes, and complete, ordered `profile_json` text.
+
+| Case | Projection | Direct and reloaded hash |
+| --- | --- | --- |
+| `baseline` | Only `binary` and `local_service` | `08761aa9ec0effa8` |
+| `omissions_and_metadata` | Same bytes as the baseline. The six null shaping fields, empty intent object, empty extra-flags array, and placement and bookkeeping metadata are present in storage. | `08761aa9ec0effa8` |
+| `all_shaping_fields` | All ten shaping fields. The intent retains nested `false`, an empty array, an empty object, and null. The extra-flags order is preserved. | `61c58c5383e7f63f` |
+
+The [source probe](tests/fingerprint_projection_source.hml) hashes the explicitly projected canonical bytes and verifies the digests against v0.9.7 `profile_fingerprint` on the full input and after a `stringify` and parse round trip. It checks exact storage text. The compiler and runtime artifacts from the prior numeric-extremes source review were reused. All 326 archived files under Hemlock's `src`, `include`, `runtime` and `stdlib` matched v2.16.0. The tagged Witchgrid probe exited 0 and printed the three hash pairs above.
+
+The fourth fixture places the string member `keys` inside `intent.nested` and exercises recursive canonicalization. The Rust supervisor test observed the live listing and exact stored text. A separate socket-free probe compiled from tagged Witchgrid source called `http_server.hml::dispatch` and `services.hml::make_handlers` with a private SQLite file and a bounded fake sleeper. It exited 0 after confirming 201, exact stored text, and 500 with the pinned body. The dispatcher logged `Cannot call non-function value (type: string)`.
+
+### Verification
+
+Compile the source probe from the repository root using the prior Hemlock v2.16.0 build.
+
+```sh
+crate="$PWD/rust-agent"
+compiler=/tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc
+scratch=$(mktemp -d /tmp/witchgrid-projection-source.XXXXXX)
+git archive v0.9.7 agent cp | tar -x -C "$scratch"
+cp "$crate/tests/fingerprint_projection_source.hml" "$scratch/agent/"
+(
+  cd "$scratch" &&
+  env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C \
+    "$compiler" agent/fingerprint_projection_source.hml -o projection-source &&
+  env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C \
+    FINGERPRINT_CORPUS="$crate/tests/fingerprint_projection.json" ./projection-source
+)
+/usr/bin/python3 -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$scratch"
+```
+
+Run the Rust and packaged checks from `rust-agent/`.
+
+```sh
+scratch=$(mktemp -d /tmp/witchgrid-projection-cargo.XXXXXX)
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+  CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+  bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+rmdir -- "$scratch"
+
+scratch=$(mktemp -d /tmp/witchgrid-projection-oracle.XXXXXX)
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+sha256sum "$oracle"
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation FingerprintCorpus \
+  FixtureRegressions.test_request_uses_http_connection_and_closes_it
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py FingerprintProjectionRelease
+rmdir -- "$scratch"
+git diff --check
+```
+
+All four Cargo checks exited 0 (20 unit tests and 4 preflight tests passed). The socket-free Python subset passed all five tests. The package matched SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`. The focused packaged run exited 1 with four subcase errors across two tests. Each verified the private package copy and then hit `EPERM` opening the fake CP's first loopback socket before either agent started.
+
+### Independent projection verification
+
+On 2026-12-15 the independent run from `rust-agent/` superseded the sandbox failure. Formatting, strict offline Clippy, 20 unit tests, 4 preflight tests and the locked offline build passed. The full suite against the checksum-pinned packaged v0.9.7 agent reported `Ran 35 tests in 403.862s` and `OK`. The session exited 0.
+
+The runner used the following commands and environment.
+
+```sh
+set -eu
+scratch=$(mktemp -d /tmp/witchgrid-string-independent.XXXXXX)
+trap 'rmdir "$scratch"' EXIT
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 /usr/bin/python3 -I tests/hemlock_parity.py
+```
+
+Both [`FingerprintProjectionRelease` tests](tests/hemlock_parity.py#L557) passed. For the first three fixtures, both agents stored the exact SQLite `profile_json` bytes and returned live rows with the source-derived hashes in the table above. For `keys_shadows_method`, both returned 201 on `POST /services`. Hemlock returned 500 with the exact body `{"error":"internal"}` on `GET /services`. Rust returned 200 with one live, running row and `profile_fp` `753301634c15da41`. Both stored the expected bytes, and each fake worker responded after listing with a distinct PID in the created service’s process group.
+
+Evidence under `/home/nbeerbower/.egirl/personas/oxana/reviews/` includes `witchgrid-projection-independent.sh`, `witchgrid-projection-independent-session.log` (projection results at lines 124–127, suite summary at 341–343) and `witchgrid-projection-independent-session.rc` (`0`).
+
+Gate 2 stays open pending Nina’s approval of the nested `keys` listing deviation. Broader wire and recovery work remains open. The trial merge against fetched main `bf54c6156` was clean. No tests ran on the merged tree.

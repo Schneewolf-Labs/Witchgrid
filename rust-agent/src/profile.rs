@@ -476,6 +476,22 @@ mod tests {
         let cases: Vec<Case> =
             serde_json::from_str(include_str!("../tests/fingerprint_corpus.json")).unwrap();
         assert!(!cases.is_empty());
+        assert_fingerprint_cases(cases);
+    }
+
+    #[test]
+    fn pinned_fingerprint_projection() {
+        #[derive(Deserialize)]
+        struct ProjectionCorpus {
+            projection: [Case; 3],
+        }
+
+        let corpus: ProjectionCorpus =
+            serde_json::from_str(include_str!("../tests/fingerprint_projection.json")).unwrap();
+        assert_fingerprint_cases(corpus.projection);
+    }
+
+    fn assert_fingerprint_cases(cases: impl IntoIterator<Item = Case>) {
         for case in cases {
             let body = format!(r#"{{"profile":{}}}"#, case.profile_json);
             let axum::Json(Envelope { profile: input }) =
