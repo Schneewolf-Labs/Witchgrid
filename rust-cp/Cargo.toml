@@ -1,0 +1,21 @@
+[package]
+name = "witchgrid-rust-cp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[lib]
+name = "witchgrid_rust_cp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "witchgrid-rust-cp"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+rusqlite = "0.37.0"
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }

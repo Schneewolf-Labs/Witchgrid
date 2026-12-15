@@ -1,0 +1,331 @@
+//! Request dispatch reproducing v0.9.7 `cp/http_server.hml::dispatch`.
+//!
+//! The release matches the *raw request target* (path plus any query
+//! string) against its route table: first exact `(method, path)` routes,
+//! then prefix routes, in table order. A method mismatch is a 404, not a
+//! 405. Auth runs only after a route matched. The full release table is
+//! kept here so out-of-slice routes keep their auth tier and answer
+//! `501` instead of being mistaken for unknown paths.
+
+use std::sync::Arc;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderValue, Request, Response, StatusCode};
+
+use crate::App;
+use crate::auth::{self, Tier};
+use crate::hval::Internal;
+
+/// Bodies above this size are refused before dispatch. The release reads
+/// any Content-Length; agents' register payloads are far below this.
+pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl Reply {
+    pub fn json(status: u16, body: impl Into<String>) -> Self {
+        Reply {
+            status,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    pub fn value(status: u16, value: &serde_json::Value) -> Self {
+        Self::json(status, value.to_string())
+    }
+
+    pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_owned(), value.into()));
+        self
+    }
+
+    fn internal() -> Self {
+        Self::json(500, r#"{"error":"internal"}"#)
+    }
+
+    fn not_found() -> Self {
+        Self::json(404, r#"{"error":"not found"}"#)
+    }
+}
+
+pub struct Req {
+    pub method: String,
+    /// Raw request target, including any query string, as the release sees it.
+    pub path: String,
+    pub authorization: Option<String>,
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handler {
+    Register,
+    ListNodes,
+    PatchNode,
+    NodeSubresource,
+    Health,
+    ListServices,
+    StopService,
+    Resolve,
+    Ready,
+    /// A v0.9.7 route that a later Rust slice owns.
+    NotInSlice,
+}
+
+pub struct Route {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub prefix: bool,
+    pub tier: Tier,
+    pub handler: Handler,
+}
+
+const fn route(method: &'static str, path: &'static str, tier: Tier, handler: Handler) -> Route {
+    Route {
+        method,
+        path,
+        prefix: false,
+        tier,
+        handler,
+    }
+}
+
+const fn prefix(method: &'static str, path: &'static str, tier: Tier, handler: Handler) -> Route {
+    Route {
+        method,
+        path,
+        prefix: true,
+        tier,
+        handler,
+    }
+}
+
+use Handler::*;
+use Tier::{Control, Inference, Public, Read};
+
+/// The v0.9.7 route table, in release order (`cp/cp.hml::main`).
+pub const ROUTES: &[Route] = &[
+    route("POST", "/register", Control, Register),
+    route("GET", "/nodes", Read, ListNodes),
+    prefix("PATCH", "/api/nodes/", Control, PatchNode),
+    prefix("*", "/api/nodes/", Control, NodeSubresource),
+    route("GET", "/healthz", Public, Health),
+    route("GET", "/metrics", Read, NotInSlice),
+    route("POST", "/mcp", Control, NotInSlice),
+    route("GET", "/mcp", Control, NotInSlice),
+    route("POST", "/services", Control, NotInSlice),
+    route("GET", "/services", Control, ListServices),
+    route("POST", "/services/stop", Control, StopService),
+    route("POST", "/unmanaged/kill", Control, NotInSlice),
+    prefix("GET", "/services/log/", Read, NotInSlice),
+    prefix("GET", "/resolve/", Read, Resolve),
+    route("GET", "/", Public, NotInSlice),
+    route("GET", "/catalog", Public, NotInSlice),
+    route("GET", "/transfers", Public, NotInSlice),
+    route("GET", "/profiles", Public, NotInSlice),
+    route("GET", "/bench", Public, NotInSlice),
+    route("GET", "/utilities", Public, NotInSlice),
+    route("GET", "/deploy", Public, NotInSlice),
+    route("GET", "/settings", Public, NotInSlice),
+    route("GET", "/assets/styles.css", Public, NotInSlice),
+    route("GET", "/assets/dashboard.js", Public, NotInSlice),
+    route("GET", "/assets/logo.svg", Public, NotInSlice),
+    route("GET", "/ui/nodes", Read, NotInSlice),
+    route("GET", "/ui/services", Read, NotInSlice),
+    route("GET", "/ui/layout", Read, NotInSlice),
+    route("GET", "/ui/profiles", Read, NotInSlice),
+    route("GET", "/ui/capabilities", Read, NotInSlice),
+    route("GET", "/events", Read, NotInSlice),
+    route("GET", "/api/state", Read, NotInSlice),
+    prefix("GET", "/api/ready/", Read, Ready),
+    route("GET", "/api/capabilities", Read, NotInSlice),
+    route("GET", "/api/profiles", Read, NotInSlice),
+    route("POST", "/api/profiles", Control, NotInSlice),
+    route("GET", "/api/settings", Read, NotInSlice),
+    route("GET", "/api/config", Read, NotInSlice),
+    route("PUT", "/api/settings", Control, NotInSlice),
+    route("GET", "/api/profile-aliases", Read, NotInSlice),
+    route("PUT", "/api/profile-aliases", Control, NotInSlice),
+    prefix("DELETE", "/api/profile-aliases/", Control, NotInSlice),
+    prefix("GET", "/api/profiles/", Read, NotInSlice),
+    prefix("PUT", "/api/profiles/", Control, NotInSlice),
+    prefix("DELETE", "/api/profiles/", Control, NotInSlice),
+    route("GET", "/api/catalog", Read, NotInSlice),
+    route("GET", "/ui/catalog", Read, NotInSlice),
+    route("POST", "/models/distribute", Control, NotInSlice),
+    route("POST", "/models/delete", Control, NotInSlice),
+    route("POST", "/api/scan-dirs", Control, NotInSlice),
+    route("POST", "/api/hf/search", Control, NotInSlice),
+    route("POST", "/api/hf/files", Control, NotInSlice),
+    route("POST", "/api/hf/card", Control, NotInSlice),
+    route("POST", "/api/hf/discover", Control, NotInSlice),
+    route("POST", "/models/pull_hf", Control, NotInSlice),
+    route("POST", "/api/placement_preview", Read, NotInSlice),
+    route("GET", "/api/layout", Read, NotInSlice),
+    route("POST", "/api/layout/plan", Read, NotInSlice),
+    route("POST", "/api/layout/apply", Control, NotInSlice),
+    prefix("GET", "/api/layout/runs/", Read, NotInSlice),
+    route("GET", "/api/transfers", Read, NotInSlice),
+    route("POST", "/api/bench", Control, NotInSlice),
+    route("GET", "/api/bench", Read, NotInSlice),
+    prefix("GET", "/api/bench/", Read, NotInSlice),
+    route("GET", "/ui/bench", Read, NotInSlice),
+    route("GET", "/ui/transfers", Read, NotInSlice),
+    route("GET", "/ui/missing", Read, NotInSlice),
+    route("GET", "/ui/stats", Read, NotInSlice),
+    prefix("*", "/v1/llama/", Inference, NotInSlice),
+];
+
+/// Exact routes first, then prefix routes, each in table order.
+pub fn find_route(method: &str, path: &str) -> Option<&'static Route> {
+    let method_match = |r: &Route| r.method == method || r.method == "*";
+    ROUTES
+        .iter()
+        .find(|r| !r.prefix && method_match(r) && r.path == path)
+        .or_else(|| {
+            ROUTES
+                .iter()
+                .find(|r| r.prefix && method_match(r) && path.starts_with(r.path))
+        })
+}
+
+pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
+    let Some(route) = find_route(&req.method, &req.path) else {
+        return Reply::not_found();
+    };
+    if let Some(denied) = auth::check(
+        &app.config.auth,
+        route.tier,
+        req.authorization.as_deref(),
+        &req.body,
+    ) {
+        return denied;
+    }
+    let result: Result<Reply, Internal> = match route.handler {
+        Register => crate::registry::register(app, req),
+        ListNodes => crate::registry::list_nodes(app),
+        PatchNode => crate::registry::patch_node(app, req),
+        NodeSubresource => Ok(node_subresource(req)),
+        Health => Ok(crate::registry::health()),
+        ListServices => crate::services::list_services(app).await,
+        StopService => crate::services::stop_service(app, req).await,
+        Resolve => crate::services::resolve(app, req).await,
+        Ready => crate::services::ready(app, req).await,
+        NotInSlice => Ok(not_in_slice(route)),
+    };
+    result.unwrap_or_else(|Internal(error)| {
+        eprintln!("[error] {} {}: {}", req.method, req.path, error);
+        Reply::internal()
+    })
+}
+
+/// `/api/nodes/{id}/...` for non-PATCH methods. The release proxies
+/// `/llama_cpp/` and `/auto-restart` to the agent; those are later slices.
+fn node_subresource(req: &Req) -> Reply {
+    if req.path.contains("/llama_cpp/") || req.path.contains("/auto-restart") {
+        return Reply::value(
+            501,
+            &serde_json::json!({
+                "error": "not implemented in witchgrid-rust-cp",
+                "route": req.path,
+            }),
+        );
+    }
+    Reply::not_found()
+}
+
+fn not_in_slice(route: &Route) -> Reply {
+    Reply::value(
+        501,
+        &serde_json::json!({
+            "error": "not implemented in witchgrid-rust-cp",
+            "route": route.path,
+        }),
+    )
+}
+
+/// Axum fallback: adapt a hyper request to the release request model.
+pub async fn entry(app: Arc<App>, request: Request<Body>) -> Response<Body> {
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path_and_query().map_or_else(
+        || request.uri().path().to_owned(),
+        |p| p.as_str().to_owned(),
+    );
+    let authorization = request
+        .headers()
+        .get("authorization")
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned());
+    let reply = match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
+        Ok(bytes) => {
+            let req = Req {
+                method,
+                path,
+                authorization,
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            };
+            dispatch(&app, &req).await
+        }
+        Err(_) => Reply::json(413, r#"{"error":"request body too large or unreadable"}"#),
+    };
+    into_response(reply)
+}
+
+/// `write_response`: JSON content type for non-empty bodies unless the
+/// handler set one, explicit length, and `connection: close`.
+pub fn into_response(reply: Reply) -> Response<Body> {
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
+    let has_type = reply
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    if !reply.body.is_empty() && !has_type {
+        builder = builder.header("content-type", "application/json");
+    }
+    for (name, value) in &reply.headers {
+        if let Ok(value) = HeaderValue::from_str(value) {
+            builder = builder.header(name.as_str(), value);
+        }
+    }
+    builder
+        .header("connection", "close")
+        .body(Body::from(reply.body))
+        .expect("valid response parts")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_before_prefix_and_raw_target_matching() {
+        let r = find_route("GET", "/services").unwrap();
+        assert_eq!(r.handler, ListServices);
+        assert_eq!(
+            find_route("POST", "/services/stop").unwrap().handler,
+            StopService
+        );
+        // The query string is part of the release match target.
+        assert!(find_route("GET", "/nodes?x=1").is_none());
+        assert!(find_route("POST", "/nodes").is_none());
+        assert!(find_route("GET", "/resolve").is_none());
+        assert_eq!(find_route("GET", "/resolve/").unwrap().handler, Resolve);
+        assert_eq!(
+            find_route("PATCH", "/api/nodes/a").unwrap().handler,
+            PatchNode
+        );
+        assert_eq!(
+            find_route("GET", "/api/nodes/a").unwrap().handler,
+            NodeSubresource
+        );
+        assert_eq!(find_route("GET", "/healthz").unwrap().tier, Public);
+        assert_eq!(find_route("GET", "/services").unwrap().tier, Control);
+        assert_eq!(find_route("GET", "/api/ready/x").unwrap().tier, Read);
+        assert_eq!(find_route("DELETE", "/v1/llama/x").unwrap().tier, Inference);
+    }
+}
