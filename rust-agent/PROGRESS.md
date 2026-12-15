@@ -329,3 +329,44 @@ With Python `3.10.12` and the checksum-pinned v0.9.7 agent, `/usr/bin/python3 -I
 Independent review supersedes the sandbox result: `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (17 unit + 4 preflight), `cargo build --offline --locked`, and the sanitized full packaged v0.9.7 Python suite (26 tests, 198.395 seconds) passed, exit 0. Evidence: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-pin-fix-independent2.log` and `.rc`. The full suite includes all six LegacyRecoveryRelease tests. An initial detached verification failed process preflight because its process-group leader had exited; no Python cases ran. Rerunning under `setsid bash` supplied the documented live group leader, without changing source or assertions. All six changed files independently reviewed. Starting-tip trial merge into fetched main bf54c6156 was clean; merged-tree execution remains unverified.
 
 The pending packaged-run statements in PARITY.md are superseded by this evidence. Gate 2 stays open. Next bounded characterization: legacy nested duplicate pin fields (`node_id`, `port`, `gpus`) and escaped-NUL pin keys, testing healthy handoff and verified-gone recovery against packaged v0.9.7 before implementation. These forms are not qualified by the top-level duplicate-pin tests. Broader canonical compatibility and general age-based or cross-row history pruning remain open.
+
+## Nested pin fields and escaped NUL keys
+
+The test-only milestone adds one [packaged differential test](tests/hemlock_parity.py) with four shapes and separate boot fixtures for both engines. Each starts with packaged v0.9.7, an explicit request port and `[1]`, and distinct candidate pin ports. For escaped-NUL cases the fixture first checks the release's normalized create bytes, then restores the original literal escape in the private DB with the owner reaped. The Rust boot fixtures also exercise healthy Hemlock reopen → Rust takeover → Hemlock handback. Each hop asserts one unchanged durable row and its exact profile BLOB, listing fingerprint `08761aa9ec0effa8`, ordered placement and endpoint, leader and worker PIDs, groups, sessions and start ticks, the expected Rust identity records, and zero extra launches.
+
+For boot, the test uses pidfds to kill the verified leader and worker with the agent offline, waits for the original group and endpoints to disappear, and delays the Hemlock heartbeat to isolate startup. The test requires exactly one replacement with a new service ID and process identities, restart count 1, fingerprint `08761aa9ec0effa8`, the expected bind, argv and CUDA visibility in the fake process, and the exact SQLite profile BLOB, row history and identity table contents. The new cases run with auto-restart enabled. Watchdog reconciliation for these shapes remains unverified.
+
+The table gives the boot assertions supported by the socket-free probes and source review. `request`, `first` and `second` denote distinct loopback ports allocated per fixture. History follows the source paths below and awaits packaged execution.
+
+| Legacy shape | Packaged Hemlock expectation | Current Rust expectation |
+| --- | --- | --- |
+| Duplicate nested `node_id`, this node first and another node second | First port and `[4,2]`. Both node keys stored. Predecessor pruned. | Request port and `[1]`. Only the other node key stored. Predecessor retained dead with original bytes. |
+| Duplicate nested `port` and `gpus` under this node | First port and `[4,2]`. Both sets of members stored. Predecessor pruned. | Second port and `[7]`. Only the last values stored. Predecessor retained dead with original bytes. |
+| Top-level `pin\u0000tail` before plain `pin` | First port and `[4,2]`. Two plain `pin` members stored in order. Predecessor pruned. | First port and `[4,2]`. Two plain `pin` members stored in order. Predecessor pruned. |
+| Nested `port\u0000tail` and `gpus\u0000tail` before their plain counterparts | First port and `[4,2]`. Both sets stored under plain keys. Predecessor pruned. | Second port and `[7]`. Escaped and plain members both preserved. Predecessor retained dead with original bytes. |
+
+At Hemlock `v2.16.0` (`c139c6c186002dbcd40616a5e24e729c6679e30c`), `runtime/src/builtins_serialization.c::json_parse_object` appends members in order and copies keys as C strings. Its object serializer walks those members. `runtime/src/builtins_object.c::object_lookup_field` returns the first matching parsed member. Witchgrid `v0.9.7:agent/services.hml::reconcile_services_locked` skips healthy services and applies same-node pin overrides to dead ones. `spawn_local_service` writes the serialized profile and `prune_service_history` removes a superseded dead row. `agent/fingerprint.hml::profile_fingerprint` excludes `pin`. At Rust `44d719704`, `src/profile.rs::read_stored_operational` selects the first top-level pin by truncated key, then `parse_value` uses ordinary last-value insertion inside it. `recovery_profile` and `store_object` preserve special top-level members and signal predecessor pruning for their collisions. Their nested path keeps the last exact duplicate and preserves distinct escaped keys. `src/supervisor.rs::reconcile` applies pin overrides for a same-node match, and `spawn` publishes the replacement and retires the prior identity in the same transaction.
+
+Two temporary socket-free probes exited 0 for all four profiles emitted by `pin_field_profiles` with ports 19097 and 19098 and request port 19096. Hemlockc 2.16.0 compiled the tagged `fingerprint.hml` beside a probe checking `stringify(parse(wire))`, `stringify(parse(source))`, `profile.pin` access and `profile_fingerprint`. A Rust probe compiled the checkout's `src/profile.rs` against the existing locked build artifacts and checked `read_stored_operational`, the selected placement, `recovery_profile` bytes and prune flag, and the input and output fingerprints. Both matched the table's byte and placement expectations. SQLite, HTTP, launch and history assertions still require the packaged run.
+
+On Linux `7.2.10-sabre+` with Python `3.10.12`, the focused packaged invocation below exited 1 with eight `PermissionError: [Errno 1] Operation not permitted` subcase errors at the fake CP socket. The full suite exited 1 with 27 tests, five passes and 47 socket errors counting subcases. Each affected fixture reached the pinned oracle checksum check before socket creation. Neither agent started in those fixtures. The socket-free subset below passed all five tests. `git diff --check` passed.
+
+Run from the repository root on a loopback-capable host. For detached execution, keep a live process-group leader as in the earlier independent run.
+
+```sh
+cd /home/nbeerbower/Projects/Witchgrid/rust-agent
+scratch=$(mktemp -d /tmp/witchgrid-pin-fields.XXXXXX)
+trap 'rmdir -- "$scratch"' EXIT
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py LegacyRecoveryRelease.test_pin_fields_healthy_rollback_and_boot_recovery
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation FingerprintCorpus \
+  FixtureRegressions.test_request_uses_http_connection_and_closes_it
+```
+
+Independent verification supersedes the sandbox runtime result: `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (17 unit + 4 preflight), `cargo build --offline --locked`, and the sanitized full packaged v0.9.7 suite passed (27 Python tests, 241.031 seconds, exit 0). Evidence: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-nested-pin-independent.log` and `.rc`. The verifier ran under `nohup setsid bash` with a live process-group leader. All eight new subcases passed their differential assertions, confirming the three nested recovery mismatches and the top-level escaped-NUL agreement in the table; healthy rollback preserved the exact row and process identities. Production Rust is unchanged. All three changed files independently reviewed; starting-tip trial merge against fetched main bf54c6156 was clean, but merged-tree execution remains unverified. Pending independent-execution statements above and in PARITY.md are superseded by this paragraph.
+
+Gate 2 stays open. The next bounded slice is recovery parity for nested pin decoding, serialization and predecessor retirement, preserving healthy rollback and the existing HTTP write policy. Extend these assertions to require equality only after fixing the implementation; qualify watchdog and auto-restart-off behavior for the same shapes.
