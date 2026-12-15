@@ -1,6 +1,6 @@
 use crate::declaration::{self, Declaration, gpu_csv};
 use crate::process::{self, Boot, Group, ProcessCapabilities};
-use crate::profile::Profile;
+use crate::profile::{Profile, recovery_profile};
 use crate::store::{Row, Store};
 use axum::http::StatusCode;
 use rusqlite::params;
@@ -101,6 +101,12 @@ struct Launch {
     declaration: Declaration,
     port: u16,
     gpus: Vec<u32>,
+}
+
+struct Recovery<'a> {
+    previous: &'a Row,
+    restarts: u32,
+    prune_previous: bool,
 }
 
 struct Managed {
@@ -242,7 +248,7 @@ impl Supervisor {
             port,
             gpus: payload.gpus.or(pinned_gpus).unwrap_or_default(),
         };
-        self.spawn(launch, None, 0)
+        self.spawn(launch, None)
     }
 
     fn observe(&mut self, row: &Row, profile: &Value) -> Result<Observed> {
@@ -399,8 +405,8 @@ impl Supervisor {
         Ok(())
     }
 
-    fn spawn(&mut self, launch: Launch, previous: Option<&Row>, restarts: u32) -> Result<Value> {
-        self.check_placement(&launch, previous)?;
+    fn spawn(&mut self, launch: Launch, recovery: Option<Recovery<'_>>) -> Result<Value> {
+        self.check_placement(&launch, recovery.as_ref().map(|r| r.previous))?;
         let (mut command, argv) =
             launch
                 .declaration
@@ -462,6 +468,7 @@ impl Supervisor {
                 .ok_or_else(|| ApiError::bad("log path must be UTF-8"))?;
             let version = launch.profile["__version"].as_i64();
             let gpus = (!launch.gpus.is_empty()).then(|| json!(launch.gpus).to_string());
+            let restarts = recovery.as_ref().map_or(0, |r| r.restarts);
             let tx = self.db.0.transaction()?;
             tx.execute("insert into services (id, profile, model_path, pid, port, log_path, args_json, started_at,
                 profile_version, profile_json, gpus_json, restart_count, state)
@@ -469,11 +476,14 @@ impl Supervisor {
                 params![id, launch.name, model, pid, launch.port, log, json!(argv).to_string(), started_at,
                     version, launch.stored_profile, gpus, restarts])?;
             Store::save_identity(&tx, &id, &self.boot.id, pid, managed.group.ticks)?;
-            if let Some(row) = previous {
-                tx.execute(
-                    "update services set state = 'dead' where id = ? and state = 'running'",
-                    [&row.id],
-                )?;
+            if let Some(recovery) = recovery {
+                let row = recovery.previous;
+                let retire = if recovery.prune_previous {
+                    "delete from services where id = ? and state = 'running'"
+                } else {
+                    "update services set state = 'dead' where id = ? and state = 'running'"
+                };
+                tx.execute(retire, [&row.id])?;
                 tx.execute(
                     "delete from rust_local_identity where service_id = ?",
                     [&row.id],
@@ -585,11 +595,7 @@ impl Supervisor {
                 continue;
             }
             let observed = self.observe(&row, &profile)?;
-            // Legacy operational decoding lets us adopt a live group without
-            // making newly recognized rows eligible for watchdog recovery.
-            if matches!(observed, Observed::Live | Observed::Unverified(_))
-                || !row.eligible_for_recovery()
-            {
+            if matches!(observed, Observed::Live | Observed::Unverified(_)) {
                 continue;
             }
             if matches!(observed, Observed::Lingering) {
@@ -627,9 +633,8 @@ impl Supervisor {
                 // A respawn writes a new row, so serialize the reloaded profile
                 // again. The existing row's bytes stay visible across handoffs.
                 let stored = row.profile.as_deref().expect("local profile has JSON");
-                let stored_profile = serde_json::from_str::<Profile>(stored)
-                    .map_err(ApiError::bad)?
-                    .stored;
+                let (stored_profile, prune_previous) =
+                    recovery_profile(stored).map_err(ApiError::bad)?;
                 let launch = Launch {
                     name: row.name.clone(),
                     port: pin.as_ref().and_then(|p| p.port).unwrap_or(row.port),
@@ -638,7 +643,14 @@ impl Supervisor {
                     profile,
                     declaration,
                 };
-                self.spawn(launch, Some(&row), next)
+                self.spawn(
+                    launch,
+                    Some(Recovery {
+                        previous: &row,
+                        restarts: next,
+                        prune_previous,
+                    }),
+                )
             })();
             if let Err(error) = result {
                 eprintln!("[watchdog] {} attempt {next}: {error}", row.name);

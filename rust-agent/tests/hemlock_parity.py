@@ -968,6 +968,9 @@ class LegacyRecoveryRelease(unittest.TestCase):
     def test_duplicate_binary_boot_and_watchdog_with_auto_restart_disabled(self):
         self.compare_recovery("duplicate_binary", auto_restart=False)
 
+    def test_nul_local_service_boot_and_watchdog_with_auto_restart_disabled(self):
+        self.compare_recovery("nul_local_service", auto_restart=False)
+
     def compare_recovery(self, case, *, auto_restart=True):
         for phase in ("boot", "watchdog"):
             for engine in ("hemlock", "rust"):
@@ -1054,6 +1057,7 @@ class LegacyRecoveryRelease(unittest.TestCase):
             self.assertEqual(len(listed), 1, listed)
             check_listing(listed[0], service_id, pid, port, gpus, True)
             self.assertEqual(workload(port, gpus, pid), before)
+            self.assertEqual(rows(), {service_id: original})
             if engine == "rust":
                 self.assertEqual(identities(), old_identity)
 
@@ -1078,17 +1082,17 @@ class LegacyRecoveryRelease(unittest.TestCase):
                 return True
 
         deadline(lambda: all(exited(member) for member in before))
-        restart = auto_restart and (engine == "hemlock" or pin_collision)
+        rust_pin = pin_collision and engine == "rust"
         if phase == "boot":
             self.assertEqual(rows(), {service_id: original})
             # Keep the release heartbeat beyond this test's boot observation.
             lab.agent(engine, heartbeat_seconds=120, workload_ports=ports)
-            if restart and engine == "hemlock":
+            if auto_restart and engine == "hemlock":
                 self.assertIn("[agent] auto-restarted 1 service(s)", lab.logs[-1].read_text())
         else:
-            if restart:
+            if auto_restart:
                 deadline(lambda: any(key != service_id and row[2] == 1 for key, row in rows().items())
-                         and (engine == "rust" or service_id not in rows()))
+                         and (rust_pin or service_id not in rows()))
             elif engine == "hemlock":
                 registrations = len(lab.server.registrations)
                 deadline(lambda: len(lab.server.registrations) >= registrations + 2)
@@ -1105,21 +1109,20 @@ class LegacyRecoveryRelease(unittest.TestCase):
         }, default=bytes.hex), flush=True)
         after = []
         live_port = None
-        if restart:
+        if auto_restart:
             self.assertEqual(len(listed), 1, listed)
             replacement = listed[0]
             new_id, new_pid = replacement["id"], replacement["pid"]
             self.assertNotEqual(new_id, service_id)
-            if engine == "hemlock":
-                # Hemlock prunes the superseded row and persists both duplicate keys.
-                expected = {}
-                new_text = hemlock_text
-                live_port, live_gpus = (ports[1], [4, 2]) if pin_collision else (port, gpus)
-            else:
+            if rust_pin:
                 # Rust uses the last pin, which names another node, and writes only that pin.
                 expected = {service_id: (pid, "dead", *original[2:])}
                 new_text = rust_pin_text
                 live_port, live_gpus = port, gpus
+            else:
+                expected = {}
+                new_text = hemlock_text
+                live_port, live_gpus = (ports[1], [4, 2]) if pin_collision else (port, gpus)
             expected[new_id] = (new_pid, "running", 1, live_port,
                                 json.dumps(live_gpus, separators=(",", ":")), new_text.encode())
             self.assertEqual(stored, expected)
@@ -1128,17 +1131,11 @@ class LegacyRecoveryRelease(unittest.TestCase):
             self.assertTrue(set(before).isdisjoint(after))
             if engine == "rust":
                 self.assertEqual(identities(), [(new_id, boot_id, new_pid, after[0][3])])
-        elif engine == "hemlock":
+        else:
             self.assertEqual(stored, {service_id: (pid, "dead", *original[2:])})
             self.assertEqual(listed, [])
-        else:
-            # Both settings leave the same stale running row when strict recovery
-            # decoding fails its local-profile check.
-            self.assertEqual(stored, {service_id: original})
-            self.assertEqual(len(listed), 1, listed)
-            check_listing(listed[0], service_id, pid, port, gpus, False)
-            self.assertNotIn("identity_error", listed[0])
-            self.assertEqual(identities(), old_identity if phase == "watchdog" else [])
+            if engine == "rust":
+                self.assertEqual(identities(), old_identity if phase == "watchdog" else [])
 
         markers = [(rec["pid"], *marker_identity(rec)) for directory, rec in lab.markers() if directory == "work"]
         print(json.dumps({"case": case, "engine": engine, "phase": phase, "after": after,

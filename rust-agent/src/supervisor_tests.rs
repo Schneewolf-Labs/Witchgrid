@@ -7,6 +7,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const PORT: u16 = 49171;
 const OTHER: u16 = 49172;
+const LEGACY_OPERATIONAL_PROFILES: [(&str, &str); 2] = [
+    (
+        r#"{"binary":"local","binary":"unsupported-fixture","local_service":"fake"}"#,
+        r#"{"binary":"local","binary":"unsupported-fixture","local_service":"fake"}"#,
+    ),
+    (
+        r#"{"binary":"local","local_service\u0000tail":"fake","local_service":"undeclared"}"#,
+        r#"{"binary":"local","local_service":"fake","local_service":"undeclared"}"#,
+    ),
+];
 const WORKER: &str = r#"
 import json, os, signal, sys, time
 from pathlib import Path
@@ -363,8 +373,21 @@ fn stale_identity_refuses_stop_before_changing_intent() {
             assert!(agent.db.identity(fake).unwrap().is_none());
         }
     }
-    agent.reconcile().unwrap();
-    assert!(agent.managed[real_id].group.leader_live().unwrap());
+    let before = agent.db.rows().unwrap();
+    for auto_restart in [true, false] {
+        agent.settings(Some(auto_restart)).unwrap();
+        agent.reconcile().unwrap();
+        let after = agent.db.rows().unwrap();
+        assert_eq!(after.len(), before.len());
+        for (old, current) in before.iter().zip(after) {
+            assert_eq!(current.id, old.id);
+            assert_eq!(current.pid, old.pid);
+            assert_eq!(current.state, old.state);
+            assert_eq!(current.restarts, old.restarts);
+            assert_eq!(current.profile, old.profile);
+        }
+        assert!(agent.managed[real_id].group.leader_live().unwrap());
+    }
     assert!(agent.stop(stop(&service, 0.0)).unwrap().gone);
 }
 
@@ -475,10 +498,7 @@ fn rust_reopens_active_service_with_the_same_persisted_identity() {
 
 #[test]
 fn legacy_operational_profiles_list_and_stop_with_recorded_identity() {
-    for stored in [
-        r#"{"binary":"local","binary":"unsupported-fixture","local_service":"fake"}"#,
-        r#"{"binary":"local","local_service\u0000tail":"fake","local_service":"undeclared"}"#,
-    ] {
+    for (stored, _) in LEGACY_OPERATIONAL_PROFILES {
         let mut lab = Lab::new();
         fs::create_dir(lab.root.join("fake")).unwrap();
         lab.declare("fake", PORT, "drain", "operational");
@@ -517,6 +537,91 @@ fn legacy_operational_profiles_list_and_stop_with_recorded_identity() {
         assert_eq!(rows[0].state, "stopped");
         assert_eq!(rows[0].profile.as_deref(), Some(stored));
         assert!(agent.db.identity(id(&created)).unwrap().is_none());
+    }
+}
+
+#[test]
+fn verified_gone_legacy_profiles_recover_at_boot_and_on_watchdog() {
+    for (original, replacement) in LEGACY_OPERATIONAL_PROFILES {
+        for boot in [true, false] {
+            for auto_restart in [true, false] {
+                let mut lab = Lab::new();
+                let work = lab.root.join("fake");
+                fs::create_dir(&work).unwrap();
+                lab.declare("fake", PORT, "ignore", "original");
+                let created = lab.service("fake", PORT, &[1]);
+                lab.read_ready("fake");
+                let old_id = id(&created);
+                let agent = lab.agent();
+                agent.settings(Some(auto_restart)).unwrap();
+                agent
+                    .db
+                    .0
+                    .execute(
+                        "update services set profile_json = ? where id = ?",
+                        (original, old_id),
+                    )
+                    .unwrap();
+                agent.reconcile().unwrap();
+                assert_eq!(agent.list().unwrap()[0]["id"], old_id);
+                assert_eq!(
+                    agent.db.rows().unwrap()[0].profile.as_deref(),
+                    Some(original)
+                );
+
+                lab.hard_stop(&created);
+                fs::remove_file(work.join("ready")).unwrap();
+                if boot {
+                    // Model a release row without a Rust identity record.
+                    lab.agent().db.forget_identity(old_id).unwrap();
+                    lab.agent.take();
+                    lab.open();
+                }
+                lab.declare("fake", PORT, "ignore", "replacement");
+                let agent = lab.agent();
+                agent.reconcile().unwrap();
+                agent.reconcile().unwrap();
+                let listed = agent.list().unwrap();
+                let stored: Vec<(String, String, u32, u16, String, String)> = agent.db.0
+                    .prepare("select id, state, restart_count, port, gpus_json, profile_json from services")
+                    .unwrap()
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
+                        row.get(4)?, row.get(5)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert_eq!(stored.len(), 1);
+                let (id, state, restarts, port, gpus, bytes) = &stored[0];
+                assert_eq!((*port, gpus.as_str()), (PORT, "[1]"));
+                if auto_restart {
+                    assert_ne!(id, old_id);
+                    assert_eq!(
+                        (state.as_str(), *restarts, bytes.as_str()),
+                        ("running", 1, replacement)
+                    );
+                    assert_eq!(listed.as_array().unwrap().len(), 1);
+                    assert_eq!(listed[0]["id"], id.as_str());
+                    assert_eq!(listed[0]["alive"], true);
+                    assert_eq!(listed[0]["profile_fp"], "08761aa9ec0effa8");
+                    assert!(agent.db.identity(old_id).unwrap().is_none());
+                    let (_, pid, ticks) = agent.db.identity(id).unwrap().unwrap();
+                    assert_ne!(json!(pid), created["pid"]);
+                    assert_eq!(ticks, agent.managed[id].group.ticks);
+                    let ready = lab.read_ready("fake");
+                    assert_eq!(ready["pid"], pid);
+                    assert_eq!(ready["device"], "replacement");
+                    assert_eq!(ready["cuda"], "1");
+                } else {
+                    assert_eq!(id, old_id);
+                    assert_eq!(
+                        (state.as_str(), *restarts, bytes.as_str()),
+                        ("dead", 0, original)
+                    );
+                    assert_eq!(listed, json!([]));
+                    assert!(!work.join("ready").exists());
+                }
+            }
+        }
     }
 }
 

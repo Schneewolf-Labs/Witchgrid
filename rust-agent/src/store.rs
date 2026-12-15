@@ -1,4 +1,4 @@
-use crate::profile::{fingerprint, read_stored, read_stored_operational};
+use crate::profile::{fingerprint, read_stored_operational};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -34,13 +34,6 @@ impl Row {
     pub fn local_profile(&self) -> Option<Value> {
         let profile = read_stored_operational(self.profile.as_deref()?).ok()?;
         self.matches_local_profile(&profile).then_some(profile)
-    }
-
-    pub fn eligible_for_recovery(&self) -> bool {
-        self.profile
-            .as_deref()
-            .and_then(|json| read_stored(json).ok())
-            .is_some_and(|profile| self.matches_local_profile(&profile))
     }
 
     fn matches_local_profile(&self, profile: &Value) -> bool {

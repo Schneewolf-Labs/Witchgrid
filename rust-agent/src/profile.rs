@@ -19,10 +19,6 @@ impl<'de> Deserialize<'de> for Profile {
     }
 }
 
-pub fn read_stored(json: &str) -> serde_json::Result<Value> {
-    parse_value(serde_json::from_str(json)?, None, 0)
-}
-
 pub fn read_stored_operational(json: &str) -> serde_json::Result<Value> {
     let raw = serde_json::from_str(json)?;
     let mut profile = parse_value(raw, None, 0)?;
@@ -35,6 +31,14 @@ pub fn read_stored_operational(json: &str) -> serde_json::Result<Value> {
         }
     }
     Ok(profile)
+}
+
+pub fn recovery_profile(json: &str) -> serde_json::Result<(String, bool)> {
+    let raw: &RawValue = serde_json::from_str(json)?;
+    let mut stored = String::new();
+    let (_, legacy_operational_keys) =
+        store_object(object_entries(raw.get())?, &mut stored, 0, true)?;
+    Ok((stored, legacy_operational_keys))
 }
 
 // RawValue keeps the signed integer token intact and lets serde_json handle JSON
@@ -118,6 +122,45 @@ fn parse_scalar(json: &str) -> serde_json::Result<Value> {
     }
 }
 
+fn store_object(
+    entries: Vec<(String, &RawValue)>,
+    out: &mut String,
+    depth: usize,
+    recovering: bool,
+) -> serde_json::Result<(Value, bool)> {
+    let mut object = Map::new();
+    let mut legacy_operational_keys = false;
+    let last: HashMap<_, _> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, (key, _))| (key.as_str(), index))
+        .collect();
+    out.push('{');
+    for (index, (key, raw)) in entries.iter().enumerate() {
+        let prefix = key_prefix(key);
+        let duplicate = last[key.as_str()] != index;
+        // Recovery preserves these top-level entries in wire order and
+        // truncates their keys as Hemlock does. Other fields keep their
+        // existing serialization, including last-wins duplicate pins.
+        let stored_key = if recovering && matches!(prefix, "binary" | "local_service") {
+            legacy_operational_keys |= prefix != key || duplicate;
+            prefix
+        } else if duplicate {
+            parse_value(raw, None, depth + 1)?;
+            continue;
+        } else {
+            key
+        };
+        if !object.is_empty() {
+            out.push(',');
+        }
+        write!(out, "{}:", Value::String(stored_key.to_owned())).unwrap();
+        object.insert(key.clone(), parse_value(raw, Some(out), depth + 1)?);
+    }
+    out.push('}');
+    Ok((Value::Object(object), legacy_operational_keys))
+}
+
 fn parse_value(
     raw: &RawValue,
     mut stored: Option<&mut String>,
@@ -128,33 +171,12 @@ fn parse_value(
     match json.as_bytes()[0] {
         b'{' => {
             let entries = object_entries(json)?;
-            let mut object = Map::new();
             if let Some(out) = stored {
-                out.push('{');
-                // Preserve wire order. Recovery also uses this serializer for
-                // old profiles, with its existing last-wins behavior.
-                let last: HashMap<_, _> = entries
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (key, _))| (key.as_str(), index))
-                    .collect();
-                for (index, (key, raw)) in entries.iter().enumerate() {
-                    if last[key.as_str()] != index {
-                        // Validate discarded values too.
-                        parse_value(raw, None, depth + 1)?;
-                        continue;
-                    }
-                    if !object.is_empty() {
-                        out.push(',');
-                    }
-                    write!(out, "{}:", Value::String(key.clone())).unwrap();
-                    object.insert(key.clone(), parse_value(raw, Some(out), depth + 1)?);
-                }
-                out.push('}');
-            } else {
-                for (key, raw) in entries {
-                    object.insert(key, parse_value(raw, None, depth + 1)?);
-                }
+                return store_object(entries, out, depth, false).map(|(value, _)| value);
+            }
+            let mut object = Map::new();
+            for (key, raw) in entries {
+                object.insert(key, parse_value(raw, None, depth + 1)?);
             }
             Ok(Value::Object(object))
         }
@@ -244,12 +266,14 @@ fn storage_float(value: f64) -> String {
     general_float(value, 17)
 }
 
+fn key_prefix(key: &str) -> &str {
+    key.split_once('\0').map_or(key, |(prefix, _)| prefix)
+}
+
 fn legacy_entries(json: &str) -> serde_json::Result<Vec<(String, &RawValue)>> {
     let mut entries = object_entries(json)?;
     for (key, _) in &mut entries {
-        if let Some(nul) = key.find('\0') {
-            key.truncate(nul);
-        }
+        key.truncate(key_prefix(key).len());
     }
     Ok(entries)
 }
@@ -393,8 +417,9 @@ mod tests {
         assert_eq!(profile["binary"], "local");
         assert_eq!(profile["local_service"], "fake");
         assert_eq!(profile["pin"]["node_id"], "last");
-        assert_eq!(read_stored(json).unwrap()["binary"], "unsupported-fixture");
-        assert_eq!(read_stored(json).unwrap()["local_service"], "undeclared");
+        let ordinary = parse_value(serde_json::from_str(json).unwrap(), None, 0).unwrap();
+        assert_eq!(ordinary["binary"], "unsupported-fixture");
+        assert_eq!(ordinary["local_service"], "undeclared");
 
         let json = r#"{"binary":null,"binary":"local","local_service":"fake"}"#;
         assert!(read_stored_operational(json).unwrap()["binary"].is_null());
@@ -424,7 +449,7 @@ mod tests {
             );
             assert_eq!(input.stored, case.stored_profile_json, "{}", case.name);
             for stored in [&input.stored, &case.stored_profile_json] {
-                read_stored(stored).unwrap();
+                read_stored_operational(stored).unwrap();
                 assert_eq!(
                     canonical_profile(stored).unwrap(),
                     case.canonical_persisted,
