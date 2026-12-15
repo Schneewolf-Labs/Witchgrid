@@ -27,7 +27,11 @@ pub fn read_stored_operational(json: &str) -> serde_json::Result<Value> {
     // only when reconciling a verified-gone workload.
     for key in ["binary", "local_service", "pin"] {
         if let Some(value) = legacy_field(&entries, key) {
-            profile[key] = parse_value(value, None, 1)?;
+            profile[key] = if key == "pin" {
+                parse_with_keys(value, None, 1, ObjectKeys::LegacyPin)?.0
+            } else {
+                parse_value(value, None, 1)?
+            };
         }
     }
     Ok(profile)
@@ -36,7 +40,12 @@ pub fn read_stored_operational(json: &str) -> serde_json::Result<Value> {
 pub fn recovery_profile(json: &str) -> serde_json::Result<(String, bool)> {
     let raw: &RawValue = serde_json::from_str(json)?;
     let mut stored = String::new();
-    let (_, prune_previous) = store_object(object_entries(raw.get())?, &mut stored, 0, true)?;
+    let (_, prune_previous) = store_object(
+        object_entries(raw.get())?,
+        &mut stored,
+        0,
+        ObjectKeys::RecoveryProfile,
+    )?;
     Ok((stored, prune_previous))
 }
 
@@ -121,11 +130,18 @@ fn parse_scalar(json: &str) -> serde_json::Result<Value> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ObjectKeys {
+    Ordinary,
+    RecoveryProfile,
+    LegacyPin,
+}
+
 fn store_object(
     entries: Vec<(String, &RawValue)>,
     out: &mut String,
     depth: usize,
-    recovering: bool,
+    keys: ObjectKeys,
 ) -> serde_json::Result<(Value, bool)> {
     let mut object = Map::new();
     let mut prune_previous = false;
@@ -138,9 +154,14 @@ fn store_object(
     for (index, (key, raw)) in entries.iter().enumerate() {
         let prefix = key_prefix(key);
         let duplicate = last[key.as_str()] != index;
-        // Recovery preserves these top-level entries in wire order and
-        // truncates their keys as Hemlock does.
-        let stored_key = if recovering && matches!(prefix, "binary" | "local_service" | "pin") {
+        // Keep each original member value in order, under Hemlock's
+        // NUL-truncated key, for legacy operational fields and the pin subtree.
+        let preserve = match keys {
+            ObjectKeys::Ordinary => false,
+            ObjectKeys::RecoveryProfile => matches!(prefix, "binary" | "local_service" | "pin"),
+            ObjectKeys::LegacyPin => true,
+        };
+        let stored_key = if preserve {
             prune_previous |= prefix != key || duplicate;
             prefix
         } else if duplicate {
@@ -153,7 +174,14 @@ fn store_object(
             out.push(',');
         }
         write!(out, "{}:", Value::String(stored_key.to_owned())).unwrap();
-        object.insert(key.clone(), parse_value(raw, Some(out), depth + 1)?);
+        let child_keys = match keys {
+            ObjectKeys::RecoveryProfile if prefix == "pin" => ObjectKeys::LegacyPin,
+            ObjectKeys::LegacyPin => ObjectKeys::LegacyPin,
+            _ => ObjectKeys::Ordinary,
+        };
+        let (value, collision) = parse_with_keys(raw, Some(out), depth + 1, child_keys)?;
+        prune_previous |= collision;
+        object.insert(key.clone(), value);
     }
     out.push('}');
     Ok((Value::Object(object), prune_previous))
@@ -161,26 +189,41 @@ fn store_object(
 
 fn parse_value(
     raw: &RawValue,
-    mut stored: Option<&mut String>,
+    stored: Option<&mut String>,
     depth: usize,
 ) -> serde_json::Result<Value> {
+    parse_with_keys(raw, stored, depth, ObjectKeys::Ordinary).map(|(value, _)| value)
+}
+
+fn parse_with_keys(
+    raw: &RawValue,
+    mut stored: Option<&mut String>,
+    depth: usize,
+    keys: ObjectKeys,
+) -> serde_json::Result<(Value, bool)> {
     let json = raw.get();
     check_depth(json, depth)?;
     match json.as_bytes()[0] {
         b'{' => {
             let entries = object_entries(json)?;
             if let Some(out) = stored {
-                return store_object(entries, out, depth, false).map(|(value, _)| value);
+                return store_object(entries, out, depth, keys);
             }
             let mut object = Map::new();
             for (key, raw) in entries {
-                object.insert(key, parse_value(raw, None, depth + 1)?);
+                let (value, _) = parse_with_keys(raw, None, depth + 1, keys)?;
+                if matches!(keys, ObjectKeys::LegacyPin) {
+                    object.entry(key_prefix(&key).to_owned()).or_insert(value);
+                } else {
+                    object.insert(key, value);
+                }
             }
-            Ok(Value::Object(object))
+            Ok((Value::Object(object), false))
         }
         b'[' => {
             let entries: Vec<&RawValue> = serde_json::from_str(json)?;
             let mut values = Vec::with_capacity(entries.len());
+            let mut collision = false;
             if let Some(out) = &mut stored {
                 out.push('[');
             }
@@ -190,12 +233,15 @@ fn parse_value(
                 {
                     out.push(',');
                 }
-                values.push(parse_value(raw, stored.as_deref_mut(), depth + 1)?);
+                let (value, nested_collision) =
+                    parse_with_keys(raw, stored.as_deref_mut(), depth + 1, keys)?;
+                values.push(value);
+                collision |= nested_collision;
             }
             if let Some(out) = stored {
                 out.push(']');
             }
-            Ok(Value::Array(values))
+            Ok((Value::Array(values), collision))
         }
         _ => {
             let value = parse_scalar(json)?;
@@ -210,7 +256,7 @@ fn parse_value(
                     write!(out, "{value}").unwrap();
                 }
             }
-            Ok(value)
+            Ok((value, false))
         }
     }
 }

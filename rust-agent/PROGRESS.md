@@ -370,3 +370,42 @@ env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEM
 Independent verification supersedes the sandbox runtime result: `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (17 unit + 4 preflight), `cargo build --offline --locked`, and the sanitized full packaged v0.9.7 suite passed (27 Python tests, 241.031 seconds, exit 0). Evidence: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-nested-pin-independent.log` and `.rc`. The verifier ran under `nohup setsid bash` with a live process-group leader. All eight new subcases passed their differential assertions, confirming the three nested recovery mismatches and the top-level escaped-NUL agreement in the table; healthy rollback preserved the exact row and process identities. Production Rust is unchanged. All three changed files independently reviewed; starting-tip trial merge against fetched main bf54c6156 was clean, but merged-tree execution remains unverified. Pending independent-execution statements above and in PARITY.md are superseded by this paragraph.
 
 Gate 2 stays open. The next bounded slice is recovery parity for nested pin decoding, serialization and predecessor retirement, preserving healthy rollback and the existing HTTP write policy. Extend these assertions to require equality only after fixing the implementation; qualify watchdog and auto-restart-off behavior for the same shapes.
+
+## Nested legacy pin recovery parity
+
+Stored pin decoding now uses the first value for each NUL-truncated key. On verified-gone recovery, the same-node pin supplies its first port and ordered GPUs. Replacement serialization preserves each pin member and its value in storage order, with escaped-NUL key suffixes removed. The existing replacement transaction deletes the superseded row and its identity when it publishes the replacement. Healthy adoption preserves the original row and auto-restart off marks the original row dead without rewriting profile bytes or placement. New HTTP writes continue to reject duplicate and NUL-containing keys.
+
+The packaged fixture requires the same expected outcomes from both engines across all four characterized shapes, boot and watchdog, and both auto-restart settings (32 subcases). The Rust boot fixtures retain the healthy Hemlock → Rust → Hemlock handback assertions. The matrix checks stored bytes, listing fingerprint, placement and worker environment, service and process identities, row history and launch counts. The socket-free Rust supervisor test covers the four shapes in 16 boot/watchdog and auto-restart subcases using the normal supervisor and private SQLite state.
+
+Run from `rust-agent/` with scratch HOME and data. The fixture copies the v0.9.7 binary into each private fixture and verifies SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`.
+
+```sh
+scratch=$(mktemp -d /tmp/witchgrid-nested-pin-cargo.XXXXXX)
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+  CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+  bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+rmdir -- "$scratch"
+
+scratch=$(mktemp -d /tmp/witchgrid-nested-pin-oracle.XXXXXX)
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py \
+  LegacyRecoveryRelease.test_pin_fields_boot_and_watchdog_with_auto_restart_disabled \
+  LegacyRecoveryRelease.test_pin_fields_healthy_rollback_boot_and_watchdog_recovery
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation FingerprintCorpus \
+  FixtureRegressions.test_request_uses_http_connection_and_closes_it
+rmdir -- "$scratch"
+```
+
+On Linux 7.2.10-sabre+ with Rust and Cargo 1.94.0, formatting, strict offline Clippy, offline tests (18 unit and 4 preflight), and the offline locked build all exited 0. The new socket-free supervisor cases passed in the full Rust run. `git diff --check` exited 0.
+
+With Python 3.10.12, the focused suite exited 1 (8 tests, 56 subcase errors), and the full suite exited 1 (28 tests, 71 errors including subcases). Each error was `EPERM` on the fake CP's first loopback socket after checking the packaged oracle checksum and before either agent started. The socket-free subset exited 0 with all five tests passing.
+
+The independent review passed all four Cargo checks (18 unit and 4 preflight tests). The full sanitized packaged v0.9.7 run completed 28 tests in 352.714 seconds with four failures. All four used Rust boot with auto-restart disabled. The fixture expected an empty identity table after the healthy handoff had already inserted the predecessor identity. Those failures interrupted the final history and launch checks in the affected subcases. [Independent log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-nested-pin-fix-independent.log)
+
+Rust's healthy adoption records the verified service ID, boot ID, PID and process start ticks via `Supervisor::observe` and `Store::save_identity`. With auto-restart off, `Supervisor::reconcile` calls `Store::mark`, which updates only `services.state`. The successful replacement path in `Supervisor::spawn` deletes the predecessor identity in the transaction that publishes the new row and identity. The nested pin fixture now captures the complete identity set after handoff and immediately before the crash. It checks the captured tuple against the live predecessor for Rust paths and checks for an empty set for Hemlock-only paths. With auto-restart off it requires that exact set after reconciliation. With auto-restart enabled it still requires the exact new Rust identity as the sole entry. [Adoption](src/supervisor.rs#L281) · [Identity insert](src/store.rs#L178) · [Disabled reconciliation](src/supervisor.rs#L610) · [State update](src/store.rs#L193) · [Replacement transaction](src/supervisor.rs#L472)
+
+After the fixture correction, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (18 unit and 4 preflight), `cargo build --offline --locked` and `git diff --check` exited 0. The targeted sanitized packaged run above verified the pinned binary and exited 1 with 32 subcase errors across the two tests. The sandbox returned `EPERM` on the fake control plane's first loopback socket in every subcase, before agent startup. Independent rerun supersedes that sandbox limitation: `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (18 unit + 4 preflight), `cargo build --offline --locked`, and the full sanitized packaged v0.9.7 suite passed (28 tests, 354.207 seconds, exit 0). Evidence: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-nested-pin-retirement-independent.log` and `.rc`. All 32 nested-pin recovery subcases reached their strict final launch/history assertions; healthy handoff checks also passed. The full five-file diff was independently reviewed; no dependencies or unsafe code added. Starting-tip trial merge against fetched main bf54c6156 was clean. Gate 2, broader canonical compatibility, general history pruning and merged-tree execution remain open.

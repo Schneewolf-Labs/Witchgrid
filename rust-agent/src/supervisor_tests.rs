@@ -558,6 +558,21 @@ fn verified_gone_duplicate_pins_recover_at_boot_and_on_watchdog() {
     check_legacy_recovery(original, replacement, OTHER, &[4, 2]);
 }
 
+#[test]
+fn verified_gone_legacy_pin_fields_recover_at_boot_and_on_watchdog() {
+    let prefix = r#"{"binary":"local","local_service":"fake","#;
+    for members in [
+        r#""pin":{"node_id":"offline-fixture","node_id":"other-fixture","port":49172,"gpus":[4,2]}}"#,
+        r#""pin":{"node_id":"offline-fixture","port":49172,"gpus":[4,2],"port":49173,"gpus":[7]}}"#,
+        r#""pin":{"node_id":"offline-fixture","port\u0000tail":49172,"gpus\u0000tail":[4,2],"port":49173,"gpus":[7]}}"#,
+        r#""pin\u0000tail":{"node_id":"offline-fixture","port":49172,"gpus":[4,2]},"pin":{"node_id":"other-fixture","port":49173,"gpus":[7]}}"#,
+    ] {
+        let original = format!("{prefix}{members}");
+        let replacement = original.replace(r"\u0000tail", "");
+        check_legacy_recovery(&original, &replacement, OTHER, &[4, 2]);
+    }
+}
+
 fn check_legacy_recovery(
     original: &str,
     replacement: &str,
@@ -591,6 +606,7 @@ fn check_legacy_recovery(
             assert_eq!(live[0]["port"], PORT);
             assert_eq!(live[0]["gpus"], json!([1]));
             assert_eq!(live[0]["alive"], true);
+            assert_eq!(live[0]["profile_fp"], "08761aa9ec0effa8");
             assert_eq!(
                 agent.db.rows().unwrap()[0].profile.as_deref(),
                 Some(original)

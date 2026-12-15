@@ -818,25 +818,23 @@ def pin_field_profiles(case, first_port, second_port):
     if case == "nul_pin":
         second = other_node + f',"port":{second_port},"gpus":[7]}}'
         wire = prefix + r'"pin\u0000tail":' + first + ',"pin":' + second + '}'
-        normalized = wire.replace(r'\u0000tail', '')
-        return wire, normalized, normalized
+        return wire, wire.replace(r'\u0000tail', '')
 
     prefix += '"pin":'
     if case == "duplicate_pin_node_id":
         last = other_node + f',"port":{first_port},"gpus":[4,2]}}'
         wire = prefix + f'{{"node_id":"{NODE}",' + last[1:] + '}'
-        return wire, wire, prefix + last + '}'
+        return wire, wire
 
     last = f',"port":{second_port},"gpus":[7]'
     if case == "duplicate_pin_port_gpus":
         wire = prefix + first[:-1] + last + '}}'
-        rust = prefix + f'{{"node_id":"{NODE}"' + last + '}}'
-        return wire, wire, rust
+        return wire, wire
 
     assert case == "nul_pin_port_gpus", case
     escaped = first.replace('"port"', r'"port\u0000tail"').replace('"gpus"', r'"gpus\u0000tail"')
     wire = prefix + escaped[:-1] + last + '}}'
-    return wire, wire.replace(r'\u0000tail', ''), wire
+    return wire, wire.replace(r'\u0000tail', '')
 
 
 class LegacyOperationalKeyRelease(unittest.TestCase):
@@ -984,6 +982,8 @@ class LegacyOperationalKeyRelease(unittest.TestCase):
 
 
 class LegacyRecoveryRelease(unittest.TestCase):
+    PIN_FIELD_CASES = ("duplicate_pin_node_id", "duplicate_pin_port_gpus", "nul_pin", "nul_pin_port_gpus")
+
     def test_duplicate_binary_boot_and_watchdog_recovery(self):
         self.compare_recovery("duplicate_binary")
 
@@ -1002,11 +1002,13 @@ class LegacyRecoveryRelease(unittest.TestCase):
     def test_duplicate_pin_boot_and_watchdog_with_auto_restart_disabled(self):
         self.compare_recovery("duplicate_pin", auto_restart=False)
 
-    def test_pin_fields_healthy_rollback_and_boot_recovery(self):
-        for case in ("duplicate_pin_node_id", "duplicate_pin_port_gpus", "nul_pin", "nul_pin_port_gpus"):
-            for engine in ("hemlock", "rust"):
-                with self.subTest(case=case, engine=engine), fixture() as lab:
-                    self.check_recovery(lab, case, "boot", engine, True, characterize_pin_fields=True)
+    def test_pin_fields_healthy_rollback_boot_and_watchdog_recovery(self):
+        for case in self.PIN_FIELD_CASES:
+            self.compare_recovery(case)
+
+    def test_pin_fields_boot_and_watchdog_with_auto_restart_disabled(self):
+        for case in self.PIN_FIELD_CASES:
+            self.compare_recovery(case, auto_restart=False)
 
     def compare_recovery(self, case, *, auto_restart=True):
         for phase in ("boot", "watchdog"):
@@ -1014,20 +1016,19 @@ class LegacyRecoveryRelease(unittest.TestCase):
                 with self.subTest(case=case, phase=phase, engine=engine, auto_restart=auto_restart), fixture() as lab:
                     self.check_recovery(lab, case, phase, engine, auto_restart)
 
-    def check_recovery(self, lab, case, phase, engine, auto_restart, *, characterize_pin_fields=False):
-        pin_collision = case == "duplicate_pin"
+    def check_recovery(self, lab, case, phase, engine, auto_restart):
+        pin_fields = case in self.PIN_FIELD_CASES
+        pin_collision = pin_fields or case == "duplicate_pin"
         ports = [available_port()]
-        source_text = rust_text = None
-        retain_previous = False
-        if pin_collision or characterize_pin_fields:
+        source_text = None
+        if pin_collision:
             while len(ports) < 3:
                 candidate = available_port()
                 if candidate not in ports:
                     ports.append(candidate)
-        if characterize_pin_fields:
-            wire, hemlock_text, rust_text = pin_field_profiles(case, *ports[1:])
+        if pin_fields:
+            wire, hemlock_text = pin_field_profiles(case, *ports[1:])
             source_text = wire
-            retain_previous = engine == "rust" and case != "nul_pin"
         elif pin_collision:
             wire, hemlock_text = legacy_pins(*ports[1:], [4, 2], [7])
         elif case == "duplicate_binary":
@@ -1043,7 +1044,7 @@ class LegacyRecoveryRelease(unittest.TestCase):
 
         def identities():
             with lab.read_db() as db:
-                if characterize_pin_fields and not db.execute(
+                if pin_fields and not db.execute(
                     "select 1 from sqlite_master where type = 'table' and name = 'rust_local_identity'"
                 ).fetchone():
                     return []
@@ -1089,7 +1090,7 @@ class LegacyRecoveryRelease(unittest.TestCase):
         service_id, pid = created["id"], created["pid"]
         before = workload(port, gpus, pid)
         self.assertEqual(rows(), {service_id: (pid, "running", 0, port, "[1]", hemlock_text.encode())})
-        if characterize_pin_fields:
+        if pin_fields:
             listed = listing()
             self.assertEqual(len(listed), 1, listed)
             check_listing(listed[0], service_id, pid, port, gpus, True)
@@ -1116,12 +1117,13 @@ class LegacyRecoveryRelease(unittest.TestCase):
 
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         old_identity = [(service_id, boot_id, pid, before[0][3])]
-        if characterize_pin_fields and engine == "rust":
+        if pin_fields:
             durable = durable_fields(lab.row(service_id))
+        if pin_fields and phase == "boot" and engine == "rust":
             for owner_engine, expected_identity in (("hemlock", []), ("rust", old_identity),
                                                     ("hemlock", old_identity)):
                 lab.agent(owner_engine, heartbeat_seconds=120, workload_ports=ports)
-                self.assertEqual(lab.call("GET", "/settings"), (200, {"auto_restart": True}))
+                self.assertEqual(lab.call("GET", "/settings"), (200, {"auto_restart": auto_restart}))
                 listed = listing()
                 self.assertEqual(len(listed), 1, listed)
                 check_listing(listed[0], service_id, pid, port, gpus, True)
@@ -1142,6 +1144,16 @@ class LegacyRecoveryRelease(unittest.TestCase):
             self.assertEqual(rows(), {service_id: original})
             if engine == "rust":
                 self.assertEqual(identities(), old_identity)
+            elif pin_fields:
+                self.assertEqual(identities(), [])
+            if pin_fields:
+                self.assertEqual(durable_fields(lab.row(service_id)), durable)
+                self.assertCountEqual(work_markers(), before)
+                check_unused_ports(port)
+
+        if pin_fields:
+            pre_crash_identities = identities()
+            self.assertEqual(pre_crash_identities, old_identity if engine == "rust" else [])
 
         # Crash the whole fake workload. Anchor both PIDs and verify their identities
         # before sending a signal, including after the owner has been stopped for boot.
@@ -1164,7 +1176,7 @@ class LegacyRecoveryRelease(unittest.TestCase):
                 return True
 
         deadline(lambda: all(exited(member) for member in before))
-        if characterize_pin_fields:
+        if pin_fields:
             def group_gone():
                 try:
                     os.killpg(pid, 0)
@@ -1173,8 +1185,9 @@ class LegacyRecoveryRelease(unittest.TestCase):
                 return False
 
             deadline(group_gone)
-            self.assertCountEqual(work_markers(), before)
-            check_unused_ports(None)
+            if phase == "boot":
+                self.assertCountEqual(work_markers(), before)
+                check_unused_ports(None)
         if phase == "boot":
             self.assertEqual(rows(), {service_id: original})
             # Keep the release heartbeat beyond this test's boot observation.
@@ -1206,31 +1219,25 @@ class LegacyRecoveryRelease(unittest.TestCase):
             replacement = listed[0]
             new_id, new_pid = replacement["id"], replacement["pid"]
             self.assertNotEqual(new_id, service_id)
-            live_port, live_gpus = (ports[1], [4, 2]) if pin_collision or characterize_pin_fields else (port, gpus)
-            replacement_text = hemlock_text
-            if characterize_pin_fields and engine == "rust":
-                replacement_text = rust_text
-                if case == "duplicate_pin_node_id":
-                    live_port, live_gpus = port, gpus
-                elif case in ("duplicate_pin_port_gpus", "nul_pin_port_gpus"):
-                    live_port, live_gpus = ports[2], [7]
+            live_port, live_gpus = (ports[1], [4, 2]) if pin_collision else (port, gpus)
             expected = {new_id: (new_pid, "running", 1, live_port,
-                                 json.dumps(live_gpus, separators=(",", ":")), replacement_text.encode())}
-            if retain_previous:
-                expected[service_id] = (pid, "dead", *original[2:])
-                self.assertEqual(durable_fields(lab.row(service_id)), durable | {"state": "dead"})
+                                 json.dumps(live_gpus, separators=(",", ":")), hemlock_text.encode())}
             self.assertEqual(stored, expected)
             check_listing(replacement, new_id, new_pid, live_port, live_gpus, True)
             after = workload(live_port, live_gpus, new_pid)
             self.assertTrue(set(before).isdisjoint(after))
             if engine == "rust":
                 self.assertEqual(identities(), [(new_id, boot_id, new_pid, after[0][3])])
-            elif characterize_pin_fields:
+            elif pin_fields:
                 self.assertEqual(identities(), [])
         else:
             self.assertEqual(stored, {service_id: (pid, "dead", *original[2:])})
             self.assertEqual(listed, [])
-            if engine == "rust":
+            if pin_fields:
+                # Supervisor.reconcile uses Store.mark when auto-restart is off.
+                self.assertEqual(identities(), pre_crash_identities)
+                self.assertEqual(durable_fields(lab.row(service_id)), durable | {"state": "dead"})
+            elif engine == "rust":
                 self.assertEqual(identities(), old_identity if phase == "watchdog" else [])
 
         markers = work_markers()
