@@ -791,6 +791,122 @@ class ReleaseParity(unittest.TestCase):
             self.assertEqual((lab.root / "work/drained").read_text(), "done")
 
 
+class LegacyOperationalKeyRelease(unittest.TestCase):
+    LOCAL_FP = "08761aa9ec0effa8"
+
+    def test_duplicate_decoded_binary_takeover_refusal(self):
+        self.check_live_handoff(
+            "duplicate_binary",
+            r'{"binary":"local","b\u0069nary":"unsupported-fixture","local_service":"fake"}',
+            '{"binary":"local","binary":"unsupported-fixture","local_service":"fake"}',
+            rust_adopts=False,
+        )
+
+    def test_nul_local_service_takeover_refusal(self):
+        wire = r'{"binary":"local","local_service\u0000tail":"fake","local_service":"undeclared"}'
+        self.check_live_handoff(
+            "nul_local_service", wire,
+            '{"binary":"local","local_service":"fake","local_service":"undeclared"}',
+            rust_adopts=False, legacy_text=wire,
+        )
+
+    def test_duplicate_decoded_pin_preserves_live_placement(self):
+        # A same-node pin with placement different from the live row is inert
+        # while the process is healthy. The competing pin names another node.
+        first = f'{{"node_id":"{NODE}","port":19097,"gpus":[]}}'
+        second = '{"node_id":"other-fixture","port":19098,"gpus":[]}'
+        prefix = '{"binary":"local","local_service":"fake","pin":' + first
+        self.check_live_handoff(
+            "duplicate_pin", prefix + r',"p\u0069n":' + second + '}',
+            prefix + ',"pin":' + second + '}', rust_adopts=True,
+        )
+
+    def check_live_handoff(self, name, wire, stored_text, *, rust_adopts, legacy_text=None):
+        with fixture() as lab:
+            port = available_port()
+            while name == "duplicate_pin" and port in (19097, 19098):
+                port = available_port()
+            lab.declare(port, name)
+            lab.agent("hemlock")
+            envelope = json.dumps({"profile_name": name, "port": port, "gpus": []})
+            raw = (envelope[:-1] + ',"profile":' + wire + '}').encode("utf-8")
+            status, record = lab.call("POST", "/services", raw)
+            self.assertEqual(status, 201, record)
+            service_id, pid = record["id"], record["pid"]
+            self.assertEqual((record["profile"], record["model_path"], record["port"]),
+                             (name, "local:fake", port))
+            worker = lab.inspect(port)
+            self.assertEqual((worker["bind"], worker["DEVICE"], worker["CUDA_VISIBLE_DEVICES"]),
+                             (["127.0.0.1", port], name, ""))
+            leader_identity = stat(pid)[1:]
+            worker_identity = stat(worker["pid"])[1:]
+            self.assertEqual(leader_identity[:2], (pid, pid))
+            self.assertNotEqual(worker["pid"], pid)
+            self.assertEqual(worker_identity[:2], leader_identity[:2])
+            durable = durable_fields(lab.row(service_id))
+            self.assertEqual((durable["state"], durable["restart_count"]), ("running", 0))
+
+            def check_state(phase, expected_text, *, visible, adopted=False):
+                self.assertEqual(lab.call("GET", "/settings"), (200, {"auto_restart": True}))
+                status, rows = lab.call("GET", "/services")
+                with lab.read_db() as db:
+                    profiles = db.execute("select id, cast(profile_json as blob) from services").fetchall()
+                    identity = []
+                    if phase == "rust_takeover":
+                        identity = db.execute("select service_id, pid, start_ticks from rust_local_identity").fetchall()
+                current_worker = lab.inspect(port)
+                current_leader = stat(pid)[1:]
+                current_worker_identity = stat(current_worker["pid"])[1:]
+                print(json.dumps({
+                    "case": name, "phase": phase, "list_status": status,
+                    "listing": rows, "stored_profile_hex": [(key, data.hex()) for key, data in profiles],
+                    "rust_identity": identity, "leader": [pid, *current_leader],
+                    "worker": [current_worker["pid"], *current_worker_identity],
+                }), flush=True)
+                self.assertEqual(status, 200, rows)
+                self.assertEqual(profiles, [(service_id, expected_text.encode("utf-8"))])
+                self.assertEqual(durable_fields(lab.row(service_id)), durable)
+                self.assertEqual((current_leader, current_worker, current_worker_identity),
+                                 (leader_identity, worker, worker_identity))
+                self.assertCountEqual([rec["pid"] for _, rec in lab.markers()], [pid, worker["pid"]])
+                self.assertEqual(identity, [(service_id, pid, leader_identity[2])] if adopted else [])
+                if visible:
+                    self.assertEqual(len(rows), 1, rows)
+                    row = rows[0]
+                    self.assertEqual((row["id"], row["pid"], row["port"], row["model_path"]),
+                                     (service_id, pid, port, "local:fake"))
+                    self.assertEqual((row["state"], row["alive"], row["binary"], row["profile_fp"]),
+                                     ("running", True, "local", self.LOCAL_FP))
+                else:
+                    # A hidden live service is an operational mismatch.
+                    self.assertEqual(rows, [])
+
+            check_state("hemlock_create", stored_text, visible=True)
+            lab.handoff()
+            if legacy_text is not None:
+                # Simulate an older writer retaining the escape in a private row.
+                # Install the bytes once with no agent owner, then require exact preservation.
+                path = lab.root / "state/witchgrid-agent.db"
+                with contextlib.closing(sqlite3.connect(path, timeout=2)) as db, db:
+                    self.assertEqual(db.execute("update services set profile_json = ? where id = ?",
+                                                (legacy_text, service_id)).rowcount, 1)
+                durable["profile_json"] = stored_text = legacy_text
+
+            registrations = len(lab.server.registrations)
+            lab.agent("hemlock")
+            deadline(lambda: len(lab.server.registrations) >= registrations + 2)
+            check_state("hemlock_reopen", stored_text, visible=True)
+            lab.handoff()
+            lab.agent("rust")
+            time.sleep(2.1)  # Allow periodic reconciliation as well as startup reconciliation.
+            check_state("rust_takeover", stored_text, visible=rust_adopts, adopted=rust_adopts)
+            if not rust_adopts:
+                status, body = lab.call("POST", "/services/stop", {"id": service_id})
+                print(json.dumps({"case": name, "stop_status": status, "stop_response": body}), flush=True)
+                self.assertEqual((status, body), (400, {"error": "unsupported stored engine or profile"}))
+                check_state("rust_takeover", stored_text, visible=False)
+
+
 if __name__ == "__main__":
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER

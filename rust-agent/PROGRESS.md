@@ -218,4 +218,35 @@ env -i HOME="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$orac
   /usr/bin/python3 -I tests/hemlock_parity.py
 ```
 
-Gate 2 remains open for legacy keys that conflict with operational or adoption fields and for uncovered canonical edge cases. Profile-nested overflow has Rust coverage only because v0.9.7 can spawn before serialization. The next bounded stage is to characterize actual pinned v0.9.7 behavior for duplicate and escaped-NUL collisions in legacy top-level shaping and adoption fields, then establish how Rust can interpret those rows safely while preserving stored bytes and process identity.
+Gate 2 remains open for operational key collisions and uncovered canonical edge cases. Profile-nested overflow has Rust coverage only because v0.9.7 can spawn before serialization.
+
+## Legacy operational key collisions
+
+The supervisor reviewed the diff and independently passed `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (13 unit and 4 preflight tests), `cargo build --offline --locked` and the full checksum-pinned v0.9.7 Python oracle suite (20 tests in 82.943 seconds). All three `LegacyOperationalKeyRelease` tests passed their assertions. Two confirmed operational mismatches and one verified healthy live adoption. The cases ended at Rust takeover without handback. No production fix was made. [Independent log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-adoption-keys-independent.log) · [Exit status (0)](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-adoption-keys-independent.rc)
+
+| Raw profile case | Observed packaged v0.9.7 behavior | Observed Rust behavior | Qualification |
+|---|---|---|---|
+| `binary: local` followed by `b\u0069nary: unsupported-fixture` | Starts and relists the local service using the first decoded `binary`. Stores both entries under `binary`. | Last decoded `binary` fails the stored local-engine check. Listing omits the live row, stop returns 400, and no Rust identity is recorded. | Operational mismatch. The test requires the same live endpoint, row and process group with zero respawns. |
+| `local_service\u0000tail: fake` followed by `local_service: undeclared` | Starts `local:fake`, serializes both entries under `local_service`, and relists the live service when the original escaped text is seeded offline. | Exact `local_service` lookup in the seeded row yields `undeclared`, which conflicts with stored `model_path=local:fake`. Listing omits the live row, stop returns 400, and no Rust identity is recorded. | Operational mismatch. The test checks the release serialization and exact byte preservation after the one offline seed. |
+| Same-node `pin` with a different port followed by another-node `p\u0069n` | The healthy service stays at the request port. Both `pin` members are stored. | The healthy service is adopted at the same port and keeps the same hash. | Healthy live placement verified. Recovery remains unverified. Source inspection suggests the release would apply the first pin's same-node port while Rust would read the other-node pin and use stored placement. |
+
+The listing fingerprint was `08761aa9ec0effa8` wherever the service was visible. The fingerprint excludes `pin`. In both refusal cases, `GET /services` returned HTTP 200 with an empty list, and `POST /services/stop` returned HTTP 400 with `unsupported stored engine or profile`. All three cases preserved the durable row, byte-for-byte SQLite `profile_json` read as a BLOB, the service ID, the endpoint and the leader and worker PIDs, groups, sessions and start ticks. The escaped-NUL case made one offline seed and checked exact byte preservation thereafter. Process markers confirmed zero respawns across boot and periodic reconciliation with auto-restart enabled, including after each stop refusal. The fake CP handles registration only.
+
+In the earlier sandbox on Linux `7.2.10-sabre+` with Python 3.10.12, the oracle copy passed checksum verification before the fake CP's first loopback socket failed with `EPERM`. Neither agent started in the blocked cases. The focused Python run exited 1 with 5 passes and 3 socket errors. The full Python run exited 1 with 5 passes and 15 socket errors. With Rust and Cargo 1.94.0, formatting, strict offline Clippy, offline Rust tests (17 passed) and the offline locked build exited 0.
+
+Gate 2 stays open. The next bounded step is a safe, compatible legacy operational decoder for listing, adoption and stop, with regression tests for the two confirmed mismatches. Preserve raw SQLite profile bytes and process identity. Restoring the intended legacy semantics requires no operator decision. Verify duplicate-pin recovery separately. Planner behavior when a live row is omitted from inventory remains unverified.
+
+```sh
+(
+  set -e
+  cd /home/nbeerbower/Projects/Witchgrid/rust-agent
+  scratch=$(mktemp -d /tmp/witchgrid-operational-keys.XXXXXX)
+  trap 'rmdir -- "$scratch"' EXIT
+  oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+  env -i HOME="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+    CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+    bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+  env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+    /usr/bin/python3 -I tests/hemlock_parity.py
+)
+```
