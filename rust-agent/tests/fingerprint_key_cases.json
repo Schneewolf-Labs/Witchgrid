@@ -5,9 +5,11 @@
     "hemlock": {
       "status": 201,
       "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"z\":\"first\",\"a\":true,\"z\":\"last\"}}",
-      "profile_fp": {"hemlock": "f02d5320fdc16df0", "rust": "1f79e389128ee69c"}
+      "profile_fp": {"hemlock": "f02d5320fdc16df0", "rust": "f02d5320fdc16df0"},
+      "rust_before_fix_fp": "1f79e389128ee69c"
     },
-    "rust": {
+    "rust": {"status": 422},
+    "rust_before_fix": {
       "status": 201,
       "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"a\":true,\"z\":\"last\"}}",
       "profile_fp": {"hemlock": "1f79e389128ee69c", "rust": "1f79e389128ee69c"}
@@ -19,9 +21,11 @@
     "hemlock": {
       "status": 201,
       "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"tag\":\"plain\",\"tag\":\"escaped\"}}",
-      "profile_fp": {"hemlock": "dcfcb38cde6ee9b1", "rust": "8608a501b988b157"}
+      "profile_fp": {"hemlock": "dcfcb38cde6ee9b1", "rust": "dcfcb38cde6ee9b1"},
+      "rust_before_fix_fp": "8608a501b988b157"
     },
-    "rust": {
+    "rust": {"status": 422},
+    "rust_before_fix": {
       "status": 201,
       "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"tag\":\"plain\",\"tag\\u0000tail\":\"escaped\"}}",
       "profile_fp": {"hemlock": "dcfcb38cde6ee9b1", "rust": "923d75d6f8bab646"}

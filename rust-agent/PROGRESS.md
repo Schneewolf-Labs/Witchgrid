@@ -90,9 +90,9 @@ Independent post-implementation review (2026-12-13): `cargo fmt --check`, `cargo
 
 ## Duplicate and escaped NUL key characterization
 
-The [three raw-request fixtures](tests/fingerprint_key_cases.json) pin expected HTTP statuses, exact SQLite `profile_json` bytes and `GET /services` fingerprints by creating and listing engine. `FingerprintKeyRelease` uses the checksum-pinned v0.9.7 agent and current Rust binary, and checks both takeover and handback. For accepted requests it checks the same row, live endpoint, leader and worker PID, group, session and start ticks throughout. Database IDs and process markers also check for a row or launch from a rejected request.
+The [three raw-request fixtures](tests/fingerprint_key_cases.json) pin expected HTTP statuses, exact SQLite `profile_json` bytes and `GET /services` fingerprints by creating and listing engine. The fixtures retain pre-policy Rust observations alongside current expectations. For accepted requests `FingerprintKeyRelease` checks the same row, live endpoint, leader and worker PID, group, session and start ticks across takeover and handback. Database IDs and process markers also check for a row or launch from a rejected request.
 
-| Raw case | Packaged v0.9.7 result | Current Rust result |
+| Raw case | Packaged v0.9.7 result | Rust result before approval |
 | --- | --- | --- |
 | Duplicate `profile_name` in the request envelope | 201, first name used | 422 |
 | Duplicate key in `profile.intent` | 201, both members stored in wire order, fingerprint repeats the first value | 201, only the last member stored and hashed |
@@ -110,7 +110,7 @@ For each accepted case, the SQLite profile bytes and leader and worker PID, proc
 | Escaped NUL key collision | Rust | `923d75d6f8bab646` → `dcfcb38cde6ee9b1` → `923d75d6f8bab646` |
 | Duplicate `profile_name` | Hemlock | `08761aa9ec0effa8` throughout |
 
-Milestone 2 remains unchecked. Duplicate-key and escaped-NUL compatibility policy remains unapproved.
+Milestone 2 remained unchecked after characterization. [Approval and subsequent changes](#approved-json-admission-and-legacy-fingerprints)
 
 In the earlier sandbox run on Python 3.10.12 and Linux 7.2.10-sabre+, the offline locked Rust build exited **0**. The full Python suite exited **1** with **5 passed and 7 errors**. Each error was `EPERM` opening the fake CP's first loopback socket, before either agent started in those cases. Append `FingerprintKeyRelease` to the Python command below to run only the two key-case tests.
 
@@ -194,4 +194,28 @@ On Linux 7.2.10-sabre+ with Rust and Cargo 1.94.0, `cargo fmt --check`, `cargo c
 
 In the earlier sandbox, the sanitized Python 3.10.12 subset `OracleValidation FingerprintCorpus FixtureRegressions.test_request_uses_http_connection_and_closes_it` passed all 5 tests. `JsonBoundaryRelease` exited 1 (2 errors), and the full suite exited 1 (5 passed, 11 errors). The fixture verified the oracle checksum, then hit `EPERM` opening the fake CP socket before either agent started. The independent packaged run supersedes this limitation.
 
-Gate 2 remains open. The next stage requires an explicit compatibility decision for duplicate keys, escaped NUL and the observed rejection-status differences. Any intentional deviation requires approval.
+## Approved JSON admission and legacy fingerprints
+
+Nina approved the JSON write admission policy via Juno on 2026-12-15 at 06:20 EST. Rust returns HTTP 422 for duplicate decoded object keys and NUL-containing keys in new service creation, stop and settings requests. This includes objects inside arrays and fields the handlers ignore. The existing boundary cases retain 400 for malformed syntax and the top-level `1e309`, and 422 for lone surrogates in profile values. The Rust-only case for overflow nested in a launchable profile returns 422. Finite underflow continues to be accepted.
+
+Rust derives the listing fingerprint from the stored profile text, following the packaged release's first-value lookup and repeated sorted key output. Escaped NUL keys are interpreted at their prefixes. The regression uses Hemlock's persisted duplicate and NUL-collision forms and the pre-policy Rust text containing a literal `\u0000` escape. The actual-release tests require matching hashes, exact SQLite profile bytes, the same service ID and live endpoint, and the same leader and worker PIDs, process groups, sessions and start ticks. The pre-policy Rust case restores the characterized text into an already-running private fixture before the first listing. Legacy keys that conflict with launch and adoption fields still use the existing Rust operational decoder and have no takeover qualification in this milestone.
+
+The earlier sandbox run passed all four Cargo checks, including 17 Rust tests. The full packaged-oracle suite exited 1 with five passes and 12 cases blocked by `EPERM` on the fake CP's first loopback socket. The oracle checksum had already been verified, and neither agent started in the blocked cases.
+
+### Independent key policy verification
+
+The supervisor run exited **0**. Formatting, strict offline Clippy, all 17 Rust tests (13 unit and 4 preflight), the offline locked build and all 17 tests in the sanitized, checksum-pinned v0.9.7 Python suite passed. The Python suite verified HTTP 422 with no extra rows or launches for the covered rejections, and preserved listing hashes, exact SQLite profile bytes and process identity for the covered legacy takeover and handback cases. [Independent log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-key-policy-independent.log) · [Exit status](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-key-policy-independent.rc)
+
+```sh
+cd /home/nbeerbower/Projects/Witchgrid/rust-agent || exit
+scratch=$(mktemp -d /tmp/witchgrid-key-policy-independent.XXXXXX) || exit
+trap 'rmdir -- "$scratch"' EXIT
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+env -i HOME="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+  CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+  bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+env -i HOME="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py
+```
+
+Gate 2 remains open for legacy keys that conflict with operational or adoption fields and for uncovered canonical edge cases. Profile-nested overflow has Rust coverage only because v0.9.7 can spawn before serialization. The next bounded stage is to characterize actual pinned v0.9.7 behavior for duplicate and escaped-NUL collisions in legacy top-level shaping and adoption fields, then establish how Rust can interpret those rows safely while preserving stored bytes and process identity.

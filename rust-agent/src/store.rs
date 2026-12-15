@@ -46,7 +46,7 @@ impl Row {
             .map_or_else(|| Ok(Vec::new()), serde_json::from_str)
     }
 
-    pub fn public(&self, profile: &Value, state: &str, alive: bool) -> Value {
+    pub fn public(&self, state: &str, alive: bool) -> Value {
         let gpus = self.placement_gpus().unwrap_or_default();
         let mut value = self.created();
         value["device"] = json!(if gpus.is_empty() { "cpu" } else { "gpu" });
@@ -55,7 +55,12 @@ impl Row {
         value["binary"] = json!("local");
         value["alive"] = json!(alive);
         value["uptime_s"] = json!(self.uptime);
-        value["profile_fp"] = json!(fingerprint(profile));
+        let profile_fp = self
+            .profile
+            .as_deref()
+            .and_then(|profile| fingerprint(profile).ok())
+            .unwrap_or_default();
+        value["profile_fp"] = json!(profile_fp);
         value["vram_mb"] = json!({});
         value["vram_total_mb"] = json!(0);
         value["vram_measured_at"] = Value::Null;

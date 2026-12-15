@@ -330,7 +330,7 @@ impl Supervisor {
                 continue;
             };
             if row.state == "failed" {
-                services.push(row.public(&profile, "failed", false));
+                services.push(row.public("failed", false));
                 continue;
             }
             let observed = self.observe(&row, &profile)?;
@@ -340,22 +340,20 @@ impl Supervisor {
                     // Legacy completed stops can leave stale PID numbers
                     // behind. Leave their rows alone and withhold liveness.
                     if self.db.identity(&row.id)?.is_some() {
-                        let mut value = row.public(&profile, "stopping", false);
+                        let mut value = row.public("stopping", false);
                         value["identity_error"] = json!(reason);
                         services.push(value);
                     }
                 }
-                ("stopped", _) => services.push(row.public(&profile, "stopping", false)),
+                ("stopped", _) => services.push(row.public("stopping", false)),
                 (_, Observed::Unverified(reason)) => {
-                    let mut value = row.public(&profile, "running", false);
+                    let mut value = row.public("running", false);
                     value["identity_error"] = json!(reason);
                     services.push(value);
                 }
-                (_, observed) => services.push(row.public(
-                    &profile,
-                    "running",
-                    matches!(observed, Observed::Live),
-                )),
+                (_, observed) => {
+                    services.push(row.public("running", matches!(observed, Observed::Live)))
+                }
             }
         }
         Ok(json!(services))

@@ -516,3 +516,45 @@ fn corpus_profiles_persist_through_supervisor_reopen() {
         assert!(lab.agent().stop(stop(&created, 0.0)).unwrap().gone);
     }
 }
+
+#[test]
+fn legacy_profile_hashes_and_bytes_survive_supervisor_reopen() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../tests/fingerprint_key_cases.json")).unwrap();
+    let mut lab = Lab::new();
+    fs::create_dir(lab.root.join("fake")).unwrap();
+    lab.declare("fake", PORT, "ignore", "legacy-fingerprint");
+    let created = lab.service("fake", PORT, &[]);
+    let ready = lab.read_ready("fake");
+
+    for case in cases {
+        for origin in ["hemlock", "rust_before_fix"] {
+            let expected = &case[origin];
+            let Some(stored) = expected["stored_profile_json"].as_str() else {
+                continue;
+            };
+            assert_eq!(
+                lab.agent()
+                    .db
+                    .0
+                    .execute(
+                        "update services set profile_json = ? where id = ?",
+                        (stored, id(&created)),
+                    )
+                    .unwrap(),
+                1,
+            );
+            let list = reopen_and_list(&mut lab, &created);
+            assert_eq!(list.as_array().unwrap().len(), 1);
+            assert_eq!(list[0]["id"], created["id"]);
+            assert_eq!(list[0]["pid"], created["pid"]);
+            assert_eq!(list[0]["alive"], true);
+            assert_eq!(list[0]["profile_fp"], expected["profile_fp"]["hemlock"]);
+            let rows = lab.agent().db.rows().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].profile.as_deref(), Some(stored));
+            assert_eq!(lab.read_ready("fake"), ready);
+        }
+    }
+    assert!(lab.agent().stop(stop(&created, 0.0)).unwrap().gone);
+}

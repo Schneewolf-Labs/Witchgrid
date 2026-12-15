@@ -550,8 +550,9 @@ class FingerprintRelease(unittest.TestCase):
 
 
 class RawFingerprintRelease(unittest.TestCase):
-    def check_raw_cases(self, owners):
-        cases = json.loads(self.corpus.read_text(encoding="utf-8"))
+    def check_raw_cases(self, owners, *, cases=None):
+        if cases is None:
+            cases = json.loads(self.corpus.read_text(encoding="utf-8"))
         self.assertTrue(cases)
         self.assertEqual(len({case["name"] for case in cases}), len(cases))
         origin = owners[0]
@@ -573,6 +574,14 @@ class RawFingerprintRelease(unittest.TestCase):
                 if status == 201:
                     record = json.loads(body)
                     self.assertEqual((record["profile"], record["port"]), (name, port))
+                    if "legacy_profile_json" in case:
+                        # Restore the exact pre-policy text into the private fixture.
+                        path = lab.root / "state/witchgrid-agent.db"
+                        with contextlib.closing(sqlite3.connect(path, timeout=2)) as db, db:
+                            self.assertEqual(db.execute(
+                                "update services set profile_json = ? where id = ?",
+                                (case["legacy_profile_json"], record["id"]),
+                            ).rowcount, 1)
                     worker = lab.inspect(port)
                     self.assertNotEqual(worker["pid"], record["pid"])
                     self.assertEqual(worker["pgid"], record["pid"])
@@ -619,6 +628,7 @@ class RawFingerprintRelease(unittest.TestCase):
                             "worker": [actual_worker["pid"], *actual_worker_identity],
                         }), flush=True)
                         self.assertEqual((row["pid"], row["state"], row["alive"]), (pid, "running", True))
+                        self.assertEqual((row["profile"], row["port"]), (name, record["port"]))
                         self.assertEqual((actual_leader, actual_worker, actual_worker_identity),
                                          (leader, worker, worker_identity))
                         expected = case[origin]
@@ -633,8 +643,23 @@ class FingerprintKeyRelease(RawFingerprintRelease):
     def test_hemlock_create_rust_takeover_hemlock_handback(self):
         self.check_raw_cases(("hemlock", "rust", "hemlock"))
 
-    def test_rust_create_hemlock_takeover_rust_handback(self):
-        self.check_raw_cases(("rust", "hemlock", "rust"))
+    def test_rust_rejects_duplicate_and_nul_keys(self):
+        self.check_raw_cases(("rust",))
+
+    def test_pre_policy_nul_profile_survives_rust_hemlock_rust_handoff(self):
+        case = next(case for case in json.loads(self.corpus.read_text(encoding="utf-8"))
+                    if case["name"] == "escaped_nul_key_collision")
+        old = case["rust_before_fix"]
+        legacy = old["stored_profile_json"]
+        expected_hash = old["profile_fp"]["hemlock"]
+        self.check_raw_cases(("rust", "hemlock", "rust"), cases=[{
+            "name": case["name"],
+            "request_json": json.dumps({"profile_name": case["name"],
+                                        "profile": {"binary": "local", "local_service": "fake"}}),
+            "legacy_profile_json": legacy,
+            "rust": {"status": 201, "stored_profile_json": legacy,
+                     "profile_fp": {"rust": expected_hash, "hemlock": expected_hash}},
+        }])
 
 
 class FingerprintNumericRelease(RawFingerprintRelease):
@@ -656,7 +681,22 @@ class JsonBoundaryRelease(RawFingerprintRelease):
         self.check_raw_cases(("hemlock",))
 
     def test_rust_create(self):
-        self.check_raw_cases(("rust",))
+        cases = json.loads(self.corpus.read_text(encoding="utf-8"))
+        cases.extend([
+            {"name": "nested_escaped_duplicate_key",
+             "request_json": r'{"profile":{"binary":"local","local_service":"fake","intent":[{"x":1,"\u0078":2}]}}',
+             "rust": {"status": 422}},
+            {"name": "nested_nul_key",
+             "request_json": r'{"profile":{"binary":"local","local_service":"fake","intent":[{"\u0000x":1}]}}',
+             "rust": {"status": 422}},
+            {"name": "nested_binary64_overflow",
+             "request_json": r'{"profile":{"binary":"local","local_service":"fake","intent":[{"value":1e309}]}}',
+             "rust": {"status": 422}},
+            {"name": "duplicate_in_ignored_envelope_field",
+             "request_json": r'{"profile":{"binary":"local","local_service":"fake"},"ignored":[{"x":1,"x":2}]}',
+             "rust": {"status": 422}},
+        ])
+        self.check_raw_cases(("rust",), cases=cases)
 
 
 class ReleaseParity(unittest.TestCase):

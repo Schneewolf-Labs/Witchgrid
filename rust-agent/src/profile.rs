@@ -2,7 +2,7 @@ use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value, value::RawValue};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write};
 
 pub struct Profile {
@@ -43,25 +43,82 @@ impl<'de> Visitor<'de> for ObjectEntries {
     }
 }
 
+fn object_entries(json: &str) -> serde_json::Result<Vec<(String, &RawValue)>> {
+    serde_json::Deserializer::from_str(json).deserialize_map(ObjectEntries)
+}
+
+fn check_depth(json: &str, depth: usize) -> serde_json::Result<()> {
+    // Each RawValue is deserialized separately, so enforce a depth limit across
+    // those calls as well as the JSON extractor's normal request size limit.
+    if depth >= 127 && json.starts_with(['{', '[']) {
+        return Err(serde_json::Error::custom("profile nesting limit exceeded"));
+    }
+    Ok(())
+}
+
+pub fn validate_json(raw: &RawValue) -> serde_json::Result<()> {
+    fn validate(raw: &RawValue, depth: usize) -> serde_json::Result<()> {
+        let json = raw.get();
+        check_depth(json, depth)?;
+        match json.as_bytes()[0] {
+            b'{' => {
+                let entries = object_entries(json)?;
+                let mut keys = HashSet::with_capacity(entries.len());
+                for (key, value) in entries {
+                    if key.contains('\0') {
+                        return Err(serde_json::Error::custom("NUL in JSON object key"));
+                    }
+                    if !keys.insert(key) {
+                        return Err(serde_json::Error::custom("duplicate JSON object key"));
+                    }
+                    validate(value, depth + 1)?;
+                }
+            }
+            b'[' => {
+                for value in serde_json::from_str::<Vec<&RawValue>>(json)? {
+                    validate(value, depth + 1)?;
+                }
+            }
+            _ => {
+                parse_scalar(json)?;
+            }
+        }
+        Ok(())
+    }
+    validate(raw, 0)
+}
+
+fn parse_scalar(json: &str) -> serde_json::Result<Value> {
+    if json.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
+        let number = match json.parse::<i64>() {
+            Ok(integer) => Number::from(integer),
+            Err(_) => json
+                .parse::<f64>()
+                .ok()
+                .and_then(Number::from_f64)
+                .ok_or_else(|| serde_json::Error::custom("profile number out of range"))?,
+        };
+        Ok(Value::Number(number))
+    } else {
+        serde_json::from_str(json)
+    }
+}
+
 fn parse_value(
     raw: &RawValue,
     mut stored: Option<&mut String>,
     depth: usize,
 ) -> serde_json::Result<Value> {
     let json = raw.get();
-    // Each RawValue is deserialized separately, so enforce a depth limit across
-    // those calls as well as the JSON extractor's normal request size limit.
-    if depth >= 127 && json.starts_with(['{', '[']) {
-        return Err(serde_json::Error::custom("profile nesting limit exceeded"));
-    }
+    check_depth(json, depth)?;
     match json.as_bytes()[0] {
         b'{' => {
-            let entries =
-                serde_json::Deserializer::from_str(json).deserialize_map(ObjectEntries)?;
+            let entries = object_entries(json)?;
             let mut object = Map::new();
             if let Some(out) = stored {
                 out.push('{');
-                // Preserve wire order with the existing last-wins behavior for duplicates.
+                // Preserve wire order. Recovery also uses this serializer for
+                // old profiles, with its existing last-wins behavior.
                 let last: HashMap<_, _> = entries
                     .iter()
                     .enumerate()
@@ -107,19 +164,7 @@ fn parse_value(
             Ok(Value::Array(values))
         }
         _ => {
-            let value = if json.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
-                let number = match json.parse::<i64>() {
-                    Ok(integer) => Number::from(integer),
-                    Err(_) => json
-                        .parse::<f64>()
-                        .ok()
-                        .and_then(Number::from_f64)
-                        .ok_or_else(|| serde_json::Error::custom("profile number out of range"))?,
-                };
-                Value::Number(number)
-            } else {
-                serde_json::from_str(json)?
-            };
+            let value = parse_scalar(json)?;
             if let Some(out) = stored {
                 if let Some(float) = value
                     .as_number()
@@ -185,44 +230,78 @@ fn storage_float(value: f64) -> String {
     general_float(value, 17)
 }
 
-fn canonical_value(value: &Value, out: &mut String) {
-    match value {
-        Value::Object(object) => {
+fn legacy_entries(json: &str) -> serde_json::Result<Vec<(String, &RawValue)>> {
+    let mut entries = object_entries(json)?;
+    for (key, _) in &mut entries {
+        if let Some(nul) = key.find('\0') {
+            key.truncate(nul);
+        }
+    }
+    Ok(entries)
+}
+
+fn canonical_value(raw: &RawValue, out: &mut String, depth: usize) -> serde_json::Result<()> {
+    let json = raw.get();
+    check_depth(json, depth)?;
+    match json.as_bytes()[0] {
+        b'{' => {
             out.push('{');
-            let mut entries: Vec<_> = object.iter().collect();
-            entries.sort_unstable_by_key(|(key, _)| *key);
-            for (index, (key, value)) in entries.into_iter().enumerate() {
+            let mut entries = legacy_entries(json)?;
+            // Hemlock canonical_json sorts keys(), including repeats, then
+            // looks up every occurrence by name. Lookup sees the first member.
+            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            for (index, group) in entries
+                .chunk_by(|(left, _), (right, _)| left == right)
+                .enumerate()
+            {
                 if index != 0 {
                     out.push(',');
                 }
+                let (key, value) = &group[0];
+                let start = out.len();
                 write!(out, "{}:", Value::String(key.clone())).unwrap();
-                canonical_value(value, out);
+                canonical_value(value, out, depth + 1)?;
+                let end = out.len();
+                for _ in &group[1..] {
+                    out.push(',');
+                    out.extend_from_within(start..end);
+                }
             }
             out.push('}');
         }
-        Value::Array(values) => {
+        b'[' => {
             out.push('[');
-            for (index, value) in values.iter().enumerate() {
+            let values: Vec<&RawValue> = serde_json::from_str(json)?;
+            for (index, value) in values.into_iter().enumerate() {
                 if index != 0 {
                     out.push(',');
                 }
-                canonical_value(value, out);
+                canonical_value(value, out, depth + 1)?;
             }
             out.push(']');
         }
-        Value::Number(number) if number.is_f64() => {
-            let float = number.as_f64().unwrap();
-            let text = general_float(float, 15);
-            out.push_str(&text);
-            if float.fract() == 0.0 && !text.contains(['.', 'e']) {
-                out.push_str(".0");
+        _ => {
+            let value = parse_scalar(json)?;
+            if let Value::Number(number) = &value
+                && number.is_f64()
+            {
+                let float = number.as_f64().unwrap();
+                let text = general_float(float, 15);
+                out.push_str(&text);
+                if float.fract() == 0.0 && !text.contains(['.', 'e']) {
+                    out.push_str(".0");
+                }
+            } else {
+                write!(out, "{value}").unwrap();
             }
         }
-        _ => write!(out, "{value}").unwrap(),
     }
+    Ok(())
 }
 
-fn canonical_profile(profile: &Value) -> String {
+fn canonical_profile(json: &str) -> serde_json::Result<String> {
+    let raw: &RawValue = serde_json::from_str(json)?;
+    let entries = legacy_entries(raw.get())?;
     let fields = [
         "binary",
         "context",
@@ -237,12 +316,14 @@ fn canonical_profile(profile: &Value) -> String {
     ];
     let mut out = String::from("{");
     for key in fields {
-        let Some(value) = profile.get(key) else {
+        let Some((_, value)) = entries.iter().find(|(entry, _)| entry == key) else {
             continue;
         };
-        if value.is_null()
-            || (key == "intent" && value.as_object().is_some_and(|m| m.is_empty()))
-            || (key == "extra_flags" && value.as_array().is_some_and(|v| v.is_empty()))
+        let mut canonical = String::new();
+        canonical_value(value, &mut canonical, 1)?;
+        if canonical == "null"
+            || (key == "intent" && canonical == "{}")
+            || (key == "extra_flags" && canonical == "[]")
         {
             continue;
         }
@@ -250,15 +331,15 @@ fn canonical_profile(profile: &Value) -> String {
             out.push(',');
         }
         write!(out, "\"{key}\":").unwrap();
-        canonical_value(value, &mut out);
+        out.push_str(&canonical);
     }
     out.push('}');
-    out
+    Ok(out)
 }
 
-pub fn fingerprint(profile: &Value) -> String {
-    let hash = Sha256::digest(canonical_profile(profile));
-    hash[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+pub fn fingerprint(json: &str) -> serde_json::Result<String> {
+    let hash = Sha256::digest(canonical_profile(json)?);
+    Ok(hash[..8].iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 #[cfg(test)]
@@ -292,28 +373,28 @@ mod tests {
             let axum::Json(Envelope { profile: input }) =
                 axum::Json::from_bytes(body.as_bytes()).unwrap();
             assert_eq!(
-                canonical_profile(&input.value),
+                canonical_profile(&case.profile_json).unwrap(),
                 case.canonical_input,
                 "{}",
                 case.name
             );
             assert_eq!(
-                fingerprint(&input.value),
+                fingerprint(&case.profile_json).unwrap(),
                 case.input_profile_fp,
                 "{}",
                 case.name
             );
             assert_eq!(input.stored, case.stored_profile_json, "{}", case.name);
             for stored in [&input.stored, &case.stored_profile_json] {
-                let reloaded = read_stored(stored).unwrap();
+                read_stored(stored).unwrap();
                 assert_eq!(
-                    canonical_profile(&reloaded),
+                    canonical_profile(stored).unwrap(),
                     case.canonical_persisted,
                     "{}",
                     case.name
                 );
                 assert_eq!(
-                    fingerprint(&reloaded),
+                    fingerprint(stored).unwrap(),
                     case.expected_profile_fp,
                     "{}",
                     case.name

@@ -6,12 +6,12 @@ mod supervisor;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{FromRequest, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{json, value::RawValue};
 use std::error::Error;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -30,6 +30,25 @@ impl IntoResponse for ApiError {
     }
 }
 
+struct WriteJson<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for WriteJson<T> {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> std::result::Result<Self, Response> {
+        let Json(raw) = Json::<Box<RawValue>>::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        // Keep Axum's typed decoding statuses, then check even the fields it ignores.
+        let Json(payload) =
+            Json::<T>::from_bytes(raw.get().as_bytes()).map_err(IntoResponse::into_response)?;
+        profile::validate_json(&raw).map_err(|error| {
+            (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response()
+        })?;
+        Ok(Self(payload))
+    }
+}
+
 async fn run<T: Send + 'static>(
     state: Shared,
     operation: impl FnOnce(&mut Supervisor) -> std::result::Result<T, ApiError> + Send + 'static,
@@ -42,7 +61,7 @@ async fn run<T: Send + 'static>(
 
 async fn start(
     State(state): State<Shared>,
-    Json(payload): Json<Start>,
+    WriteJson(payload): WriteJson<Start>,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
     run(state, |agent| agent.start(payload))
         .await
@@ -51,7 +70,7 @@ async fn start(
 
 async fn stop(
     State(state): State<Shared>,
-    Json(payload): Json<Stop>,
+    WriteJson(payload): WriteJson<Stop>,
 ) -> std::result::Result<Response, ApiError> {
     let requested = payload.report;
     let report = run(state, |agent| agent.stop(payload)).await?;
@@ -129,7 +148,7 @@ async fn main() -> Result<()> {
                 run(state, |agent| agent.settings(None)).await.map(Json)
             })
             .put(
-                async |State(state): State<Shared>, Json(settings): Json<Settings>| {
+                async |State(state): State<Shared>, WriteJson(settings): WriteJson<Settings>| {
                     run(state, move |agent| {
                         agent.settings(Some(settings.auto_restart))
                     })
@@ -155,4 +174,60 @@ async fn main() -> Result<()> {
     eprintln!("witchgrid Rust prototype listening on {addr}");
     axum::serve(listener, routes).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    async fn status<T: DeserializeOwned>(body: String) -> StatusCode {
+        let request = Request::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        WriteJson::<T>::from_request(request, &())
+            .await
+            .map_or_else(|error| error.status(), |_| StatusCode::OK)
+    }
+
+    #[tokio::test]
+    async fn write_json_rejects_ambiguous_and_invalid_nested_input() {
+        for corpus in [
+            include_str!("../tests/fingerprint_key_cases.json"),
+            include_str!("../tests/json_boundary_cases.json"),
+        ] {
+            let cases: Vec<serde_json::Value> = serde_json::from_str(corpus).unwrap();
+            for case in cases {
+                let body = case["request_json"].as_str().unwrap();
+                let expected = match case["rust"]["status"].as_u64().unwrap() {
+                    201 => StatusCode::OK,
+                    status => StatusCode::from_u16(status.try_into().unwrap()).unwrap(),
+                };
+                assert_eq!(status::<Start>(body.into()).await, expected, "{body}");
+            }
+        }
+
+        for nested in [
+            r#"[{"x":1,"\u0078":2}]"#,
+            r#"[{"\u0000x":1}]"#,
+            r#"[{"n":1e309}]"#,
+            r#"[{"s":"\ud800"}]"#,
+        ] {
+            let body = format!(
+                r#"{{"profile":{{"binary":"local","local_service":"fake","intent":{nested}}}}}"#
+            );
+            assert_eq!(
+                status::<Start>(body).await,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            let body = format!(r#"{{"id":"test","ignored":{nested}}}"#);
+            assert_eq!(status::<Stop>(body).await, StatusCode::UNPROCESSABLE_ENTITY);
+            let body = format!(r#"{{"auto_restart":true,"ignored":{nested}}}"#);
+            assert_eq!(
+                status::<Settings>(body).await,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+    }
 }
