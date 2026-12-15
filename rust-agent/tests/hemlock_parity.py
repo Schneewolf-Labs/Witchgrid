@@ -794,20 +794,22 @@ class ReleaseParity(unittest.TestCase):
 class LegacyOperationalKeyRelease(unittest.TestCase):
     LOCAL_FP = "08761aa9ec0effa8"
 
-    def test_duplicate_decoded_binary_takeover_refusal(self):
+    # Before legacy operational decoding, Rust hid these live rows and
+    # refused stop with HTTP 400. Require parity through handback and stop.
+    def test_duplicate_decoded_binary_handoff_and_stop(self):
         self.check_live_handoff(
             "duplicate_binary",
             r'{"binary":"local","b\u0069nary":"unsupported-fixture","local_service":"fake"}',
             '{"binary":"local","binary":"unsupported-fixture","local_service":"fake"}',
-            rust_adopts=False,
+            verify_stop=True,
         )
 
-    def test_nul_local_service_takeover_refusal(self):
+    def test_nul_local_service_handoff_and_stop(self):
         wire = r'{"binary":"local","local_service\u0000tail":"fake","local_service":"undeclared"}'
         self.check_live_handoff(
             "nul_local_service", wire,
             '{"binary":"local","local_service":"fake","local_service":"undeclared"}',
-            rust_adopts=False, legacy_text=wire,
+            verify_stop=True, legacy_text=wire,
         )
 
     def test_duplicate_decoded_pin_preserves_live_placement(self):
@@ -818,10 +820,10 @@ class LegacyOperationalKeyRelease(unittest.TestCase):
         prefix = '{"binary":"local","local_service":"fake","pin":' + first
         self.check_live_handoff(
             "duplicate_pin", prefix + r',"p\u0069n":' + second + '}',
-            prefix + ',"pin":' + second + '}', rust_adopts=True,
+            prefix + ',"pin":' + second + '}',
         )
 
-    def check_live_handoff(self, name, wire, stored_text, *, rust_adopts, legacy_text=None):
+    def check_live_handoff(self, name, wire, stored_text, *, verify_stop=False, legacy_text=None):
         with fixture() as lab:
             port = available_port()
             while name == "duplicate_pin" and port in (19097, 19098):
@@ -845,15 +847,23 @@ class LegacyOperationalKeyRelease(unittest.TestCase):
             self.assertEqual(worker_identity[:2], leader_identity[:2])
             durable = durable_fields(lab.row(service_id))
             self.assertEqual((durable["state"], durable["restart_count"]), ("running", 0))
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
-            def check_state(phase, expected_text, *, visible, adopted=False):
+            def stored_profiles(db):
+                return db.execute("select id, cast(profile_json as blob) from services").fetchall()
+
+            def identities(db):
+                return db.execute("select service_id, boot_id, pid, start_ticks from rust_local_identity").fetchall()
+
+            def work_markers():
+                return [rec for directory, rec in lab.markers() if directory == "work"]
+
+            def check_state(phase, *, adopted=False):
                 self.assertEqual(lab.call("GET", "/settings"), (200, {"auto_restart": True}))
-                status, rows = lab.call("GET", "/services")
                 with lab.read_db() as db:
-                    profiles = db.execute("select id, cast(profile_json as blob) from services").fetchall()
-                    identity = []
-                    if phase == "rust_takeover":
-                        identity = db.execute("select service_id, pid, start_ticks from rust_local_identity").fetchall()
+                    profiles = stored_profiles(db)
+                    identity = identities(db) if adopted else []
+                status, rows = lab.call("GET", "/services")
                 current_worker = lab.inspect(port)
                 current_leader = stat(pid)[1:]
                 current_worker_identity = stat(current_worker["pid"])[1:]
@@ -864,24 +874,21 @@ class LegacyOperationalKeyRelease(unittest.TestCase):
                     "worker": [current_worker["pid"], *current_worker_identity],
                 }), flush=True)
                 self.assertEqual(status, 200, rows)
-                self.assertEqual(profiles, [(service_id, expected_text.encode("utf-8"))])
+                self.assertEqual(profiles, [(service_id, stored_text.encode("utf-8"))])
                 self.assertEqual(durable_fields(lab.row(service_id)), durable)
                 self.assertEqual((current_leader, current_worker, current_worker_identity),
                                  (leader_identity, worker, worker_identity))
-                self.assertCountEqual([rec["pid"] for _, rec in lab.markers()], [pid, worker["pid"]])
-                self.assertEqual(identity, [(service_id, pid, leader_identity[2])] if adopted else [])
-                if visible:
-                    self.assertEqual(len(rows), 1, rows)
-                    row = rows[0]
-                    self.assertEqual((row["id"], row["pid"], row["port"], row["model_path"]),
-                                     (service_id, pid, port, "local:fake"))
-                    self.assertEqual((row["state"], row["alive"], row["binary"], row["profile_fp"]),
-                                     ("running", True, "local", self.LOCAL_FP))
-                else:
-                    # A hidden live service is an operational mismatch.
-                    self.assertEqual(rows, [])
+                self.assertCountEqual([rec["pid"] for rec in work_markers()], [pid, worker["pid"]])
+                if adopted:
+                    self.assertEqual(identity, [(service_id, boot_id, pid, leader_identity[2])])
+                self.assertEqual(len(rows), 1, rows)
+                row = rows[0]
+                self.assertEqual((row["id"], row["pid"], row["port"], row["model_path"]),
+                                 (service_id, pid, port, "local:fake"))
+                self.assertEqual((row["state"], row["alive"], row["binary"], row["profile_fp"]),
+                                 ("running", True, "local", self.LOCAL_FP))
 
-            check_state("hemlock_create", stored_text, visible=True)
+            check_state("hemlock_create")
             lab.handoff()
             if legacy_text is not None:
                 # Simulate an older writer retaining the escape in a private row.
@@ -895,16 +902,49 @@ class LegacyOperationalKeyRelease(unittest.TestCase):
             registrations = len(lab.server.registrations)
             lab.agent("hemlock")
             deadline(lambda: len(lab.server.registrations) >= registrations + 2)
-            check_state("hemlock_reopen", stored_text, visible=True)
+            check_state("hemlock_reopen")
             lab.handoff()
             lab.agent("rust")
             time.sleep(2.1)  # Allow periodic reconciliation as well as startup reconciliation.
-            check_state("rust_takeover", stored_text, visible=rust_adopts, adopted=rust_adopts)
-            if not rust_adopts:
-                status, body = lab.call("POST", "/services/stop", {"id": service_id})
-                print(json.dumps({"case": name, "stop_status": status, "stop_response": body}), flush=True)
-                self.assertEqual((status, body), (400, {"error": "unsupported stored engine or profile"}))
-                check_state("rust_takeover", stored_text, visible=False)
+            check_state("rust_takeover", adopted=True)
+            if not verify_stop:
+                return
+
+            # The identical request remains inadmissible as a Rust write.
+            self.assertEqual(request(lab.agent_port, "POST", "/services", raw, raw_response=True)[0], 422)
+            sentinel_port = available_port()
+            sentinel = lab.start_sentinel(sentinel_port)
+            lab.handoff()
+            registrations = len(lab.server.registrations)
+            lab.agent("hemlock")
+            deadline(lambda: len(lab.server.registrations) >= registrations + 2)
+            check_state("hemlock_handback", adopted=True)
+            lab.handoff()
+            lab.agent("rust")
+            check_state("rust_readoption", adopted=True)
+
+            markers = work_markers()
+            status, report = lab.call("POST", "/services/stop", {"id": service_id, "grace_s": 2, "report": True})
+            print(json.dumps({"case": name, "stop_status": status, "stop_response": report}), flush=True)
+            self.assertEqual(status, 200, report)
+            self.assertEqual((report["id"], report["pid"]), (service_id, pid))
+            self.assertTrue(report["found"] and report["gone"], report)
+            self.assertFalse(report["killed"], report)
+            deadline(lambda: all(not lab.marker_alive(rec) for rec in markers))
+            self.assertEqual((lab.root / "work/drained").read_text(), "done")
+            time.sleep(2.1)  # Check durable stop with auto-restart still on.
+            self.assertEqual(lab.call("GET", "/services"), (200, []))
+            self.assertEqual(lab.call("GET", "/settings"), (200, {"auto_restart": True}))
+            with self.assertRaises(ConnectionRefusedError):
+                request(port, "GET", "/inspect", timeout=0.7)
+            self.assertEqual(lab.inspect(sentinel_port), sentinel)
+            self.assertCountEqual(work_markers(), markers)
+            stopped = durable_fields(lab.row(service_id))
+            self.assertTrue(stopped["stopped_at"])
+            self.assertEqual(stopped, durable | {"state": "stopped", "stopped_at": stopped["stopped_at"]})
+            with lab.read_db() as db:
+                self.assertEqual(stored_profiles(db), [(service_id, stored_text.encode("utf-8"))])
+                self.assertEqual(identities(db), [])
 
 
 if __name__ == "__main__":

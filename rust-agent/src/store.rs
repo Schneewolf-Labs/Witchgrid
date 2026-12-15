@@ -1,4 +1,4 @@
-use crate::profile::{fingerprint, read_stored};
+use crate::profile::{fingerprint, read_stored, read_stored_operational};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -32,12 +32,24 @@ pub struct Row {
 
 impl Row {
     pub fn local_profile(&self) -> Option<Value> {
-        let profile: Value = read_stored(self.profile.as_deref()?).ok()?;
-        let service = profile["local_service"].as_str()?;
-        (self.shared.is_none()
+        let profile = read_stored_operational(self.profile.as_deref()?).ok()?;
+        self.matches_local_profile(&profile).then_some(profile)
+    }
+
+    pub fn eligible_for_recovery(&self) -> bool {
+        self.profile
+            .as_deref()
+            .and_then(|json| read_stored(json).ok())
+            .is_some_and(|profile| self.matches_local_profile(&profile))
+    }
+
+    fn matches_local_profile(&self, profile: &Value) -> bool {
+        let Some(service) = profile["local_service"].as_str() else {
+            return false;
+        };
+        self.shared.is_none()
             && profile["binary"] == "local"
-            && self.model == format!("local:{service}"))
-        .then_some(profile)
+            && self.model == format!("local:{service}")
     }
 
     pub fn placement_gpus(&self) -> serde_json::Result<Vec<u32>> {

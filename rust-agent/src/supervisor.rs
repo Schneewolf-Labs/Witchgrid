@@ -584,18 +584,22 @@ impl Supervisor {
             if row.state != "running" {
                 continue;
             }
-            match self.observe(&row, &profile)? {
-                Observed::Live | Observed::Unverified(_) => continue,
-                Observed::Lingering => {
-                    let Some(managed) = self.managed.get_mut(&row.id) else {
-                        continue;
-                    };
-                    if !force_gone(managed).unwrap_or(false) {
-                        continue;
-                    }
-                    self.managed.remove(&row.id);
+            let observed = self.observe(&row, &profile)?;
+            // Legacy operational decoding lets us adopt a live group without
+            // making newly recognized rows eligible for watchdog recovery.
+            if matches!(observed, Observed::Live | Observed::Unverified(_))
+                || !row.eligible_for_recovery()
+            {
+                continue;
+            }
+            if matches!(observed, Observed::Lingering) {
+                let Some(managed) = self.managed.get_mut(&row.id) else {
+                    continue;
+                };
+                if !force_gone(managed).unwrap_or(false) {
+                    continue;
                 }
-                Observed::Gone => {}
+                self.managed.remove(&row.id);
             }
             if !auto_restart {
                 self.db.mark(&row.id, "dead")?;

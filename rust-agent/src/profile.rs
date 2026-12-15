@@ -23,6 +23,20 @@ pub fn read_stored(json: &str) -> serde_json::Result<Value> {
     parse_value(serde_json::from_str(json)?, None, 0)
 }
 
+pub fn read_stored_operational(json: &str) -> serde_json::Result<Value> {
+    let raw = serde_json::from_str(json)?;
+    let mut profile = parse_value(raw, None, 0)?;
+    let entries = legacy_entries(raw.get())?;
+    // These two fields identify a stored local service. Keep existing
+    // decoding for all other fields, including placement and pin data.
+    for key in ["binary", "local_service"] {
+        if let Some(value) = legacy_field(&entries, key) {
+            profile[key] = parse_value(value, None, 1)?;
+        }
+    }
+    Ok(profile)
+}
+
 // RawValue keeps the signed integer token intact and lets serde_json handle JSON
 // syntax and string decoding. Only the profile subtree needs these semantics.
 struct ObjectEntries;
@@ -240,6 +254,13 @@ fn legacy_entries(json: &str) -> serde_json::Result<Vec<(String, &RawValue)>> {
     Ok(entries)
 }
 
+fn legacy_field<'a>(entries: &[(String, &'a RawValue)], key: &str) -> Option<&'a RawValue> {
+    entries
+        .iter()
+        .find(|(entry, _)| entry == key)
+        .map(|(_, value)| *value)
+}
+
 fn canonical_value(raw: &RawValue, out: &mut String, depth: usize) -> serde_json::Result<()> {
     let json = raw.get();
     check_depth(json, depth)?;
@@ -316,7 +337,7 @@ fn canonical_profile(json: &str) -> serde_json::Result<String> {
     ];
     let mut out = String::from("{");
     for key in fields {
-        let Some((_, value)) = entries.iter().find(|(entry, _)| entry == key) else {
+        let Some(value) = legacy_field(&entries, key) else {
             continue;
         };
         let mut canonical = String::new();
@@ -361,6 +382,23 @@ mod tests {
         stored_profile_json: String,
         canonical_persisted: String,
         expected_profile_fp: String,
+    }
+
+    #[test]
+    fn stored_operational_fields_use_first_decoded_key() {
+        let json = r#"{"binary":"local","b\u0069nary":"unsupported-fixture",
+            "local_service\u0000tail":"fake","local_service":"undeclared",
+            "pin":{"node_id":"first"},"p\u0069n":{"node_id":"last"}}"#;
+        let profile = read_stored_operational(json).unwrap();
+        assert_eq!(profile["binary"], "local");
+        assert_eq!(profile["local_service"], "fake");
+        assert_eq!(profile["pin"]["node_id"], "last");
+        assert_eq!(read_stored(json).unwrap()["binary"], "unsupported-fixture");
+        assert_eq!(read_stored(json).unwrap()["local_service"], "undeclared");
+
+        let json = r#"{"binary":null,"binary":"local","local_service":"fake"}"#;
+        assert!(read_stored_operational(json).unwrap()["binary"].is_null());
+        assert!(read_stored_operational("[]").is_err());
     }
 
     #[test]

@@ -318,6 +318,25 @@ fn stale_identity_refuses_stop_before_changing_intent() {
             [real_id],
         )
         .unwrap();
+    for (fake, stored) in [
+        (
+            "legacy-stale",
+            r#"{"binary":"local","binary":"unsupported-fixture","local_service":"service"}"#,
+        ),
+        (
+            "legacy-no-listener",
+            r#"{"binary":"local","local_service\u0000tail":"service","local_service":"undeclared"}"#,
+        ),
+    ] {
+        agent
+            .db
+            .0
+            .execute(
+                "update services set profile_json = ? where id = ?",
+                (stored, fake),
+            )
+            .unwrap();
+    }
     for (fake, reason) in [
         ("reused", "start identity"),
         ("legacy-stale", "launch"),
@@ -340,6 +359,9 @@ fn stale_identity_refuses_stop_before_changing_intent() {
             .unwrap();
         assert_eq!(stale["alive"], false);
         assert_eq!(stale["state"], "running");
+        if fake != "reused" {
+            assert!(agent.db.identity(fake).unwrap().is_none());
+        }
     }
     agent.reconcile().unwrap();
     assert!(agent.managed[real_id].group.leader_live().unwrap());
@@ -449,6 +471,53 @@ fn rust_reopens_active_service_with_the_same_persisted_identity() {
     assert!(list[0]["alive"].as_bool().unwrap());
     assert_eq!(lab.read_ready("service"), endpoint_before);
     assert!(lab.agent().stop(stop(&created, 0.0)).unwrap().gone);
+}
+
+#[test]
+fn legacy_operational_profiles_list_and_stop_with_recorded_identity() {
+    for stored in [
+        r#"{"binary":"local","binary":"unsupported-fixture","local_service":"fake"}"#,
+        r#"{"binary":"local","local_service\u0000tail":"fake","local_service":"undeclared"}"#,
+    ] {
+        let mut lab = Lab::new();
+        fs::create_dir(lab.root.join("fake")).unwrap();
+        lab.declare("fake", PORT, "drain", "operational");
+        let created = lab.service("fake", PORT, &[]);
+        let worker = lab.read_ready("fake");
+        lab.agent()
+            .db
+            .0
+            .execute(
+                "update services set profile_json = ? where id = ?",
+                (stored, id(&created)),
+            )
+            .unwrap();
+
+        // This socket-free test uses the identity recorded during Rust launch.
+        let list = reopen_and_list(&mut lab, &created);
+        for key in ["id", "pid", "port", "model_path"] {
+            assert_eq!(list[0][key], created[key]);
+        }
+        assert_eq!(list[0]["alive"], true);
+        assert_eq!(list[0]["profile_fp"], "08761aa9ec0effa8");
+        assert_eq!(lab.read_ready("fake"), worker);
+        let report = lab.agent().stop(stop(&created, 2.0)).unwrap();
+        assert!(report.gone && !report.killed);
+        assert_eq!(wait_file(&lab.root.join("fake/drained")), b"done");
+        for pid in [&created["pid"], &worker["pid"]] {
+            assert!(!Path::new(&format!("/proc/{}", pid.as_i64().unwrap())).exists());
+        }
+
+        let agent = lab.agent();
+        agent.reconcile().unwrap();
+        assert_eq!(agent.list().unwrap(), json!([]));
+        let rows = agent.db.rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id(&created));
+        assert_eq!(rows[0].state, "stopped");
+        assert_eq!(rows[0].profile.as_deref(), Some(stored));
+        assert!(agent.db.identity(id(&created)).unwrap().is_none());
+    }
 }
 
 fn reopen_and_list(lab: &mut Lab, created: &Value) -> Value {
