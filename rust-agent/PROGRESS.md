@@ -454,3 +454,48 @@ git diff --check
 Formatting, strict offline Clippy, offline tests (18 unit and 4 preflight), the offline locked build and `git diff --check` exited 0. The socket-free Python subset passed all five tests. The packaged binary matched SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`. The focused packaged run exited 1 with six `EPERM` errors across three tests. Each fixture verified the package checksum and then failed opening the fake CP's first loopback socket before either agent started. The full packaged suite for this slice remains unrun.
 
 Independent coordinator verification supersedes the sandbox limitation: `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (18 unit + 4 preflight), `cargo build --offline --locked`, and the full sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` packaged v0.9.7 run passed (31 tests, 376.846 seconds, exit 0). Evidence: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-numeric-extremes-independent.log` and `.rc`. Both-direction accepted-case handoffs and exact overflow error/launch assertions passed. Reviewed tests/docs only; production behavior unchanged. Starting-tip trial merge against fetched main bf54c6156 was clean; merged-tree execution remains unverified. Gate 2 remains open. Next bounded slice: inventory existing string-value coverage, then characterize a small missing control-escape/Unicode value corpus against the packaged oracle, including exact storage/fingerprints and healthy handoffs; do not change write policy or generalize beyond tested inputs.
+
+## Profile string values
+
+The [three-request corpus](tests/fingerprint_string_values.json) places strings in a local profile's `intent.values`. The earlier corpus already covers common escapes, composed and combining text, U+2028/U+2029, an emoji and a NUL in `extra_flags`. The new NUL case puts text on both sides of the NUL and adds hexadecimal spellings for short escapes and lowercase storage of other control escapes. The raw JSON boundary corpus already exercises lone surrogates.
+
+| Case | Source-backed create behavior and stored `intent.values` | Fingerprint from stored bytes |
+| --- | --- | --- |
+| `escaped_controls` | Both 201. Exact array `["pre\u0000post","\b\t\n\f\r","\u000b\u001b\u001e"]`. | `52a8edd0139f0b3f` |
+| `unicode_scalars` | Both 201. Stored as literal UTF-8 for U+007F, U+0080, U+07FF, U+0800, U+D7FF, U+E000, U+FFFF, U+10000 and U+10FFFF, in that order. The last two enter as the minimum and maximum surrogate pairs. U+FFFF and U+10FFFF are noncharacters. The corpus pins the complete UTF-8 profile text. | `28ffa568dcce4cec` |
+| `raw_control` | Hemlock 201 and storage `["before\u001fafter"]` from a literal U+001F wire byte. Rust 400 in request extraction before launch, with exact body `Failed to parse the request body as JSON: control character (\u0000-\u001F) found while parsing a string at line 1 column 108`. | `b276611decdc1348` from Hemlock's stored text in both engines |
+
+Hemlock v2.16.0 at `c139c6c186002dbcd40616a5e24e729c6679e30c` scans string bytes to the closing quote and copies an unescaped nonzero control byte. Its escape decoder combines surrogate pairs, emits UTF-8 and passes the decoded byte length to the string constructor. Its serializer uses that length, including for NUL inside a value, and emits short escapes or lowercase hexadecimal escapes for C0 controls. Witchgrid v0.9.7 reads the raw body, parses it in the create handler, stringifies the profile for SQLite and parses the stored profile to compute the listing hash. Rust's `WriteJson` first uses serde_json's `RawValue` scanner, which rejects the unescaped control byte before typed decoding. [Hemlock decoder and serializer](https://github.com/hemlang/hemlock/blob/c139c6c186002dbcd40616a5e24e729c6679e30c/runtime/src/builtins_serialization.c) · [HTTP body](../agent/http_server.hml#L67) · [Create handler](../agent/services.hml#L2184) · [Profile storage](../agent/services.hml#L933) · [Fingerprint](../agent/fingerprint.hml) · [Rust extraction](src/main.rs#L33)
+
+The packaged fixture asserts exact SQLite bytes and listing fingerprints after create, takeover and handback. Both creation directions cover the two accepted requests. The Hemlock creation direction also covers takeover and handback for the row created from the literal control byte. The same direct endpoint, service ID, leader and worker PIDs, group, session, start ticks and launch-marker count must survive each handoff. For the Rust rejection, the exact response body and exact sets of listed and stored services and the marker count cover the expectation that the rejected request creates no row or workload. These assertions characterize the existing JSON write policy.
+
+### Verification
+
+The socket-free [fingerprint probe](tests/fingerprint_source.hml) reproduced all three Hemlock storage strings and fingerprints. A compiled source probe called v0.9.7 `http_server.hml::dispatch` and `services.hml::make_handlers` using a private SQLite DB and a bounded fake process with no listener. All three creates returned 201 and their 200 listings and SQLite bytes matched the corpus. A scratch Rust test called `WriteJson<Start>::from_request`, compared both successful storage strings and the exact 400 response, and verified all three Rust fingerprints from Hemlock's stored text. These checks used compiled source and the Rust extractor. Packaged HTTP behavior and process handoffs for this slice still require runtime verification.
+
+Run from `rust-agent/`.
+
+```sh
+scratch=$(mktemp -d /tmp/witchgrid-string-cargo.XXXXXX)
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+  CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+  bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+rmdir -- "$scratch"
+
+scratch=$(mktemp -d /tmp/witchgrid-string-oracle.XXXXXX)
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+sha256sum "$oracle"
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py FingerprintStringValuesRelease
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation FingerprintCorpus \
+  FixtureRegressions.test_request_uses_http_connection_and_closes_it
+rmdir -- "$scratch"
+git diff --check
+```
+
+On Linux 7.2.10-sabre+ with Rust and Cargo 1.94.0, all four Cargo checks and `git diff --check` exited 0. The Rust tests passed 18 unit and 4 preflight cases. Python 3.10.12 passed all five socket-free tests. The package matched SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`. Both focused cases verified the copied package and failed opening the fake CP's first loopback socket with `EPERM` (exit 1, two errors before either agent started). The full packaged run for this slice remains unrun.
+
+Gate 2 remains open. The smallest next check is an independent run of `FingerprintStringValuesRelease` against the pinned package on a loopback-capable runner. The latest coordinator `git_pr_state` reported a clean trial merge against fetched main `bf54c6156`. Merged-tree execution remains unverified.
+
+Independent coordinator verification supersedes the sandbox limitation: `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (18 unit + 4 preflight), `cargo build --offline --locked`, and the full sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` against checksum-pinned packaged v0.9.7 passed (33 tests, 388.898 seconds, exit 0). Durable command, output and status: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-string-values-independent.sh`, `.log`, `.rc`. Exact UTF-8 storage/fingerprints and both-direction accepted-request healthy handoffs passed; Hemlock's literal U+001F request succeeds and its escaped stored row survives Rust takeover/handback, while Rust rejects the raw request with the pinned 400 body and no additional workload or service row. Reviewed four-file tests/docs increment; no production policy change. Starting-tip trial merge against fetched main bf54c6156 was clean; merged execution unverified. Next bounded milestone is a source-to-corpus Gate 2 closure audit, documenting concrete remaining canonical paths or required approved deviations; do not claim universal compatibility or open a replacement PR.

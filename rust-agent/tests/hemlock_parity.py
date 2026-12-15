@@ -31,6 +31,7 @@ FINGERPRINT_CORPUS = Path(__file__).with_name("fingerprint_corpus.json")
 FINGERPRINT_KEY_CASES = Path(__file__).with_name("fingerprint_key_cases.json")
 FINGERPRINT_NUMERIC_CASES = Path(__file__).with_name("fingerprint_numeric_cases.json")
 FINGERPRINT_NUMERIC_EXTREMES = Path(__file__).with_name("fingerprint_numeric_extremes.json")
+FINGERPRINT_STRING_VALUES = Path(__file__).with_name("fingerprint_string_values.json")
 JSON_BOUNDARY_CASES = Path(__file__).with_name("json_boundary_cases.json")
 NODE = "offline-fixture"
 LITERAL = "space ; $(touch shell-was-used) *"
@@ -569,11 +570,15 @@ class RawFingerprintRelease(unittest.TestCase):
                 # Preserve the raw tokens, including numbers, escapes and duplicate keys.
                 raw = case["request_json"]
                 if raw.startswith("{"):
-                    raw = f'{{"port":{port},"gpus":[],' + raw[1:]
+                    # Keep profile error columns independent of the dynamic port.
+                    raw = raw[:-1] + f',"port":{port},"gpus":[]}}'
                 status, body = request(lab.agent_port, "POST", "/services", raw.encode("utf-8"),
                                        timeout=8, raw_response=True)
                 print(json.dumps({"case": name, "origin": origin, "post_status": status}), flush=True)
-                self.assertEqual(status, case[origin]["status"], (name, origin, body))
+                expected = case[origin]
+                self.assertEqual(status, expected["status"], (name, origin, body))
+                if "error_body" in expected:
+                    self.assertEqual(body, expected["error_body"].encode("utf-8"), (name, origin))
                 if status == 201:
                     record = json.loads(body)
                     self.assertEqual((record["profile"], record["port"]), (name, port))
@@ -721,6 +726,17 @@ class FingerprintNumericExtremesRelease(RawFingerprintRelease):
                         self.assertEqual(list(lab.markers()), [])
                         with lab.read_db() as db:
                             self.assertEqual(db.execute("select * from rust_local_identity").fetchall(), [])
+
+
+class FingerprintStringValuesRelease(RawFingerprintRelease):
+    corpus = FINGERPRINT_STRING_VALUES
+    device = "fingerprint-string-values"
+
+    def test_hemlock_create_rust_takeover_hemlock_handback(self):
+        self.check_raw_cases(("hemlock", "rust", "hemlock"))
+
+    def test_rust_create_hemlock_takeover_rust_handback_and_reject_raw_control(self):
+        self.check_raw_cases(("rust", "hemlock", "rust"))
 
 
 class JsonBoundaryRelease(RawFingerprintRelease):
