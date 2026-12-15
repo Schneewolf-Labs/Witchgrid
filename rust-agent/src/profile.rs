@@ -23,9 +23,9 @@ pub fn read_stored_operational(json: &str) -> serde_json::Result<Value> {
     let raw = serde_json::from_str(json)?;
     let mut profile = parse_value(raw, None, 0)?;
     let entries = legacy_entries(raw.get())?;
-    // These two fields identify a stored local service. Keep existing
-    // decoding for all other fields, including placement and pin data.
-    for key in ["binary", "local_service"] {
+    // The engine and service identify the live workload. The pin is used
+    // only when reconciling a verified-gone workload.
+    for key in ["binary", "local_service", "pin"] {
         if let Some(value) = legacy_field(&entries, key) {
             profile[key] = parse_value(value, None, 1)?;
         }
@@ -36,9 +36,8 @@ pub fn read_stored_operational(json: &str) -> serde_json::Result<Value> {
 pub fn recovery_profile(json: &str) -> serde_json::Result<(String, bool)> {
     let raw: &RawValue = serde_json::from_str(json)?;
     let mut stored = String::new();
-    let (_, legacy_operational_keys) =
-        store_object(object_entries(raw.get())?, &mut stored, 0, true)?;
-    Ok((stored, legacy_operational_keys))
+    let (_, prune_previous) = store_object(object_entries(raw.get())?, &mut stored, 0, true)?;
+    Ok((stored, prune_previous))
 }
 
 // RawValue keeps the signed integer token intact and lets serde_json handle JSON
@@ -129,7 +128,7 @@ fn store_object(
     recovering: bool,
 ) -> serde_json::Result<(Value, bool)> {
     let mut object = Map::new();
-    let mut legacy_operational_keys = false;
+    let mut prune_previous = false;
     let last: HashMap<_, _> = entries
         .iter()
         .enumerate()
@@ -140,10 +139,9 @@ fn store_object(
         let prefix = key_prefix(key);
         let duplicate = last[key.as_str()] != index;
         // Recovery preserves these top-level entries in wire order and
-        // truncates their keys as Hemlock does. Other fields keep their
-        // existing serialization, including last-wins duplicate pins.
-        let stored_key = if recovering && matches!(prefix, "binary" | "local_service") {
-            legacy_operational_keys |= prefix != key || duplicate;
+        // truncates their keys as Hemlock does.
+        let stored_key = if recovering && matches!(prefix, "binary" | "local_service" | "pin") {
+            prune_previous |= prefix != key || duplicate;
             prefix
         } else if duplicate {
             parse_value(raw, None, depth + 1)?;
@@ -158,7 +156,7 @@ fn store_object(
         object.insert(key.clone(), parse_value(raw, Some(out), depth + 1)?);
     }
     out.push('}');
-    Ok((Value::Object(object), legacy_operational_keys))
+    Ok((Value::Object(object), prune_previous))
 }
 
 fn parse_value(
@@ -416,10 +414,11 @@ mod tests {
         let profile = read_stored_operational(json).unwrap();
         assert_eq!(profile["binary"], "local");
         assert_eq!(profile["local_service"], "fake");
-        assert_eq!(profile["pin"]["node_id"], "last");
+        assert_eq!(profile["pin"]["node_id"], "first");
         let ordinary = parse_value(serde_json::from_str(json).unwrap(), None, 0).unwrap();
         assert_eq!(ordinary["binary"], "unsupported-fixture");
         assert_eq!(ordinary["local_service"], "undeclared");
+        assert_eq!(ordinary["pin"]["node_id"], "last");
 
         let json = r#"{"binary":null,"binary":"local","local_service":"fake"}"#;
         assert!(read_stored_operational(json).unwrap()["binary"].is_null());

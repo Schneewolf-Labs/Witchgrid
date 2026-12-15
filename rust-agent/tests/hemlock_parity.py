@@ -807,8 +807,7 @@ def legacy_pins(first_port, second_port, first_gpus=(), second_gpus=()):
     local = '{"binary":"local","local_service":"fake"'
     prefix = local + ',"pin":' + first
     return (prefix + r',"p\u0069n":' + second + '}',
-            prefix + ',"pin":' + second + '}',
-            local + ',"pin":' + second + '}')
+            prefix + ',"pin":' + second + '}')
 
 
 class LegacyOperationalKeyRelease(unittest.TestCase):
@@ -828,7 +827,7 @@ class LegacyOperationalKeyRelease(unittest.TestCase):
     def test_duplicate_decoded_pin_preserves_live_placement(self):
         # A same-node pin with placement different from the live row is inert
         # while the process is healthy. The competing pin names another node.
-        wire, stored, _ = legacy_pins(19097, 19098)
+        wire, stored = legacy_pins(19097, 19098)
         self.check_live_handoff("duplicate_pin", wire, stored)
 
     def check_live_handoff(self, name, wire, stored_text, *, verify_stop=False, legacy_text=None):
@@ -971,6 +970,9 @@ class LegacyRecoveryRelease(unittest.TestCase):
     def test_nul_local_service_boot_and_watchdog_with_auto_restart_disabled(self):
         self.compare_recovery("nul_local_service", auto_restart=False)
 
+    def test_duplicate_pin_boot_and_watchdog_with_auto_restart_disabled(self):
+        self.compare_recovery("duplicate_pin", auto_restart=False)
+
     def compare_recovery(self, case, *, auto_restart=True):
         for phase in ("boot", "watchdog"):
             for engine in ("hemlock", "rust"):
@@ -985,7 +987,7 @@ class LegacyRecoveryRelease(unittest.TestCase):
                 candidate = available_port()
                 if candidate not in ports:
                     ports.append(candidate)
-            wire, hemlock_text, rust_pin_text = legacy_pins(*ports[1:], [4, 2], [7])
+            wire, hemlock_text = legacy_pins(*ports[1:], [4, 2], [7])
         elif case == "duplicate_binary":
             wire, hemlock_text = LEGACY_BINARY_WIRE, LEGACY_BINARY_STORED
         else:
@@ -1082,7 +1084,6 @@ class LegacyRecoveryRelease(unittest.TestCase):
                 return True
 
         deadline(lambda: all(exited(member) for member in before))
-        rust_pin = pin_collision and engine == "rust"
         if phase == "boot":
             self.assertEqual(rows(), {service_id: original})
             # Keep the release heartbeat beyond this test's boot observation.
@@ -1092,7 +1093,7 @@ class LegacyRecoveryRelease(unittest.TestCase):
         else:
             if auto_restart:
                 deadline(lambda: any(key != service_id and row[2] == 1 for key, row in rows().items())
-                         and (rust_pin or service_id not in rows()))
+                         and service_id not in rows())
             elif engine == "hemlock":
                 registrations = len(lab.server.registrations)
                 deadline(lambda: len(lab.server.registrations) >= registrations + 2)
@@ -1114,17 +1115,9 @@ class LegacyRecoveryRelease(unittest.TestCase):
             replacement = listed[0]
             new_id, new_pid = replacement["id"], replacement["pid"]
             self.assertNotEqual(new_id, service_id)
-            if rust_pin:
-                # Rust uses the last pin, which names another node, and writes only that pin.
-                expected = {service_id: (pid, "dead", *original[2:])}
-                new_text = rust_pin_text
-                live_port, live_gpus = port, gpus
-            else:
-                expected = {}
-                new_text = hemlock_text
-                live_port, live_gpus = (ports[1], [4, 2]) if pin_collision else (port, gpus)
-            expected[new_id] = (new_pid, "running", 1, live_port,
-                                json.dumps(live_gpus, separators=(",", ":")), new_text.encode())
+            live_port, live_gpus = (ports[1], [4, 2]) if pin_collision else (port, gpus)
+            expected = {new_id: (new_pid, "running", 1, live_port,
+                                 json.dumps(live_gpus, separators=(",", ":")), hemlock_text.encode())}
             self.assertEqual(stored, expected)
             check_listing(replacement, new_id, new_pid, live_port, live_gpus, True)
             after = workload(live_port, live_gpus, new_pid)

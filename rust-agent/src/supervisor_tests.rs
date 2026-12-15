@@ -330,6 +330,10 @@ fn stale_identity_refuses_stop_before_changing_intent() {
         .unwrap();
     for (fake, stored) in [
         (
+            "reused",
+            r#"{"binary":"local","local_service":"service","pin":{"node_id":"offline-fixture","port":49172,"gpus":[4,2]},"pin":{"node_id":"other-fixture"}}"#,
+        ),
+        (
             "legacy-stale",
             r#"{"binary":"local","binary":"unsupported-fixture","local_service":"service"}"#,
         ),
@@ -543,83 +547,125 @@ fn legacy_operational_profiles_list_and_stop_with_recorded_identity() {
 #[test]
 fn verified_gone_legacy_profiles_recover_at_boot_and_on_watchdog() {
     for (original, replacement) in LEGACY_OPERATIONAL_PROFILES {
-        for boot in [true, false] {
-            for auto_restart in [true, false] {
-                let mut lab = Lab::new();
-                let work = lab.root.join("fake");
-                fs::create_dir(&work).unwrap();
-                lab.declare("fake", PORT, "ignore", "original");
-                let created = lab.service("fake", PORT, &[1]);
-                lab.read_ready("fake");
-                let old_id = id(&created);
-                let agent = lab.agent();
-                agent.settings(Some(auto_restart)).unwrap();
-                agent
-                    .db
-                    .0
-                    .execute(
-                        "update services set profile_json = ? where id = ?",
-                        (original, old_id),
-                    )
-                    .unwrap();
-                agent.reconcile().unwrap();
-                assert_eq!(agent.list().unwrap()[0]["id"], old_id);
-                assert_eq!(
-                    agent.db.rows().unwrap()[0].profile.as_deref(),
-                    Some(original)
-                );
+        check_legacy_recovery(original, replacement, PORT, &[1]);
+    }
+}
 
-                lab.hard_stop(&created);
-                fs::remove_file(work.join("ready")).unwrap();
-                if boot {
-                    // Model a release row without a Rust identity record.
-                    lab.agent().db.forget_identity(old_id).unwrap();
-                    lab.agent.take();
-                    lab.open();
-                }
-                lab.declare("fake", PORT, "ignore", "replacement");
-                let agent = lab.agent();
-                agent.reconcile().unwrap();
-                agent.reconcile().unwrap();
-                let listed = agent.list().unwrap();
-                let stored: Vec<(String, String, u32, u16, String, String)> = agent.db.0
-                    .prepare("select id, state, restart_count, port, gpus_json, profile_json from services")
-                    .unwrap()
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
-                        row.get(4)?, row.get(5)?)))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap();
-                assert_eq!(stored.len(), 1);
-                let (id, state, restarts, port, gpus, bytes) = &stored[0];
+#[test]
+fn verified_gone_duplicate_pins_recover_at_boot_and_on_watchdog() {
+    let original = r#"{"binary":"local","local_service":"fake","pin":{"node_id":"offline-fixture","port":49172,"gpus":[4,2]},"p\u0069n":{"node_id":"other-fixture","port":49173,"gpus":[7]}}"#;
+    let replacement = r#"{"binary":"local","local_service":"fake","pin":{"node_id":"offline-fixture","port":49172,"gpus":[4,2]},"pin":{"node_id":"other-fixture","port":49173,"gpus":[7]}}"#;
+    check_legacy_recovery(original, replacement, OTHER, &[4, 2]);
+}
+
+fn check_legacy_recovery(
+    original: &str,
+    replacement: &str,
+    replacement_port: u16,
+    replacement_gpus: &[u32],
+) {
+    for boot in [true, false] {
+        for auto_restart in [true, false] {
+            let mut lab = Lab::new();
+            let work = lab.root.join("fake");
+            fs::create_dir(&work).unwrap();
+            lab.declare("fake", PORT, "ignore", "original");
+            let created = lab.service("fake", PORT, &[1]);
+            let original_worker = lab.read_ready("fake");
+            let old_id = id(&created);
+            let agent = lab.agent();
+            agent.settings(Some(auto_restart)).unwrap();
+            agent
+                .db
+                .0
+                .execute(
+                    "update services set profile_json = ? where id = ?",
+                    (original, old_id),
+                )
+                .unwrap();
+            agent.reconcile().unwrap();
+            let live = agent.list().unwrap();
+            assert_eq!(live.as_array().unwrap().len(), 1);
+            assert_eq!(live[0]["id"], old_id);
+            assert_eq!(live[0]["pid"], created["pid"]);
+            assert_eq!(live[0]["port"], PORT);
+            assert_eq!(live[0]["gpus"], json!([1]));
+            assert_eq!(live[0]["alive"], true);
+            assert_eq!(
+                agent.db.rows().unwrap()[0].profile.as_deref(),
+                Some(original)
+            );
+            assert_eq!(lab.read_ready("fake"), original_worker);
+
+            lab.hard_stop(&created);
+            fs::remove_file(work.join("ready")).unwrap();
+            if boot {
+                // Model a release row without a Rust identity record.
+                lab.agent().db.forget_identity(old_id).unwrap();
+                lab.agent.take();
+                lab.open();
+            }
+            lab.declare("fake", PORT, "ignore", "replacement");
+            let agent = lab.agent();
+            agent.reconcile().unwrap();
+            agent.reconcile().unwrap();
+            let listed = agent.list().unwrap();
+            let stored: Vec<(String, String, u32, u16, String, String)> = agent
+                .db
+                .0
+                .prepare(
+                    "select id, state, restart_count, port, gpus_json, profile_json from services",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(stored.len(), 1);
+            let (id, state, restarts, port, gpus, bytes) = &stored[0];
+            if auto_restart {
+                assert_ne!(id, old_id);
+                assert_eq!(*port, replacement_port);
+                assert_eq!(gpus, &json!(replacement_gpus).to_string());
+                assert_eq!(
+                    (state.as_str(), *restarts, bytes.as_str()),
+                    ("running", 1, replacement)
+                );
+                assert_eq!(listed.as_array().unwrap().len(), 1);
+                assert_eq!(listed[0]["id"], id.as_str());
+                assert_eq!(listed[0]["port"], replacement_port);
+                assert_eq!(listed[0]["gpus"], json!(replacement_gpus));
+                assert_eq!(listed[0]["alive"], true);
+                assert_eq!(listed[0]["profile_fp"], "08761aa9ec0effa8");
+                assert!(agent.db.identity(old_id).unwrap().is_none());
+                let (boot_id, pid, ticks) = agent.db.identity(id).unwrap().unwrap();
+                assert_eq!(boot_id, agent.boot.id);
+                assert_eq!(listed[0]["pid"], pid);
+                assert_ne!(json!(pid), created["pid"]);
+                assert_eq!(ticks, agent.managed[id].group.ticks);
+                let ready = lab.read_ready("fake");
+                assert_eq!(ready["pid"], pid);
+                assert_eq!(ready["device"], "replacement");
+                assert_eq!(ready["port"], replacement_port.to_string());
+                assert_eq!(ready["cuda"], gpu_csv(replacement_gpus));
+            } else {
+                assert_eq!(id, old_id);
                 assert_eq!((*port, gpus.as_str()), (PORT, "[1]"));
-                if auto_restart {
-                    assert_ne!(id, old_id);
-                    assert_eq!(
-                        (state.as_str(), *restarts, bytes.as_str()),
-                        ("running", 1, replacement)
-                    );
-                    assert_eq!(listed.as_array().unwrap().len(), 1);
-                    assert_eq!(listed[0]["id"], id.as_str());
-                    assert_eq!(listed[0]["alive"], true);
-                    assert_eq!(listed[0]["profile_fp"], "08761aa9ec0effa8");
-                    assert!(agent.db.identity(old_id).unwrap().is_none());
-                    let (_, pid, ticks) = agent.db.identity(id).unwrap().unwrap();
-                    assert_ne!(json!(pid), created["pid"]);
-                    assert_eq!(ticks, agent.managed[id].group.ticks);
-                    let ready = lab.read_ready("fake");
-                    assert_eq!(ready["pid"], pid);
-                    assert_eq!(ready["device"], "replacement");
-                    assert_eq!(ready["cuda"], "1");
-                } else {
-                    assert_eq!(id, old_id);
-                    assert_eq!(
-                        (state.as_str(), *restarts, bytes.as_str()),
-                        ("dead", 0, original)
-                    );
-                    assert_eq!(listed, json!([]));
-                    assert!(!work.join("ready").exists());
-                }
+                assert_eq!(
+                    (state.as_str(), *restarts, bytes.as_str()),
+                    ("dead", 0, original)
+                );
+                assert_eq!(listed, json!([]));
+                assert!(!work.join("ready").exists());
             }
         }
     }

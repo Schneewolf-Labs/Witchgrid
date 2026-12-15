@@ -621,8 +621,8 @@ impl Supervisor {
                 continue;
             }
             let result = (|| {
-                // Hemlock can persist a launch on this node with a pin for
-                // another node. Only a pin for this node overrides that row.
+                // Stored decoding selects the first pin. It overrides the
+                // persisted placement only when it names this node.
                 let pin = if profile["pin"]["node_id"] == self.node {
                     self.pin(&profile)?
                 } else {
