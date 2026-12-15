@@ -289,14 +289,16 @@ class Fixture:
                 owner.wait(timeout=4)
         self.owner = None
 
-    def agent(self, engine):
+    def agent(self, engine, *, heartbeat_seconds=1, workload_ports=()):
         assert self.owner is None, "previous agent must be reaped before any handoff"
         self.agent_port = available_port()
+        while self.agent_port in workload_ports:
+            self.agent_port = available_port()
         env = self.env() | {
             "WITCHGRID_CP_URL": f"http://127.0.0.1:{self.server.server_port}",
             "WITCHGRID_AGENT_URL": f"http://127.0.0.1:{self.agent_port}",
             "WITCHGRID_AGENT_HOST": "127.0.0.1", "WITCHGRID_AGENT_PORT": str(self.agent_port),
-            "WITCHGRID_NODE_ID": NODE, "WITCHGRID_HEARTBEAT_SECONDS": "1",
+            "WITCHGRID_NODE_ID": NODE, "WITCHGRID_HEARTBEAT_SECONDS": str(heartbeat_seconds),
             "WITCHGRID_DATA_DIR": str(self.root / "state"),
             "WITCHGRID_LOCAL_SERVICES": str(self.root / "declarations"),
             "WITCHGRID_MODEL_DIR": str(self.root / "models"),
@@ -791,37 +793,43 @@ class ReleaseParity(unittest.TestCase):
             self.assertEqual((lab.root / "work/drained").read_text(), "done")
 
 
-class LegacyOperationalKeyRelease(unittest.TestCase):
-    LOCAL_FP = "08761aa9ec0effa8"
+LEGACY_BINARY_WIRE = r'{"binary":"local","b\u0069nary":"unsupported-fixture","local_service":"fake"}'
+LEGACY_BINARY_STORED = '{"binary":"local","binary":"unsupported-fixture","local_service":"fake"}'
+LEGACY_LOCAL_WIRE = r'{"binary":"local","local_service\u0000tail":"fake","local_service":"undeclared"}'
+LEGACY_LOCAL_STORED = '{"binary":"local","local_service":"fake","local_service":"undeclared"}'
+LOCAL_FP = "08761aa9ec0effa8"
 
+
+def legacy_pins(first_port, second_port, first_gpus=(), second_gpus=()):
+    first = json.dumps({"node_id": NODE, "port": first_port, "gpus": first_gpus}, separators=(",", ":"))
+    second = json.dumps({"node_id": "other-fixture", "port": second_port, "gpus": second_gpus},
+                        separators=(",", ":"))
+    local = '{"binary":"local","local_service":"fake"'
+    prefix = local + ',"pin":' + first
+    return (prefix + r',"p\u0069n":' + second + '}',
+            prefix + ',"pin":' + second + '}',
+            local + ',"pin":' + second + '}')
+
+
+class LegacyOperationalKeyRelease(unittest.TestCase):
     # Before legacy operational decoding, Rust hid these live rows and
     # refused stop with HTTP 400. Require parity through handback and stop.
     def test_duplicate_decoded_binary_handoff_and_stop(self):
         self.check_live_handoff(
-            "duplicate_binary",
-            r'{"binary":"local","b\u0069nary":"unsupported-fixture","local_service":"fake"}',
-            '{"binary":"local","binary":"unsupported-fixture","local_service":"fake"}',
-            verify_stop=True,
+            "duplicate_binary", LEGACY_BINARY_WIRE, LEGACY_BINARY_STORED, verify_stop=True,
         )
 
     def test_nul_local_service_handoff_and_stop(self):
-        wire = r'{"binary":"local","local_service\u0000tail":"fake","local_service":"undeclared"}'
         self.check_live_handoff(
-            "nul_local_service", wire,
-            '{"binary":"local","local_service":"fake","local_service":"undeclared"}',
-            verify_stop=True, legacy_text=wire,
+            "nul_local_service", LEGACY_LOCAL_WIRE, LEGACY_LOCAL_STORED,
+            verify_stop=True, legacy_text=LEGACY_LOCAL_WIRE,
         )
 
     def test_duplicate_decoded_pin_preserves_live_placement(self):
         # A same-node pin with placement different from the live row is inert
         # while the process is healthy. The competing pin names another node.
-        first = f'{{"node_id":"{NODE}","port":19097,"gpus":[]}}'
-        second = '{"node_id":"other-fixture","port":19098,"gpus":[]}'
-        prefix = '{"binary":"local","local_service":"fake","pin":' + first
-        self.check_live_handoff(
-            "duplicate_pin", prefix + r',"p\u0069n":' + second + '}',
-            prefix + ',"pin":' + second + '}',
-        )
+        wire, stored, _ = legacy_pins(19097, 19098)
+        self.check_live_handoff("duplicate_pin", wire, stored)
 
     def check_live_handoff(self, name, wire, stored_text, *, verify_stop=False, legacy_text=None):
         with fixture() as lab:
@@ -886,7 +894,7 @@ class LegacyOperationalKeyRelease(unittest.TestCase):
                 self.assertEqual((row["id"], row["pid"], row["port"], row["model_path"]),
                                  (service_id, pid, port, "local:fake"))
                 self.assertEqual((row["state"], row["alive"], row["binary"], row["profile_fp"]),
-                                 ("running", True, "local", self.LOCAL_FP))
+                                 ("running", True, "local", LOCAL_FP))
 
             check_state("hemlock_create")
             lab.handoff()
@@ -945,6 +953,200 @@ class LegacyOperationalKeyRelease(unittest.TestCase):
             with lab.read_db() as db:
                 self.assertEqual(stored_profiles(db), [(service_id, stored_text.encode("utf-8"))])
                 self.assertEqual(identities(db), [])
+
+
+class LegacyRecoveryRelease(unittest.TestCase):
+    def test_duplicate_binary_boot_and_watchdog_recovery(self):
+        self.compare_recovery("duplicate_binary")
+
+    def test_nul_local_service_boot_and_watchdog_recovery(self):
+        self.compare_recovery("nul_local_service")
+
+    def test_duplicate_pin_boot_and_watchdog_placement(self):
+        self.compare_recovery("duplicate_pin")
+
+    def test_duplicate_binary_boot_and_watchdog_with_auto_restart_disabled(self):
+        self.compare_recovery("duplicate_binary", auto_restart=False)
+
+    def compare_recovery(self, case, *, auto_restart=True):
+        for phase in ("boot", "watchdog"):
+            for engine in ("hemlock", "rust"):
+                with self.subTest(case=case, phase=phase, engine=engine, auto_restart=auto_restart), fixture() as lab:
+                    self.check_recovery(lab, case, phase, engine, auto_restart)
+
+    def check_recovery(self, lab, case, phase, engine, auto_restart):
+        pin_collision = case == "duplicate_pin"
+        ports = [available_port()]
+        if pin_collision:
+            while len(ports) < 3:
+                candidate = available_port()
+                if candidate not in ports:
+                    ports.append(candidate)
+            wire, hemlock_text, rust_pin_text = legacy_pins(*ports[1:], [4, 2], [7])
+        elif case == "duplicate_binary":
+            wire, hemlock_text = LEGACY_BINARY_WIRE, LEGACY_BINARY_STORED
+        else:
+            wire, hemlock_text = LEGACY_LOCAL_WIRE, LEGACY_LOCAL_STORED
+
+        def rows():
+            with lab.read_db() as db:
+                return {row[0]: row[1:] for row in db.execute(
+                    "select id, pid, state, restart_count, port, gpus_json, cast(profile_json as blob) from services"
+                )}
+
+        def identities():
+            with lab.read_db() as db:
+                return db.execute("select service_id, boot_id, pid, start_ticks from rust_local_identity").fetchall()
+
+        def listing():
+            status, listed = lab.call("GET", "/services")
+            self.assertEqual(status, 200, listed)
+            return listed
+
+        def workload(port, gpus, leader):
+            worker = lab.inspect(port)
+            self.assertEqual((worker["bind"], worker["PORT"], worker["argv"], worker["DEVICE"],
+                              worker["CUDA_VISIBLE_DEVICES"]),
+                             (["127.0.0.1", port], str(port), [LITERAL, f"port={port}"], case,
+                              ",".join(map(str, gpus))))
+            worker_pid = worker["pid"]
+            self.assertNotEqual(leader, worker_pid)
+            group = [(pid, *stat(pid)[1:]) for pid in (leader, worker_pid)]
+            for _, pgid, session, _ in group:
+                self.assertEqual((pgid, session), (leader, leader))
+            return group
+
+        def check_listing(row, service_id, pid, port, gpus, alive):
+            keys = ("id", "pid", "port", "gpus", "profile", "model_path", "state", "alive", "binary", "profile_fp")
+            self.assertEqual(tuple(row[key] for key in keys),
+                             (service_id, pid, port, gpus, case, "local:fake", "running", alive, "local", LOCAL_FP))
+
+        port, gpus = ports[0], [1]
+        lab.declare(port, case)
+        lab.agent("hemlock", heartbeat_seconds=120, workload_ports=ports)
+        envelope = json.dumps({"profile_name": case, "port": port, "gpus": gpus})
+        status, created = lab.call("POST", "/services", (envelope[:-1] + ',"profile":' + wire + '}').encode())
+        self.assertEqual(status, 201, created)
+        service_id, pid = created["id"], created["pid"]
+        before = workload(port, gpus, pid)
+        self.assertEqual(rows(), {service_id: (pid, "running", 0, port, "[1]", hemlock_text.encode())})
+        if not auto_restart:
+            self.assertEqual(lab.call("PUT", "/settings", {"auto_restart": False}), (200, {"auto_restart": False}))
+        lab.handoff()
+
+        source_text = hemlock_text
+        if case == "nul_local_service":
+            # Exercise the same pre-policy escaped bytes as the live handoff.
+            source_text = wire
+            path = lab.root / "state/witchgrid-agent.db"
+            with contextlib.closing(sqlite3.connect(path, timeout=2)) as db, db:
+                self.assertEqual(db.execute("update services set profile_json = ? where id = ?",
+                                            (source_text, service_id)).rowcount, 1)
+        original = (pid, "running", 0, port, "[1]", source_text.encode())
+        self.assertEqual(rows(), {service_id: original})
+
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        old_identity = [(service_id, boot_id, pid, before[0][3])]
+        if phase == "watchdog":
+            lab.agent(engine, workload_ports=ports)
+            owner = lab.owner
+            listed = listing()
+            self.assertEqual(len(listed), 1, listed)
+            check_listing(listed[0], service_id, pid, port, gpus, True)
+            self.assertEqual(workload(port, gpus, pid), before)
+            if engine == "rust":
+                self.assertEqual(identities(), old_identity)
+
+        # Crash the whole fake workload. Anchor both PIDs and verify their identities
+        # before sending a signal, including after the owner has been stopped for boot.
+        with contextlib.ExitStack() as fds:
+            targets = []
+            for member, pgid, session, ticks in before:
+                fd = os.pidfd_open(member)
+                fds.callback(os.close, fd)
+                self.assertEqual(stat(member)[1:], (pgid, session, ticks))
+                targets.append(fd)
+            for fd in targets:
+                with contextlib.suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+
+        def exited(member):
+            try:
+                state, *identity = stat(member[0])
+                return state in ("Z", "X", "x") or identity != list(member[1:])
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+
+        deadline(lambda: all(exited(member) for member in before))
+        restart = auto_restart and (engine == "hemlock" or pin_collision)
+        if phase == "boot":
+            self.assertEqual(rows(), {service_id: original})
+            # Keep the release heartbeat beyond this test's boot observation.
+            lab.agent(engine, heartbeat_seconds=120, workload_ports=ports)
+            if restart and engine == "hemlock":
+                self.assertIn("[agent] auto-restarted 1 service(s)", lab.logs[-1].read_text())
+        else:
+            if restart:
+                deadline(lambda: any(key != service_id and row[2] == 1 for key, row in rows().items())
+                         and (engine == "rust" or service_id not in rows()))
+            elif engine == "hemlock":
+                registrations = len(lab.server.registrations)
+                deadline(lambda: len(lab.server.registrations) >= registrations + 2)
+            else:
+                time.sleep(2.2)  # Rust has no heartbeat. Allow two one-second reconcile ticks.
+            self.assertIs(lab.owner, owner)
+            self.assertIsNone(owner.poll())
+
+        self.assertEqual(lab.call("GET", "/settings"), (200, {"auto_restart": auto_restart}))
+        stored, listed = rows(), listing()
+        print(json.dumps({
+            "case": case, "engine": engine, "phase": phase, "auto_restart": auto_restart,
+            "before": before, "original": original, "rows": stored, "listing": listed,
+        }, default=bytes.hex), flush=True)
+        after = []
+        live_port = None
+        if restart:
+            self.assertEqual(len(listed), 1, listed)
+            replacement = listed[0]
+            new_id, new_pid = replacement["id"], replacement["pid"]
+            self.assertNotEqual(new_id, service_id)
+            if engine == "hemlock":
+                # Hemlock prunes the superseded row and persists both duplicate keys.
+                expected = {}
+                new_text = hemlock_text
+                live_port, live_gpus = (ports[1], [4, 2]) if pin_collision else (port, gpus)
+            else:
+                # Rust uses the last pin, which names another node, and writes only that pin.
+                expected = {service_id: (pid, "dead", *original[2:])}
+                new_text = rust_pin_text
+                live_port, live_gpus = port, gpus
+            expected[new_id] = (new_pid, "running", 1, live_port,
+                                json.dumps(live_gpus, separators=(",", ":")), new_text.encode())
+            self.assertEqual(stored, expected)
+            check_listing(replacement, new_id, new_pid, live_port, live_gpus, True)
+            after = workload(live_port, live_gpus, new_pid)
+            self.assertTrue(set(before).isdisjoint(after))
+            if engine == "rust":
+                self.assertEqual(identities(), [(new_id, boot_id, new_pid, after[0][3])])
+        elif engine == "hemlock":
+            self.assertEqual(stored, {service_id: (pid, "dead", *original[2:])})
+            self.assertEqual(listed, [])
+        else:
+            # Both settings leave the same stale running row when strict recovery
+            # decoding fails its local-profile check.
+            self.assertEqual(stored, {service_id: original})
+            self.assertEqual(len(listed), 1, listed)
+            check_listing(listed[0], service_id, pid, port, gpus, False)
+            self.assertNotIn("identity_error", listed[0])
+            self.assertEqual(identities(), old_identity if phase == "watchdog" else [])
+
+        markers = [(rec["pid"], *marker_identity(rec)) for directory, rec in lab.markers() if directory == "work"]
+        print(json.dumps({"case": case, "engine": engine, "phase": phase, "after": after,
+                          "launch_count": len(markers) // 2, "markers": markers}), flush=True)
+        self.assertCountEqual(markers, before + after)
+        for unused in (candidate for candidate in ports if candidate != live_port):
+            with self.assertRaises(ConnectionRefusedError):
+                request(unused, "GET", "/inspect", timeout=0.7)
 
 
 if __name__ == "__main__":

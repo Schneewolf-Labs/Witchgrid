@@ -228,7 +228,7 @@ In the characterization milestone, the supervisor independently passed `cargo fm
 |---|---|---|---|
 | `binary: local` followed by `b\u0069nary: unsupported-fixture` | Starts and relists the local service using the first decoded `binary`. Stores both entries under `binary`. | Last decoded `binary` fails the stored local-engine check. Listing omits the live row, stop returns 400, and no Rust identity is recorded. | Operational mismatch. The test requires the same live endpoint, row and process group with zero respawns. |
 | `local_service\u0000tail: fake` followed by `local_service: undeclared` | Starts `local:fake`, serializes both entries under `local_service`, and relists the live service when the original escaped text is seeded offline. | Exact `local_service` lookup in the seeded row yields `undeclared`, which conflicts with stored `model_path=local:fake`. Listing omits the live row, stop returns 400, and no Rust identity is recorded. | Operational mismatch. The test checks the release serialization and exact byte preservation after the one offline seed. |
-| Same-node `pin` with a different port followed by another-node `p\u0069n` | The healthy service stays at the request port. Both `pin` members are stored. | The healthy service is adopted at the same port and keeps the same hash. | Healthy live placement verified. Recovery remains unverified. Source inspection suggests the release would apply the first pin's same-node port while Rust would read the other-node pin and use stored placement. |
+| Same-node `pin` with a different port followed by another-node `p\u0069n` | The healthy service stays at the request port. Both `pin` members are stored. | The healthy service is adopted at the same port and keeps the same hash. | Healthy live placement verified. The later crash differential confirmed that Hemlock applies the first pin's same-node port and Rust uses stored placement. [Crash recovery](#legacy-collision-crash-recovery) |
 
 The listing fingerprint was `08761aa9ec0effa8` wherever the service was visible. The fingerprint excludes `pin`. In both refusal cases, `GET /services` returned HTTP 200 with an empty list, and `POST /services/stop` returned HTTP 400 with `unsupported stored engine or profile`. All three cases preserved the durable row, byte-for-byte SQLite `profile_json` read as a BLOB, the service ID, the endpoint and the leader and worker PIDs, groups, sessions and start ticks. The escaped-NUL case made one offline seed and checked exact byte preservation thereafter. Process markers confirmed zero respawns across boot and periodic reconciliation with auto-restart enabled, including after each stop refusal. The fake CP handles registration only.
 
@@ -262,6 +262,44 @@ On Linux `7.2.10-sabre+` with Rust and Cargo `1.94.0`, `cargo fmt --check`, `car
 
 The earlier sandbox run of the full Python 3.10.12 suite verified the packaged binary checksum on private copies, then exited 1 with 5 passes and 15 cases blocked by `EPERM` on the fake CP's first loopback socket before agent startup.
 
-The supervisor reviewed the implementation diff and independently passed `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (15 unit and 4 preflight tests), `cargo build --offline --locked` and the sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` suite against the checksum-pinned packaged v0.9.7 agent (20 tests in 92.099 seconds, exit 0). This supersedes the sandbox result and verifies the healthy handback and stop assertions for both collision cases. The duplicate `pin` case verifies healthy takeover only. [Independent log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-legacy-decode-independent.log) · [Exit status](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-legacy-decode-independent.rc)
+The supervisor reviewed the implementation diff and independently passed `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (15 unit and 4 preflight tests), `cargo build --offline --locked` and the sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` suite against the checksum-pinned packaged v0.9.7 agent (20 tests in 92.099 seconds, exit 0). This supersedes the sandbox result and verifies the healthy handback and stop assertions for both collision cases. That run covered healthy duplicate `pin` takeover. The later review verified crash recovery behavior. [Independent log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-legacy-decode-independent.log) · [Exit status](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-legacy-decode-independent.rc) · [Crash recovery](#legacy-collision-crash-recovery)
 
-Newly recognized `binary` and `local_service` collision rows remain ineligible for automatic recovery. This is an **open parity gap** and has no approved final deviation. The next bounded slice is to characterize workload crashes and boot/watchdog recovery with disposable fake services, including both collision rows and duplicate `pin` placement. Broader canonical cases and the other outstanding gates remain open.
+Newly recognized `binary` and `local_service` collision rows remain ineligible for automatic recovery. This is an **open parity gap** with no approved final deviation.
+
+## Legacy collision crash recovery
+
+[LegacyRecoveryRelease](tests/hemlock_parity.py) adds four tests with 16 subcases. Each starts a fake local service with packaged v0.9.7 in disposable state. Boot cases kill the workload leader and worker with the agent offline, then start the engine under test. The release heartbeat is delayed to isolate boot reconciliation. Live cases confirm healthy adoption and crash the same workload with the tested owner still running. The NUL case restores the prior writer's literal `\u0000` escape while the private DB has no owner.
+
+The independent review passed `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (15 unit and 4 preflight tests), and `cargo build --offline --locked`. The full sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` suite against the checksum-pinned packaged v0.9.7 agent passed all 24 tests in 169.758 seconds with exit 0. The run supersedes the earlier sandbox `EPERM` and confirmed all 16 boot and live-watchdog subcases. [Independent log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-recovery-independent.log) · [Exit status](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-recovery-independent.rc)
+
+| Case in both boot and live watchdog | Observed packaged v0.9.7 behavior | Observed Rust behavior |
+| --- | --- | --- |
+| Duplicate `binary`, auto-restart on | One replacement at the stored port with GPU list `[1]`. New running row, restart count 1, both binary keys stored and the old row pruned. | Zero replacements. Original bytes and placement retained in a running row with restart count 0 and `alive: false`. |
+| Escaped-NUL `local_service`, auto-restart on | Same replacement and pruning behavior. The replacement stores the two keys as plain `local_service`. | Zero replacements. Original escaped bytes and placement retained in a running row with restart count 0 and `alive: false`. |
+| Duplicate `pin`, auto-restart on | One replacement follows the first, same-node pin to its port with GPU list `[4,2]`. Both pins stay in the replacement bytes and the old row is pruned. | One replacement keeps the old port and GPU list `[1]` because the last pin names another node. The replacement stores only that pin. The old row remains dead with both pins intact. |
+| Duplicate `binary`, auto-restart off | Zero replacements. Original row retained as dead, with unchanged bytes and placement, and omitted from listing. | Zero replacements. Original row still running with `alive: false`, unchanged bytes and placement. |
+
+The fixture checks exact SQLite profile bytes, service IDs, restart counts, listing state and fingerprint, live endpoints and CUDA visibility strings, leader and worker PID/group/session/start ticks, and cumulative launch markers. Rust identity records distinguish live adoption, a boot with a dead legacy PID, and a replacement. GPU indices only exercise the fake service's environment.
+
+In the earlier sandbox on Linux 7.2.10-sabre+ with Rust and Cargo 1.94.0, formatting, strict offline Clippy, offline Rust tests (15 unit and 4 preflight), and the offline locked build exited 0. With Python 3.10.12, the socket-free subset passed all five tests. The focused release run exited 1 with 16 socket errors. The full 24-test suite exited 1 with five passes and 31 socket errors, including subcases. Every socket error was `EPERM` opening the fake CP's first socket, after the packaged checksum check and before either agent started.
+
+Independent replay on a loopback-capable host uses a scratch HOME and the same checked release path.
+
+~~~sh
+(
+  set -e
+  cd /home/nbeerbower/Projects/Witchgrid/rust-agent
+  scratch=$(mktemp -d /tmp/witchgrid-recovery.XXXXXX)
+  trap 'rmdir -- "$scratch"' EXIT
+  oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+  env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+    CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+    bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+  env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+    /usr/bin/python3 -I tests/hemlock_parity.py LegacyRecoveryRelease
+  env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+    /usr/bin/python3 -I tests/hemlock_parity.py
+)
+~~~
+
+The smallest remaining implementation gate is recovery for the duplicate `binary` and escaped-NUL `local_service` rows. Require verification that the workload is gone, a single replacement with compatible stored profile bytes when auto-restart is enabled, and retirement without launch when it is disabled. Keep identity checks and existing HTTP admission in the regression gate. Duplicate `pin` placement and serialization follow later.
