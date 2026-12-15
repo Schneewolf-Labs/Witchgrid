@@ -401,6 +401,10 @@ class Registry(Differential):
                                  ],
                                  gpu_usage=[{"index": 0, "used_mb": 20000}])
             steps = [l.call("POST", "/register", full), l.call("GET", "/nodes")]
+            with l.db() as db:
+                # Exact stored bytes: the sanitized list is written in release key order.
+                raw = db.execute("select local_services_json from nodes where node_id = 'gpu'").fetchone()[0]
+            steps.append({"local_services_json_bytes": raw})
             steps.append(l.call("PATCH", "/api/nodes/gpu", {"state": "draining"}))
             # Second heartbeat: catalog replaced, version/auto_restart kept,
             # local services and VRAM views cleared, operator state kept.
