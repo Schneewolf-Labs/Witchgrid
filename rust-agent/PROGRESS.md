@@ -409,3 +409,48 @@ The independent review passed all four Cargo checks (18 unit and 4 preflight tes
 Rust's healthy adoption records the verified service ID, boot ID, PID and process start ticks via `Supervisor::observe` and `Store::save_identity`. With auto-restart off, `Supervisor::reconcile` calls `Store::mark`, which updates only `services.state`. The successful replacement path in `Supervisor::spawn` deletes the predecessor identity in the transaction that publishes the new row and identity. The nested pin fixture now captures the complete identity set after handoff and immediately before the crash. It checks the captured tuple against the live predecessor for Rust paths and checks for an empty set for Hemlock-only paths. With auto-restart off it requires that exact set after reconciliation. With auto-restart enabled it still requires the exact new Rust identity as the sole entry. [Adoption](src/supervisor.rs#L281) · [Identity insert](src/store.rs#L178) · [Disabled reconciliation](src/supervisor.rs#L610) · [State update](src/store.rs#L193) · [Replacement transaction](src/supervisor.rs#L472)
 
 After the fixture correction, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (18 unit and 4 preflight), `cargo build --offline --locked` and `git diff --check` exited 0. The targeted sanitized packaged run above verified the pinned binary and exited 1 with 32 subcase errors across the two tests. The sandbox returned `EPERM` on the fake control plane's first loopback socket in every subcase, before agent startup. Independent rerun supersedes that sandbox limitation: `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (18 unit + 4 preflight), `cargo build --offline --locked`, and the full sanitized packaged v0.9.7 suite passed (28 tests, 354.207 seconds, exit 0). Evidence: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-nested-pin-retirement-independent.log` and `.rc`. All 32 nested-pin recovery subcases reached their strict final launch/history assertions; healthy handoff checks also passed. The full five-file diff was independently reviewed; no dependencies or unsafe code added. Starting-tip trial merge against fetched main bf54c6156 was clean. Gate 2, broader canonical compatibility, general history pruning and merged-tree execution remain open.
+
+## Profile-nested numeric extremes
+
+The [five-request corpus](tests/fingerprint_numeric_extremes.json) keeps raw number tokens inside a launchable local profile's `intent.values`. It adds the binary64 half-minimum-subnormal boundary, integer versus floating signed-zero spellings, both maximum finite values and both overflow signs. The earlier corpus covers underflow far below that boundary and the top-level overflow path. The previous packaged Rust-only positive nested-overflow check moves into the two-engine overflow test.
+
+| Case | Source-backed stored `intent.values` for both creators | Persisted listing fingerprint expected from both owners |
+| --- | --- | --- |
+| `subnormal_rounding` | `[0,-0,4.94065645841247e-324,-4.94065645841247e-324]` | `1bd249d28e1b1cc3` |
+| `signed_zero_forms` | `[0,0,0,-0,0,-0]` | `cffed72e9ac2a064` |
+| `max_finite` | `[1.7976931348623157e+308,-1.7976931348623157e+308]` | `0f246f15ca2d15dd` |
+
+The accepted cases expect HTTP 201 and exact SQLite profile bytes. Both handoff directions require HTTP 200 listings with the same service ID, profile name, port, fingerprint, live endpoint, leader and worker PIDs, group, session and start ticks at create, takeover and handback. The test also counts the original process markers at every phase. Floating negative zero is serialized as `-0`, which reparses as integer zero for the listing hash. The signed-zero case also shows that an incoming integer `-0` already serializes as `0`.
+
+Hemlock's v2.16.0 scanner uses `strtoll` for integer tokens and `strtod` for exponent and fractional tokens (`src/shared/json_number.h:64–89` at `c139c6c186002dbcd40616a5e24e729c6679e30c`). Its compiled runtime tries 15 through 17 significant digits for storage and rejects non-finite values (`runtime/src/builtins_serialization.c:172–227,482–496`). `stdlib/json.hml:23–59` adds the `JSON stringify error: ` prefix for object serialization. Witchgrid v0.9.7 at `bf54c615694463ba42e10b794ae2649388003ecb` launches the local group before `finish_spawn` attempts to serialize and insert the profile (`agent/services.hml:900–946,982–1033`). The create handler catches this failure and selects 400 (`agent/services.hml:2184–2248`). Listings fingerprint the stored profile after parsing (`agent/services.hml:1138–1142,1274–1326` and `agent/fingerprint.hml:24–42,64–77`). Rust's typed `WriteJson` extraction calls `Profile` deserialization before `Supervisor::start`. The profile parser rejects non-finite values and uses matching finite storage formatting for these inputs. [Extractor](src/main.rs#L33) · [Profile deserializer](src/profile.rs#L13) · [Scalar decoder](src/profile.rs#L116) · [Storage formatting](src/profile.rs#L303) · [Fingerprint](src/profile.rs#L429)
+
+Both overflow signs have the same differential expectations. Hemlock returns 400 with exact body `{"error":"JSON stringify error: serialize() cannot represent NaN or Infinity in JSON"}` after starting the fake workload, with an empty listing and no SQLite service row. The packaged test requires exactly two live group members with matching marker identities and a responding loopback worker. Rust returns 422 with its exact Axum decoded-profile error, including columns 125 and 126 respectively, with an empty listing and no service rows, identity rows or process markers. The fixture gives each overflow attempt fresh state and uses process-identity-checked teardown for an untracked fake workload. The approved JSON write admission policy is unchanged.
+
+### Verification
+
+The socket-free [fingerprint probe](tests/fingerprint_source.hml), compiled from the revisions above, reproduced the exact storage and persisted hashes in the table. A separate compiled v0.9.7 source probe invoked `http_server.hml::dispatch` and `services.hml::make_handlers` with a private SQLite file and a bounded, socket-free fake executable. Both overflow signs produced the exact 400 body, an empty SQL result, an empty list and a live fake process at return. A scratch Rust test invoked `WriteJson<Start>::from_request` and checked the stored bytes and reloaded hashes through `Profile` and `fingerprint`. It reproduced all three accepted expectations and both exact 422 bodies. The direct source probe used a single fake process. The leader and worker assertions, live HTTP responses and healthy handoffs against the packaged agents still require loopback.
+
+Run from `rust-agent/`.
+
+```sh
+scratch=$(mktemp -d /tmp/witchgrid-numeric-extremes-cargo.XXXXXX)
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+  CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+  bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+rmdir -- "$scratch"
+
+scratch=$(mktemp -d /tmp/witchgrid-numeric-extremes-oracle.XXXXXX)
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+sha256sum "$oracle"
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py FingerprintNumericExtremesRelease
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation FingerprintCorpus \
+  FixtureRegressions.test_request_uses_http_connection_and_closes_it
+rmdir -- "$scratch"
+git diff --check
+```
+
+Formatting, strict offline Clippy, offline tests (18 unit and 4 preflight), the offline locked build and `git diff --check` exited 0. The socket-free Python subset passed all five tests. The packaged binary matched SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`. The focused packaged run exited 1 with six `EPERM` errors across three tests. Each fixture verified the package checksum and then failed opening the fake CP's first loopback socket before either agent started. The full packaged suite for this slice remains unrun.
+
+Independent coordinator verification supersedes the sandbox limitation: `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (18 unit + 4 preflight), `cargo build --offline --locked`, and the full sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` packaged v0.9.7 run passed (31 tests, 376.846 seconds, exit 0). Evidence: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-numeric-extremes-independent.log` and `.rc`. Both-direction accepted-case handoffs and exact overflow error/launch assertions passed. Reviewed tests/docs only; production behavior unchanged. Starting-tip trial merge against fetched main bf54c6156 was clean; merged-tree execution remains unverified. Gate 2 remains open. Next bounded slice: inventory existing string-value coverage, then characterize a small missing control-escape/Unicode value corpus against the packaged oracle, including exact storage/fingerprints and healthy handoffs; do not change write policy or generalize beyond tested inputs.

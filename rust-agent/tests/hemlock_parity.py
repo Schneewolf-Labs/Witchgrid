@@ -30,6 +30,7 @@ RUST = CRATE / "target/debug/witchgrid-rust-agent"
 FINGERPRINT_CORPUS = Path(__file__).with_name("fingerprint_corpus.json")
 FINGERPRINT_KEY_CASES = Path(__file__).with_name("fingerprint_key_cases.json")
 FINGERPRINT_NUMERIC_CASES = Path(__file__).with_name("fingerprint_numeric_cases.json")
+FINGERPRINT_NUMERIC_EXTREMES = Path(__file__).with_name("fingerprint_numeric_extremes.json")
 JSON_BOUNDARY_CASES = Path(__file__).with_name("json_boundary_cases.json")
 NODE = "offline-fixture"
 LITERAL = "space ; $(touch shell-was-used) *"
@@ -675,6 +676,53 @@ class FingerprintNumericRelease(RawFingerprintRelease):
         self.check_raw_cases(("rust", "hemlock", "rust"))
 
 
+class FingerprintNumericExtremesRelease(RawFingerprintRelease):
+    device = "fingerprint-numeric-extremes"
+
+    def setUp(self):
+        self.cases = json.loads(FINGERPRINT_NUMERIC_EXTREMES.read_text(encoding="utf-8"))
+
+    def test_hemlock_create_rust_takeover_hemlock_handback(self):
+        self.check_raw_cases(("hemlock", "rust", "hemlock"), cases=self.cases["accepted"])
+
+    def test_rust_create_hemlock_takeover_rust_handback(self):
+        self.check_raw_cases(("rust", "hemlock", "rust"), cases=self.cases["accepted"])
+
+    def test_nested_overflow_error_and_launch_side_effect(self):
+        for case in self.cases["overflow"]:
+            for engine in ("hemlock", "rust"):
+                with self.subTest(case=case["name"], engine=engine), fixture() as lab:
+                    port = available_port()
+                    lab.declare(port, self.device)
+                    lab.agent(engine, workload_ports=(port,))
+                    # Keep the Axum error's profile column independent of the chosen port.
+                    raw = case["request_json"][:-1] + f',"port":{port},"gpus":[]}}'
+                    status, body = request(lab.agent_port, "POST", "/services", raw.encode("utf-8"),
+                                           timeout=8, raw_response=True)
+                    expected = case[engine]
+                    self.assertEqual((status, body), (expected["status"], expected["error_body"].encode()))
+                    self.assertEqual(lab.call("GET", "/services"), (200, []))
+                    with lab.read_db() as db:
+                        self.assertEqual(db.execute("select * from services").fetchall(), [])
+
+                    if expected["process_markers"]:
+                        # Hemlock has spawned before finish_spawn fails to serialize the profile.
+                        worker = lab.inspect(port)
+                        markers = {rec["pid"]: rec for _, rec in lab.markers()}
+                        self.assertEqual(len(markers), expected["process_markers"])
+                        leader = worker["pgid"]
+                        self.assertNotEqual(leader, worker["pid"])
+                        self.assertCountEqual(markers, (leader, worker["pid"]))
+                        self.assertEqual(worker["bind"], ["127.0.0.1", port])
+                        self.assertEqual(worker["DEVICE"], self.device)
+                        for pid, rec in markers.items():
+                            self.assertEqual(stat(pid)[1:], (leader, leader, rec["ticks"]))
+                    else:
+                        self.assertEqual(list(lab.markers()), [])
+                        with lab.read_db() as db:
+                            self.assertEqual(db.execute("select * from rust_local_identity").fetchall(), [])
+
+
 class JsonBoundaryRelease(RawFingerprintRelease):
     corpus = JSON_BOUNDARY_CASES
     device = "json-boundaries"
@@ -690,9 +738,6 @@ class JsonBoundaryRelease(RawFingerprintRelease):
              "rust": {"status": 422}},
             {"name": "nested_nul_key",
              "request_json": r'{"profile":{"binary":"local","local_service":"fake","intent":[{"\u0000x":1}]}}',
-             "rust": {"status": 422}},
-            {"name": "nested_binary64_overflow",
-             "request_json": r'{"profile":{"binary":"local","local_service":"fake","intent":[{"value":1e309}]}}',
              "rust": {"status": 422}},
             {"name": "duplicate_in_ignored_envelope_field",
              "request_json": r'{"profile":{"binary":"local","local_service":"fake"},"ignored":[{"x":1,"x":2}]}',
