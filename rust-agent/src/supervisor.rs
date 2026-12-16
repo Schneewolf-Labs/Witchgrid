@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
@@ -179,6 +179,18 @@ impl Supervisor {
             self.db.set_auto_restart(enabled)?;
         }
         Ok(json!({ "auto_restart": self.db.auto_restart()? }))
+    }
+
+    pub fn service_log(&self, id: &str) -> Result<Vec<u8>> {
+        if id.is_empty() {
+            return Err(ApiError::bad("id required"));
+        }
+        let path = self
+            .db
+            .service_log_path(id)
+            .map_err(|_| ApiError::internal("internal"))?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such service"))?;
+        Ok(read_log_tail(&path).unwrap_or_default())
     }
 
     pub fn declarations(&self) -> Value {
@@ -677,6 +689,26 @@ mod tests;
 
 fn cpu_only(profile: &Value) -> bool {
     profile["intent"]["gpu_layers"].as_f64() == Some(0.0)
+}
+
+fn read_log_tail(path: &str) -> io::Result<Vec<u8>> {
+    const MAX_BYTES: u64 = 32_768;
+    // Avoid waiting on a FIFO if the stored file has been replaced.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    let mut tail = Vec::new();
+    if metadata.is_file() {
+        file.seek(SeekFrom::Start(metadata.len().saturating_sub(MAX_BYTES)))?;
+        file.take(MAX_BYTES).read_to_end(&mut tail)?;
+        // The packaged Hemlock reader constructs a C string from the bytes.
+        if let Some(nul) = tail.iter().position(|&byte| byte == 0) {
+            tail.truncate(nul);
+        }
+    }
+    Ok(tail)
 }
 
 fn unverified(error: impl Display) -> Observed {

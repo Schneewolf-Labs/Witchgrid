@@ -138,6 +138,16 @@ impl Store {
             .collect()
     }
 
+    pub fn service_log_path(&self, id: &str) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "select coalesce(log_path, '') from services where id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     pub fn auto_restart(&self) -> rusqlite::Result<bool> {
         let value: Option<String> = self
             .0

@@ -10,7 +10,7 @@ mod supervisor;
 use axum::Json;
 use axum::Router;
 use axum::extract::{FromRequest, Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 
 type Shared = Arc<Mutex<Supervisor>>;
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+const SERVICE_LOG_PREFIX: &str = "/services/log/";
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -85,6 +86,20 @@ async fn stop(
         return Ok(Json(report).into_response());
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn service_log(
+    State(state): State<Shared>,
+    uri: Uri,
+) -> std::result::Result<impl IntoResponse, ApiError> {
+    // The release treats the entire raw suffix as the SQLite ID.
+    let id = uri
+        .path_and_query()
+        .and_then(|target| target.as_str().strip_prefix(SERVICE_LOG_PREFIX))
+        .unwrap_or_default()
+        .to_owned();
+    let tail = run(state, move |agent| agent.service_log(&id)).await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], tail))
 }
 
 #[derive(Deserialize)]
@@ -161,6 +176,14 @@ async fn main() -> Result<()> {
                 .route_layer(protected.clone()),
         )
         .route("/services/stop", post(stop).route_layer(protected.clone()))
+        .route(
+            SERVICE_LOG_PREFIX,
+            get(service_log).route_layer(protected.clone()),
+        )
+        .route(
+            "/services/log/{*id}",
+            get(service_log).route_layer(protected.clone()),
+        )
         .route(
             "/port_check",
             post(port_check::check).route_layer(protected.clone()),

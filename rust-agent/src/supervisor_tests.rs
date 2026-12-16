@@ -173,6 +173,41 @@ fn start(name: &str, port: u16, gpus: &[u32]) -> Start {
     decode_start(&start_payload(name, port, gpus))
 }
 
+#[test]
+fn service_log_reads_the_stored_tail_for_a_dead_row() {
+    let mut lab = Lab::new();
+    let path = lab.root.join("service/worker output");
+    let agent = lab.agent();
+    agent.db.0.execute(
+        "insert into services (id, profile, model_path, pid, port, log_path, args_json, started_at, state)
+         values ('fixture/id', 'fixture', '', 0, 0, ?, '[]', datetime('now'), 'dead')",
+        [path.to_str().unwrap()],
+    ).unwrap();
+
+    let error = agent.service_log("").unwrap_err();
+    assert_eq!(
+        (error.status, error.message.as_str()),
+        (StatusCode::BAD_REQUEST, "id required")
+    );
+    let error = agent.service_log("fixture%2Fid").unwrap_err();
+    assert_eq!(
+        (error.status, error.message.as_str()),
+        (StatusCode::NOT_FOUND, "no such service")
+    );
+    assert!(agent.service_log("fixture/id").unwrap().is_empty());
+
+    let mut content = b"\xc3\xa9".to_vec();
+    content.extend_from_slice(&[b'x'; 32_767]);
+    fs::write(&path, &content).unwrap();
+    assert_eq!(agent.service_log("fixture/id").unwrap(), content[1..]);
+
+    fs::write(&path, b"text\xff\0hidden").unwrap();
+    assert_eq!(agent.service_log("fixture/id").unwrap(), b"text\xff");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(agent.service_log("fixture/id").unwrap().is_empty());
+}
+
 fn id(row: &Value) -> &str {
     row["id"].as_str().unwrap()
 }

@@ -799,4 +799,32 @@ env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEM
 
 Merged-tree testing for this milestone remains pending. Other platforms, end-to-end CP placement and broader product replacement remain open.
 
-The next separate slice is `GET /services/log/{id}`, covering the stored plain-text log tail, the 32 KiB cap and missing-ID behavior. Settings persistence across owner swaps remains an open gate. [Log handler](../agent/services.hml#L2344) · [CP log forwarding](../cp/cp.hml#L4625)
+## GET /services/log/{id}
+
+**2026-12-16 · Gate 3 partial · working tree based on `782c71f4b`.** The tagged v0.9.7 GET prefix route runs the existing shared-secret check before handling the request. An empty suffix returns 400 with `{"error":"id required"}`. An unknown ID returns 404 with `{"error":"no such service"}`. The handler looks up `log_path` by the raw request-target suffix, regardless of service state. A found row returns 200 with `text/plain; charset=utf-8`, including an empty body for a blank path, missing file, empty file or read failure. [Tagged route](../agent/agent.hml#L842) · [Tagged handler](../agent/services.hml#L2344)
+
+The checksum-verified packaged binary calls `hml_file_read_all` from `read_log_tail`. Hemlock 2.16.0 builds a string from the bytes up to the first NUL and ordinarily sends those bytes directly, including invalid UTF-8 and partial code points at the cutoff. Rust uses the request suffix only as a bound SQLite parameter. It opens the stored path and caps the read at 32,768 bytes even if the log grows, uses full-width file offsets and skips non-regular files. Rust sends continuation-only malformed tails as bytes. The tagged writer can declare a byte length but skip the body for that input because it counts non-continuation bytes for the write condition. General HTTP method handling and CP forwarding remain outside this slice. [Rust route](src/main.rs) · [Stored lookup](src/store.rs) · [Bounded reader](src/supervisor.rs) · [Tagged writer](../agent/http_server.hml#L82)
+
+[`ServiceLogRelease`](tests/hemlock_parity.py) adds three focused differential tests against both agents using the existing checksum-pinned fixture, synthetic SQLite rows and private log files. They assert status, media type, byte length, body and the auth challenge. The cases cover missing IDs, paths and files, lookup of a dead row using a raw suffix, exact and over-cap sizes, UTF-8, embedded NUL and malformed bytes, as well as bearer and body-token auth and denial before lookup.
+
+### Verification
+
+In the original sandbox run on Linux `7.2.10-sabre+` with Rust and Cargo 1.94.0, the first Cargo run stopped in Clippy with exit 101. `OriginalUri` was unavailable with the crate's Axum features (E0432 and the follow-on E0282). After switching to the existing `Uri` extractor, formatting, strict offline Clippy, 31 unit tests, four preflight tests and the locked offline build passed. `git diff --check` also passed.
+
+The original sandbox's focused Python 3.10.12 run exited 1. All three `OracleValidation` tests passed. All six `ServiceLogRelease` engine subcases failed at the fake CP's first IPv4 socket with `PermissionError: [Errno 1] Operation not permitted` before either agent started. The sandbox run reached no packaged HTTP assertions and did not include the full Python suite.
+
+Independent verification of the log working tree exited 0. Formatting, strict offline Clippy, 31 Rust unit tests, four Rust preflight tests and the locked offline build passed. The focused packaged run passed all six tests in 3.382 seconds, including all three `ServiceLogRelease` tests and their Rust and Hemlock subcases. The full checksum-pinned v0.9.7 Linux x86-64 oracle suite passed all 59 tests in 616.913 seconds (`OK`). The runner used fresh scratch `HOME` and `TMPDIR`, an isolated environment and `setsid --wait`. The exact script, transcript and exit status are recorded in `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-log-tail-independent.sh`, `.log` and `.rc`.
+
+```sh
+set -euxo pipefail
+cd /home/nbeerbower/Projects/Witchgrid/rust-agent
+scratch=$(mktemp -d /tmp/witchgrid-log-independent.XXXXXX)
+trap 'rmdir -- "$scratch"' EXIT
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup /usr/bin/setsid --wait /bin/bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 /usr/bin/setsid --wait /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation ServiceLogRelease
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 /usr/bin/setsid --wait /usr/bin/python3 -I tests/hemlock_parity.py
+```
+
+The passing cases cover the tested direct-agent behavior with synthetic rows, private files and a fake loopback CP. The regular-file restriction, full-width offsets, strict 32,768-byte cap during concurrent growth and continuation-only wire behavior remain differences requiring disposition. Gate 3 and full replacement parity remain open, including general HTTP routing, real CP log forwarding and other platforms.
+
+The trial merge of the committed starting HEAD `782c71f4b` against fetched main `bf54c6156` was clean. It excluded the uncommitted log increment. Merged-tree runtime tests remain pending. The next bounded candidate is settings persistence across sequential owners.

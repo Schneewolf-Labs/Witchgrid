@@ -1911,6 +1911,92 @@ class PortCheckRelease(unittest.TestCase):
                 self.check_port(lab, {"port": 0, "_auth_token": "wrong"}, 401, denied)
 
 
+class ServiceLogRelease(unittest.TestCase):
+    prefix = "/services/log/"
+
+    def insert_log_row(self, lab, service_id, stored_path):
+        with contextlib.closing(sqlite3.connect(lab.root / "state/witchgrid-agent.db", timeout=2)) as db, db:
+            db.execute(
+                "insert into services (id, profile, model_path, pid, port, log_path, "
+                "args_json, started_at, state) values (?, ?, '', 0, 0, ?, '[]', datetime('now'), 'dead')",
+                (service_id, service_id, stored_path),
+            )
+
+    def check_log(self, lab, suffix, status, expected, *, auth=None, payload=None):
+        response, body = exchange(lab.agent_port, "GET", self.prefix + suffix, payload,
+                                  authorization=auth)
+        self.assertEqual(response.status, status)
+        content_type = "text/plain; charset=utf-8" if status == 200 else "application/json"
+        self.assertEqual(response.getheader("Content-Type"), content_type)
+        self.assertEqual(response.getheader("Content-Length"), str(len(expected)))
+        self.assertEqual(response.headers.get_all("WWW-Authenticate"),
+                         ['Bearer realm="witchgrid"'] if status == 401 else None)
+        self.assertEqual(body, expected)
+
+    def test_missing_id_row_path_and_file(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                self.check_log(lab, "", 400, b'{"error":"id required"}')
+                elsewhere = lab.root / "work" / "log with spaces"
+                elsewhere.write_bytes(b"stored path\n")
+                # A real file exists at this relative path, but the ID has no DB row.
+                (lab.root / "work" / "unbound.log").write_bytes(b"never serve this\n")
+                self.check_log(lab, "work/unbound.log", 404, b'{"error":"no such service"}')
+                self.insert_log_row(lab, "blank", "")
+                self.insert_log_row(lab, "lost", str(lab.root / "missing.log"))
+                self.insert_log_row(lab, "directory", str(elsewhere.parent))
+                for suffix in ("blank", "lost", "directory"):
+                    self.check_log(lab, suffix, 200, b"")
+
+                self.insert_log_row(lab, "legacy/row%2Fv1?tag=x", "work/log with spaces")
+                self.check_log(lab, "legacy/row%2Fv1?tag=x", 200, b"stored path\n")
+                self.check_log(lab, "legacy/row%2Fv1", 404, b'{"error":"no such service"}')
+
+    def test_exact_tail_bytes(self):
+        cap = 32_768
+        cases = (
+            ("empty", b"", b""),
+            ("short", b"one\ntwo\n", b"one\ntwo\n"),
+            ("at cap", b"x" * cap, b"x" * cap),
+            ("long", b"discard me\n" + b"x" * (cap - 4) + b"end\n", b"x" * (cap - 4) + b"end\n"),
+            ("UTF-8", "caf\u00e9 \U0001f43a\n".encode(), "caf\u00e9 \U0001f43a\n".encode()),
+            ("split UTF-8", b"\xc3\xa9" + b"x" * (cap - 1), b"\xa9" + b"x" * (cap - 1)),
+            ("binary", b"raw\xff\x80\r\n\0ignored", b"raw\xff\x80\r\n"),
+            ("leading NUL", b"\0ignored", b""),
+            ("NUL outside tail", b"discard\0" + b"x" * cap, b"x" * cap),
+        )
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                path = lab.root / "work" / "fixture output"
+                self.insert_log_row(lab, "fixture", str(path))
+                for label, content, expected in cases:
+                    with self.subTest(engine=engine, content=label):
+                        path.write_bytes(content)
+                        self.check_log(lab, "fixture", 200, expected)
+                path.unlink()
+                self.check_log(lab, "fixture", 200, b"")
+
+    def test_authentication_precedes_lookup(self):
+        secret = secrets.token_hex(24)
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture(secret=secret) as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                path = lab.root / "work" / "private.log"
+                path.write_bytes(b"private service output\n")
+                self.insert_log_row(lab, "fixture", str(path))
+                denied = b'{"error":"unauthorized"}'
+                for suffix in ("fixture", "", "missing"):
+                    self.check_log(lab, suffix, 401, denied)
+                self.check_log(lab, "fixture", 401, denied, auth="Bearer wrong")
+                token = hashlib.sha256(secret.encode()).hexdigest()
+                self.check_log(lab, "fixture?token=" + token, 401, denied)
+                self.check_log(lab, "fixture", 200, b"private service output\n", auth="Bearer " + secret)
+                self.check_log(lab, "fixture", 200, b"private service output\n",
+                               payload={"_auth_token": secret})
+
+
 class BootRegistrationRelease(unittest.TestCase):
     def check_boot(self, lab, engine, hostname, restart, public):
         before = len(lab.server.registrations)
