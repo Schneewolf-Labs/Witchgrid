@@ -853,3 +853,32 @@ env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEM
 The latest `git_pr_state` reported a clean trial merge with no overlap between committed starting HEAD `fdff15360` and fetched main `bf54c6156`. It excluded the uncommitted settings increment. Merged-tree runtime verification remains pending.
 
 Gate 3 remains open. The next bounded slice is offline inventory and capabilities source and fixture work. Start with the CPU, RAM and disk probe schema using synthetic command output and procfs inputs. GPU probes and live state are outside this slice.
+
+## Offline CPU, RAM and disk parsers
+
+**2026-12-16 · Gate 3 partial · working tree based on `1e8fad247`.** The inventory schema covers `cpu_cores`, nullable `cpu_temp_c`, `ram_total_mb`, `ram_free_mb` and `disks`. Disk entries retain the requested `path`, `canonical` or `scan` role, and `total_mb` and `free_mb`. All `*_mb` fields are whole MiB. The module is compiled through the offline Rust integration test. The agent's runtime and registration payload are unchanged. [Schema and parsers](src/inventory.rs) · [Rust fixtures](tests/inventory.rs)
+
+- Logical CPU count comes from decimal text with a one-core fallback. Synthetic Linux sensor lines use the hottest plausible reading from a known CPU sensor, falling back to the hottest plausible reading from any sensor. The parser truncates milli-°C before applying the 20–120 °C range. Unavailable temperature serializes as `null`, including for macOS fixtures. [Tagged hardware source](../agent/hardware.hml#L596)
+- Linux `MemTotal`, `MemFree` and `Buffers` represent the pinned runtime's `sysinfo` values. Free RAM is `MemFree + Buffers`. The macOS fixtures map `hw.memsize` bytes and `vm_stat` page size, free pages and inactive pages to the runtime's `sysctl` and Mach calls. An explicitly unavailable VM sample uses the source's 10% fallback. Malformed or unrepresentable RAM text yields an absent sample. These are fixture mappings derived from Hemlock 2.16.0 at `c139c6c186002dbcd40616a5e24e729c6679e30c`, `runtime/src/builtins_io.c::hml_cpu_count, hml_total_memory, hml_free_memory`.
+- The disk parser requires a newline in stdout and picks the last nonempty line whose trimmed text does not start with `Filesystem`. It splits on literal spaces, trims each piece, discards empty pieces and requires at least five fields. It reads only fields 1 (total) and 3 (available), counting from zero. Both byte counts are signed and truncate toward zero when converted to whole MiB. Canonical comes first, followed by scan paths in input order, including duplicates. [Tagged disk parser](../agent/hardware.hml#L242)
+- Missing paths and failed commands supply no stdout. Those inputs, header-only output and rows with fewer than five fields yield no entry. A malformed selected number returns `DiskParseError` with the path, field and error kind, and fails the batch. A wrapped row can therefore be unavailable or invalid depending on how many fields remain on its last line.
+- Overflow samples are unsupported. Rust returns `OutOfRange` for a byte count outside signed `i64` or a whole-MiB count outside signed `i32`. The two pinned source overflow fixtures also throw. This slice covers signed decimal byte text as emitted by `df -B1`. Hemlock's other numeric spellings, including base-zero octal/hexadecimal and floating-point forms, are outside that fixture contract. Native BSD `df` units remain unverified.
+
+### Verification and evidence limits
+
+The correction passed `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo clippy --offline --test inventory -- -D warnings`, `cargo test --offline` (31 unit, six inventory and four preflight tests) and `cargo build --offline --locked` under Rust and Cargo 1.94.0 with a sanitized temporary HOME and TMPDIR. The inventory-target Clippy check covers the module because the integration test imports it directly. The earlier `--all-targets` run found a pre-existing `items_after_test_module` lint in `src/process.rs` and the correction left that file untouched.
+
+The [offline source runner](tests/run_inventory_source.py) verifies the compiler checksum, extracts unmodified `agent/hardware.hml` from the pinned v0.9.7 commit and compiles the [probe harness](tests/inventory_source.hml) beside it. The compiled probe runs in a private directory with only a fixture `df` on PATH. The run passed the ordered batch and all 14 cases in the [shared corpus](tests/fixtures/inventory_disk_cases.json), including positive and negative counts, literal-space tokenization, ignored columns, malformed total and free values, both overflow boundaries and two wrapped-row shapes. The runner asserts full disk arrays and exact Hemlock exception text. Rust reads the same corpus and asserts disk arrays or typed errors.
+
+Replay from the repository root with the pinned Hemlock 2.16.0 compiler:
+
+```sh
+/usr/bin/python3 -I rust-agent/tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc
+```
+
+CPU count, RAM and temperature evidence remains source-derived with synthetic Rust fixtures. The macOS fixtures ran on Linux. The earlier `/usr/bin/python3 -I tests/hemlock_parity.py OracleValidation` run passed three path and checksum tests for the packaged v0.9.7 Linux x86-64 agent. Static inspection confirmed hardware symbols and calls to `sysconf` and `sysinfo`. Packaged inventory startup, native macOS sampling and end-to-end inventory remain unverified.
+
+Independent review reran all five Cargo commands above, the source oracle (ordered batch and 14 cases), and the three packaged `OracleValidation` harness checks; all passed, exit 0. Exact wrapper, output and exit status: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-inventory-correction-independent.{sh,log,rc}`. The harness checks do not execute packaged inventory. No full HTTP suite or merged-tree runtime tests were run for this offline-only increment. The trial merge of starting HEAD `1e8fad247` into fetched main `bf54c6156` was clean; it excluded this uncommitted increment.
+
+The next narrow gate is a Linux CPU/RAM/disk collection adapter and boot and heartbeat verification through a fake loopback CP. Define how unavailable and invalid samples affect the payload at that boundary.

@@ -1,0 +1,84 @@
+{
+  "ordered": [
+    {"path": "models", "role": "canonical", "total_mb": 4, "free_mb": 2},
+    {"path": "scan with space", "role": "scan", "total_mb": 4, "free_mb": 2},
+    {"path": "models", "role": "scan", "total_mb": 4, "free_mb": 2}
+  ],
+  "cases": [
+    {
+      "name": "five-fields",
+      "stdout": "/dev/fixture 4194305 0 2097153 50%\n",
+      "mib": [4, 2]
+    },
+    {
+      "name": "ignored-columns",
+      "stdout": "/dev/fixture 4194304 not-used 2097152 not-a-percent /mnt\n",
+      "mib": [4, 2]
+    },
+    {
+      "name": "tabs-only",
+      "stdout": "/dev/fixture\t4194304\t0\t2097152\t50%\t/mnt\n",
+      "mib": null
+    },
+    {
+      "name": "tabs-at-token-edges",
+      "stdout": "/dev/fixture \t4194304\t \t 0 \t2097152 50%\n",
+      "mib": [4, 2]
+    },
+    {
+      "name": "single-line-without-newline",
+      "stdout": "/dev/fixture 4194304 0 2097152 50%",
+      "mib": null
+    },
+    {
+      "name": "signed-negative",
+      "stdout": "/dev/fixture -4194305 0 -1048577 50%\n",
+      "mib": [-4, -1]
+    },
+    {
+      "name": "signed-plus",
+      "stdout": "/dev/fixture +4194305 0 +2097153 50%\n",
+      "mib": [4, 2]
+    },
+    {
+      "name": "malformed-total",
+      "stdout": "/dev/fixture nope 0 2097152 50%\n",
+      "source_error": "Cannot parse 'nope' as number",
+      "rust_error": ["total", "invalid-number"]
+    },
+    {
+      "name": "malformed-free",
+      "stdout": "/dev/fixture 4194304 0 12x 50%\n",
+      "source_error": "Cannot parse '12x' as integer",
+      "rust_error": ["free", "invalid-number"]
+    },
+    {
+      "name": "mib-boundaries",
+      "stdout": "/dev/fixture 2251799813685247 0 -2251799814733823 50%\n",
+      "mib": [2147483647, -2147483648]
+    },
+    {
+      "name": "mib-overflow",
+      "stdout": "/dev/fixture 2251799813685248 0 0 50%\n",
+      "source_error": "Value 2147483648 out of range for i32 [-2147483648, 2147483647]",
+      "rust_error": ["total", "out-of-range"]
+    },
+    {
+      "name": "byte-overflow",
+      "stdout": "/dev/fixture 4194304 0 9223372036854775808 50%\n",
+      "source_error": "Value 9223372036854775808 out of range for i64",
+      "rust_error": ["free", "out-of-range"]
+    },
+    {
+      "name": "wrapped-five-fields",
+      "stdout": "Filesystem 1B-blocks Used Available Use% Mounted on\n/dev/wrapped\n 4194304 2097152 2097152 50% /mnt\n",
+      "source_error": "Cannot parse '50%' as integer",
+      "rust_error": ["free", "invalid-number"]
+    },
+    {
+      "name": "wrapped-short",
+      "stdout": "Filesystem 1B-blocks Used Available Use% Mounted on\n/dev/wrapped\n 4194304 2097152 2097152 50%\n",
+      "mib": null
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+// Compile beside the unmodified v0.9.7 hardware.hml.
+// The runner supplies synthetic paths and a private df.
+import { probe_disks } from "./hardware";
+import { parse, stringify } from "@stdlib/json";
+import { read_file } from "@stdlib/fs";
+
+let corpus = parse(read_file("cases.json"));
+let results = {
+	ordered: probe_disks("models", ["missing", "failed", "header-only", "scan with space", "models"]),
+	cases: {},
+};
+for (entry in corpus.cases) {
+	try {
+		results.cases[entry.name] = { disks: probe_disks(entry.name, []) };
+	} catch (e) {
+		results.cases[entry.name] = { error: e };
+	}
+}
+print(stringify(results));
