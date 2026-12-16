@@ -1997,6 +1997,67 @@ class ServiceLogRelease(unittest.TestCase):
                                payload={"_auth_token": secret})
 
 
+class SettingsHandoffRelease(unittest.TestCase):
+    def assert_settings(self, lab, enabled, *, method="GET", payload=None):
+        status, body = lab.call(method, "/settings", payload)
+        self.assertEqual((status, body), (200, {"auto_restart": enabled}))
+        self.assertIs(body["auto_restart"], enabled)
+
+    def assert_stored(self, lab, enabled):
+        with lab.read_db() as db:
+            rows = db.execute("select value from agent_settings where key = 'auto_restart'").fetchall()
+        self.assertEqual(rows, [("true" if enabled else "false",)])
+
+    def wait_registration(self, lab, engine, since, *, heartbeat_value=None):
+        version = "0.9.7" if engine == "hemlock" else "witchgrid-rust-agent/0.1.0"
+        url = f"http://127.0.0.1:{lab.agent_port}"
+
+        def first_matching():
+            for record in lab.server.registrations[since:]:
+                if record.get("agent_url") == url and record.get("agent_version") == version:
+                    if heartbeat_value is None or record.get("auto_restart") is heartbeat_value:
+                        return record
+            return None
+
+        record = deadline(first_matching)
+        self.assertEqual(record["node_id"], NODE)
+        return record
+
+    def check_handoff(self, hemlock_writes, rust_writes):
+        with fixture() as lab:
+            self.assertFalse((lab.root / "state/witchgrid-agent.db").exists())
+            enabled = True
+            phases = (("hemlock", hemlock_writes), ("rust", rust_writes), ("hemlock", ()))
+            for engine, writes in phases:
+                since = len(lab.server.registrations)
+                lab.agent(engine)
+                # Assert the first registration from this owner, even if a heartbeat follows.
+                boot = self.wait_registration(lab, engine, since)
+                self.assertIs(boot["auto_restart"], enabled)
+                self.assert_settings(lab, enabled)
+                self.assert_stored(lab, enabled)
+
+                for enabled in writes:
+                    self.assert_settings(lab, enabled, method="PUT", payload={"auto_restart": enabled})
+                    since = len(lab.server.registrations)
+                    self.assert_settings(lab, enabled)
+                    self.assert_stored(lab, enabled)
+                    # A heartbeat sampled before the PUT may still be in flight.
+                    self.wait_registration(lab, engine, since, heartbeat_value=enabled)
+
+                owner = lab.owner
+                self.assertIsNone(owner.poll(), "owner exited before handoff")
+                lab.handoff()
+                self.assertIsNotNone(owner.poll(), "owner was not reaped before handoff")
+                self.assert_stored(lab, enabled)
+
+    def test_hemlock_disables_rust_enables_and_hemlock_reopens(self):
+        self.check_handoff((False,), (True,))
+
+    def test_hemlock_reenables_rust_disables_and_hemlock_reopens(self):
+        self.check_handoff((False, True), (False,))
+
+
 class BootRegistrationRelease(unittest.TestCase):
     def check_boot(self, lab, engine, hostname, restart, public):
         before = len(lab.server.registrations)

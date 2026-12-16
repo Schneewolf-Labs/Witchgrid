@@ -827,4 +827,29 @@ env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEM
 
 The passing cases cover the tested direct-agent behavior with synthetic rows, private files and a fake loopback CP. The regular-file restriction, full-width offsets, strict 32,768-byte cap during concurrent growth and continuation-only wire behavior remain differences requiring disposition. Gate 3 and full replacement parity remain open, including general HTTP routing, real CP log forwarding and other platforms.
 
-The trial merge of the committed starting HEAD `782c71f4b` against fetched main `bf54c6156` was clean. It excluded the uncommitted log increment. Merged-tree runtime tests remain pending. The next bounded candidate is settings persistence across sequential owners.
+The trial merge of the committed starting HEAD `782c71f4b` against fetched main `bf54c6156` was clean. It excluded the uncommitted log increment. Merged-tree runtime tests remain pending.
+
+## Settings persistence across sequential owners
+
+**2026-12-16 · Gate 3 partial · working tree based on `fdff15360`.** `SettingsHandoffRelease` adds two Hemlock v0.9.7 → Rust → Hemlock sequences. Both start with a fresh synthetic SQLite database created by the packaged agent and use the fixture's private HOME, TMPDIR, data and declarations. One case carries `false` into Rust and `true` back into Hemlock. The other toggles back to `true` in the first Hemlock process, then carries `true` into Rust and `false` back into Hemlock. Each phase checks the HTTP status and JSON boolean, the stored text value and the owner's boot registration. Each PUT also checks readback and a subsequent heartbeat at the fake loopback CP. The fixture reaps each owner and checks that it exited before opening the next phase. No workloads are declared or started. [Fixture](tests/hemlock_parity.py)
+
+### Verification
+
+The initial sandbox run passed the three `OracleValidation` tests and exited 1 after both handoff cases hit `EPERM` creating the fake CP's first IPv4 socket, before agent startup. Independent runtime verification superseded that result and exited 0. `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (31 unit and 4 preflight tests) and `cargo build --offline --locked` all passed. The focused `OracleValidation SettingsHandoffRelease` run passed all five tests in 6.692 seconds (`OK`) against the checksum-pinned packaged v0.9.7 Linux x86-64 agent. [Reproduction script](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-settings-handoff-independent.sh) · [Output](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-settings-handoff-independent.log) · [Exit status](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-settings-handoff-independent.rc)
+
+The reviewed test-only diff adds the two cases without changing existing fixtures or assertions. The full Python suite was not rerun for this slice. The last full run was the [log milestone](#get-serviceslogid) with 59 passing tests in 616.913 seconds. Settings payload coercions, concurrent ownership and real CP mirroring remain open.
+
+The independent wrapper used a sanitized environment, private scratch HOME and TMPDIR, and `setsid --wait` for both commands.
+
+```sh
+set -euxo pipefail
+cd /home/nbeerbower/Projects/Witchgrid/rust-agent
+scratch=$(mktemp -d /tmp/witchgrid-settings-independent.XXXXXX)
+trap 'rmdir -- "$scratch"' EXIT
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup /usr/bin/setsid --wait /bin/bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 /usr/bin/setsid --wait /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation SettingsHandoffRelease
+```
+
+The latest `git_pr_state` reported a clean trial merge with no overlap between committed starting HEAD `fdff15360` and fetched main `bf54c6156`. It excluded the uncommitted settings increment. Merged-tree runtime verification remains pending.
+
+Gate 3 remains open. The next bounded slice is offline inventory and capabilities source and fixture work. Start with the CPU, RAM and disk probe schema using synthetic command output and procfs inputs. GPU probes and live state are outside this slice.
