@@ -132,8 +132,23 @@ class FakeCP(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         record = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        record.pop("_auth_token", None)  # Don't retain the release's outbound credential.
+        # Compare in the handler. Never retain either wire credential in a capture.
+        secret = self.server.expected_secret
+        bearer = self.headers.get_all("Authorization", [])
+        has_token = "_auth_token" in record
+        token = record.pop("_auth_token", None)
+        self.server.envelopes.append((
+            self.command, self.path, self.headers.get_all("Content-Type"),
+            bearer == (["Bearer " + secret] if secret else []),
+            token == secret if secret else not has_token,
+        ))
+        # Only the shape of Hemlock's dynamic inventory is relevant here.
+        for key in ("role", "hardware", "models", "runtime", "unmanaged_processes", "service_vram", "gpu_usage"):
+            if key in record:
+                record[key] = type(record[key])
         self.server.registrations.append(record)
+        if self.server.reply is not None:
+            return self.server.reply(self)
         data = b'{"ok":true}'
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
@@ -158,7 +173,8 @@ class Fixture:
         self.logs = []
         for name in ("state", "home", "declarations", "work", "models", "bin", "sentinel"):
             (root / name).mkdir(mode=0o700)
-        for name in ("hostname", "id", "df", "ss", "stat", "ps", "sh", "cat"):
+        # Keep process identity checks available, but exclude host inventory tools.
+        for name in ("id", "stat", "ps"):
             utility = Path("/usr/bin") / name
             if utility.is_file():
                 (root / "bin" / name).symlink_to(utility)
@@ -168,7 +184,10 @@ class Fixture:
             raise AssertionError(f"build the Rust binary first: {RUST}")
 
         self.server = HTTPServer(("127.0.0.1", 0), FakeCP)
+        self.server.expected_secret = secret
+        self.server.envelopes = []
         self.server.registrations = []
+        self.server.reply = None
         self.cp_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.reaper_stop = threading.Event()
         self.reaper = threading.Thread(target=self.reap_workers, daemon=True)
@@ -1591,6 +1610,103 @@ class InboundAuthRelease(unittest.TestCase):
                 self.assertTrue(report["gone"])
                 self.assertEqual(lab.row(record["id"])["state"], "stopped")
                 self.assertEqual(len(list(lab.markers())), 2)
+
+
+class BootRegistrationRelease(unittest.TestCase):
+    def check_boot(self, lab, engine, hostname, restart, public):
+        before = len(lab.server.registrations)
+        lab.agent(engine, heartbeat_seconds=120)
+        self.assertEqual(len(lab.server.registrations), before + 1)
+        self.assertEqual(lab.server.envelopes[-1], ("POST", "/register", ["application/json"], True, True))
+        record = lab.server.registrations[-1]
+        if lab.secret:
+            self.assertFalse(lab.secret in repr(record))
+        expected = {
+            "node_id": NODE, "hostname": hostname,
+            "agent_url": f"http://127.0.0.1:{lab.agent_port}",
+            "agent_version": "0.9.7" if engine == "hemlock" else "witchgrid-rust-agent/0.1.0",
+            "auto_restart": restart, "local_services": [public],
+        }
+        if engine == "hemlock":
+            expected.update(role=str, hardware=dict, models=list, runtime=dict,
+                            unmanaged_processes=list, service_vram=list, gpu_usage=list)
+        self.assertIs(record["auto_restart"], restart)
+        self.assertEqual(record, expected)
+
+    def test_boot_envelope_with_enabled_unset_and_empty_secret(self):
+        for secret in (secrets.token_hex(24), None, ""):
+            with self.subTest(enabled=bool(secret), unset=secret is None), fixture(secret=secret) as lab:
+                env = lab.env()
+                if secret:
+                    env["HOSTNAME"] = "fixture-host"
+                    hostname = lab.root / "bin/hostname"
+                    hostname.write_text('#!/bin/sh\nprintf "%s\\n" "$HOSTNAME"\n')
+                    hostname.chmod(0o700)
+                port = available_port()
+                lab.declare(port, "private-env-value")
+                public = {
+                    "name": "fake", "description": "", "program": str(CRATE / "tests/fake_service.py"),
+                    "cwd": str(lab.root / "work"), "env_keys": ["DEVICE", "DRAIN"], "port": port,
+                    "health_path": "/ready-test", "vram_mb": 0, "startup_timeout_s": 60,
+                }
+                with mock.patch.object(lab, "env", return_value=env):
+                    host = env.get("HOSTNAME", "unknown")
+                    self.check_boot(lab, "hemlock", host, True, public)
+                    lab.handoff()
+                    self.check_boot(lab, "rust", host, True, public)
+                    if secret:
+                        response, _ = exchange(lab.agent_port, "PUT", "/settings",
+                                               {"auto_restart": False}, authorization="Bearer " + secret)
+                        self.assertEqual(response.status, 200)
+                        for engine in ("hemlock", "rust"):
+                            lab.handoff()
+                            self.check_boot(lab, engine, host, False, public)
+
+    def test_invalid_bearer_never_falls_back_to_an_anonymous_post(self):
+        token = secrets.token_hex(24)
+        with fixture(secret=token + "\ninvalid") as lab:
+            lab.agent("rust")
+            self.assertEqual(lab.call("GET", "/settings")[0], 401)
+            self.assertEqual(lab.server.registrations, [])
+            self.assertFalse(token.encode() in lab.logs[-1].read_bytes())
+
+    def test_cp_failure_is_nonfatal_and_rust_ignores_redirects_and_response_bodies(self):
+        secret = secrets.token_hex(24)
+        for engine, status in (("hemlock", 401), ("rust", 401), ("rust", 307)):
+            with self.subTest(engine=engine, status=status), fixture(secret=secret) as lab:
+                def reply(cp):
+                    # Hemlock logs the CP response verbatim. Test a reflected token only on Rust.
+                    body = secret.encode() if engine == "rust" else b'{"error":"unauthorized"}'
+                    cp.send_response(status)
+                    if status == 307:
+                        cp.send_header("Location", "/register")
+                    cp.send_header("Content-Length", str(len(body)))
+                    cp.end_headers()
+                    cp.wfile.write(body)
+
+                lab.server.reply = reply
+                lab.agent(engine, heartbeat_seconds=120 if engine == "hemlock" else 1)
+                self.assertEqual(lab.call("GET", "/healthz"), (200, {"status": "ok"}))
+                self.assertEqual(lab.call("GET", "/settings")[0], 401)
+                if engine == "rust":
+                    time.sleep(1.1)  # Cross the configured heartbeat and a watchdog tick.
+                self.assertEqual(len(lab.server.registrations), 1)
+                log = lab.logs[-1].read_bytes()
+                self.assertFalse(secret.encode() in log)
+                self.assertIn(f"CP returned {status}".encode(), log)
+
+    def test_stalled_cp_times_out_before_health_and_does_not_retry(self):
+        with fixture(secret=secrets.token_hex(24)) as lab:
+            release = threading.Event()
+            lab.server.reply = lambda cp: release.wait(6)
+            started = time.monotonic()
+            try:
+                lab.agent("rust")
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertIn(b"[register] request timed out", lab.logs[-1].read_bytes())
+                self.assertEqual(len(lab.server.registrations), 1)
+            finally:
+                release.set()
 
 
 if __name__ == "__main__":

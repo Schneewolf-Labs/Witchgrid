@@ -1,6 +1,12 @@
 # Experimental Witchgrid Rust agent
 
-This development-branch prototype exercises the offline `local` service lifecycle with disposable state and fake services. It covers declaration loading, spawn, list, stop, restart, and sequential handoff with the agent from Witchgrid v0.9.7, built with Hemlock. The loopback API exposes `/healthz`, `/local-services`, `/services`, `/services/stop`, and `/settings`. Deployment, production adoption, control-plane integration, readiness probing, GPU measurement, and nonlocal engines are outside this milestone.
+This development-branch prototype exercises the offline `local` service lifecycle with disposable state and fake services. It covers declaration loading, spawn, list, stop, restart, and sequential handoff with the agent from Witchgrid v0.9.7, built with Hemlock. The loopback API exposes `/healthz`, `/local-services`, `/services`, `/services/stop`, and `/settings`. Deployment, production adoption, real control-plane integration, readiness probing, GPU measurement, and nonlocal engines are outside this milestone.
+
+## Optional boot registration
+
+Use only a disposable fake control plane (CP). With `WITCHGRID_CP_URL` unset or empty, Rust stays standalone. To enable a single `POST /register`, set both `WITCHGRID_CP_URL` and the advertised `WITCHGRID_AGENT_URL` to plain HTTP origins with literal loopback IPs and explicit nonzero ports. Omit trailing slashes, paths, credentials, queries and fragments. A nonempty `WITCHGRID_SHARED_SECRET` goes in both the bearer header and JSON `_auth_token`. Use synthetic credentials.
+
+The agent sends its node ID, environment-only `HOSTNAME` (fallback `unknown`), advertised URL, Rust build label (`witchgrid-rust-agent/0.1.0`), persisted `auto_restart` and public local declarations. It omits role and all hardware, model, runtime, unmanaged-process and VRAM/GPU inventory. The request has a two-second timeout. Invalid configuration skips the request and CP failures allow startup to continue. There are no redirects, retries or heartbeats. Health does not establish registration. See [the partial contract and verification status](PROGRESS.md#outbound-boot-registration).
 
 ## Requirements and checks
 
@@ -31,7 +37,7 @@ env -i HOME="$fixture" PATH=/usr/bin:/bin LANG=C \
   WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/python3 -I tests/hemlock_parity.py
 ```
 
-The full suite requires loopback sockets. To check the oracle path and checksum handling without sockets, run `/usr/bin/python3 -I tests/hemlock_parity.py OracleValidation`.
+The full suite requires loopback sockets. Append `BootRegistrationRelease` to the sanitized command above to select the boot registration cases. To check the oracle path and checksum handling without sockets, run `/usr/bin/python3 -I tests/hemlock_parity.py OracleValidation`.
 
 ## Limits and stop criteria
 

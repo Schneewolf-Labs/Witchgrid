@@ -631,4 +631,40 @@ The [Cargo log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-auth-b0
 
 Independent review completed on 2026-12-16: `witchgrid-auth-independent.sh` ran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (26 unit and 4 preflight tests), `cargo build --offline --locked`, and the full sanitized packaged-oracle Python suite (41 tests in 420.556 seconds). All passed; `reviews/witchgrid-auth-independent.rc` is 0 and the adjacent log contains the command output. The runner has exited. Review covered the full Rust and Python fixture diff, the added `subtle` lock entry, and the source-probe script/output; existing regression assertions were preserved. The source-probe evidence is distinct from packaged HTTP evidence, whose short-read limitation still applies.
 
-This remains partial Gate 3 evidence. The trial merge against fetched main `bf54c6156` was clean, but no tests ran on the merged tree. Gate 2 remains open. Next is a bounded outbound authenticated registration slice against a fake loopback CP, not an expansion of fingerprint characterization. Query/method dispatch differences remain tracked, not approved. Outbound auth, registration, heartbeat, model routes and live operation remain outside this change.
+This remains partial Gate 3 evidence. The trial merge against fetched main `bf54c6156` was clean, but no tests ran on the merged tree. Gate 2 remains open. The [next slice](#outbound-boot-registration) covered outbound authenticated registration against a fake loopback CP. Query/method dispatch differences remain tracked, not approved. Outbound auth, registration, heartbeat, model routes and live operation remain outside this change.
+
+## Outbound boot registration
+
+**2026-12-16 · Gate 3 partial · working tree based on `bd2a5bb`.** Independent verification passed for the six-field Rust boot request against a fake loopback CP only. Real CP compatibility remains unverified.
+
+### Tagged v0.9.7 source contract
+
+[Agent startup](../agent/agent.hml#L440) requires nonempty `WITCHGRID_CP_URL` and `WITCHGRID_AGENT_URL`. It runs `hostname`, trims successful output and falls back to `unknown` on failure. The node ID defaults to this hostname. After opening state and probing inventory, [boot](../agent/agent.hml#L633) calls [`register_with_cp`](../agent/agent.hml#L245) before starting the heartbeat and reconciling services.
+
+[`cp_post_json`](../agent/agent.hml#L178) converts the payload with `json_tree`, adds a top-level `_auth_token` for a nonempty shared secret, stringifies it and calls `post` on the CP URL plus `/register`. It requests `Content-Type: application/json` and, when enabled, `Authorization: Bearer <secret>`. Empty or unset secrets omit both credentials. The source comments warn about dropped headers. With auth enabled, the fake CP received both credentials from the packaged agent and Rust. [CP auth](../cp/cp.hml#L264) accepts a matching bearer or the body fallback for nonempty bodies under 1,048,576 characters. Any 2xx succeeds. Hemlock logs the response body and tolerates non-2xx and transport failures. Its next attempt comes from the heartbeat, normally after 30 seconds.
+
+| Boot fields | Hemlock source | Rust subset |
+| --- | --- | --- |
+| `node_id`, `hostname`, `agent_url`, `agent_version` | Configured or detected identity, advertised URL and release version `0.9.7` | Explicit node ID, trimmed environment-only `HOSTNAME` or `unknown`, configured URL and Cargo build label `witchgrid-rust-agent/0.1.0` |
+| `auto_restart`, `local_services` | Persisted boolean, default true, and [public declarations](../agent/local_services.hml#L404) | Reads the setting and publishes only the public array with name, description, program, cwd, env keys, port, health path, VRAM hint and startup timeout. Excludes argv tails, env values and load errors. |
+| `role`, `hardware`, `models`, `runtime`, `unmanaged_processes`, `service_vram`, `gpu_usage` | Probed role and hardware, scanned catalog, detected runtime, unmanaged processes and measured service/GPU arrays | All seven omitted. No role inference, placeholder samples or empty inventory claims. |
+
+[CP ingestion](../cp/cp.hml#L1490) requires non-null node ID and hostname and checks a supplied nonempty agent URL for HTTP(S) and a LAN host. Missing role defaults to `worker`, hardware to `{}` and runtime to null. Omitted model and unmanaged-process lists skip replacement. Omitting both measurement arrays skips their update. Partial registration could therefore replace some metadata and leave other data stale. Use a fake CP only.
+
+### Implementation and fixture limits
+
+[Rust startup](src/main.rs) retains preflight, loopback bind and locked state opening before [registration](src/registration.rs), then reconciles and serves HTTP. An empty or absent CP URL keeps standalone mode. Both URLs must be plain HTTP origins with literal loopback IPs and explicit nonzero ports. Invalid configuration or an unrepresentable credential skips the POST. The direct `hyper-util` HTTP/1 client has a two-second deadline through response headers. Rust checks 2xx, discards the response body and continues after failures. No redirects, retries, heartbeat or live inventory refresh are implemented. The local watchdog remains separate.
+
+[`BootRegistrationRelease`](tests/hemlock_parity.py) targets the checksum-pinned agent and Rust with private HOME/state and a fake loopback CP. The handler records credential comparisons and inventory types, discarding the wire tokens and inventory values. The cases check enabled, unset and empty auth, exact public fields, persisted restart policy and nonfatal rejection. Rust cases also check invalid bearer handling, redirects, reflected secrets and timeout.
+
+The shared fixture removed host `hostname`, `df`, `ss`, `sh` and `cat` symlinks from its private PATH to avoid reading the host name, disk statistics, listening sockets and thermal sensors through external probes. The authenticated boot case supplies a private `hostname` script with an absolute shell interpreter. Other cases exercise the fallback. Hemlock can still read CPU and memory via its runtime. The fixture retains `id`, `stat` and `ps` for process checks. Earlier tests inherit the narrower PATH and may see different hostname and inventory values. The full independent suite passed with the narrower PATH and all previous assertions retained.
+
+### Verification record
+
+On 2026-12-16, `reviews/witchgrid-registration-independent.sh` passed `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (27 unit and 4 preflight tests) and `cargo build --offline --locked`. The full sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` run against the checksum-pinned packaged v0.9.7 agent passed all 45 tests in 414.853 seconds, including all four `BootRegistrationRelease` tests. The runner exited with status 0 (`reviews/witchgrid-registration-independent.rc` and adjacent `.log`).
+
+This pass supersedes the earlier sandbox run (`reviews/witchgrid-registration-agent-evidence/oracle-sandbox.log`). That 17-test selection exited 1 with 29 subcase errors because the sandbox denied the fake CP socket with `EPERM` before the affected agents started.
+
+`git_pr_state` reported a clean trial merge against main `bf54c6156` for the committed baseline `bd2a5bb` only. It excluded the uncommitted registration changes. No tests ran on the merged tree.
+
+**Next after publication**, add bounded support for WAN’s 120–180 s graceful stops. The prototype currently caps grace at 60 s. Heartbeat work follows this stage (`reviews/witchgrid-rust-priorities-2026-12-16.md`).

@@ -2,6 +2,7 @@ mod auth;
 mod declaration;
 mod process;
 mod profile;
+mod registration;
 mod store;
 mod supervisor;
 
@@ -125,6 +126,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
     let addr = listener.local_addr()?;
     let mut agent = Supervisor::open(capabilities, data, declarations, home, node, addr.port())?;
+    registration::register_with_cp(&agent).await;
     agent.reconcile()?;
     let state = Shared::new(Mutex::new(agent));
     let auth = auth::Auth::new(std::env::var_os("WITCHGRID_SHARED_SECRET").as_deref());
