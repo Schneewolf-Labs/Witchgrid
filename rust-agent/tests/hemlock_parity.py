@@ -950,6 +950,92 @@ class LongGraceRelease(unittest.TestCase):
                     self.assertEqual(lab.row(record["id"])["stopped_at"], row["stopped_at"])
 
 
+class StartupReadinessRelease(unittest.TestCase):
+    @staticmethod
+    def control(lab, method, path, payload=None):
+        response, data = exchange(lab.agent_port, method, path, payload,
+                                  authorization="Bearer " + lab.secret)
+        return response.status, json.loads(data) if data else None
+
+    def assert_running(self, lab, created, saved, identities):
+        status, rows = self.control(lab, "GET", "/services")
+        self.assertEqual(status, 200, rows)
+        self.assertEqual(len(rows), 1, rows)
+        [row] = rows
+        self.assertEqual((row["state"], row["alive"]), ("running", True))
+        for key in ("id", "pid", "port", "profile", "model_path", "log_path", "started_at", "profile_version"):
+            self.assertEqual(row[key], created[key], key)
+        self.assertEqual(durable_fields(lab.row(created["id"])), saved)
+        with lab.read_db() as db:
+            self.assertEqual(db.execute("select id from services").fetchall(), [(created["id"],)])
+        self.assertCountEqual([rec for where, rec in lab.markers() if where == "work"], identities)
+        for rec in identities:
+            state, pgid, session, ticks = stat(rec["pid"])
+            self.assertNotIn(state, ("Z", "X", "x"))
+            self.assertEqual((pgid, session, ticks), (created["pid"], created["pid"], rec["ticks"]))
+
+    def test_create_and_supervise_independently_of_workload_health(self):
+        health_path = "/startup-check?fixture=1"
+        startup_timeout = 3
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture(secret=secrets.token_hex(24)) as lab:
+                port = available_port()
+                work = lab.root / "work"
+                lab.declare(port, "startup-fixture")
+                path = lab.root / "declarations/fake.json"
+                declaration = json.loads(path.read_text())
+                declaration.update(health_path=health_path, startup_timeout_s=startup_timeout)
+                declaration["env"]["STARTUP_PROBE"] = health_path
+                path.write_text(json.dumps(declaration))
+                lab.agent(engine, workload_ports=(port,))
+
+                status, body = self.control(lab, "GET", "/local-services")
+                self.assertEqual(status, 200, body)
+                [public] = body["services"]
+                self.assertEqual((public["name"], public["port"], public["health_path"],
+                                  public["startup_timeout_s"]), ("fake", port, health_path, startup_timeout))
+
+                payload = placement(port, [])
+                del payload["profile"]["pin"]
+                started = time.monotonic()
+                status, created = self.control(lab, "POST", "/services", payload)
+                self.assertEqual(status, 201, created)
+                self.assertGreaterEqual(time.monotonic() - started, 2.0)
+                with self.assertRaises(ConnectionRefusedError):
+                    request(port, "GET", health_path)
+                saved = durable_fields(lab.row(created["id"]))
+                deadline(lambda: len(list(work.glob("process-*.json"))) >= 2)
+                identities = [rec for where, rec in lab.markers() if where == "work"]
+                self.assertEqual(len(identities), 2)
+                self.assertIn(created["pid"], {rec["pid"] for rec in identities})
+                self.assert_running(lab, created, saved, identities)
+
+                (work / "startup-bind").touch()
+                worker = lab.inspect(port)
+                self.assertEqual({created["pid"], worker["pid"]}, {rec["pid"] for rec in identities})
+                self.assertEqual(request(port, "GET", health_path), (204, None))
+                # Keep returning 204 for longer than the advertised timeout after bind.
+                time.sleep(startup_timeout + 0.25)
+                self.assertEqual(request(port, "GET", health_path), (204, None))
+                self.assert_running(lab, created, saved, identities)
+
+                (work / "startup-ready").touch()
+                self.assertEqual(request(port, "GET", health_path), (200, None))
+                self.assertEqual(lab.inspect(port), worker)
+                self.assert_running(lab, created, saved, identities)
+                self.assertEqual((work / "startup-probes").read_text().splitlines(), ["204 0", "204 0", "200 0"])
+
+                status, report = self.control(lab, "POST", "/services/stop", {
+                    "id": created["id"], "grace_s": 2, "report": True,
+                })
+                self.assertEqual(status, 200, report)
+                self.assertEqual((report["gone"], report["killed"]), (True, False))
+                self.assertTrue((work / "drained").exists())
+                self.assertEqual(lab.row(created["id"])["state"], "stopped")
+                deadline(lambda: all(not lab.marker_alive(rec) for rec in identities))
+                self.assertEqual(self.control(lab, "GET", "/services"), (200, []))
+
+
 class ReleaseParity(unittest.TestCase):
     def check_listing(self, lab, record, expected_fp=None):
         status, rows = lab.call("GET", "/services")

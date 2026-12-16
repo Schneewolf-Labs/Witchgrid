@@ -24,6 +24,16 @@ def register():
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        startup_path = os.environ.get("STARTUP_PROBE")
+        if startup_path and self.path in (startup_path, "/health"):
+            status = 200 if self.path == "/health" or Path("startup-ready").exists() else 204
+            if self.path == startup_path:
+                with Path("startup-probes").open("a") as probes:
+                    probes.write(f"{status} {int('Authorization' in self.headers)}\n")
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path not in ("/ready-test", "/inspect"):
             self.send_error(404)
             return
@@ -56,6 +66,9 @@ child = os.fork()
 if child == 0:
     register()
     signal.signal(signal.SIGTERM, drain)
+    if os.environ.get("STARTUP_PROBE"):
+        while not Path("startup-bind").exists():
+            time.sleep(0.02)
     with HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler) as server:
         server.serve_forever()
     raise SystemExit(0)
