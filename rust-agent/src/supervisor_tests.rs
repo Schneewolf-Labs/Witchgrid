@@ -302,6 +302,25 @@ fn graceful_stop_drains_the_descendant_and_leaves_the_other_group_alive() {
 }
 
 #[test]
+fn stop_validates_grace_before_changing_intent_and_handles_large_durations() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "drain", "long-grace");
+    let service = lab.service("service", PORT, &[]);
+    lab.read_ready("service");
+    for grace in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+        let error = lab.agent().stop(stop(&service, grace)).err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        let row = lab.agent().db.rows().unwrap().pop().unwrap();
+        assert_eq!(row.state, "running");
+        assert!(row.stopped_at.is_none());
+    }
+    // Fits Duration but would overflow Instant + duration on Linux.
+    let report = lab.agent().stop(stop(&service, 1e19)).unwrap();
+    assert!(report.gone && !report.killed);
+    assert_eq!(wait_file(&lab.root.join("service/drained")), b"done");
+}
+
+#[test]
 fn stale_identity_refuses_stop_before_changing_intent() {
     let mut lab = Lab::new();
     lab.declare("service", PORT, "ignore", "live");

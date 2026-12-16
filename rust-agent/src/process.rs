@@ -527,13 +527,14 @@ pub fn spawn(command: &mut Command) -> io::Result<Child> {
 }
 
 pub fn wait_gone(group: &Group, child: &mut Option<Child>, duration: Duration) -> io::Result<bool> {
-    let until = Instant::now() + duration;
+    // A representable Duration can still overflow an absolute Instant deadline.
+    let start = Instant::now();
     loop {
         reap(child)?;
         if !group.signal(0)? {
             return Ok(true);
         }
-        if Instant::now() >= until {
+        if start.elapsed() >= duration {
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(20));

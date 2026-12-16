@@ -518,10 +518,13 @@ impl Supervisor {
 
     pub fn stop(&mut self, payload: Stop) -> Result<StopReport> {
         let requested = payload.grace_s.unwrap_or(-1.0);
-        let seconds = if requested < 0.0 { 10.0 } else { requested };
-        if !seconds.is_finite() || seconds > 60.0 {
-            return Err(ApiError::bad("grace_s must be at most 60 seconds"));
-        }
+        // v0.9.7 treats negative grace as the default. Validate before recording intent.
+        let grace = if requested.is_finite() && requested < 0.0 {
+            Duration::from_secs(10)
+        } else {
+            Duration::try_from_secs_f64(requested)
+                .map_err(|_| ApiError::bad("grace_s must be a finite, representable duration"))?
+        };
         let missing = || ApiError::new(StatusCode::NOT_FOUND, "local service not found");
         let row = self
             .db
@@ -560,11 +563,7 @@ impl Supervisor {
             let start = Instant::now();
             let outcome = (|| {
                 managed.group.signal(libc::SIGTERM)?;
-                if process::wait_gone(
-                    &managed.group,
-                    &mut managed.child,
-                    Duration::from_secs_f64(seconds),
-                )? {
+                if process::wait_gone(&managed.group, &mut managed.child, grace)? {
                     return Ok(true);
                 }
                 report.killed = managed.group.signal(libc::SIGKILL)?;

@@ -45,6 +45,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def drain(_signal, _frame):
+    Path("draining").touch()
     time.sleep(float(os.environ.get("DRAIN", "0.15")))
     Path("drained").write_text("done")
     raise SystemExit(0)

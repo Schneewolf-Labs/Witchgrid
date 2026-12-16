@@ -19,7 +19,7 @@ Nina approved the offline prototype on 2026-12-12 and development branch publica
 - Declaration keys, defaults, argv substitution, and placement environment match the covered local launch contract. Finalization aligned string limits with Hemlock's Unicode code-point counts and treated numeric `gpu_layers` zero as CPU-only for unpinned launches. Rust additionally rejects symlink declarations and declaration directories, group- or world-writable declaration directories at spawn, and an explicit `WITCHGRID_SHARED_SECRET` in `env`.
 - Fingerprints use the same shaping fields, recursive key order, null and empty-field rules, and 16 hex digits of SHA-256. Before the corpus compatibility work below, float spelling differed in shaping values. The Hemlock formatter emits `1e-07` where `serde_json` emits `1e-7`. Fingerprints serve listing and comparison only in this prototype.
 - The `services` and `agent_settings` columns match the v0.9.7 schema. `rust_local_identity` adds boot ID and process start ticks. Healthy imported rows retain their durable service fields. Finalization made boot and watchdog recovery use persisted port and GPU placement when a stored pin names another node. New starts enforce explicit pins and reject a port or profile name with a running row. Logs for Rust launches live under the scratch data directory.
-- Rust limits stop grace to 60 seconds, waits up to two seconds after KILL, and leaves a still-present group visible for an explicit retry. Hemlock v0.9.7 can shorten grace when the leader blocks or ignores TERM, waits up to 15 seconds after KILL, and retries via its watchdog. Its local liveness accepts an existing PID, and its group signaling can fall back to a numeric PID. Rust refuses unverified identities. The reviewed CP drops forwarded `grace_s`. The offline fixture calls the agent directly.
+- Rust originally limited stop grace to 60 seconds. [WAN long graceful stop](#wan-long-graceful-stop) removes that ceiling. Rust waits up to two seconds after KILL and leaves a still-present group visible for an explicit retry. Hemlock v0.9.7 can shorten grace when the leader blocks or ignores TERM, waits up to 15 seconds after KILL, and retries via its watchdog. Its local liveness accepts an existing PID, and its group signaling can fall back to a numeric PID. Rust refuses unverified identities. The reviewed CP drops forwarded `grace_s`. The offline fixture calls the agent directly.
 - The startup check covers the agent's own process context. Identity and signal checks at launch, legacy verification and stop still matter for each service. A previously recorded Rust leader can appear live from procfs even if a later signal is denied. In that case a stop can record intent and then return HTTP 202 with a signaling error.
 
 ## Fingerprint oracle discovery
@@ -667,4 +667,58 @@ This pass supersedes the earlier sandbox run (`reviews/witchgrid-registration-ag
 
 `git_pr_state` reported a clean trial merge against main `bf54c6156` for the committed baseline `bd2a5bb` only. It excluded the uncommitted registration changes. No tests ran on the merged tree.
 
-**Next after publication**, add bounded support for WAN’s 120–180 s graceful stops. The prototype currently caps grace at 60 s. Heartbeat work follows this stage (`reviews/witchgrid-rust-priorities-2026-12-16.md`).
+## WAN long graceful stop
+
+**2026-12-16 · Gate 3 partial · working tree based on `a08a94f`.** The v0.9.7 [stop handler](../agent/services.hml#L2254) and [termination path](../agent/services.hml#L1476) have no 60 s ceiling. Omitted, null and negative grace select 10 s. Zero allows immediate escalation. Rust keeps typed numeric input and validates finite, representable durations before recording intent. [Elapsed-time polling](src/process.rs#L529) avoids overflow when a duration fits Rust's `Duration` but adding it to an `Instant` would panic. The supervisor still holds its lock through the wait, including after a client disconnect.
+
+[`LongGraceRelease`](tests/hemlock_parity.py) starts a private fake wrapper and loopback worker under Rust. The packaged v0.9.7 cases hand that same group to Hemlock before stopping it. The fixture subreaper collects orphaned children. Hemlock's test interval is 180 s to isolate its direct handler. At normal cadence [`finish_stops`](../agent/services.hml#L1536) can kill a still-draining group on a tick once the stop is 15 s old. This test does not establish long drains at that cadence. [CP forwarding](../cp/cp.hml#L2878) remains a separate gap. The proxy sends only `id`, dropping `grace_s` and `report`.
+
+Invalid `"bad"`, `[]` and bare `NaN` returned 500 from the package and 422, 422 and 400 respectively from Rust. Rust also rejected `true` and `"120"` with 422 and `1e309` and `1e300` with 400. The tests check unchanged durable fields, worker identity and absence of TERM for each rejection. A separate missing-ID probe returned 404 from Hemlock for `false`, `"120"`, `1e309` and `1e300`. That only establishes parsing through lookup. Rust retains its stricter admission.
+
+Verification ran from `rust-agent/` on Linux `7.2.10-sabre+` with Rust/Cargo 1.94.0, Python 3.10.12, the [pinned package](PARITY.md#baselines-and-evidence) and disposable state only.
+
+```sh
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-long-grace.XXXXXXXX)
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+  CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+  bash -exc 'rustc --version && cargo --version && cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 \
+  /usr/bin/python3 -I tests/hemlock_parity.py LongGraceRelease ReleaseParity.test_rust_launch_can_be_readopted_and_stopped_by_hemlock OracleValidation
+```
+
+Formatting, strict offline Clippy, 28 unit and 4 preflight tests and the locked build exited 0. The initial sandbox handoff test exited 1 with `PermissionError: [Errno 1] Operation not permitted` creating the fake CP socket. Its approved loopback rerun passed. The first new selection failed two subcases because the test compared an HTTP response object to an integer. The isolated case passed after checking `response.status`.
+
+The final targeted packaged run passed 7 tests in 162.408 s (exit 0). Both agents completed a real 61 s drain with 120 s grace and a short drain with 180 s grace, reported KILL after 0.5 s grace for a slower worker, and returned 204 for a negative grace with a quick drain. After disconnect during TERM handling, both retained the committed stop timestamp and finished either a graceful drain or forced shutdown. The wrapper and worker identities disappeared with no extra launch markers. The full Python suite and real WAN were not run.
+
+### Independent preflight diagnosis
+
+The original [independent run](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-long-grace-independent.log) passed formatting and Clippy, then exited 101 with 12 unit tests passing and all 16 supervisor tests failing at preflight in 0.07 s. The failure reproduced when the runner belonged to a process group whose leader had exited and been reaped. The test process retained its PGID and could read its own procfs entries, but `File::open("/proc/<pgid>")` in [`probe_proc_identity`](src/process.rs#L92) returned `ENOENT` before the pidfd checks or any fixture exec. The original log did not record its PGID or the failing path, so the original leader PID cannot be confirmed.
+
+A [controlled launcher](/tmp/witchgrid-long-grace-diagnosis/reproduce.py) held the test process until the session leader was reaped. With the original sanitized Cargo environment it reproduced the same failure with one test and `--test-threads=1`, then reproduced the 12-pass/16-fail split in 0.07 s with default concurrency. With a live leader and an empty `PATH`, the existing `immediate_exec_failure_does_not_publish_a_service` test reached its worker failure assertions and passed. The successful code-agent Cargo log also used `env -i` with the same `PATH`. The harness fix keeps a live, visible process-group leader for the entire Cargo sequence. The preflight guard and test assertions are unchanged. [Reproduction output](/tmp/witchgrid-long-grace-diagnosis/reproduce.log)
+
+In the supplied harness, replace the Cargo `bash -c` entry point with `/usr/bin/setsid --wait /bin/bash -c` and prefix the Python command with `/usr/bin/setsid --wait`. The independent rerun used these commands from `rust-agent/` with a private scratch directory for each command.
+
+```sh
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-long-grace-independent.XXXXXX)
+trap 'rmdir -- "$scratch"' EXIT
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+  CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+  /usr/bin/setsid --wait /bin/bash -exc 'ps -o pid,ppid,pgid,sid,stat,args -p "$$"; rustc --version; cargo --version; cargo fmt --check; cargo clippy --offline -- -D warnings; cargo test --offline; cargo build --offline --locked'
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/hemlock_parity.py
+```
+
+On Linux `7.2.10-sabre+` with Rust/Cargo 1.94.0, the verifier shell had matching PID, PGID and SID. Formatting, strict offline Clippy, all 28 unit tests (54.68 s), all 4 preflight tests and the locked offline build exited 0. [Cargo output](/tmp/witchgrid-long-grace-diagnosis/cargo.log) · [Exit status](/tmp/witchgrid-long-grace-diagnosis/cargo.rc)
+
+The full packaged v0.9.7 suite ran 48 test methods and exited 1. All 121 errors came from the shell sandbox denying the fake control plane's first IPv4 loopback socket with `EPERM`, before agent startup. The three oracle validation tests passed. The full packaged behavioral run still needs a loopback-capable runner. The earlier seven-test targeted result remained the available packaged long-grace evidence until the independent run below. [Oracle output](/tmp/witchgrid-long-grace-diagnosis/oracle.log) · [Exit status](/tmp/witchgrid-long-grace-diagnosis/oracle.rc)
+
+### Independent long-grace verification
+
+The loopback-capable independent run completed successfully; its exit status and output were reviewed on 2026-12-16. The runner used `/usr/bin/setsid --wait /bin/bash /home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-long-grace-independent.sh` to keep the session/group leader alive. That script ran the sanitized commands above (without nested `setsid`), sharing one disposable HOME/TMPDIR across Cargo and Python. `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (28 unit tests in 52.88 s and 4 preflight tests), and `cargo build --offline --locked` passed. The complete `/usr/bin/python3 -I tests/hemlock_parity.py` packaged-v0.9.7 suite passed all 48 tests in 573.263 s. Combined runner exit: 0; runner PID 2383409 is gone. [Independent output](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-long-grace-session-independent.log) · [Exit status](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-long-grace-session-independent.rc)
+
+Reviewed source/test changes preserve identity guards and existing assertions. `git_pr_state` fetched main `bf54c6156` and trial-merged the committed baseline `a08a94f` cleanly; uncommitted long-grace changes were excluded and no merged-tree tests ran. Real WAN, normal-cadence Hemlock long drains, and CP grace forwarding remain unqualified. This closes only the bounded direct-agent long-grace increment, not Gate 3 or full replacement. Next: bounded heartbeat/retry/reconnect work per the approved priorities.
+

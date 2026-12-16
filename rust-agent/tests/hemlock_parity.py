@@ -356,10 +356,10 @@ class Fixture:
             deadline(lambda: any(r.get("agent_url") == env["WITCHGRID_AGENT_URL"] and
                                  r.get("agent_version") == "0.9.7" for r in self.server.registrations))
 
-    def declare(self, port, device):
+    def declare(self, port, device, *, drain=0.15):
         declaration = {
             "name": "fake", "argv": [str(CRATE / "tests/fake_service.py"), LITERAL, "port={port}"],
-            "cwd": str(self.root / "work"), "env": {"DEVICE": device, "DRAIN": "0.15"},
+            "cwd": str(self.root / "work"), "env": {"DEVICE": device, "DRAIN": str(drain)},
             "inherit_env": ["WG_TEST_PASS"], "port": port, "health_path": "/ready-test",
         }
         path = self.root / "declarations/fake.json"
@@ -859,6 +859,91 @@ class JsonBoundaryRelease(RawFingerprintRelease):
              "rust": {"status": 422}},
         ])
         self.check_raw_cases(("rust",), cases=cases)
+
+
+class LongGraceRelease(unittest.TestCase):
+    def launch(self, lab, engine, drain):
+        port = available_port()
+        lab.declare(port, "long-grace", drain=drain)
+        # Rust launches keep logs inside the private fixture, including on handoff.
+        lab.agent("rust", workload_ports=(port,))
+        status, record = lab.call("POST", "/services", placement(port, []))
+        self.assertEqual(status, 201, record)
+        if engine == "hemlock":
+            lab.handoff()
+            # Isolate the stop handler from finish_stops' independent 15 s escalation.
+            lab.agent(engine, heartbeat_seconds=180, workload_ports=(port,))
+        self.assertEqual(lab.inspect(port)["pgid"], record["pid"])
+        return record
+
+    def check_stopped(self, lab, record, *, killed=False):
+        self.assertEqual(lab.call("GET", "/services"), (200, []))
+        row = lab.row(record["id"])
+        self.assertEqual(row["state"], "stopped")
+        self.assertIsNotNone(row["stopped_at"])
+        self.assertTrue((lab.root / "work/draining").exists())
+        self.assertEqual((lab.root / "work/drained").exists(), not killed)
+        markers = list(lab.markers())
+        self.assertEqual(len(markers), 2)
+        self.assertFalse(any(lab.marker_alive(rec) for _, rec in markers))
+
+    def test_long_grace_and_short_escalation(self):
+        for engine in ("hemlock", "rust"):
+            for grace, drain in ((120, 61), (180, 0.15), (0.5, 5)):
+                with self.subTest(engine=engine, grace=grace), fixture() as lab:
+                    record = self.launch(lab, engine, drain)
+                    payload = {"id": record["id"], "grace_s": grace, "report": True}
+                    start = time.monotonic()
+                    status, report = request(lab.agent_port, "POST", "/services/stop", payload, timeout=drain + 10)
+                    elapsed = time.monotonic() - start
+                    self.assertEqual(status, 200, report)
+                    self.assertEqual((report["id"], report["pid"]), (record["id"], record["pid"]))
+                    self.assertTrue(report["found"] and report["gone"])
+                    self.assertFalse(report["sigterm_unreceivable"])
+                    self.assertEqual(report["killed"], grace < drain)
+                    self.assertGreaterEqual(elapsed, min(grace, drain))
+                    self.assertGreaterEqual(report["waited_s"], min(grace, drain) - 0.01)
+                    self.check_stopped(lab, record, killed=grace < drain)
+
+    def test_invalid_grace_leaves_group_and_intent_untouched(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                record = self.launch(lab, engine, 0.15)
+                saved = durable_fields(lab.row(record["id"]))
+                worker = lab.inspect(record["port"])
+                invalid = [('"bad"', 422), ('[]', 422), ('NaN', 400)]
+                if engine == "rust":
+                    invalid.extend([('true', 422), ('"120"', 422), ('1e309', 400), ('1e300', 400)])
+                for value, rust_status in invalid:
+                    raw = f'{{"id":"{record["id"]}","grace_s":{value}}}'.encode()
+                    response, _ = exchange(lab.agent_port, "POST", "/services/stop", raw)
+                    self.assertEqual(response.status, 500 if engine == "hemlock" else rust_status, value)
+                    self.assertEqual(durable_fields(lab.row(record["id"])), saved)
+                    self.assertEqual(lab.inspect(record["port"]), worker)
+                    self.assertFalse((lab.root / "work/draining").exists())
+                # A negative number selects the default grace.
+                self.assertEqual(lab.call("POST", "/services/stop", {"id": record["id"], "grace_s": -0.5}),
+                                 (204, None))
+                self.check_stopped(lab, record)
+
+    def test_disconnect_after_term_preserves_stop(self):
+        for engine in ("hemlock", "rust"):
+            for grace, drain in ((180, 1.5), (1, 10)):
+                with self.subTest(engine=engine, grace=grace), fixture() as lab:
+                    record = self.launch(lab, engine, drain)
+                    body = json.dumps({"id": record["id"], "grace_s": grace, "report": True})
+                    conn = http.client.HTTPConnection("127.0.0.1", lab.agent_port, timeout=4)
+                    with contextlib.closing(conn):
+                        conn.request("POST", "/services/stop", body, {"Content-Type": "application/json"})
+                        deadline(lambda: (lab.root / "work/draining").exists(), limit=4)
+                        row = lab.row(record["id"])
+                        self.assertEqual(row["state"], "stopped")
+                        self.assertIsNotNone(row["stopped_at"])
+                        self.assertFalse((lab.root / "work/drained").exists())
+                    # The slower worker needs KILL even after the client goes away.
+                    deadline(lambda: not any(lab.marker_alive(rec) for _, rec in lab.markers()), limit=6)
+                    self.check_stopped(lab, record, killed=grace < drain)
+                    self.assertEqual(lab.row(record["id"])["stopped_at"], row["stopped_at"])
 
 
 class ReleaseParity(unittest.TestCase):
