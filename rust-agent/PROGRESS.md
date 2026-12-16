@@ -571,8 +571,64 @@ env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/b
 env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 /usr/bin/python3 -I tests/hemlock_parity.py
 ```
 
-Both [`FingerprintProjectionRelease` tests](tests/hemlock_parity.py#L557) passed. For the first three fixtures, both agents stored the exact SQLite `profile_json` bytes and returned live rows with the source-derived hashes in the table above. For `keys_shadows_method`, both returned 201 on `POST /services`. Hemlock returned 500 with the exact body `{"error":"internal"}` on `GET /services`. Rust returned 200 with one live, running row and `profile_fp` `753301634c15da41`. Both stored the expected bytes, and each fake worker responded after listing with a distinct PID in the created service’s process group.
+Both [`FingerprintProjectionRelease` tests](tests/hemlock_parity.py#L570) passed. For the first three fixtures, both agents stored the exact SQLite `profile_json` bytes and returned live rows with the source-derived hashes in the table above. For `keys_shadows_method`, both returned 201 on `POST /services`. Hemlock returned 500 with the exact body `{"error":"internal"}` on `GET /services`. Rust returned 200 with one live, running row and `profile_fp` `753301634c15da41`. Both stored the expected bytes, and each fake worker responded after listing with a distinct PID in the created service’s process group.
 
 Evidence under `/home/nbeerbower/.egirl/personas/oxana/reviews/` includes `witchgrid-projection-independent.sh`, `witchgrid-projection-independent-session.log` (projection results at lines 124–127, suite summary at 341–343) and `witchgrid-projection-independent-session.rc` (`0`).
 
 Gate 2 stays open pending Nina’s approval of the nested `keys` listing deviation. Broader wire and recovery work remains open. The trial merge against fetched main `bf54c6156` was clean. No tests ran on the merged tree.
+
+## Inbound shared-secret authentication
+
+On 2026-12-16 the working tree based on `b082f213167c7bb260bd1b4d33053106811c10eb` added inbound authentication to six method/path pairs. [Method routing](src/main.rs) applies [the check](src/auth.rs) to GET `/local-services`, GET and POST `/services`, POST `/services/stop`, and GET and PUT `/settings`. GET `/healthz` remains public. The reference [agent auth check](../agent/agent.hml#L119) and [dispatch](../agent/http_server.hml#L161) match tag `v0.9.7` at `bf54c615694463ba42e10b794ae2649388003ecb`.
+
+Rust reads `WITCHGRID_SHARED_SECRET` at startup and keeps only its SHA-256 digest in middleware state. Unset and empty values leave access open. The last Authorization field must have the exact `Bearer ` prefix after HTTP whitespace trimming. Rust compares digests with `subtle` 2.6.1. An absent or invalid bearer still permits a top-level `_auth_token` in a nonempty JSON body shorter than 1,048,576 Unicode code points. Collection is bounded at 4,194,300 bytes, the maximum UTF-8 size below that cutoff. A valid bearer bypasses fallback collection. The existing Axum write limits and `WriteJson` validation still apply to the original bytes. Denial returns 401, `application/json`, `{"error":"unauthorized"}` and `WWW-Authenticate: Bearer realm="witchgrid"`.
+
+The [release tests](tests/hemlock_parity.py#L1391) use temporary state, a fake loopback CP, synthetic credentials and a private checksum-verified copy of the packaged agent. The CP discards the reference agent's outbound body credential. The suite checks the following behavior.
+
+- Unset and empty secrets allow reads and writes. Missing and incorrect credentials leave health public and protected requests unauthorized. Malformed writes reach extraction only after authentication.
+- Hemlock uses the first matching decoded member, truncates keys at NUL and converts non-null tokens to text. The two agents agree on the tested string, integer, array and object examples. A valid fallback with a duplicate decoded key in an ignored object still produces Rust's approved 422 and leaves settings unchanged. Hemlock accepts that write. Rust also rejects ambiguous keys inside a container used as the credential. Arbitrary malformed JSON and coercions remain unqualified.
+- Denied settings and service writes leave the setting, stored rows, launch markers, listener and running fake worker unchanged. An authenticated create preserves the pinned signed-zero profile bytes and listing fingerprint. A valid stop succeeds. The tests check normal response bodies and headers, agent logs, SQLite dumps and worker inspection for fixture credentials and verify that the worker did not inherit the secret.
+- Query credentials never authorize these routes. The release matches the full request target and returns 404 for the tested query-bearing requests. Axum matches the path and returns 401 without header or body credentials. An unmatched method on `/settings` returns 404 in Hemlock and 405 in Rust. Both return 404 for `/profiles`. Routing remains unchanged.
+
+### Body limit evidence
+
+The first scratch probe failed opening the fake CP socket in the sandbox (`EPERM`, exit 1). With loopback allowed, reading a full response to a large request hit `ConnectionResetError` (exit 1). The packaged parser [reads once](../agent/http_server.hml#L67) and can close with input outstanding. The HTTP regression requires real status lines and checks settings afterward. Both agents accepted a 1,048,575-byte request with a complete JSON prefix and trailing whitespace, and denied a 1,048,576-byte request with the credential at the end. A short read can produce those same results. The packaged test alone cannot establish the exact decoded cutoff.
+
+A separate temporary probe compiled the tagged `env_or`, `shared_secret`, `auth_match` and `agent_auth_check` functions with the tagged HTTP dispatcher and a stub 200 handler. With complete bodies and the credential after padding, it returned 200 at 1,048,575 code points and 401 at 1,048,576 for both ASCII and multibyte UTF-8 (2,097,095 and 2,097,097 bytes in the multibyte pair). Rust's HTTP tests check both boundaries with the credential at the end. Its unit tests also cover four-byte characters, over-limit collection, header precedence and byte-for-byte replay.
+
+### Verification commands
+
+Run from `rust-agent/` with a fresh scratch directory for each environment.
+
+```sh
+(
+  set -eux
+  scratch=$(mktemp -d /tmp/witchgrid-auth-check.XXXXXX)
+  trap 'rmdir -- "$scratch"' EXIT
+  uname -sr
+  git rev-parse HEAD
+  git diff --check
+  env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+    CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+    bash -c 'rustc --version && cargo --version && cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+  sha256sum target/debug/witchgrid-rust-agent
+) &&
+(
+  set -eux
+  scratch=$(mktemp -d /tmp/witchgrid-auth-check.XXXXXX)
+  trap 'rmdir -- "$scratch"' EXIT
+  oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+  sha256sum "$oracle" target/debug/witchgrid-rust-agent
+  /usr/bin/python3 --version
+  env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+    /usr/bin/python3 -I tests/hemlock_parity.py InboundAuthRelease OracleValidation FixtureRegressions FingerprintCorpus FingerprintKeyRelease JsonBoundaryRelease FingerprintProjectionRelease ReleaseParity
+)
+```
+
+On Linux 7.2.10-sabre+ with Rust and Cargo 1.94.0 and Python 3.10.12, formatting, strict offline Clippy, 26 unit tests, 4 preflight tests, the locked build, the source probe and `git diff --check` passed. The selected packaged run passed all 21 tests in 57.595 seconds, including six `InboundAuthRelease` cases. Each verification script exited 0. The packaged SHA-256 was `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`. The debug Rust binary SHA-256 was `58a8aa5dffbdb48e0e13e74cf01b98b58d82fdf2dd65dfcf1b39f2c18e34114a`.
+
+The [Cargo log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-auth-b082f21-20261216-cargo.log), [source probe script](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-auth-b082f21-20261216-source.sh), [source log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-auth-b082f21-20261216-source.log) and [packaged log](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-auth-b082f21-20261216-oracle.log) have adjacent `.sh` and `.rc` files. The source probe used the existing temporary Hemlock compiler identified in its log. The packaged run requires no compiler.
+
+Independent review completed on 2026-12-16: `witchgrid-auth-independent.sh` ran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (26 unit and 4 preflight tests), `cargo build --offline --locked`, and the full sanitized packaged-oracle Python suite (41 tests in 420.556 seconds). All passed; `reviews/witchgrid-auth-independent.rc` is 0 and the adjacent log contains the command output. The runner has exited. Review covered the full Rust and Python fixture diff, the added `subtle` lock entry, and the source-probe script/output; existing regression assertions were preserved. The source-probe evidence is distinct from packaged HTTP evidence, whose short-read limitation still applies.
+
+This remains partial Gate 3 evidence. The trial merge against fetched main `bf54c6156` was clean, but no tests ran on the merged tree. Gate 2 remains open. Next is a bounded outbound authenticated registration slice against a fake loopback CP, not an expansion of fingerprint characterization. Query/method dispatch differences remain tracked, not approved. Outbound auth, registration, heartbeat, model routes and live operation remain outside this change.

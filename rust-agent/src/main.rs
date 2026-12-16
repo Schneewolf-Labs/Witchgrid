@@ -1,3 +1,4 @@
+mod auth;
 mod declaration;
 mod process;
 mod profile;
@@ -8,6 +9,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{FromRequest, Request, State};
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -125,6 +127,9 @@ async fn main() -> Result<()> {
     let mut agent = Supervisor::open(capabilities, data, declarations, home, node, addr.port())?;
     agent.reconcile()?;
     let state = Shared::new(Mutex::new(agent));
+    let auth = auth::Auth::new(std::env::var_os("WITCHGRID_SHARED_SECRET").as_deref());
+    // Apply after method selection so unmatched requests never trigger auth.
+    let protected = middleware::from_fn_with_state(auth, auth::check);
     let routes = Router::new()
         .route(
             "/healthz",
@@ -134,14 +139,16 @@ async fn main() -> Result<()> {
             "/local-services",
             get(async |State(state): State<Shared>| {
                 run(state, |agent| Ok(agent.declarations())).await.map(Json)
-            }),
+            })
+            .route_layer(protected.clone()),
         )
         .route(
             "/services",
             get(async |State(state): State<Shared>| run(state, Supervisor::list).await.map(Json))
-                .post(start),
+                .post(start)
+                .route_layer(protected.clone()),
         )
-        .route("/services/stop", post(stop))
+        .route("/services/stop", post(stop).route_layer(protected.clone()))
         .route(
             "/settings",
             get(async |State(state): State<Shared>| {
@@ -155,7 +162,8 @@ async fn main() -> Result<()> {
                     .await
                     .map(Json)
                 },
-            ),
+            )
+            .route_layer(protected),
         )
         .with_state(state.clone());
     tokio::spawn(async move {

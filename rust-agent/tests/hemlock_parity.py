@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -66,18 +67,25 @@ def deadline(check, *, limit=14):
 
 
 def request(port, method, path, payload=None, *, timeout=4, raw_response=False):
+    response, data = exchange(port, method, path, payload, timeout=timeout)
+    if raw_response:
+        return response.status, data
+    return response.status, json.loads(data) if data else None
+
+
+def exchange(port, method, path, payload=None, *, timeout=8, authorization=None):
     # HTTPConnection uses the given literal host directly and no proxy config.
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         body = payload
         if payload is not None and not isinstance(payload, bytes):
             body = json.dumps(payload)
-        connection.request(method, path, body, {"Content-Type": "application/json", "Connection": "close"})
+        headers = {"Content-Type": "application/json", "Connection": "close"}
+        if authorization is not None:
+            headers["Authorization"] = authorization
+        connection.request(method, path, body, headers)
         response = connection.getresponse()
-        data = response.read()
-        if raw_response:
-            return response.status, data
-        return response.status, json.loads(data) if data else None
+        return response, response.read()
     finally:
         connection.close()
 
@@ -124,6 +132,7 @@ class FakeCP(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         record = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        record.pop("_auth_token", None)  # Don't retain the release's outbound credential.
         self.server.registrations.append(record)
         data = b'{"ok":true}'
         self.send_response(200)
@@ -140,8 +149,9 @@ class FakeCP(BaseHTTPRequestHandler):
 
 
 class Fixture:
-    def __init__(self, root, *, require_rust=True):
+    def __init__(self, root, *, require_rust=True, secret=None):
         self.root = root
+        self.secret = secret
         self.owner = None
         self.sentinel = None
         self.sequence = 0
@@ -306,6 +316,8 @@ class Fixture:
             "WITCHGRID_LOCAL_SERVICES": str(self.root / "declarations"),
             "WITCHGRID_MODEL_DIR": str(self.root / "models"),
         }
+        if self.secret is not None:
+            env["WITCHGRID_SHARED_SECRET"] = self.secret
         self.sequence += 1
         path = self.root / f"{self.sequence}-{engine}.log"
         self.logs.append(path)
@@ -364,14 +376,15 @@ class Fixture:
 
 
 @contextlib.contextmanager
-def fixture(*, require_rust=True):
+def fixture(*, require_rust=True, secret=None):
     with tempfile.TemporaryDirectory(prefix="witchgrid-parity-", dir="/tmp") as directory:
-        lab = Fixture(Path(directory), require_rust=require_rust)
+        lab = Fixture(Path(directory), require_rust=require_rust, secret=secret)
         try:
             yield lab
         except Exception:
             for log in lab.logs:
-                print(f"--- {log.name} ---\n{log.read_text(errors='replace')[-6000:]}", flush=True)
+                if not secret:  # A leak regression must not publish credentials to the runner.
+                    print(f"--- {log.name} ---\n{log.read_text(errors='replace')[-6000:]}", flush=True)
             raise
         finally:
             lab.close()
@@ -1373,6 +1386,211 @@ class LegacyRecoveryRelease(unittest.TestCase):
                           "launch_count": len(markers) // 2, "markers": markers}), flush=True)
         self.assertCountEqual(markers, before + after)
         check_unused_ports(live_port)
+
+
+class InboundAuthRelease(unittest.TestCase):
+    def setUp(self):
+        self.set_secret(secrets.token_hex(24))
+        self.wrong = secrets.token_hex(24)
+
+    def set_secret(self, secret):
+        self.secret = secret
+        self.bearer = "Bearer " + secret
+        self.digest = hashlib.sha256(secret.encode()).hexdigest()
+
+    def assert_private(self, data):
+        for credential in (self.secret, self.wrong, self.digest):
+            self.assertFalse(credential.encode() in data, "credential exposed by agent")
+
+    @contextlib.contextmanager
+    def agent(self, engine):
+        with fixture(secret=self.secret) as lab:
+            lab.agent(engine, heartbeat_seconds=120)
+            yield lab
+            lab.handoff()
+            for log in lab.logs:
+                self.assert_private(log.read_bytes())
+            with lab.read_db() as db:
+                self.assert_private("\n".join(db.iterdump()).encode())
+
+    def call(self, lab, method, path, payload=None, *, auth=None, status=200):
+        response, body = exchange(lab.agent_port, method, path, payload, authorization=auth)
+        self.assert_private(bytes(response.headers))
+        self.assert_private(body)
+        self.assertEqual(response.status, status)
+        challenge = response.headers.get_all("WWW-Authenticate")
+        if status == 401:
+            self.assertEqual(challenge, ['Bearer realm="witchgrid"'])
+            self.assertEqual(response.getheader("Content-Type"), "application/json")
+            self.assertEqual(body, b'{"error":"unauthorized"}')
+        else:
+            self.assertIsNone(challenge)
+        return body
+
+    def test_unset_and_empty_leave_reads_and_writes_open(self):
+        for engine in ("hemlock", "rust"):
+            for secret in (None, ""):
+                with self.subTest(engine=engine, unset=secret is None), fixture(secret=secret) as lab:
+                    lab.agent(engine)
+                    self.assertEqual(lab.call("GET", "/healthz"), (200, {"status": "ok"}))
+                    self.assertEqual(lab.call("GET", "/services"), (200, []))
+                    self.assertEqual(lab.call("PUT", "/settings", {"auto_restart": False}),
+                                     (200, {"auto_restart": False}))
+                    self.assertEqual(json.loads(self.call(lab, "GET", "/settings", auth="Basic bad")),
+                                     {"auto_restart": False})
+
+    def test_public_health_and_protected_dispatch(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), self.agent(engine) as lab:
+                for auth in (None, "Bearer " + self.wrong):
+                    self.assertEqual(self.call(lab, "GET", "/healthz", auth=auth), b'{"status":"ok"}')
+                for path in ("/settings", "/local-services", "/services"):
+                    self.call(lab, "GET", path, status=401)
+                    self.call(lab, "GET", path, auth=self.bearer)
+                for header in (self.secret, "bearer " + self.secret, "Bearer  " + self.secret,
+                               "Bearer " + self.wrong, "Bearer " + self.digest, self.bearer + "x"):
+                    self.call(lab, "GET", "/settings", auth=header, status=401)
+                self.call(lab, "GET", "/profiles", status=404)
+                self.call(lab, "DELETE", "/settings", status=404 if engine == "hemlock" else 405)
+                # Hemlock matches the full request target. Axum routes on the path alone.
+                for token in (self.secret, self.digest):
+                    self.call(lab, "GET", "/services?token=" + token,
+                              status=404 if engine == "hemlock" else 401)
+
+    def test_body_fallback_and_write_admission(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), self.agent(engine) as lab:
+                fallback = {"_auth_token": self.secret}
+                for bad in (b'{', json.dumps(fallback).encode() + b'x', [fallback], {"child": fallback},
+                            {"_auth_token": None}, {"_auth_token": self.wrong}, {"_auth_token": [self.secret]}):
+                    self.call(lab, "PUT", "/settings", bad, status=401)
+                self.call(lab, "PUT", "/settings", b"{", auth=self.bearer, status=400)
+                # Authentication does not depend on the method or on a valid header.
+                self.assertEqual(self.call(lab, "GET", "/services", fallback, auth="Basic bad"), b'[]')
+                self.call(lab, "GET", "/services", {"_auth_token\0suffix": self.secret})
+                pair = '{"_auth_token":"%s","_auth_token":"%s"}'
+                self.call(lab, "GET", "/services", (pair % (self.secret, self.wrong)).encode())
+                self.call(lab, "GET", "/services", (pair % (self.wrong, self.secret)).encode(), status=401)
+                body = fallback | {"auto_restart": False}
+                self.assertEqual(json.loads(self.call(lab, "PUT", "/settings", body,
+                                                      auth="Bearer " + self.wrong)),
+                                 {"auto_restart": False})
+                # The approved Rust write policy still sees both decoded keys after auth.
+                raw = (json.dumps(fallback)[:-1] +
+                       r',"auto_restart":true,"ignored":{"x":1,"\u0078":2}}').encode()
+                if engine == "rust":
+                    self.assertEqual(self.call(lab, "PUT", "/settings", raw, status=422),
+                                     b"duplicate JSON object key")
+                else:
+                    self.assertEqual(json.loads(self.call(lab, "PUT", "/settings", raw)),
+                                     {"auto_restart": True})
+                self.assertEqual(json.loads(self.call(lab, "GET", "/settings", auth=self.bearer)),
+                                 {"auto_restart": engine == "hemlock"})
+                self.assertEqual(json.loads(self.call(lab, "PUT", "/settings",
+                                                      {"auto_restart": True, "_auth_token": self.wrong},
+                                                      auth=self.bearer)), {"auto_restart": True})
+
+    def test_non_null_token_conversion(self):
+        # The reference concatenates "Bearer " with the parsed member.
+        number = secrets.randbelow(10**12) + 10**12
+        for value in (number, [number, 1], {"key": number}):
+            self.set_secret(json.dumps(value, separators=(",", ":")))
+            for engine in ("hemlock", "rust"):
+                with self.subTest(engine=engine, kind=type(value).__name__), self.agent(engine) as lab:
+                    self.assertEqual(self.call(lab, "GET", "/services", {"_auth_token": value}), b"[]")
+
+    def test_body_limit(self):
+        def padded(size, char="x"):
+            prefix = '{"pad":"'
+            suffix = '","auto_restart":false,"_auth_token":"' + self.secret + '"}'
+            return (prefix + char * (size - len(prefix + suffix)) + suffix).encode()
+
+        def release_status(lab, body, expected):
+            # v0.9.7 calls recv once. Unread input can reset the connection
+            # mid-headers. Require the actual status line, never just EOF or
+            # reset. This alone cannot prove how many bytes it parsed.
+            headers = (f"PUT /settings HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode()
+            with socket.create_connection(("127.0.0.1", lab.agent_port), timeout=8) as conn:
+                conn.sendall(headers + body)
+                with conn.makefile("rb") as stream:
+                    self.assertEqual(stream.readline(128), f"HTTP/1.1 {expected} OK\r\n".encode())
+
+        limit = 1_048_576
+        below = json.dumps({"auto_restart": False, "_auth_token": self.secret}).encode().ljust(limit - 1)
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), self.agent(engine) as lab:
+                if engine == "hemlock":
+                    release_status(lab, padded(limit), 401)
+                else:
+                    for size in (limit, limit + 1):
+                        self.call(lab, "PUT", "/settings", padded(size), status=401)
+                    self.call(lab, "GET", "/settings", padded(limit), auth=self.bearer)
+                    self.call(lab, "GET", "/settings", padded(limit - 1))
+                    self.call(lab, "GET", "/settings", padded(limit - 1, "é"))
+                    self.call(lab, "GET", "/settings", padded(limit, "é"), status=401)
+                self.assertEqual(json.loads(self.call(lab, "GET", "/settings", auth=self.bearer)),
+                                 {"auto_restart": True})
+                # A complete JSON prefix plus whitespace remains valid on a short read.
+                if engine == "hemlock":
+                    release_status(lab, below, 200)
+                else:
+                    self.call(lab, "PUT", "/settings", below)
+                self.assertEqual(json.loads(self.call(lab, "GET", "/settings", auth=self.bearer)),
+                                 {"auto_restart": False})
+                size = limit - 1 if engine == "rust" else 4096
+                self.assertEqual(json.loads(self.call(lab, "PUT", "/settings", padded(size))),
+                                 {"auto_restart": False})
+
+    def test_denied_writes_and_authenticated_lifecycle(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), self.agent(engine) as lab:
+                port = available_port()
+                lab.declare(port, "auth")
+                case = json.loads(FINGERPRINT_CORPUS.read_text())[0]
+                payload = json.dumps({"profile_name": "auth", "port": port, "gpus": []})[:-1]
+                raw = (payload + ',"profile":' + case["profile_json"] + '}').encode()
+                with lab.read_db() as db:
+                    before = db.execute("select * from agent_settings where key='auto_restart'").fetchall()
+                self.call(lab, "PUT", "/settings", {"auto_restart": False}, status=401)
+                self.call(lab, "PUT", "/settings?token=" + self.digest, {"auto_restart": False},
+                          status=404 if engine == "hemlock" else 401)
+                self.call(lab, "POST", "/services", raw, auth="Bearer " + self.wrong, status=401)
+                self.call(lab, "POST", "/services/stop", b"{", status=401)
+                self.assertEqual(json.loads(self.call(lab, "GET", "/settings", auth=self.bearer)),
+                                 {"auto_restart": True})
+                self.assertEqual(self.call(lab, "GET", "/services", auth=self.bearer), b"[]")
+                with lab.read_db() as db:
+                    self.assertEqual(db.execute("select * from agent_settings where key='auto_restart'").fetchall(),
+                                     before)
+                    self.assertEqual(db.execute("select count(*) from services").fetchone(), (0,))
+                    if engine == "rust":
+                        self.assertEqual(db.execute("select count(*) from rust_local_identity").fetchone(), (0,))
+                self.assertEqual(list(lab.markers()), [])
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", port))
+
+                authenticated = raw[:-1] + b',"_auth_token":"' + self.secret.encode() + b'"}'
+                record = json.loads(self.call(lab, "POST", "/services", authenticated, status=201))
+                saved = lab.row(record["id"])
+                self.assert_private(saved["profile_json"].encode())
+                self.assertEqual(saved["profile_json"], case["stored_profile_json"])
+                worker = lab.inspect(port)
+                self.assertFalse(worker["canary_leaked"])
+                self.assert_private(json.dumps(worker).encode())
+                self.assertEqual(worker["pgid"], record["pid"])
+                stop = {"id": record["id"], "grace_s": 2, "report": True}
+                self.call(lab, "POST", "/services/stop", stop | {"_auth_token": self.wrong}, status=401)
+                self.assertEqual(durable_fields(lab.row(record["id"])), durable_fields(saved))
+                self.assertEqual(lab.inspect(port), worker)
+                self.assertFalse((lab.root / "work/drained").exists())
+                rows = json.loads(self.call(lab, "GET", "/services", auth=self.bearer))
+                self.assertEqual([(row["id"], row["pid"], row["alive"], row["profile_fp"]) for row in rows],
+                                 [(record["id"], record["pid"], True, case["expected_profile_fp"])])
+                report = json.loads(self.call(lab, "POST", "/services/stop", stop, auth=self.bearer))
+                self.assertTrue(report["gone"])
+                self.assertEqual(lab.row(record["id"])["state"], "stopped")
+                self.assertEqual(len(list(lab.markers())), 2)
 
 
 if __name__ == "__main__":

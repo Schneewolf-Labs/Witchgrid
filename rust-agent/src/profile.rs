@@ -329,6 +329,26 @@ fn legacy_field<'a>(entries: &[(String, &'a RawValue)], key: &str) -> Option<&'a
         .map(|(_, value)| *value)
 }
 
+// Hemlock's `"Bearer " + tok` uses first-member lookup and coerces non-null
+// values. Only inspect the credential here. WriteJson still validates the write.
+pub fn legacy_field_text(json: &str, key: &str) -> Option<String> {
+    let root: &RawValue = serde_json::from_str(json).ok()?;
+    let entries = legacy_entries(root.get()).ok()?;
+    let raw = legacy_field(&entries, key)?;
+    let mut text = String::new();
+    match raw.get().as_bytes()[0] {
+        b'n' => return None,
+        b'"' => return serde_json::from_str(raw.get()).ok(),
+        b'{' | b'[' => {
+            // Concatenation serializes containers. Don't collapse ambiguous keys.
+            validate_json(raw).ok()?;
+            parse_value(raw, Some(&mut text), 1).ok()?;
+        }
+        _ => canonical_value(raw, &mut text, 1).ok()?,
+    }
+    Some(text)
+}
+
 fn canonical_value(raw: &RawValue, out: &mut String, depth: usize) -> serde_json::Result<()> {
     let json = raw.get();
     check_depth(json, depth)?;
