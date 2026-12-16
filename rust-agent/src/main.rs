@@ -1,5 +1,6 @@
 mod auth;
 mod declaration;
+mod port_check;
 mod process;
 mod profile;
 mod registration;
@@ -160,6 +161,10 @@ async fn main() -> Result<()> {
                 .route_layer(protected.clone()),
         )
         .route("/services/stop", post(stop).route_layer(protected.clone()))
+        .route(
+            "/port_check",
+            post(port_check::check).route_layer(protected.clone()),
+        )
         .route(
             "/settings",
             get(async |State(state): State<Shared>| {

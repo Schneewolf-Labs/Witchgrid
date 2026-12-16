@@ -300,7 +300,7 @@ fn general_float(value: f64, precision: usize) -> String {
     out
 }
 
-fn storage_float(value: f64) -> String {
+pub(crate) fn storage_float(value: f64) -> String {
     for precision in [15, 16] {
         let text = general_float(value, precision);
         if text.parse::<f64>() == Ok(value) {
@@ -329,12 +329,47 @@ fn legacy_field<'a>(entries: &[(String, &'a RawValue)], key: &str) -> Option<&'a
         .map(|(_, value)| *value)
 }
 
+pub(crate) fn legacy_object_field<'a>(
+    root: &'a RawValue,
+    key: &str,
+) -> serde_json::Result<Option<&'a RawValue>> {
+    Ok(legacy_field(&legacy_entries(root.get())?, key))
+}
+
+pub(crate) fn validate_legacy_json(root: &RawValue) -> serde_json::Result<()> {
+    // RawValue checks JSON syntax but defers decoding Unicode escapes and numbers.
+    // Hemlock validates the strings throughout the payload and accepts float overflow.
+    let mut pending = vec![(root, 1)];
+    while let Some((value, depth)) = pending.pop() {
+        if depth > 1000 {
+            return Err(serde_json::Error::custom("JSON nesting limit exceeded"));
+        }
+        let json = value.get();
+        match json.as_bytes()[0] {
+            b'{' => pending.extend(
+                object_entries(json)?
+                    .into_iter()
+                    .map(|(_, value)| (value, depth + 1)),
+            ),
+            b'[' => pending.extend(
+                serde_json::from_str::<Vec<&RawValue>>(json)?
+                    .into_iter()
+                    .map(|value| (value, depth + 1)),
+            ),
+            b'"' => {
+                serde_json::from_str::<String>(json)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // Hemlock's `"Bearer " + tok` uses first-member lookup and coerces non-null
 // values. Only inspect the credential here. WriteJson still validates the write.
 pub fn legacy_field_text(json: &str, key: &str) -> Option<String> {
     let root: &RawValue = serde_json::from_str(json).ok()?;
-    let entries = legacy_entries(root.get()).ok()?;
-    let raw = legacy_field(&entries, key)?;
+    let raw = legacy_object_field(root, key).ok()??;
     let mut text = String::new();
     match raw.get().as_bytes()[0] {
         b'n' => return None,

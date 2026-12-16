@@ -3,6 +3,7 @@
 
 import contextlib
 import ctypes
+import errno
 import hashlib
 import http.client
 import json
@@ -1785,6 +1786,129 @@ class InboundAuthRelease(unittest.TestCase):
                 self.assertTrue(report["gone"])
                 self.assertEqual(lab.row(record["id"])["state"], "stopped")
                 self.assertEqual(len(list(lab.markers())), 2)
+
+
+class PortCheckRelease(unittest.TestCase):
+    def check_port(self, lab, payload, status, expected, *, auth=None):
+        response, body = exchange(lab.agent_port, "POST", "/port_check", payload,
+                                  authorization=auth)
+        self.assertEqual(response.status, status)
+        self.assertEqual(response.getheader("Content-Type"), "application/json")
+        self.assertEqual(response.headers.get_all("WWW-Authenticate"),
+                         ['Bearer realm="witchgrid"'] if status == 401 else None)
+        self.assertEqual(body, expected)
+
+    def test_occupied_and_free_ports_with_unrelated_loopback_listener(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                occupied = lab.agent_port
+                self.check_port(lab, {"port": occupied}, 200,
+                                f'{{"port":{occupied},"available":false}}'.encode())
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unrelated:
+                    unrelated.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    unrelated.bind(("127.0.0.2", 0))
+                    port = unrelated.getsockname()[1]
+                    self.check_port(lab, {"port": port}, 200,
+                                    f'{{"port":{port},"available":true}}'.encode())
+                    unrelated.listen(1)
+                    self.check_port(lab, {"port": port}, 200,
+                                    f'{{"port":{port},"available":false}}'.encode())
+                    # The probe wraps an in-range i32 to the socket's 16-bit port.
+                    for value in (port + 65536, port - 65536, port + 0.5, str(port)):
+                        echo = json.dumps(value)
+                        self.check_port(lab, {"port": value}, 200,
+                                        f'{{"port":{echo},"available":false}}'.encode())
+                    free = available_port()
+                    while free == port:
+                        free = available_port()
+                    self.check_port(lab, {"port": free}, 200,
+                                    f'{{"port":{free},"available":true}}'.encode())
+                self.check_port(lab, {"port": port}, 200,
+                                f'{{"port":{port},"available":true}}'.encode())
+
+    def test_time_wait_depends_on_previous_sockets_reuseaddr(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                for reuse in (False, True):
+                    with self.subTest(reuse=reuse), socket.socket() as listener, socket.socket() as client:
+                        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, int(reuse))
+                        listener.settimeout(2)
+                        client.settimeout(2)
+                        listener.bind(("127.0.0.1", 0))
+                        port = listener.getsockname()[1]
+                        listener.listen(1)
+                        client.connect(("127.0.0.1", port))
+                        server, _ = listener.accept()
+                        with server:
+                            server.settimeout(2)
+                            # The server endpoint closes first, leaving its local port in TIME_WAIT.
+                            server.shutdown(socket.SHUT_WR)
+                            self.assertEqual(client.recv(1), b"")
+                            client.shutdown(socket.SHUT_WR)
+                            self.assertEqual(server.recv(1), b"")
+                        listener.close()
+                        with socket.socket() as probe:
+                            with self.assertRaises(OSError) as conflict:
+                                probe.bind(("127.0.0.1", port))
+                            self.assertEqual(conflict.exception.errno, errno.EADDRINUSE)
+                        available = "true" if reuse else "false"
+                        self.check_port(lab, {"port": port}, 200,
+                                        f'{{"port":{port},"available":{available}}}'.encode())
+
+    def test_invalid_payloads_and_port_coercion(self):
+        bad_json = b'{"error":"bad json"}'
+        required = b'{"error":"port required"}'
+        internal = b'{"error":"internal"}'
+        cases = [
+            (None, 400, bad_json),
+            (b'{"port":', 400, bad_json),
+            (b'{"port":0,}', 400, bad_json),
+            (b'{"port":0} trailing', 400, bad_json),
+            (br'{"port":0,"ignored":"\ud800"}', 400, bad_json),
+            ({}, 400, required),
+            (b"null", 400, required),
+            ({"port": None}, 400, required),
+            (b'{"port":null,"port":0}', 400, required),
+            ([], 500, internal),
+            (b"0", 500, internal),
+            ({"port": []}, 500, internal),
+            ({"port": {}}, 500, internal),
+            ({"port": "bad"}, 500, internal),
+            ({"port": ""}, 500, internal),
+            ({"port": 2147483648}, 500, internal),
+            (b'{"port":1e309}', 500, internal),
+            (b'{"port":0.0}', 200, b'{"port":0,"available":true}'),
+            (b'{"port":"0x0"}', 200, b'{"port":"0x0","available":true}'),
+            (b'{"port":false}', 200, b'{"port":false,"available":true}'),
+            (b'{"port":0,"port":null}', 200, b'{"port":0,"available":true}'),
+            (br'{"port\u0000suffix":0}', 200, b'{"port":0,"available":true}'),
+            (b'{"port":"\t0"}', 200, br'{"port":"\t0","available":true}'),
+            (b'{"port":0}\x00trailing', 200, b'{"port":0,"available":true}'),
+        ]
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                for payload, status, expected in cases:
+                    with self.subTest(payload=payload):
+                        self.check_port(lab, payload, status, expected)
+
+    def test_shared_secret_precedes_validation(self):
+        secret = secrets.token_hex(24)
+        bearer = "Bearer " + secret
+        denied = b'{"error":"unauthorized"}'
+        free = b'{"port":0,"available":true}'
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture(secret=secret) as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                self.check_port(lab, {"port": 0}, 401, denied)
+                self.check_port(lab, b"{", 401, denied, auth="Bearer wrong")
+                self.check_port(lab, {"port": 0}, 200, free, auth=bearer)
+                self.check_port(lab, b"{", 400, b'{"error":"bad json"}', auth=bearer)
+                self.check_port(lab, {"_auth_token": secret, "port": 0}, 200, free,
+                                auth="Bearer wrong")
+                self.check_port(lab, {"port": 0, "_auth_token": "wrong"}, 401, denied)
 
 
 class BootRegistrationRelease(unittest.TestCase):

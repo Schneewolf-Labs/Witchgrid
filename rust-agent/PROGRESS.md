@@ -772,6 +772,31 @@ Independent verification from `rust-agent/` exited 0 in a sanitized scratch envi
 
 `git_pr_state` trial-merged the committed baseline `ccb145c84` cleanly into fetched main `bf54c6156`. The trial merge excluded the uncommitted startup increment. Merged-tree tests remain unrun.
 
-The next slice covers only `POST /port_check` wire parity. Implement the tagged wildcard bind with `SO_REUSEADDR` and the `{port,available}` response. Compare free ports, conflicts, invalid payloads, `TIME_WAIT` and unrelated listeners against the packaged agent. [Bind probe](../agent/agent.hml#L398) · [Port route](../agent/agent.hml#L980) · [CP placement call](../cp/cp.hml#L2597)
+## POST /port_check
 
-`GET /services/log/{id}` is a separate later slice covering the stored plain-text log tail, the 32 KiB cap and missing-ID behavior. Settings persistence across owner swaps remains an open gate. [Log handler](../agent/services.hml#L2344) · [CP log forwarding](../cp/cp.hml#L4625)
+**2026-12-16 · Gate 3 partial · working tree based on `9c8e1a0`.** The Rust route runs the existing shared-secret middleware before validating the port payload. It opens an IPv4 TCP socket with Tokio, attempts `SO_REUSEADDR`, binds to `0.0.0.0` and drops the socket. As in the tagged probe, socket creation failure is optimistic, option failure still allows the bind attempt, and bind failure returns `available: false`. The probe uses no supervisor state. [Rust route](src/port_check.rs) · [Tagged bind probe](../agent/agent.hml#L398) · [Tagged handler](../agent/agent.hml#L980)
+
+The tagged handler returns 400 with `{"error":"bad json"}` for parse failures and 400 with `{"error":"port required"}` for a null root or an absent or null port. Non-null, non-object roots or failed `i32` conversions yield 500 with `{"error":"internal"}` through dispatch. A successful conversion echoes the original parsed value, then binds using the low 16 bits of the converted integer. For example, port 65536 probes port 0. The implementation reuses the existing first-member lookup and float formatting. The existing libc dependency supplies the release's C numeric string conversions. The packaged binary's handler and runtime calls were inspected statically after verifying its SHA-256. [Dispatcher](../agent/http_server.hml#L161) · [JSON helpers](src/profile.rs)
+
+[`PortCheckRelease`](tests/hemlock_parity.py) asserts exact status, JSON bytes, content type and auth challenge for both engines, with a checksum-verified private copy of v0.9.7. Its four tests cover an occupied agent port, a free port, an unrelated loopback socket before and after listening and after close, `TIME_WAIT` with and without prior reuse, payload errors and coercions, and bearer/body-token auth before validation. The tests use the existing disposable HOME, data, declarations and fake loopback CP. Rust keeps Axum's existing body limit, request framing and path-only dispatch. General HTTP parity, including Hemlock's exact request-target matching, remains open.
+
+The initial sandbox run passed formatting, strict offline Clippy, all 30 Rust unit tests including `port_payload_conversion`, all four preflight tests, the locked offline build and `git diff --check` on Linux `7.2.10-sabre+` with Rust and Cargo 1.94.0. The focused Python 3.10.12 run of `OracleValidation PortCheckRelease` exited 1. All three oracle validation tests passed. Each of the eight `PortCheckRelease` engine subcases verified the private oracle copy and hit `PermissionError: [Errno 1] Operation not permitted` on the fake CP's first IPv4 socket before either agent started. The sandbox run stopped at fixture setup for those subcases.
+
+The independent wrapper completed with exit 0 on a loopback-capable runner. Formatting, strict offline Clippy, 30 Rust unit tests, four preflight tests and the locked offline build passed. All four focused `PortCheckRelease` tests passed in 4.519 seconds against Rust and the checksum-pinned packaged v0.9.7 Linux x86-64 agent. The full Python suite passed all 56 tests in 610.459 seconds. The wrapper used a sanitized environment with a private scratch HOME and TMPDIR. [Reproduction script](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-port-check-independent.sh) · [Output](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-port-check-independent.log) · [Exit status](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-port-check-independent.rc)
+
+The independent wrapper contains these exact commands. Reproduce on a loopback-capable runner with a live process-group leader and the pinned package at the stated path.
+
+```sh
+#!/bin/bash
+set -euxo pipefail
+cd /home/nbeerbower/Projects/Witchgrid/rust-agent
+scratch=$(mktemp -d /tmp/witchgrid-port-check-independent.XXXXXX)
+trap 'rmdir -- "$scratch"' EXIT
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 /usr/bin/python3 -I tests/hemlock_parity.py PortCheckRelease
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 /usr/bin/python3 -I tests/hemlock_parity.py
+```
+
+Merged-tree testing for this milestone remains pending. Other platforms, end-to-end CP placement and broader product replacement remain open.
+
+The next separate slice is `GET /services/log/{id}`, covering the stored plain-text log tail, the 32 KiB cap and missing-ID behavior. Settings persistence across owner swaps remains an open gate. [Log handler](../agent/services.hml#L2344) · [CP log forwarding](../cp/cp.hml#L4625)
