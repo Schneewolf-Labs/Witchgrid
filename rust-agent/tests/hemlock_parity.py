@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import re
 import secrets
 import shutil
@@ -149,6 +150,9 @@ class FakeCP(BaseHTTPRequestHandler):
         self.server.registrations.append(record)
         if self.server.reply is not None:
             return self.server.reply(self)
+        self.reply_ok()
+
+    def reply_ok(self):
         data = b'{"ok":true}'
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
@@ -1770,11 +1774,11 @@ class BootRegistrationRelease(unittest.TestCase):
                     cp.wfile.write(body)
 
                 lab.server.reply = reply
-                lab.agent(engine, heartbeat_seconds=120 if engine == "hemlock" else 1)
+                lab.agent(engine, heartbeat_seconds=120)
                 self.assertEqual(lab.call("GET", "/healthz"), (200, {"status": "ok"}))
                 self.assertEqual(lab.call("GET", "/settings")[0], 401)
                 if engine == "rust":
-                    time.sleep(1.1)  # Cross the configured heartbeat and a watchdog tick.
+                    time.sleep(1.1)  # Cross a watchdog tick before any scheduled retry.
                 self.assertEqual(len(lab.server.registrations), 1)
                 log = lab.logs[-1].read_bytes()
                 self.assertFalse(secret.encode() in log)
@@ -1792,6 +1796,151 @@ class BootRegistrationRelease(unittest.TestCase):
                 self.assertEqual(len(lab.server.registrations), 1)
             finally:
                 release.set()
+
+
+class HeartbeatRegistrationRelease(unittest.TestCase):
+    def call(self, lab, method, path, payload=None, *, status=200, timeout=4):
+        response, body = exchange(lab.agent_port, method, path, payload,
+                                  authorization="Bearer " + lab.secret, timeout=timeout)
+        self.assertEqual(response.status, status)
+        return json.loads(body) if body else None
+
+    def test_periodic_auth_and_next_tick_reads_live_settings_and_declaration(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture(secret=secrets.token_hex(24)) as lab:
+                received = Queue()
+                release = threading.Event()
+                port = available_port()
+                lab.declare(port, "private-env-value")
+
+                def reply(cp):
+                    received.put((time.monotonic(), lab.server.envelopes[-1], lab.server.registrations[-1]))
+                    if len(lab.server.registrations) == 2:
+                        release.wait(4)
+                    cp.reply_ok()
+
+                lab.server.reply = reply
+                try:
+                    lab.agent(engine, workload_ports=(port,))
+                    boot_at, boot_auth, boot = received.get(timeout=8)
+                    first_at, first_auth, first = received.get(timeout=8)
+                    self.assertGreaterEqual(first_at - boot_at, 0.9)
+                    self.assertEqual(first, boot)
+                    self.assertIs(first["auto_restart"], True)
+
+                    path = lab.root / "declarations/fake.json"
+                    declaration = json.loads(path.read_text())
+                    declaration.update(description="edited live", health_path="/edited-ready")
+                    replacement = path.with_suffix(".tmp")
+                    replacement.write_text(json.dumps(declaration))
+                    replacement.chmod(0o600)
+                    replacement.replace(path)
+                    self.assertEqual(self.call(lab, "PUT", "/settings", {"auto_restart": False}),
+                                     {"auto_restart": False})
+                    edited_at = time.monotonic()
+                finally:
+                    release.set()
+
+                next_at, next_auth, updated = received.get(timeout=8)
+                self.assertGreaterEqual(next_at - edited_at, 0.9)
+                for envelope in (boot_auth, first_auth, next_auth):
+                    self.assertEqual(envelope, ("POST", "/register", ["application/json"], True, True))
+                public = {
+                    "name": "fake", "description": "", "program": str(CRATE / "tests/fake_service.py"),
+                    "cwd": str(lab.root / "work"), "env_keys": ["DEVICE", "DRAIN"], "port": port,
+                    "health_path": "/ready-test", "vram_mb": 0, "startup_timeout_s": 60,
+                }
+                expected = {
+                    "node_id": NODE, "hostname": "unknown", "agent_url": f"http://127.0.0.1:{lab.agent_port}",
+                    "agent_version": "0.9.7" if engine == "hemlock" else "witchgrid-rust-agent/0.1.0",
+                    "auto_restart": True, "local_services": [public],
+                }
+                if engine == "hemlock":
+                    expected.update(role=str, hardware=dict, models=list, runtime=dict,
+                                    unmanaged_processes=list, service_vram=list, gpu_usage=list)
+                self.assertEqual(boot, expected)
+                self.assertEqual(updated, expected | {
+                    "auto_restart": False,
+                    "local_services": [public | {"description": "edited live", "health_path": "/edited-ready"}],
+                })
+
+    def test_cp_transport_outage_and_recovery_preserve_service_ownership(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture(secret=secrets.token_hex(24)) as lab:
+                port = available_port()
+                lab.declare(port, "outage")
+                lab.agent(engine, workload_ports=(port,))
+                record = self.call(lab, "POST", "/services", placement(port, []), status=201)
+                worker = lab.inspect(port)
+                leader_identity = stat(record["pid"])[1:]
+                worker_identity = stat(worker["pid"])[1:]
+                saved = lab.row(record["id"])
+                offline = threading.Event()
+                dropped = Queue()
+                recovered = threading.Event()
+
+                def reply(cp):
+                    if offline.is_set():
+                        cp.close_connection = True
+                        dropped.put((time.monotonic(), lab.server.envelopes[-1]))
+                        return
+                    cp.reply_ok()
+                    recovered.set()
+
+                def check_ownership():
+                    self.assertEqual(lab.call("GET", "/healthz"), (200, {"status": "ok"}))
+                    rows = self.call(lab, "GET", "/services")
+                    self.assertEqual([(row["id"], row["pid"], row["alive"], row["state"]) for row in rows],
+                                     [(record["id"], record["pid"], True, "running")])
+                    self.assertEqual(lab.inspect(port), worker)
+                    self.assertEqual(stat(record["pid"])[1:], leader_identity)
+                    self.assertEqual(stat(worker["pid"])[1:], worker_identity)
+                    self.assertEqual(durable_fields(lab.row(record["id"])), durable_fields(saved))
+                    self.assertEqual(len(list(lab.markers())), 2)
+                    self.assertFalse((lab.root / "work/draining").exists())
+
+                offline.set()
+                lab.server.reply = reply
+                first_at, first_auth = dropped.get(timeout=8)
+                check_ownership()
+                second_at, second_auth = dropped.get(timeout=8)
+                self.assertGreaterEqual(second_at - first_at, 0.9)
+                for envelope in (first_auth, second_auth):
+                    self.assertEqual(envelope, ("POST", "/register", ["application/json"], True, True))
+                check_ownership()
+                offline.clear()
+                self.assertTrue(recovered.wait(8), "CP did not receive a recovery registration")
+                self.assertEqual(lab.server.envelopes[-1], ("POST", "/register", ["application/json"], True, True))
+                self.assertIs(lab.server.registrations[-1]["auto_restart"], True)
+                check_ownership()
+
+    def test_rust_stalled_heartbeat_leaves_http_and_supervisor_available(self):
+        with fixture(secret=secrets.token_hex(24)) as lab:
+            lab.agent("rust")
+            entered = threading.Event()
+            release = threading.Event()
+            recovered = threading.Event()
+
+            def stall(cp):
+                entered.set()
+                release.wait(6)
+
+            def reply(cp):
+                cp.reply_ok()
+                recovered.set()
+
+            lab.server.reply = stall
+            try:
+                self.assertTrue(entered.wait(8), "CP did not receive a heartbeat")
+                self.assertEqual(request(lab.agent_port, "GET", "/healthz", timeout=1),
+                                 (200, {"status": "ok"}))
+                self.assertEqual(self.call(lab, "GET", "/settings", timeout=1), {"auto_restart": True})
+                self.assertNotIn(b"[register] request timed out", lab.logs[-1].read_bytes())
+                deadline(lambda: b"[register] request timed out" in lab.logs[-1].read_bytes(), limit=4)
+                lab.server.reply = reply
+            finally:
+                release.set()
+            self.assertTrue(recovered.wait(8), "CP did not receive the next heartbeat")
 
 
 if __name__ == "__main__":

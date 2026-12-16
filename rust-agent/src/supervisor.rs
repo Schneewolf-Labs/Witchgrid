@@ -185,13 +185,11 @@ impl Supervisor {
         declaration::list(&self.declarations_dir, &self.home)
     }
 
-    pub fn boot_registration(&self, hostname: &str, agent_url: &str) -> Result<Value> {
+    pub fn registration(&self) -> Result<Value> {
         // Missing measurements must stay absent. In particular, sending an
         // empty catalog would tell the CP to delete the node's known models.
         Ok(json!({
             "node_id": self.node,
-            "hostname": hostname,
-            "agent_url": agent_url,
             "agent_version": concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             "auto_restart": self.db.auto_restart()?,
             "local_services": self.declarations()["services"].take(),

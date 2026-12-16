@@ -653,7 +653,7 @@ This remains partial Gate 3 evidence. The trial merge against fetched main `bf54
 
 ### Implementation and fixture limits
 
-[Rust startup](src/main.rs) retains preflight, loopback bind and locked state opening before [registration](src/registration.rs), then reconciles and serves HTTP. An empty or absent CP URL keeps standalone mode. Both URLs must be plain HTTP origins with literal loopback IPs and explicit nonzero ports. Invalid configuration or an unrepresentable credential skips the POST. The direct `hyper-util` HTTP/1 client has a two-second deadline through response headers. Rust checks 2xx, discards the response body and continues after failures. No redirects, retries, heartbeat or live inventory refresh are implemented. The local watchdog remains separate.
+[Rust startup](src/main.rs) retains preflight, loopback bind and locked state opening before [registration](src/registration.rs), then reconciles and serves HTTP. An empty or absent CP URL keeps standalone mode. Both URLs must be plain HTTP origins with literal loopback IPs and explicit nonzero ports. Invalid configuration or an unrepresentable credential skips the POST. The direct `hyper-util` HTTP/1 client has a two-second deadline through response headers. Rust checks 2xx, discards the response body and continues after failures. The boot-only baseline had no redirects, retries, heartbeat or live inventory refresh. The local watchdog ran independently. [Periodic registration was added separately.](#periodic-loopback-registration)
 
 [`BootRegistrationRelease`](tests/hemlock_parity.py) targets the checksum-pinned agent and Rust with private HOME/state and a fake loopback CP. The handler records credential comparisons and inventory types, discarding the wire tokens and inventory values. The cases check enabled, unset and empty auth, exact public fields, persisted restart policy and nonfatal rejection. Rust cases also check invalid bearer handling, redirects, reflected secrets and timeout.
 
@@ -722,3 +722,38 @@ The loopback-capable independent run completed successfully; its exit status and
 
 Reviewed source/test changes preserve identity guards and existing assertions. `git_pr_state` fetched main `bf54c6156` and trial-merged the committed baseline `a08a94f` cleanly; uncommitted long-grace changes were excluded and no merged-tree tests ran. Real WAN, normal-cadence Hemlock long drains, and CP grace forwarding remain unqualified. This closes only the bounded direct-agent long-grace increment, not Gate 3 or full replacement. Next: bounded heartbeat/retry/reconnect work per the approved priorities.
 
+## Periodic loopback registration
+
+**2026-12-16 · Gate 3 partial · working tree based on `cd11001db`.** The pinned `v0.9.7` tag peels to `bf54c615694463ba42e10b794ae2649388003ecb`. At that tag, [`agent/agent.hml`](../agent/agent.hml#L83) defaults unset or empty `WITCHGRID_HEARTBEAT_SECONDS` to 30 and converts an override with `i32`. [`heartbeat_loop`](../agent/agent.hml#L323) sleeps before each attempt, reconciles and finishes pending stops, refreshes its inventory, then calls the same authenticated `POST /register` helper as boot. It reads `auto_restart` and public declarations for each request and keeps looping after CP errors.
+
+[The Rust sender](src/registration.rs) reuses the direct HTTP/1 request path and its two-second deadline through response headers for boot and each tick. It discards response bodies, refuses redirects and disables immediate transport retries. Each new attempt snapshots persisted `auto_restart` and re-reads public declarations using the existing supervisor operations. The supervisor mutex is released before the request is built and sent. After the boot POST, Rust runs boot reconciliation, then starts the periodic task and independent one-second watchdog. In the tagged source, the heartbeat task starts before boot reconciliation and runs the supervisor work on each heartbeat. Rust rejects invalid, nonpositive or out-of-range interval overrides at startup. The release source has no explicit positive interval check. Rust keeps optional registration and literal loopback HTTP, environment-based hostname and its own build label. It omits `role`, `hardware`, `models`, `runtime`, `unmanaged_processes`, `service_vram` and `gpu_usage`. Real CP interoperability, reconnect state and live inventory remain open.
+
+[`HeartbeatRegistrationRelease`](tests/hemlock_parity.py) uses the checksum-pinned v0.9.7 package and existing private fixtures. It gates one heartbeat response while updating settings and atomically replacing the declaration, then checks auth, cadence and the exact next payload. The outage case drops registered requests without responding, restores replies and checks that HTTP, the direct worker endpoint, process identities and durable service ownership persist. A Rust-only case stalls a heartbeat and checks the timeout, public HTTP and authenticated supervisor access. The existing boot rejection test uses a long heartbeat interval to keep its original single-request assertion focused on immediate retries.
+
+### Sandbox verification attempt
+
+On Linux `7.2.10-sabre+` with Rust/Cargo 1.94.0, formatting, strict offline Clippy, sanitized Cargo tests (29 unit and 4 preflight tests), and the locked offline build passed. An additional Clippy run with `--all-targets` exited 101 on the pre-existing `items_after_test_module` lint in [`src/process.rs`](src/process.rs#L554).
+
+With Python 3.10.12, the targeted command below exited 1 after 10 test methods. All three oracle path/checksum tests passed. The remaining seven methods produced 13 errors at the fake CP's first IPv4 loopback socket with `EPERM`, before either agent started. The package at the supplied path matched the pinned SHA-256. The independent run below exercised the differential assertions and the full packaged suite.
+
+Run from `rust-agent/` with a private scratch HOME/TMPDIR and a live session/group leader.
+
+```sh
+set -eu
+scratch=$(mktemp -d /tmp/witchgrid-heartbeat.XXXXXX)
+trap 'rmdir -- "$scratch"' EXIT
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/home/nbeerbower/.cargo/bin:/usr/bin:/bin LANG=C \
+  CARGO_HOME=/home/nbeerbower/.cargo RUSTUP_HOME=/home/nbeerbower/.rustup \
+  /usr/bin/setsid --wait /bin/bash -c 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation BootRegistrationRelease HeartbeatRegistrationRelease
+```
+
+### Independent heartbeat verification
+
+The independent run completed on 2026-12-16 and exited 0. From `rust-agent/`, the runner used `env -i` and a shared private scratch directory for `HOME` and `TMPDIR`. It passed `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (29 unit and 4 preflight tests), and `cargo build --offline --locked`. The full sanitized `/usr/bin/python3 -I tests/hemlock_parity.py` suite against the checksum-pinned packaged v0.9.7 oracle passed all 51 tests in 596.596 s. [Runner script](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-long-grace-independent.sh) · [Independent output](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-heartbeat-independent.log) · [Exit status](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-heartbeat-independent.rc)
+
+All three heartbeat cases passed. The agents sent authenticated periodic requests with fresh settings and declarations and retained service ownership through a fake CP transport outage and recovery. The stalled-heartbeat case verified Rust's timeout and continued HTTP and supervisor availability. Gate 3 remains partial. The evidence covers the supported payload subset over loopback HTTP. Real CP interoperability, reconnect state and live inventory remain open.
+
+On 2026-12-16, `git_pr_state` fetched main at `bf54c6156` and trial-merged the committed baseline `cd11001db` cleanly. The trial merge excluded the uncommitted heartbeat increment. Merged-tree tests remain unrun.

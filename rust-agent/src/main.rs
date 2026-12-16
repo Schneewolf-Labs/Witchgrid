@@ -122,11 +122,20 @@ async fn main() -> Result<()> {
     let port: u16 = std::env::var("WITCHGRID_AGENT_PORT")
         .unwrap_or_else(|_| "0".to_owned())
         .parse()?;
+    let heartbeat_interval = registration::heartbeat_interval(
+        &std::env::var_os("WITCHGRID_HEARTBEAT_SECONDS").unwrap_or_default(),
+    )?;
+    let registration = registration::Registration::from_env().unwrap_or_else(|_| {
+        eprintln!("[register] cannot build loopback registration, continuing");
+        None
+    });
     let capabilities = process::ProcessCapabilities::preflight()?;
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
     let addr = listener.local_addr()?;
     let mut agent = Supervisor::open(capabilities, data, declarations, home, node, addr.port())?;
-    registration::register_with_cp(&agent).await;
+    if let Some(registration) = &registration {
+        registration.send(agent.registration().ok()).await;
+    }
     agent.reconcile()?;
     let state = Shared::new(Mutex::new(agent));
     let auth = auth::Auth::new(std::env::var_os("WITCHGRID_SHARED_SECRET").as_deref());
@@ -168,6 +177,9 @@ async fn main() -> Result<()> {
             .route_layer(protected),
         )
         .with_state(state.clone());
+    if let Some(registration) = registration {
+        tokio::spawn(registration.heartbeat_loop(state.clone(), heartbeat_interval));
+    }
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(1),
