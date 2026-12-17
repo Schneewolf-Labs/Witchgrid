@@ -89,7 +89,16 @@ async fn stop(
     WriteJson(payload): WriteJson<Stop>,
 ) -> std::result::Result<Response, ApiError> {
     let requested = payload.report;
-    let report = run(state, |agent| agent.stop(payload)).await?;
+    let mut agent = state.clone().lock_owned().await;
+    // A disconnect must not cancel the wait or its cleanup after intent commits.
+    let report = tokio::task::spawn_blocking(move || {
+        let mut stop = agent.begin_stop(payload)?;
+        drop(agent);
+        stop.terminate();
+        state.blocking_lock().finish_stop(stop)
+    })
+    .await
+    .map_err(ApiError::internal)??;
     if !report.gone {
         return Ok((StatusCode::ACCEPTED, Json(report)).into_response());
     }

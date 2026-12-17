@@ -1845,3 +1845,81 @@ env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
 Independent review passed `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (74 passed, six opt-in ignored), and `cargo build --offline --locked`. Sanitized private HOME/data/declarations verification of `python3 -I tests/hemlock_parity.py OracleValidation UnmatchedDispatchRelease ServiceLogDispatchRelease ServiceLogRelease StopDispatchRelease ServicesDispatchRelease InboundAuthRelease LocalServicesDispatchRelease PortCheckRelease SettingsDispatchRelease HealthzRelease` passed 24 tests in 47.043 s, exit 0, against checksum-pinned packaged v0.9.7. Logs and rc: reviewer workspace `reviews/witchgrid-fallback-independent.{log,rc}`. Pre-fix observations above remain code-agent evidence, not independently repeated.
 
 The full packaged suite and merged-tree runtime were outside this run. The independently checked clean trial merge with `bf54c6156` applies to the starting commit only. **Next lifecycle slice.** Compare a repeated stop while the first request is draining across a watchdog tick. Use a disposable local service to check durable stopped intent, response timing, group identity and absence of respawn. Keep CP grace forwarding separate.
+
+## Repeated stop during a watchdog tick
+
+**2026-12-17 · Gate 4 partial · clean starting HEAD `facceef8ca6e206d95e6096a8cfcce01509db340`.** The [v0.9.7 lookup](../agent/services.hml#L1359) selects running rows. [The plain stop](../agent/services.hml#L1395) commits `stopped` and `stopped_at` before signaling. The [heartbeat](../agent/agent.hml#L323) calls reconcile and `finish_stops` before posting to the CP. Original Rust held the supervisor mutex throughout the wait, blocking the second request, registration snapshots and reconciliation.
+
+**Before the fix.** A scratch probe sent two direct, reported stops for one ID with 120 s and then zero grace. It waited for the worker’s TERM marker and another 1.25 s before sending the repeat. During a five-second drain the package returned `404 {"error":"not found"}` in about 0.7 ms with the original group present. Rust returned `404 {"error":"local service not found"}` after 3.847 s, after the drain. Its first observed registration after the start of the stop arrived at 5.165 s. The [new regression](tests/hemlock_parity.py#L954) then passed the packaged case and failed unchanged Rust on repeat latency (3.779281 s against a 2 s bound, four tests in 16.786 s, exit 1). The three oracle validation tests passed.
+
+**Change.** [The handler](src/main.rs#L87) keeps a single blocking task responsible for intent, termination and cleanup across disconnects. [The supervisor](src/supervisor.rs#L542) verifies identity, commits intent and records the in-flight ID under the lock. The task owns the original pidfd and child during the unlocked wait. A repeat for that ID gets the package’s 404 without another signal or timestamp write. Listing and placement treat the group as lingering without reopening the PID. Completion clears the in-flight ID and forgets a gone group’s identity or returns the same outstanding group for a later explicit retry. Existing validation, ordinary unknown-ID errors, grace, escalation and post-KILL wait are unchanged.
+
+**Scope of the regression.** Rust launches the fake wrapper and worker with private logs. The packaged case hands that live group to a verified copy of v0.9.7. Both use one-second heartbeats, a fake loopback CP and auto-restart on. The test reads the private SQLite row independently after TERM, during drain and after exit. It compares all durable fields except the two VRAM observations, including an unchanged stop timestamp and zero restarts. It checks both PIDs, PGID, session and start ticks against the original launch markers, the stored boot identity, a non-routable `stopping` listing and no response bytes on the first connection while the repeat has already returned. It requires two more registrations during drain and two after completion, an unchanged TERM marker time, completed drain, no extra launches or rows, no original processes, an empty listing and a refused worker connection. Rust removes its identity on completion. Hemlock leaves the Rust-only identity table untouched. Rust registration and reconciliation use separate timers. The [unit test](src/supervisor_tests.rs#L340) calls reconcile explicitly between intent and termination and again after completion. A Rust heartbeat alone does not prove an individual reconcile ran.
+
+**Safety difference for decision.** Separate scratch probes used an 18 s worker drain with the same two requests and one-second cadence. In both runs the packaged watchdog logged group SIGKILL at a stopped age of 15 s. The original HTTP 200 reported `gone: true, killed: false` at 15.007 s with no completed drain marker. The [watchdog’s independent 15 s threshold](../agent/services.hml#L1536) bypasses the direct request’s 120 s grace. Original Rust drained in 18.121 s but delayed the repeat for 16.803 s. Updated Rust replied to the repeat in about 1 ms, continued registering throughout the wait and completed the drain at 18.055 s without KILL. Both final listings were empty and neither group respawned during observation. Keep Rust’s requested grace pending a decision on watchdog escalation and report accuracy. The threshold probe is observational and is separate from the five-second regression.
+
+### Verification
+
+Ran from `/home/nbeerbower/Projects/Witchgrid/rust-agent` on Linux `7.2.10-sabre+` x86-64, Rust/Cargo 1.94.0 and Python 3.10.12. Private scratch was `/tmp/witchgrid-repeat-stop.rzMZqs97`. The package matched SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`. The fixture also hashes each executable copy before launch. The original debug binary SHA-256 was `917ba351934e9fb3bd52a20c6f0de7a6b0a4489aca0bfa23f2de4ebd1e7dd179`.
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-repeat-stop.XXXXXXXX)
+printf '%s\n' "$scratch"
+mkdir -m 700 "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+sha256sum "$oracle"
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'rustc -V && cargo -V && /usr/bin/python3 -V && uname -srmo && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+```
+
+The sandbox denied socket creation at the fake CP before either agent started (`before.log`, EPERM, exit 1). The remaining Python commands used approved loopback access. `observe.py` is a temporary probe in the scratch directory that imports the existing fixture and enables child subreaping. The two pre-change probe runs exited 0. Run the failing regression separately.
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/setsid --wait /usr/bin/python3 -I "$scratch/observe.py" 5 >"$scratch/before-loopback.log" 2>&1
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/setsid --wait /usr/bin/python3 -I "$scratch/observe.py" 18 >"$scratch/threshold-before.log" 2>&1
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation LongGraceRelease.test_repeat_during_drain_across_watchdog_tick >"$scratch/red.log" 2>&1
+```
+
+After the supervisor change, the rebuilt debug binary SHA-256 was `7858747c86c9e71519608f27acdfd00acd548ebfdb0bd4628fab12ffaeadaa19`. The 18 s repeat probe exited 0.
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check && cargo build --offline --locked' >"$scratch/build.log" 2>&1
+sha256sum target/debug/witchgrid-rust-agent
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation LongGraceRelease StopDispatchRelease ReleaseParity >"$scratch/after.log" 2>&1
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/setsid --wait /usr/bin/python3 -I "$scratch/observe.py" 18 >"$scratch/threshold-after.log" 2>&1
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked' >"$scratch/cargo.log" 2>&1
+sha256sum target/debug/witchgrid-rust-agent
+git diff --check
+```
+
+Formatting, strict offline Clippy, Cargo tests (75 passed, six opt-in inventory tests ignored, zero failed), the locked build and `git diff --check` exited 0.
+
+Independent reviewer verification repeated `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (75 passed, six ignored) and `cargo build --offline --locked` successfully. With sanitized private HOME/data/declarations, `python3 -I tests/hemlock_parity.py OracleValidation LongGraceRelease StopDispatchRelease ReleaseParity` passed 10 tests in 189.405 s, exit 0, against checksum-pinned packaged v0.9.7. Reviewer logs and rc: `reviews/witchgrid-repeat-stop-independent.{log,rc}` in the Oxana workspace. Pre-fix and 18-second threshold observations above were reviewed from code-agent logs, not independently rerun. The full packaged suite, merged-tree runtime and all-target lint were not run. The starting commit trial-merged cleanly into freshly fetched main `bf54c6156`. Next bounded stage: check a same-port start during an active drain, preserving group identity and port reservation; CP grace forwarding remains separate.

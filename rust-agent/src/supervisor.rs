@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -114,6 +114,12 @@ struct Managed {
     child: Option<Child>,
 }
 
+pub struct PendingStop {
+    report: StopReport,
+    managed: Option<Managed>,
+    grace: Duration,
+}
+
 enum Observed {
     Live,
     Lingering,
@@ -131,6 +137,7 @@ pub struct Supervisor {
     node: String,
     port: u16,
     managed: HashMap<String, Managed>,
+    stopping: HashSet<String>,
     rollback: Vec<(u16, Managed)>,
 }
 
@@ -170,6 +177,7 @@ impl Supervisor {
             node,
             port,
             managed: HashMap::new(),
+            stopping: HashSet::new(),
             rollback: Vec::new(),
         })
     }
@@ -275,6 +283,11 @@ impl Supervisor {
     }
 
     fn observe(&mut self, row: &Row, profile: &Value) -> Result<Observed> {
+        // The stop worker exclusively owns the verified pidfd and child.
+        // Keep the port reserved without recapturing a numeric PID.
+        if self.stopping.contains(&row.id) {
+            return Ok(Observed::Lingering);
+        }
         if let Some(managed) = self.managed.get_mut(&row.id) {
             if managed.group.pid != row.pid {
                 return Ok(Observed::Unverified(
@@ -526,7 +539,7 @@ impl Supervisor {
         result
     }
 
-    pub fn stop(&mut self, payload: Stop) -> Result<StopReport> {
+    pub fn begin_stop(&mut self, payload: Stop) -> Result<PendingStop> {
         let requested = payload.grace_s.unwrap_or(-1.0);
         // v0.9.7 treats negative grace as the default. Validate before recording intent.
         let grace = if requested.is_finite() && requested < 0.0 {
@@ -535,6 +548,9 @@ impl Supervisor {
             Duration::try_from_secs_f64(requested)
                 .map_err(|_| ApiError::bad("grace_s must be a finite, representable duration"))?
         };
+        if self.stopping.contains(&payload.id) {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "not found"));
+        }
         let missing = || ApiError::new(StatusCode::NOT_FOUND, "local service not found");
         let row = self
             .db
@@ -555,8 +571,10 @@ impl Supervisor {
             return Err(missing());
         }
         self.db.stop_intent(&row.id)?;
-        let mut report = StopReport {
-            id: row.id.clone(),
+        self.stopping.insert(row.id.clone());
+        let managed = self.managed.remove(&row.id);
+        let report = StopReport {
+            id: row.id,
             pid: row.pid,
             found: true,
             gone: true,
@@ -565,7 +583,37 @@ impl Supervisor {
             waited_s: 0.0,
             error: None,
         };
-        if let Some(managed) = self.managed.get_mut(&row.id) {
+        Ok(PendingStop {
+            report,
+            managed,
+            grace,
+        })
+    }
+
+    pub fn finish_stop(&mut self, stop: PendingStop) -> Result<StopReport> {
+        let report = stop.report;
+        self.stopping.remove(&report.id);
+        if report.gone {
+            self.db.forget_identity(&report.id)?;
+        } else if let Some(managed) = stop.managed {
+            // Retain the same group for an explicit retry after a 202.
+            self.managed.insert(report.id.clone(), managed);
+        }
+        Ok(report)
+    }
+
+    #[cfg(test)]
+    fn stop(&mut self, payload: Stop) -> Result<StopReport> {
+        let mut stop = self.begin_stop(payload)?;
+        stop.terminate();
+        self.finish_stop(stop)
+    }
+}
+
+impl PendingStop {
+    pub fn terminate(&mut self) {
+        let report = &mut self.report;
+        if let Some(managed) = &mut self.managed {
             report.sigterm_unreceivable = managed
                 .group
                 .leader_ignores_or_blocks_term()
@@ -573,7 +621,7 @@ impl Supervisor {
             let start = Instant::now();
             let outcome = (|| {
                 managed.group.signal(libc::SIGTERM)?;
-                if process::wait_gone(&managed.group, &mut managed.child, grace)? {
+                if process::wait_gone(&managed.group, &mut managed.child, self.grace)? {
                     return Ok(true);
                 }
                 report.killed = managed.group.signal(libc::SIGKILL)?;
@@ -588,13 +636,10 @@ impl Supervisor {
                 }
             }
         }
-        if report.gone {
-            self.managed.remove(&row.id);
-            self.db.forget_identity(&row.id)?;
-        }
-        Ok(report)
     }
+}
 
+impl Supervisor {
     pub fn reconcile(&mut self) -> Result<()> {
         self.rollback
             .retain_mut(|(_, managed)| !force_gone(managed).unwrap_or(false));

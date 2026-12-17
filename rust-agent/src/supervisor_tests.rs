@@ -337,6 +337,37 @@ fn graceful_stop_drains_the_descendant_and_leaves_the_other_group_alive() {
 }
 
 #[test]
+fn watchdog_and_repeat_leave_the_pending_stop_in_control() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "drain", "repeat");
+    let service = lab.service("service", PORT, &[]);
+    lab.read_ready("service");
+    let agent = lab.agent();
+    let id = id(&service);
+    let identity = agent.db.identity(id).unwrap().unwrap();
+    let mut pending = agent.begin_stop(stop(&service, 120.0)).unwrap();
+
+    // Exercise a real reconcile between intent and completion, independent
+    // of the HTTP fixture's heartbeat timer.
+    agent.reconcile().unwrap();
+    let repeat = agent.stop(stop(&service, 0.0)).err().unwrap();
+    assert_eq!(repeat.status, StatusCode::NOT_FOUND);
+    let rows = agent.list().unwrap();
+    assert_eq!(rows[0]["id"], id);
+    assert_eq!(rows[0]["state"], "stopping");
+    assert!(!agent.managed.contains_key(id));
+    assert_eq!(agent.db.identity(id).unwrap(), Some(identity));
+
+    pending.terminate();
+    let report = agent.finish_stop(pending).unwrap();
+    assert!(report.gone && !report.killed);
+    agent.reconcile().unwrap();
+    assert!(agent.stopping.is_empty());
+    assert!(agent.db.identity(id).unwrap().is_none());
+    assert_eq!(agent.list().unwrap(), json!([]));
+}
+
+#[test]
 fn stop_validates_grace_before_changing_intent_and_handles_large_durations() {
     let mut lab = Lab::new();
     lab.declare("service", PORT, "drain", "long-grace");
