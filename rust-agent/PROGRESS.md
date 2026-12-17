@@ -1320,3 +1320,47 @@ Formatting, both Clippy commands, Cargo tests (74 passed, six opt-in ignored), t
 **Next gate.** Decide how registration should handle CPU narrowing and typed collection errors before enabling native sampling. This run used only private state and synthetic sensors. Live sysfs, real CP interoperability, the other Rust registration sequences, the packaged runtime suite and merged-tree tests were outside this verification.
 
 Independent publication review on 2026-12-17 reviewed all five changed files and reran `bash reviews/witchgrid-inventory-correction-independent.sh` (fmt, strict offline clippy including the inventory target, offline Cargo tests, locked offline build, broader pinned source expectations and three packaged OracleValidation tests), then the focused source runner `--cpu-temp-registration-only --rust-test-bin` with the freshly built absolute agent test binary under private HOME/TMPDIR and sanitized environment. Both completed with exit 0; workspace logs and rc files: `reviews/witchgrid-linked-publication-check.*` and `reviews/witchgrid-linked-publication-focused.*`. The source shell and Rust independently read 63, 66 and 52 C; complete hardware/role request-body and real loopback comparisons passed. No assertions or pinned hashes were weakened. Starting HEAD 391fb163c trial-merged cleanly against fetched main bf54c6156. Direct CPU differentials, other Rust registration/GPU sequences, all-target lint, the full packaged runtime suite and merged-tree tests were not rerun in this publication review. Runtime sampling remains disabled.
+
+## Agent healthz HTTP dispatch
+
+**2026-12-17 · Gate 3 partial · based on `272b03e70`.** [HealthzRelease](tests/hemlock_parity.py) ran against the packaged v0.9.7 Linux x86-64 agent (SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`) and the [Rust agent](src/main.rs) on private loopback ports. The fixture verifies the copy before execution, uses temporary HOME, data and declarations, and receives registration at a fake CP. The new test gives both agents an empty executable search directory. It sends HTTP/1.1 requests without a Connection header and reads through EOF. The usual helper requests closure and hides any HEAD response bytes.
+
+| Request with a secret configured | Packaged v0.9.7 | Rust before this change |
+| --- | --- | --- |
+| `GET /healthz` with a valid bearer | 200 OK, `{"status":"ok"}`, closes | Same status and body, stays open |
+| GET with `?` alone, `?probe=1` or `?token=<digest>` and respectively absent, wrong or valid bearer | 404 Not Found, `{"error":"not found"}` | 200 OK |
+| `HEAD /healthz` | 404 with the 21-byte JSON error on the wire | 200, length 15, no body |
+| POST, PUT, DELETE, PATCH, OPTIONS or lowercase `get` on `/healthz` | Same 404 JSON error | Empty 405 with `Allow: GET,HEAD` |
+
+The [health handler](src/main.rs) now returns 200 only for bare `GET /healthz`. Even a trailing `?` produces 404. Both outcomes send `Connection: close`. Tests pin the status line, `application/json`, length 15 or 21, the full set of header names (no `Allow` or `WWW-Authenticate`), response bytes and EOF. The two existing auth tests cover unset and empty secrets and public GET with absent and incorrect credentials. **Two differences remain** and have explicit per-engine assertions. Hyper adds a `Date` header and Axum suppresses the HEAD body while retaining the 404 and length 21. Other routes, shared HTTP handling, inventory and sampling policy are unchanged.
+
+The sandbox denied the initial fake CP socket with `PermissionError: [Errno 1] Operation not permitted` before startup. The approved loopback runs used the same isolated fixtures without changing sandbox configuration. Before the fix, `OracleValidation HealthzRelease` passed the oracle checks and all Hemlock cases, then reported 11 Rust subtest failures (exit 1). Afterward it passed all four tests (1.132 s, exit 0). The final focused run below passed six tests in 4.522 s (exit 0). Formatting, strict offline Clippy, Cargo tests (74 passed, six opt-in ignored), the locked build and `git diff --check` passed. The tested Rust debug binary had SHA-256 `1785ff9f8945da02beeb9e11527791bbc00fa92bfb361726a6dc8a8236fa16ad`.
+
+From `rust-agent/` with Rust and Cargo 1.94.0 and Python 3.10.12, repeat with a fresh private directory and loopback access.
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-healthz.XXXXXXXX)
+mkdir -m 700 "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check
+cargo clippy --offline -- -D warnings
+cargo test --offline
+cargo build --offline --locked'
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation HealthzRelease \
+  InboundAuthRelease.test_public_health_and_protected_dispatch \
+  InboundAuthRelease.test_unset_and_empty_leave_reads_and_writes_open
+git diff --check
+```
+
+**Next gate.** Review the HEAD body and `Date` differences before claiming full health wire parity. The full packaged suite and merged-tree tests were outside this run. The previously reported clean trial merge with `bf54c6156` covers the starting commit only.
+
+Independent publication review on 2026-12-17 inspected all four changed files and the prior independent exit-0 log, then reran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (74 passed, six opt-in ignored), `cargo build --offline --locked`, and the six focused Python tests above under sanitized private HOME/TMPDIR with the checksum-pinned packaged oracle. All passed (Python: 4.986 s); `git diff --check` passed. Commands, output and exit 0 are saved in workspace `reviews/witchgrid-healthz-publication.{log,rc}`. No existing assertions were weakened. Both wire differences remain explicitly unapproved. Full packaged regression, all-target lint and merged-tree execution were not rerun.

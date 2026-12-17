@@ -1788,6 +1788,57 @@ class InboundAuthRelease(unittest.TestCase):
                 self.assertEqual(len(list(lab.markers())), 2)
 
 
+class HealthzRelease(unittest.TestCase):
+    def check_health(self, lab, engine, method, suffix, status, *, auth=None):
+        # exchange() asks for close and HTTPConnection hides bytes after HEAD.
+        # Leave HTTP/1.1 persistence at its default and check the wire through EOF.
+        request = f"{method} /healthz{suffix} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        if auth is not None:
+            request += f"Authorization: {auth}\r\n"
+        expected = b'{"status":"ok"}' if status == 200 else b'{"error":"not found"}'
+        with socket.create_connection(("127.0.0.1", lab.agent_port), timeout=4) as conn:
+            conn.sendall((request + "\r\n").encode())
+            with conn.makefile("rb") as stream:
+                self.assertEqual(stream.readline(128),
+                                 f"HTTP/1.1 {status} {http.client.responses[status]}\r\n".encode())
+                headers = http.client.parse_headers(stream)
+                # Pin the complete field set, including absence of Allow and WWW-Authenticate.
+                names = ["connection", "content-length", "content-type"]
+                if engine == "rust":
+                    names.append("date")  # Added by Hyper.
+                self.assertEqual(sorted(name.lower() for name in headers), names)
+                self.assertEqual(headers["Connection"], "close")
+                self.assertEqual(headers["Content-Type"], "application/json")
+                self.assertEqual(headers["Content-Length"], str(len(expected)))
+                # v0.9.7 actually sends the error body on HEAD. Axum strips it.
+                body = b"" if method == "HEAD" and engine == "rust" else expected
+                self.assertEqual(stream.read(len(body) + 1), body)
+
+    def test_exact_get_queries_and_method_misses(self):
+        secret = secrets.token_hex(24)
+        bearer = "Bearer " + secret
+        digest = hashlib.sha256(secret.encode()).hexdigest()
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture(secret=secret) as lab:
+                # No workload or process identity utilities needed for health.
+                empty_bin = lab.root / "empty-bin"
+                empty_bin.mkdir(mode=0o700)
+                with mock.patch.object(lab, "env", return_value=lab.env() | {"PATH": str(empty_bin)}):
+                    lab.agent(engine, heartbeat_seconds=120)
+                # InboundAuthRelease already covers missing and wrong bearers on bare GET.
+                for suffix, auth, status in (
+                    ("", bearer, 200),
+                    ("?", None, 404),
+                    ("?probe=1", "Bearer wrong", 404),
+                    ("?token=" + digest, bearer, 404),
+                ):
+                    with self.subTest(method="GET", query=suffix.partition("=")[0]):
+                        self.check_health(lab, engine, "GET", suffix, status, auth=auth)
+                for method in ("HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "get"):
+                    with self.subTest(method=method):
+                        self.check_health(lab, engine, method, "", 404)
+
+
 class PortCheckRelease(unittest.TestCase):
     def check_port(self, lab, payload, status, expected, *, auth=None):
         response, body = exchange(lab.agent_port, "POST", "/port_check", payload,

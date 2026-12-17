@@ -10,10 +10,10 @@ mod supervisor;
 use axum::Json;
 use axum::Router;
 use axum::extract::{FromRequest, Request, State};
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{json, value::RawValue};
 use std::error::Error;
@@ -62,6 +62,17 @@ async fn run<T: Send + 'static>(
     tokio::task::spawn_blocking(move || operation(&mut agent))
         .await
         .map_err(ApiError::internal)?
+}
+
+async fn healthz(method: Method, uri: Uri) -> impl IntoResponse {
+    // v0.9.7 matches the method and full target. Avoid get()'s implicit
+    // HEAD success and the default 405 with Allow on other methods.
+    let (status, body) = if method == Method::GET && uri.query().is_none() {
+        (StatusCode::OK, json!({ "status": "ok" }))
+    } else {
+        (StatusCode::NOT_FOUND, json!({ "error": "not found" }))
+    };
+    (status, [(header::CONNECTION, "close")], Json(body))
 }
 
 async fn start(
@@ -164,10 +175,7 @@ async fn run_agent(
     // Apply after method selection so unmatched requests never trigger auth.
     let protected = middleware::from_fn_with_state(auth, auth::check);
     let routes = Router::new()
-        .route(
-            "/healthz",
-            get(|| async { Json(json!({ "status": "ok" })) }),
-        )
+        .route("/healthz", any(healthz))
         .route(
             "/local-services",
             get(async |State(state): State<Shared>| {
