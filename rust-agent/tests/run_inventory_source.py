@@ -38,6 +38,28 @@ def source_slice(source, start, end):
     return source[offset:source.index(end, offset) + len(end)]
 
 
+def cpu_temp_cases():
+    return json.loads((TESTS / "fixtures/inventory_cpu_temp_cases.json").read_bytes())
+
+
+def write_cpu_temp_tree(scratch, case):
+    root = scratch / case["name"]
+    root.mkdir()
+    for base, files in (("class", case["files"]), ("devices", case.get("devices", {}))):
+        for file, contents in files.items():
+            path = root / base / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents, encoding="utf-8")
+    # Only fabricated device targets go to the shell. Escape cases are Rust-only.
+    for entry, target in case.get("links", {}).items():
+        path = root / "class" / entry
+        if not (path.parent / target).resolve().is_relative_to(root / "devices"):
+            raise SystemExit(f"Unexpected class link in {case['name']}: {entry} -> {target}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target)
+    return root
+
+
 def check_cpu_temp(compiler, rust_test_bin):
     with tempfile.TemporaryDirectory(prefix="witchgrid-cpu-temp-", dir="/tmp") as directory:
         scratch = Path(directory)
@@ -65,24 +87,10 @@ def check_cpu_temp(compiler, rust_test_bin):
         for command in ("sh", "cat"):
             (scratch / "bin" / command).symlink_to(Path("/bin") / command)
         env["PATH"] = str(scratch / "bin")
-        cases = json.loads((TESTS / "fixtures/inventory_cpu_temp_cases.json").read_bytes())
         observed = {}
-        for case in cases:
+        for case in cpu_temp_cases():
             name = case["name"]
-            root = scratch / name
-            root.mkdir()
-            for base, files in (("class", case["files"]), ("devices", case.get("devices", {}))):
-                for file, contents in files.items():
-                    path = root / base / file
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(contents, encoding="utf-8")
-            # Only fabricated device targets go to the shell. Escape cases are Rust-only.
-            for entry, target in case.get("links", {}).items():
-                path = root / "class" / entry
-                if not (path.parent / target).resolve().is_relative_to(root / "devices"):
-                    raise SystemExit(f"Unexpected class link in {name}: {entry} -> {target}")
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.symlink_to(target)
+            root = write_cpu_temp_tree(scratch, case)
             result = subprocess.run(
                 [scratch / "temperature"], cwd=root, env=env, check=True,
                 capture_output=True, text=True, timeout=10,
@@ -175,6 +183,67 @@ def rust_sample(post, *, cpu_temp=None, nvidia_stdout=None):
         "nvidia_stdout": nvidia_stdout,
         "expected": {key: post["payload"][key] for key in ("role", "hardware")},
     }
+
+
+def check_sysfs_registration(scratch, env, ordered_disks):
+    cases = {case["name"]: case for case in cpu_temp_cases()}
+    sequence = [cases[name] for name in (
+        "linked-platform-hwmon", "linked-cpu-zone-beats-pci-hwmon", "linked-zone-fallback",
+    )]
+    roots = [str(write_cpu_temp_tree(scratch, case)) for case in sequence]
+    boot_temp, first_temp, second_temp = (case["source"] for case in sequence)
+
+    # Leave hardware.hml intact. The stat wrapper redirects the two exists checks.
+    # Relocate only the two globs in the actual sh -c argument and run it with cat.
+    commands = scratch / "sysfs-bin"
+    commands.mkdir()
+    (commands / "df").symlink_to(scratch / "bin/df")
+    (commands / "cat").symlink_to("/bin/cat")
+    sh = commands / "sh"
+    sh.write_text(
+        """#!/usr/bin/python3 -I
+import os
+import sys
+
+if len(sys.argv) != 3 or sys.argv[1] != "-c":
+    sys.exit(64)
+command = sys.argv[2]
+if command.count("/sys/class/") != 2 or command.count("/sys") != 2:
+    sys.exit(64)
+root = os.environ["ORACLE_SYSFS" if "ORACLE_ACTIVE" in os.environ else "ORACLE_INITIAL_SYSFS"]
+with open("sysfs-probes", "a", encoding="utf-8") as probes:
+    print(root, file=probes)
+os.chdir(root)
+os.execv("/bin/sh", ["sh", "-c", command.replace("/sys/class/", "class/")])
+""",
+        encoding="utf-8",
+    )
+    sh.chmod(0o700)
+    env = {**env, "PATH": str(commands), "ORACLE_CANONICAL": "models",
+           "ORACLE_SCAN_DIRS": json.dumps(["scan with space", "models"]), "ORACLE_CPU": "8"}
+    boot, _ = observe_registration(
+        scratch, {**env, "ORACLE_PHASE": "boot", "ORACLE_SYSFS": roots[0]},
+        "linked hwmon", [post_with_hardware(8, 8, 4, ordered_disks, boot_temp),
+                         {"end": "boot returned"}],
+    )
+    first, second, _ = observe_registration(
+        scratch, {**env, "ORACLE_PHASE": "heartbeat", "ORACLE_INITIAL_SYSFS": roots[1],
+                  "ORACLE_SYSFS": roots[2]},
+        "linked CPU zone to thermal fallback", [
+            post_with_hardware(7, 8, 4, ordered_disks[:1], first_temp),
+            post_with_hardware(8, 8, 4, ordered_disks, second_temp),
+            {"end": "fixture complete"},
+        ],
+    )
+    if (scratch / "sysfs-probes").read_text(encoding="utf-8").splitlines() != roots:
+        raise SystemExit("Expected one shell probe in each linked sysfs tree, in order")
+    posts = [boot, first, second]
+    readings = [post["payload"]["hardware"]["cpu_temp_c"] for post in posts]
+    if None in readings or len(set(readings)) != len(posts):
+        raise SystemExit(f"Expected three distinct linked sysfs readings, observed {readings}")
+    print(f"v0.9.7 source oracle passed: linked sysfs boot and 2 heartbeats {readings} C", flush=True)
+    return [{**rust_sample(post), "sysfs_root": root}
+            for post, root in zip(posts, roots, strict=True)]
 
 
 def check_registration(scratch, env, corpus):
@@ -369,7 +438,7 @@ def check_mixed_registration(scratch, env, ordered_disks, nvidia_case):
 
 
 def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin, rust_amd_test_bin,
-               rust_mixed_test_bin):
+               rust_mixed_test_bin, cpu_temp_registration_only):
     with tempfile.TemporaryDirectory(prefix="witchgrid-inventory-", dir="/tmp") as directory:
         scratch = Path(directory)
         for name in ("home", "tmp", "bin", "models", "scan with space", "failed", "header-only"):
@@ -407,6 +476,16 @@ fi
             encoding="utf-8",
         )
         df.chmod(0o700)
+        build_registration(compiler, scratch, env)
+        linked = {
+            "linked sysfs boot and changing heartbeats":
+                check_sysfs_registration(scratch, env, corpus["ordered"]),
+        }
+        if cpu_temp_registration_only:
+            if rust_test_bin is not None:
+                check_rust_posts(rust_test_bin, scratch, env, linked)
+            return
+
         sh = scratch / "bin/sh"
         sh.write_text(
             """#!/bin/sh
@@ -421,7 +500,6 @@ printf '%s' "$ORACLE_CPU_TEMP"
             [compiler, "inventory_source.hml", "--runtime", compiler.parent, "-o", "inventory-source"],
             cwd=scratch, env=env, check=True, timeout=60,
         )
-        build_registration(compiler, scratch, env)
         fixture_env = {**env, "PATH": str(scratch / "bin")}
         actual = json.loads(subprocess.check_output(
             ["./inventory-source"], cwd=scratch, env=fixture_env, timeout=20
@@ -451,6 +529,7 @@ printf '%s' "$ORACLE_CPU_TEMP"
                 sequences[f"boot {boot}, heartbeat {heartbeat}"] = [
                     posts["boot", boot], posts["heartbeat", heartbeat],
                 ]
+            sequences.update(linked)
             check_rust_posts(rust_test_bin, scratch, env, sequences)
 
 
@@ -641,6 +720,8 @@ def main():
     parser.add_argument("hemlockc", type=Path, help="absolute path to the pinned compiler")
     parser.add_argument("--cpu-temp-only", type=Path, metavar="RUST_TEST_BIN",
                         help="run only the synthetic sysfs oracle and inventory_cpu_temp test")
+    parser.add_argument("--cpu-temp-registration-only", action="store_true",
+                        help="limit registration to linked sysfs trees (add --rust-test-bin for Rust)")
     parser.add_argument("--rust-test-bin", type=Path,
                         help="absolute path to the Rust agent's Cargo unit test executable")
     parser.add_argument("--rust-nvidia-test-bin", type=Path,
@@ -653,6 +734,9 @@ def main():
     compiler = args.hemlockc
     if not compiler.is_absolute() or not compiler.is_file():
         parser.error("hemlockc must be an absolute path to an existing file")
+    if args.cpu_temp_registration_only and any((args.cpu_temp_only, args.rust_nvidia_test_bin,
+                                                args.rust_amd_test_bin, args.rust_mixed_test_bin)):
+        parser.error("--cpu-temp-registration-only cannot be combined with direct or GPU tests")
     if args.cpu_temp_only is not None:
         if not args.cpu_temp_only.is_absolute() or not args.cpu_temp_only.is_file():
             parser.error("--cpu-temp-only requires an absolute path to an existing file")
@@ -684,7 +768,7 @@ def main():
 
     corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
     run_oracle(compiler, corpus, args.rust_test_bin, args.rust_nvidia_test_bin,
-               args.rust_amd_test_bin, args.rust_mixed_test_bin)
+               args.rust_amd_test_bin, args.rust_mixed_test_bin, args.cpu_temp_registration_only)
 
 
 if __name__ == "__main__":

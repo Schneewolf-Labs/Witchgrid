@@ -174,13 +174,14 @@ mod tests {
         use tokio::{net::TcpListener, sync::mpsc};
         use witchgrid_rust_agent::inventory::{
             Inventory,
-            linux::{Gpu, SysinfoSample, collect_with, run_gpu_commands},
+            linux::{Gpu, SysinfoSample, collect_with, read_cpu_temp, run_gpu_commands},
             nvidia::{NvidiaOutput, parse_nvidia_csv},
         };
 
         #[derive(serde::Deserialize)]
         struct Sample {
             cpu_temp: Option<String>,
+            sysfs_root: Option<PathBuf>,
             nvidia_stdout: Option<String>,
             gpu_commands: Option<PathBuf>,
             expected: Value,
@@ -227,7 +228,7 @@ mod tests {
                     },
                 ]
                 .into_iter();
-                let inventory = collect_with(
+                let mut inventory = collect_with(
                     Some("models"),
                     scans,
                     || cpu,
@@ -237,6 +238,10 @@ mod tests {
                     sample.cpu_temp.as_deref(),
                 )
                 .expect("nominal injected CPU, RAM and disk sample");
+                if let Some(root) = sample.sysfs_root {
+                    assert!(sample.cpu_temp.is_none(), "unexpected sensor stdout");
+                    inventory.cpu_temp_c = read_cpu_temp(&root);
+                }
                 let capture;
                 let gpus = if let Some(commands) = &sample.gpu_commands {
                     capture =

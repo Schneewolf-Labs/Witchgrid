@@ -1270,3 +1270,53 @@ git diff --check
 All final checks exited 0 with no sandbox blocks. Cargo passed 74 tests and ignored six opt-in tests. The focused runner then passed the 12 source expectations and the opt-in Rust CPU differential on those same trees. Only fabricated trees were used. Runtime sampling and collection failure policy are unchanged. Live sysfs qualification, hardware registration and real CP interoperability remain open.
 
 Independent review on 2026-12-17 passed `bash reviews/witchgrid-inventory-correction-independent.sh`, followed by strict clippy for `inventory_cpu_temp` and the focused source runner with the absolute freshly built CPU test binary. Workspace evidence: `witchgrid-cpu-links-independent.log` and `.rc` (0). This reran fmt, default strict offline clippy plus inventory/CPU targets, offline tests, locked build, broader hardware/disk/GPU source expectations, three packaged OracleValidation tests and all 12 direct CPU acquisition differentials, with private HOME/TMPDIR and sanitized environment. Broader Rust registration/GPU comparisons, the full packaged runtime suite, all-target lint and merged-tree tests were not rerun. Reviewed all six changed files; source checksums and assertions were preserved. Starting HEAD c73d8af39 trial-merged cleanly against fetched main bf54c6156. No live collection or runtime integration is claimed.
+
+## Linked sysfs registration
+
+**2026-12-17 · Gate 3 partial · based on `391fb163c`.** The existing Linux [registration test sampler](src/registration.rs) calls [`read_cpu_temp`](src/inventory/linux/cpu_temp.rs) inside each request when the sample names a private sysfs root. It rejects simultaneous sensor stdout. The earlier stdout fixtures remain separate. Normal registration still omits hardware and role.
+
+The [source runner](tests/run_inventory_source.py) builds the same [linked trees](tests/fixtures/inventory_cpu_temp_cases.json) as the direct CPU differential. It verifies the existing compiler, runtime and v0.9.7 source hashes and compiles the unchanged hardware module with the extracted boot and heartbeat code. The [stat wrapper](tests/inventory_registration_syscalls.c) maps the two class directory checks to the current tree. A private `sh` wrapper relocates only the two `/sys/class/` prefixes in the source command and executes it with `/bin/sh` and `cat` in that tree. The runner checks one shell probe per tree in order, three distinct readings and each complete source event. No sensor stdout is supplied to either implementation for this sequence.
+
+| Sample | Tree | °C | Cores | Disk rows |
+| --- | --- | ---: | ---: | ---: |
+| Boot | `linked-platform-hwmon` | 63 | 8 | 3 |
+| First heartbeat | `linked-cpu-zone-beats-pci-hwmon` | 66 | 7 | 1 |
+| Second heartbeat | `linked-zone-fallback` | 52 | 8 | 3 |
+
+Hemlock's fixture captures the serialized POST at its existing transport stub. Rust matched the observed complete `hardware` and top-level `role` in both the request builder and all three HTTP POSTs received at the fake loopback CP. Both roles were `"cpu"` throughout, with `gpus: []`. The source fixture runs boot separately from its two-tick loop. Rust runs boot and both one-second heartbeats in one agent instance.
+
+From `rust-agent/` with Rust and Cargo 1.94.0, Python 3.10.12 and pinned Hemlock 2.16.0, the private scratch path was `/tmp/witchgrid-temp-registration.q46ibori`. For a repeat run use the fresh absolute test paths printed by Cargo.
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-temp-registration.XXXXXXXX)
+mkdir -m 700 "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /tmp/witchgrid-temp-links.fG11jIKi/cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" CARGO_TARGET_DIR="$scratch/target" \
+  PATH="$toolchain:/usr/bin:/bin" LANG=C /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check
+cargo clippy --offline -- -D warnings
+cargo clippy --offline --test inventory_cpu_temp -- -D warnings
+cargo test --offline'
+
+inventory_source() {
+  env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+    /usr/bin/setsid --wait /usr/bin/python3 -I tests/run_inventory_source.py \
+    /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc "$@"
+}
+inventory_source --cpu-temp-only "$scratch/target/debug/deps/inventory_cpu_temp-74b9c0d3038d3944"
+inventory_source --cpu-temp-registration-only
+inventory_source
+inventory_source --cpu-temp-registration-only \
+  --rust-test-bin "$scratch/target/debug/deps/witchgrid_rust_agent-4e74dbf457ccb61e"
+git diff --check
+```
+
+Formatting, both Clippy commands, Cargo tests (74 passed, six opt-in ignored), the 12 direct tree comparisons and `git diff --check` passed. The source-only runs passed the linked sequence and the existing hardware, disk and fake GPU expectations. The first combined registration run passed the body check, then the sandbox denied `TcpListener::bind("127.0.0.1:0")` at `src/registration.rs:301` with `EPERM` (OS error 1, Rust test exit 101, runner exit 1). The approved retry outside the sandbox passed, as did the final run with the distinct-reading assertion (exit 0). No shared configuration changed.
+
+**Next gate.** Decide how registration should handle CPU narrowing and typed collection errors before enabling native sampling. This run used only private state and synthetic sensors. Live sysfs, real CP interoperability, the other Rust registration sequences, the packaged runtime suite and merged-tree tests were outside this verification.
+
+Independent publication review on 2026-12-17 reviewed all five changed files and reran `bash reviews/witchgrid-inventory-correction-independent.sh` (fmt, strict offline clippy including the inventory target, offline Cargo tests, locked offline build, broader pinned source expectations and three packaged OracleValidation tests), then the focused source runner `--cpu-temp-registration-only --rust-test-bin` with the freshly built absolute agent test binary under private HOME/TMPDIR and sanitized environment. Both completed with exit 0; workspace logs and rc files: `reviews/witchgrid-linked-publication-check.*` and `reviews/witchgrid-linked-publication-focused.*`. The source shell and Rust independently read 63, 66 and 52 C; complete hardware/role request-body and real loopback comparisons passed. No assertions or pinned hashes were weakened. Starting HEAD 391fb163c trial-merged cleanly against fetched main bf54c6156. Direct CPU differentials, other Rust registration/GPU sequences, all-target lint, the full packaged runtime suite and merged-tree tests were not rerun in this publication review. Runtime sampling remains disabled.

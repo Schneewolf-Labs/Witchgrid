@@ -1,5 +1,6 @@
 /* Linker wrappers provide Linux samples to the unmodified Hemlock runtime. */
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -49,8 +50,18 @@ int __wrap_sysinfo(struct sysinfo *info) {
 }
 
 int __wrap_stat(const char *path, struct stat *buf) {
-    /* Report synthetic thermal directories only for cases with fixture stdout. */
+    /* Never stat host thermal directories. Match the shell's tree for this tick. */
     if (strcmp(path, "/sys/class/thermal") == 0 || strcmp(path, "/sys/class/hwmon") == 0) {
+        const char *root = getenv(getenv("ORACLE_ACTIVE") ? "ORACLE_SYSFS" : "ORACLE_INITIAL_SYSFS");
+        if (root) {
+            char fixture[4096];
+            int n = snprintf(fixture, sizeof(fixture), "%s%s", root, path + strlen("/sys"));
+            if (n < 0 || (size_t)n >= sizeof(fixture)) {
+                errno = ENAMETOOLONG;
+                return -1;
+            }
+            return __real_stat(fixture, buf);
+        }
         if (getenv("ORACLE_CPU_TEMP")) {
             return __real_stat(".", buf);
         }
