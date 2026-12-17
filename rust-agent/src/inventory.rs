@@ -1,5 +1,6 @@
 //! Standalone parsers and collection helpers for v0.9.7 hardware fields.
 
+pub mod amd;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod nvidia;

@@ -1082,3 +1082,40 @@ env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
 The subsequent unsandboxed, isolated review run supersedes the loopback blocker above: all five request-body and all five fake-CP sequences passed, including boot plus two changing NVIDIA heartbeats. `reviews/witchgrid-nvidia-registration-loopback.{log,rc}` records exit 0. Command from `rust-agent/`: `env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C /usr/bin/setsid --wait python3 -I tests/run_inventory_source.py /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc --rust-test-bin "$PWD/target/debug/deps/witchgrid_rust_agent-4e74dbf457ccb61e" --rust-nvidia-test-bin "$PWD/target/debug/deps/inventory-bf640b48f058fa29"`, with private `mktemp` scratch. Parser and fake NVIDIA command comparisons also passed.
 
 `bash reviews/witchgrid-inventory-correction-independent.sh` independently passed fmt, strict default and inventory-target clippy, cargo test, locked offline build, source regressions and three packaged oracle validation tests (exit 0; `reviews/witchgrid-nvidia-registration-independent.log`). No full packaged runtime suite or merged-tree tests rerun. No native collector activation. The reported existing all-target lint remains open. Next bounded implementation gate: source-backed standalone Linux AMD inventory, fake inputs only; retain NVIDIA numeric gaps and collection failure decisions explicitly.
+
+## Standalone AMD JSON inventory
+
+**2026-12-17 · Gate 3 partial · working tree based on `573a276`.** The pure `inventory::amd::parse_amd_json` accepts injected `rocm-smi` stdout and status plus `start_index`. It emits the eight fields from v0.9.7 `agent/hardware.hml:99–171`. The AMD schema always emits a null `power_limit_w` and has no `used_mb` field. The parser follows top-level JSON member order using a local Serde visitor. A card key supplies its UUID, and numbering starts at the caller's index. It subtracts used bytes before dividing by 1,048,576, truncates the result, and clamps negative free MB to zero. Average package power takes precedence over current socket power. Edge temperature takes precedence over junction temperature and truncates fractional degrees. An absent or null series defaults to `?`. A series beginning with `0x` uses `AMD <SKU>` when SKU is available. [Parser](src/inventory/amd.rs)
+
+The seven shared cases cover unsorted keys, nonzero starting index, all fields and fallbacks, empty stdout, an empty object, null, invalid JSON, a nonzero exit with valid JSON stdout and an unavailable command. The runner compiles and calls the unmodified `probe_gpus_amd` from the checksum-pinned v0.9.7 source with the pinned Hemlock compiler and runtime. A private fake executable asserts the exact argument vector and records each invocation. The unavailable-command case uses an empty private PATH. The runner checks source output against the fixtures and sends the actual observations to the Rust integration test. The AMD and NVIDIA differentials both passed, as did the existing ordered disk batch, 14 disk cases, 15 hardware cases each at the extracted boot and heartbeat boundaries, two successful NVIDIA boot cases and two changing NVIDIA heartbeat posts. [Shared cases](tests/fixtures/inventory_amd_cases.json) · [Source runner](tests/run_inventory_source.py) · [Existing checksum pins](#standalone-nvidia-csv-inventory)
+
+The supported document is an object of card objects with unique member names. Supported readings are strings, null or absent. Byte counts use decimal i64 strings without leading zeroes, and sensors use finite decimal float strings. Duplicate JSON members, other document shapes or reading types, malformed numeric text, Hemlock-specific string coercion, and extreme values that require overflow or narrowing semantics remain outside the verified contract. Rust uses typed errors for unsupported selected readings and out-of-range conversions. The ordinary Cargo tests exercise a typed unsupported-reading error independently of the source differential.
+
+All four Cargo commands below exited 0 with Cargo 1.94.0. The test suite passed 62 tests and left four opt-in tests ignored. The two parser differentials ran separately. The Cargo home contained a private copy of the offline registry cache and toolchain links for the Cargo subcommands.
+
+```sh
+scratch=/tmp/witchgrid-amd-cargo.DU478Y
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+export HOME="$scratch/home" TMPDIR="$scratch/tmp" CARGO_HOME="$scratch/cargo"
+export CARGO_TARGET_DIR="$scratch/target" PATH=/usr/bin:/bin LANG=C
+export RUSTC="$toolchain/rustc" RUSTDOC="$toolchain/rustdoc" RUSTFMT="$toolchain/rustfmt"
+cd rust-agent
+"$toolchain/cargo" fmt --check
+"$toolchain/cargo" clippy --offline -- -D warnings
+"$toolchain/cargo" clippy --offline --test inventory --test inventory_df -- -D warnings
+"$toolchain/cargo" test --offline
+```
+
+The source differential exited 0 with this command from the repository root. The runner created its own private HOME and TMPDIR and used fixture-only PATHs for the probes.
+
+```sh
+scratch=/tmp/witchgrid-amd-oracle.Wtei80
+inventory_test=/tmp/witchgrid-amd-cargo.DU478Y/target/debug/deps/inventory-bf640b48f058fa29
+env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C python3 -I rust-agent/tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc \
+  --rust-amd-test-bin "$inventory_test" --rust-nvidia-test-bin "$inventory_test"
+```
+
+**Next gate.** Qualify a standalone Linux AMD command adapter against a private fake executable, including the fixed argv, capture bounds and child cleanup. AMD registration, live sampling and packaged-release behavior remain open.
+
+Independent review passed on 2026-12-17: `bash reviews/witchgrid-inventory-correction-independent.sh` (workspace-relative review script) ran fmt, default and inventory-target strict clippy, all offline Cargo tests, locked offline build, source regressions and three packaged OracleValidation tests. `reviews/witchgrid-amd-parser-independent.{log,rc}` records exit 0. A separate isolated source run with `--rust-amd-test-bin` and `--rust-nvidia-test-bin` both pointing to the freshly built `target/debug/deps/inventory-bf640b48f058fa29` passed the seven AMD and eleven NVIDIA observations against Rust; `reviews/witchgrid-amd-parser-differential.{log,rc}` records exact command and exit 0. Reviewed all eight changed/new files; no oracle checksums or assertions weakened. No full packaged runtime suite, merged-tree tests, live hardware or native registration qualification in this slice. Trial merge of starting HEAD against fetched main bf54c6156 was clean.

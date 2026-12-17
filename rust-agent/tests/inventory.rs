@@ -1,6 +1,9 @@
 use std::io;
 
 use serde_json::{Value, from_str, json, to_value};
+use witchgrid_rust_agent::inventory::amd::{
+    AmdField, AmdOutput, AmdParseError, AmdParseErrorKind, parse_amd_json,
+};
 use witchgrid_rust_agent::inventory::nvidia::{
     NvidiaGpu, NvidiaOutput, NvidiaParseError, parse_nvidia_csv,
 };
@@ -75,6 +78,53 @@ fn nvidia_samples_match_shared_fixtures() {
 fn nvidia_samples_match_pinned_source() {
     let observed = serde_json::from_reader(io::stdin().lock()).unwrap();
     check_nvidia_samples(Some(&observed));
+}
+
+fn check_amd_samples(source: Option<&Value>) {
+    let corpus: Vec<Value> = from_str(include_str!("fixtures/inventory_amd_cases.json")).unwrap();
+    if let Some(source) = source {
+        assert_eq!(source.as_object().unwrap().len(), corpus.len());
+    }
+    for case in &corpus {
+        let name = case["name"].as_str().unwrap();
+        let expected = source.map_or(&case["source"], |source| &source[name]);
+        assert_eq!(expected, &case["source"], "pinned source case {name}");
+        let input = case["exit_code"].as_i64().map(|exit_code| AmdOutput {
+            exit_code: i32::try_from(exit_code).unwrap(),
+            stdout: case["stdout"].as_str().unwrap(),
+        });
+        let start_index = i32::try_from(case["start_index"].as_i64().unwrap()).unwrap();
+        let gpus = parse_amd_json(input, start_index).expect(name);
+        assert_eq!(json!({ "gpus": gpus }), *expected, "{name}");
+    }
+}
+
+#[test]
+fn amd_samples_match_shared_fixtures() {
+    check_amd_samples(None);
+}
+
+#[test]
+#[ignore = "run_inventory_source.py supplies fresh pinned Hemlock observations on stdin"]
+fn amd_samples_match_pinned_source() {
+    let observed = serde_json::from_reader(io::stdin().lock()).unwrap();
+    check_amd_samples(Some(&observed));
+}
+
+#[test]
+fn amd_unsupported_reading_returns_typed_error() {
+    let input = AmdOutput {
+        exit_code: 0,
+        stdout: r#"{"card0":{},"card1":{"VRAM Total Memory (B)":1048576}}"#,
+    };
+    assert_eq!(
+        parse_amd_json(Some(input), 0).unwrap_err(),
+        AmdParseError::Field {
+            card: "card1".into(),
+            field: AmdField::TotalMb,
+            kind: AmdParseErrorKind::UnsupportedValue,
+        }
+    );
 }
 
 #[test]

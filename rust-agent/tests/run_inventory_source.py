@@ -236,7 +236,7 @@ def check_nvidia_registration(scratch, env, ordered_disks, cases):
             "ordered NVIDIA boot": [boots[1], *heartbeats]}
 
 
-def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin):
+def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin, rust_amd_test_bin):
     with tempfile.TemporaryDirectory(prefix="witchgrid-inventory-", dir="/tmp") as directory:
         scratch = Path(directory)
         for name in ("home", "tmp", "bin", "models", "scan with space", "failed", "header-only"):
@@ -299,6 +299,7 @@ printf '%s' "$ORACLE_CPU_TEMP"
         write_fake_nvidia(scratch / "bin")
         sequences = check_nvidia_registration(scratch, fixture_env, corpus["ordered"], cases)
         check_nvidia(scratch, env, cases, rust_nvidia_test_bin)
+        check_amd(scratch, env, rust_amd_test_bin)
         if rust_test_bin is not None:
             for boot, heartbeat in (
                 ("cpu-sensor-preferred", "thermal-zone-fallback"),
@@ -360,15 +361,66 @@ def check_nvidia(scratch, env, cases, rust_test_bin):
         observed[name] = actual
     print(f"v0.9.7 source oracle passed: {len(cases)} NVIDIA cases", flush=True)
 
-    if rust_test_bin is not None:
-        test = "nvidia_samples_match_pinned_source"
+    check_rust_inventory(rust_test_bin, scratch, env, "NVIDIA", observed)
+
+
+def check_amd(scratch, env, rust_test_bin):
+    cases = json.loads((TESTS / "fixtures/inventory_amd_cases.json").read_bytes())
+    commands = scratch / "amd-bin"
+    commands.mkdir()
+    empty_path = scratch / "amd-empty-bin"
+    empty_path.mkdir()
+    fake = commands / "rocm-smi"
+    fake.write_text(
+        """#!/bin/sh
+[ "$#" -eq 6 ] && [ "$1" = --showmeminfo ] && [ "$2" = vram ] &&
+[ "$3" = --showproductname ] && [ "$4" = --showpower ] &&
+[ "$5" = --showtemp ] && [ "$6" = --json ] || exit 64
+printf '%s\\n' invoked >> amd-invoked
+printf '%s' "$ORACLE_AMD_STDOUT"
+exit "$ORACLE_AMD_STATUS"
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
+    invoked = scratch / "amd-invoked"
+    observed = {}
+    for case in cases:
+        name = case["name"]
+        status = case["exit_code"]
+        invoked.unlink(missing_ok=True)
+        path = empty_path if status is None else commands
         result = subprocess.run(
-            [rust_test_bin, "--ignored", "--exact", test],
+            ["./inventory-source"], cwd=scratch, capture_output=True, text=True,
+            env={**env, "PATH": str(path), "ORACLE_AMD": "1",
+                 "ORACLE_AMD_START_INDEX": str(case["start_index"]),
+                 "ORACLE_AMD_STDOUT": case["stdout"], "ORACLE_AMD_STATUS": str(status)},
+            check=True, timeout=10,
+        )
+        actual = json.loads(result.stdout)
+        invocations = invoked.read_bytes() if invoked.exists() else b""
+        expected_invocations = b"" if status is None else b"invoked\n"
+        if (result.stderr or invocations != expected_invocations
+                or json.dumps(actual, sort_keys=True) != json.dumps(case["source"], sort_keys=True)):
+            raise SystemExit(
+                f"AMD oracle mismatch for {name}\nExpected {case['source']!r}\n"
+                f"Observed {actual!r}, stderr {result.stderr!r}, invocations {invocations!r}"
+            )
+        observed[name] = actual
+    print(f"v0.9.7 source oracle passed: {len(cases)} AMD cases", flush=True)
+    check_rust_inventory(rust_test_bin, scratch, env, "AMD", observed)
+
+
+def check_rust_inventory(test_bin, scratch, env, vendor, observed):
+    if test_bin is not None:
+        test = f"{vendor.lower()}_samples_match_pinned_source"
+        result = subprocess.run(
+            [test_bin, "--ignored", "--exact", test],
             cwd=scratch, env=env, input=json.dumps(observed),
             text=True, capture_output=True, timeout=15,
         )
         if result.returncode or f"test {test} ... ok" not in result.stdout:
-            raise SystemExit(f"Rust NVIDIA differential exit {result.returncode}\n"
+            raise SystemExit(f"Rust {vendor} differential exit {result.returncode}\n"
                              f"{result.stdout}{result.stderr}")
         print(result.stdout, end="")
 
@@ -433,6 +485,8 @@ def main():
                         help="absolute path to the Rust agent's Cargo unit test executable")
     parser.add_argument("--rust-nvidia-test-bin", type=Path,
                         help="absolute path to Cargo's inventory integration test executable")
+    parser.add_argument("--rust-amd-test-bin", type=Path,
+                        help="absolute path to Cargo's inventory integration test executable")
     args = parser.parse_args()
     compiler = args.hemlockc
     if not compiler.is_absolute() or not compiler.is_file():
@@ -443,6 +497,9 @@ def main():
     if args.rust_nvidia_test_bin is not None and (not args.rust_nvidia_test_bin.is_absolute()
                                                 or not args.rust_nvidia_test_bin.is_file()):
         parser.error("--rust-nvidia-test-bin must be an absolute path to an existing file")
+    if args.rust_amd_test_bin is not None and (not args.rust_amd_test_bin.is_absolute()
+                                             or not args.rust_amd_test_bin.is_file()):
+        parser.error("--rust-amd-test-bin must be an absolute path to an existing file")
     if hashlib.sha256(compiler.read_bytes()).hexdigest() != COMPILER_SHA256:
         parser.error("hemlockc checksum differs from the pinned build")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -452,7 +509,8 @@ def main():
         parser.error("libhemlock_runtime.a beside hemlockc must match the pinned build")
 
     corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
-    run_oracle(compiler, corpus, args.rust_test_bin, args.rust_nvidia_test_bin)
+    run_oracle(compiler, corpus, args.rust_test_bin, args.rust_nvidia_test_bin,
+               args.rust_amd_test_bin)
 
 
 if __name__ == "__main__":

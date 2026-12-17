@@ -1,0 +1,58 @@
+[
+  {
+    "name": "ordered-cards",
+    "start_index": 7,
+    "exit_code": 0,
+    "stdout": "{\"card10\":{\"VRAM Total Memory (B)\":\"5242881\",\"VRAM Total Used Memory (B)\":\"1048578\",\"Average Graphics Package Power (W)\":\"84.25\",\"Current Socket Graphics Package Power (W)\":\"97.5\",\"Temperature (Sensor edge) (C)\":\"52.875\",\"Temperature (Sensor junction) (C)\":\"71.5\",\"Card series\":\"Navi 21\",\"Card SKU\":\"ignored\"},\"card2\":{\"VRAM Total Memory (B)\":\"2097152\",\"VRAM Total Used Memory (B)\":\"5242880\",\"Average Graphics Package Power (W)\":null,\"Current Socket Graphics Package Power (W)\":\"12.5\",\"Temperature (Sensor edge) (C)\":null,\"Temperature (Sensor junction) (C)\":\"67.75\",\"Card series\":\"0x164e\",\"Card SKU\":\"RAPHAEL\"},\"card0\":{\"VRAM Total Memory (B)\":\"3145728\",\"Card series\":\"0x744c\",\"Card SKU\":null},\"card8\":{\"VRAM Total Memory (B)\":null,\"VRAM Total Used Memory (B)\":null,\"Card SKU\":\"unused\"}}",
+    "source": {
+      "gpus": [
+        {"index": 7, "name": "Navi 21", "total_mb": 5, "free_mb": 3, "uuid": "card10", "power_draw_w": 84.25, "power_limit_w": null, "temp_c": 52},
+        {"index": 8, "name": "AMD RAPHAEL", "total_mb": 2, "free_mb": 0, "uuid": "card2", "power_draw_w": 12.5, "power_limit_w": null, "temp_c": 67},
+        {"index": 9, "name": "0x744c", "total_mb": 3, "free_mb": 3, "uuid": "card0", "power_draw_w": null, "power_limit_w": null, "temp_c": null},
+        {"index": 10, "name": "?", "total_mb": 0, "free_mb": 0, "uuid": "card8", "power_draw_w": null, "power_limit_w": null, "temp_c": null}
+      ]
+    }
+  },
+  {
+    "name": "empty-object",
+    "start_index": 0,
+    "exit_code": 0,
+    "stdout": "{}",
+    "source": {"gpus": []}
+  },
+  {
+    "name": "null",
+    "start_index": 0,
+    "exit_code": 0,
+    "stdout": " null\n",
+    "source": {"gpus": []}
+  },
+  {
+    "name": "invalid-json",
+    "start_index": 0,
+    "exit_code": 0,
+    "stdout": "{\"card0\":{},",
+    "source": {"gpus": []}
+  },
+  {
+    "name": "empty-stdout",
+    "start_index": 0,
+    "exit_code": 0,
+    "stdout": "",
+    "source": {"gpus": []}
+  },
+  {
+    "name": "failed-command",
+    "start_index": 0,
+    "exit_code": 9,
+    "stdout": "{\"card0\":{}}",
+    "source": {"gpus": []}
+  },
+  {
+    "name": "missing-command",
+    "start_index": 0,
+    "exit_code": null,
+    "stdout": "",
+    "source": {"gpus": []}
+  }
+]
