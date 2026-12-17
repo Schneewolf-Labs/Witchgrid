@@ -2122,3 +2122,52 @@ python=("${clean[@]}" PATH=/usr/bin:/bin WITCHGRID_HEMLOCK_CP_ORACLE="$pkg"
 The prior independent CP stop review applies to its own slice. Successful reconnect evidence covers only this isolated fresh-DB package restart. Restart with a retained CP DB, wider fleet behavior, native inventory, Rust CP and merged-tree runtime remain open.
 
 **Post-correction independent review, 2026-12-17.** Reviewed the complete reconnect test and shared CP launcher diff. A controlled private experiment confirmed that binding `127.0.0.1` succeeds while `127.0.0.2` has a listener on the same port, demonstrating the old allocator's address-coverage gap; this does not establish the historical failure's cause. The new wildcard reservation regression and packaged CP restart passed together in five consecutive runs (2/2 each). Packaged stop-drain passed 1/1; agent `OracleValidation FixtureRegressions HeartbeatRegistrationRelease` passed 8/8. Exact sanitized commands and output: `reviews/witchgrid-reconnect-fixture-independent.{sh,log,rc}`, rc 0; scratch `/tmp/witchgrid-reconnect-fixture-review.C0gLSwPz`. No assertion was weakened or failed create retried. The historical 409 remains unexplained, and the short release-to-spawn race remains possible; diagnostics now preserve port/listener evidence. Publication hold lifted for this bounded fixture and reconnect evidence, not a claim to have proved the original cause. No Rust source changed; fmt/clippy/test were not rerun. Fetched main remains bf54c6156 with a clean trial merge; merged runtime remains untested.
+
+## Native Linux CPU/RAM/disk adapter
+
+**2026-12-17 · Gate 3 partial · starting HEAD `95cff99`.** The [standalone adapter](src/inventory/linux.rs) connects the existing online CPU and two `sysinfo` samples, filesystem existence checks, and bounded GNU `df` executor. The caller supplies the canonical path, ordered scan paths, and a trusted absolute `df` executable. Disk command failures remain unavailable samples. RAM and numeric disk errors remain typed. Temperature is null. The sample contains CPU, RAM and disks and leaves node role and GPU discovery to the caller.
+
+The [source differential](tests/run_inventory_source.py) checks the full adapter object against the CPU/RAM/disk fields and null temperature from two fresh, checksum-pinned v0.9.7 source posts. It injects `sysconf` and `sysinfo` equivalents and runs the actual bounded executor with a private fake `df`. Boot covers a canonical disk, missing and failed paths, incomplete output, a scan path with spaces and a duplicate. The first heartbeat changes the CPU count and samples only the canonical path. The fixture checks the exact invocation order and literal argument shape. The existing complete registration and source assertions still apply.
+
+**Activation gate.** The pinned CP upsert replaces both role and hardware JSON on each registration. CPU/RAM/disk sampling alone cannot establish a CPU-only node, and typed collection failures still need a registration policy. Before activation, establish which partial fields the CP can accept without misrepresenting unknown hardware, choose what boot and heartbeat do on a failed sample, and keep the synchronous path checks and per-disk waits off the async HTTP executor. Qualify both registration paths with fake loopback CP delivery. The existing synthetic registration injector remains available.
+
+**Sandbox verification.** On Linux x86-64 `7.2.10-sabre+` with Rust and Cargo 1.94.0, formatting, strict offline Clippy, offline Cargo tests (75 passed, seven opt-in tests ignored), the locked offline build and `git diff --check` exited 0. The checksum-pinned source runner and new socket-free adapter differential exited 0. The combined run also passed all seven existing injected Rust request-body sequences. All seven loopback cases stopped at the fake CP bind with `EPERM` before agent startup, so the combined runner exited 1. Live sampling and packaged registration were outside this verification.
+
+**Independent review, 2026-12-17.** Reviewed all four changed files and reran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` and `cargo build --offline --locked` with sanitized environment and private HOME/data/declarations. All passed (Cargo suite: 75 passed, seven opt-in tests ignored). The pinned Hemlock source runner passed its disk, CPU/RAM, temperature and GPU reference checks; the new two-snapshot adapter differential passed. All seven existing injected request-body sequences and all seven fake-loopback sequences passed. Exact command/log/exit record: Oxana workspace `reviews/witchgrid-native-cpu-independent.{sh,log,rc}`, exit 0, scratch `/tmp/witchgrid-native-cpu-review.vj24IQIZ`. This verifies the standalone adapter composition with injected CPU/RAM, not live sampling or native registration activation. Main fetched at bf54c6156, trial merge clean; merged runtime remains untested. No deployed services or live GPU probes were used.
+
+### Independent replay
+
+From the repository root with the local Cargo cache, stable Linux toolchain and checksum-pinned Hemlock 2.16.0 build:
+
+```bash
+set -euo pipefail
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-native-inventory.XXXXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+hml=/tmp/witchgrid-extremes-source.YjovUY/hemlock
+clean=(env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LANG=C
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations")
+rust=("${clean[@]}" PATH="$toolchain:/usr/bin:/bin" CARGO_HOME="$scratch/cargo"
+  RUSTUP_HOME="$scratch/rustup" CARGO_TARGET_DIR="$scratch/target" cargo)
+(
+  cd rust-agent
+  "${rust[@]}" fmt --check
+  "${rust[@]}" clippy --offline -- -D warnings
+  "${rust[@]}" test --offline 2>&1 | tee "$scratch/cargo-test.log"
+  "${rust[@]}" build --offline --locked
+)
+lib_test=$(sed -n 's/.*Running unittests src\/lib.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+test -x "$lib_test"
+"${clean[@]}" PATH=/usr/bin:/bin /usr/bin/python3 -I rust-agent/tests/run_inventory_source.py \
+  "$hml/hemlockc" --rust-cpu-ram-disk-test-bin "$lib_test"
+git diff --check
+
+# Also replay the existing injected registration sequences on a loopback-capable host.
+main_test=$(sed -n 's/.*Running unittests src\/main.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+test -x "$main_test"
+"${clean[@]}" PATH=/usr/bin:/bin /usr/bin/python3 -I rust-agent/tests/run_inventory_source.py \
+  "$hml/hemlockc" --rust-cpu-ram-disk-test-bin "$lib_test" --rust-test-bin "$main_test"
+```

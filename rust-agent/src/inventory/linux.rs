@@ -13,7 +13,7 @@ pub use df::run_df;
 pub use gpus::{Gpu, GpuCommandOutput, GpuParseError, run_gpu_commands};
 pub use nvidia::{NvidiaCommandOutput, run_nvidia_smi};
 
-use std::{fs, io, mem::MaybeUninit, os::fd::AsRawFd};
+use std::{fs, io, mem::MaybeUninit, os::fd::AsRawFd, path::Path};
 
 use super::{DiskParseError, DiskRole, Inventory, bytes_to_mib, parse_cpu_temp, parse_disk};
 
@@ -47,6 +47,38 @@ pub enum InventoryError<'a> {
     Disk(DiskParseError<'a>),
 }
 
+/// Sample Linux CPU count, RAM and the supplied disk paths using a trusted
+/// absolute GNU df executable. No temperature or GPU devices are queried.
+pub fn sample_cpu_ram_disks<'a>(
+    canonical: Option<&'a str>,
+    extras: &[&'a str],
+    df_executable: &Path,
+) -> Result<Inventory<'a>, InventoryError<'a>> {
+    sample_with(canonical, extras, df_executable, online_cpus, read_sysinfo)
+}
+
+fn sample_with<'a>(
+    canonical: Option<&'a str>,
+    extras: &[&'a str],
+    df_executable: &Path,
+    online_cpus: impl FnOnce() -> libc::c_long,
+    sysinfo: impl FnMut() -> io::Result<SysinfoSample>,
+) -> Result<Inventory<'a>, InventoryError<'a>> {
+    collect_with(
+        canonical,
+        extras,
+        online_cpus,
+        sysinfo,
+        disk_path_exists,
+        |argv| run_df(df_executable, argv),
+        None,
+    )
+}
+
+fn disk_path_exists(path: &str) -> bool {
+    fs::metadata(path).is_ok()
+}
+
 /// Read Linux CPU/RAM and check path existence using stat semantics.
 /// The runner receives literal argv and returns stdout only on success.
 pub fn collect<'a>(
@@ -59,7 +91,7 @@ pub fn collect<'a>(
         extras,
         online_cpus,
         read_sysinfo,
-        |path| fs::metadata(path).is_ok(),
+        disk_path_exists,
         run_df,
         None,
     )
@@ -142,4 +174,53 @@ fn read_sysinfo() -> io::Result<SysinfoSample> {
         bufferram: info.bufferram,
         mem_unit: info.mem_unit,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[derive(serde::Deserialize)]
+    struct Sample {
+        cpu: libc::c_long,
+        scans: Vec<String>,
+        expected: Value,
+    }
+
+    #[test]
+    #[ignore = "run_inventory_source.py supplies the pinned source observations and private df"]
+    fn cpu_ram_disk_samples_match_pinned_source() {
+        let samples: Vec<Sample> = serde_json::from_reader(io::stdin().lock()).unwrap();
+        assert_eq!(samples.len(), 2, "boot and a fresh heartbeat");
+        let df = std::env::current_dir().unwrap().join("bin/rust-df");
+        for sample in samples {
+            let mut ram = [
+                SysinfoSample {
+                    totalram: 4097,
+                    freeram: 0,
+                    bufferram: 0,
+                    mem_unit: 2048,
+                },
+                SysinfoSample {
+                    totalram: 0,
+                    freeram: 3073,
+                    bufferram: 1023,
+                    mem_unit: 1024,
+                },
+            ]
+            .into_iter();
+            let scans: Vec<_> = sample.scans.iter().map(String::as_str).collect();
+            let inventory = sample_with(
+                Some("models"),
+                &scans,
+                &df,
+                || sample.cpu,
+                || Ok(ram.next().expect("two separate RAM reads")),
+            )
+            .unwrap();
+            assert!(ram.next().is_none());
+            assert_eq!(serde_json::to_value(inventory).unwrap(), sample.expected);
+        }
+    }
 }

@@ -311,6 +311,31 @@ def check_registration(scratch, env, corpus):
     return ordered_posts
 
 
+def check_cpu_ram_disk_samples(test_bin, scratch, env, posts):
+    df = scratch / "bin/rust-df"
+    df.write_text(
+        """#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = -B1 ] && [ "$2" = -- ] && [ "$LC_ALL" = C ] || exit 64
+printf '%s\\n' "$3" >> rust-df-invocations
+exec ./bin/df "$1" "$3"
+""",
+        encoding="utf-8",
+    )
+    df.chmod(0o700)
+    scans = ["missing", "failed", "header-only", "wrapped-short", "scan with space", "models"]
+    samples = []
+    for phase, cpu, paths in (("boot", 8, scans), ("heartbeat", 7, [])):
+        hardware = posts[phase, "ordered"]["expected"]["hardware"]
+        samples.append({"cpu": cpu, "scans": paths, "expected": {
+            key: value for key, value in hardware.items() if key not in ("role", "gpus")
+        }})
+    check_rust_inventory(test_bin, scratch, env, "CPU/RAM/disk", samples,
+                         test="inventory::linux::tests::cpu_ram_disk_samples_match_pinned_source")
+    calls = (scratch / "rust-df-invocations").read_text(encoding="utf-8").splitlines()
+    if calls != ["models", *scans[1:], "models"]:
+        raise SystemExit(f"Rust df invocation order differs: {calls!r}")
+
+
 def check_nvidia_registration(scratch, env, ordered_disks, cases):
     by_name = {case["name"]: case for case in cases}
     empty = by_name["empty-stdout"]
@@ -438,7 +463,7 @@ def check_mixed_registration(scratch, env, ordered_disks, nvidia_case):
 
 
 def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin, rust_amd_test_bin,
-               rust_mixed_test_bin, cpu_temp_registration_only):
+               rust_mixed_test_bin, cpu_temp_registration_only, rust_cpu_ram_disk_test_bin):
     with tempfile.TemporaryDirectory(prefix="witchgrid-inventory-", dir="/tmp") as directory:
         scratch = Path(directory)
         for name in ("home", "tmp", "bin", "models", "scan with space", "failed", "header-only"):
@@ -506,6 +531,8 @@ printf '%s' "$ORACLE_CPU_TEMP"
         ))
         posts = check_registration(scratch, fixture_env, corpus)
         check_disks(actual, corpus)
+        if rust_cpu_ram_disk_test_bin is not None:
+            check_cpu_ram_disk_samples(rust_cpu_ram_disk_test_bin, scratch, env, posts)
         cases = json.loads((TESTS / "fixtures/inventory_nvidia_cases.json").read_bytes())
         write_fake_nvidia(scratch / "bin")
         sequences = check_nvidia_registration(scratch, fixture_env, corpus["ordered"], cases)
@@ -648,9 +675,9 @@ def check_amd(scratch, env, rust_test_bin):
     check_rust_inventory(rust_test_bin, scratch, env, "AMD", observed)
 
 
-def check_rust_inventory(test_bin, scratch, env, vendor, observed):
+def check_rust_inventory(test_bin, scratch, env, vendor, observed, *, test=None):
     if test_bin is not None:
-        test = f"{vendor.lower()}_samples_match_pinned_source"
+        test = test or f"{vendor.lower()}_samples_match_pinned_source"
         result = subprocess.run(
             [test_bin, "--ignored", "--exact", test],
             cwd=scratch, env=env, input=json.dumps(observed),
@@ -730,19 +757,22 @@ def main():
                         help="absolute path to Cargo's inventory integration test executable")
     parser.add_argument("--rust-mixed-test-bin", type=Path,
                         help="absolute path to Cargo's inventory integration test executable for mixed GPUs")
+    parser.add_argument("--rust-cpu-ram-disk-test-bin", type=Path,
+                        help="absolute path to Cargo's src/lib.rs unit test executable")
     args = parser.parse_args()
     compiler = args.hemlockc
     if not compiler.is_absolute() or not compiler.is_file():
         parser.error("hemlockc must be an absolute path to an existing file")
     if args.cpu_temp_registration_only and any((args.cpu_temp_only, args.rust_nvidia_test_bin,
-                                                args.rust_amd_test_bin, args.rust_mixed_test_bin)):
-        parser.error("--cpu-temp-registration-only cannot be combined with direct or GPU tests")
+                                                args.rust_amd_test_bin, args.rust_mixed_test_bin,
+                                                args.rust_cpu_ram_disk_test_bin)):
+        parser.error("--cpu-temp-registration-only cannot be combined with direct inventory tests")
     if args.cpu_temp_only is not None:
         if not args.cpu_temp_only.is_absolute() or not args.cpu_temp_only.is_file():
             parser.error("--cpu-temp-only requires an absolute path to an existing file")
         if any((args.rust_test_bin, args.rust_nvidia_test_bin, args.rust_amd_test_bin,
-                args.rust_mixed_test_bin)):
-            parser.error("--cpu-temp-only cannot be combined with registration or GPU tests")
+                args.rust_mixed_test_bin, args.rust_cpu_ram_disk_test_bin)):
+            parser.error("--cpu-temp-only cannot be combined with other Rust test binaries")
     if args.rust_test_bin is not None and (not args.rust_test_bin.is_absolute()
                                          or not args.rust_test_bin.is_file()):
         parser.error("--rust-test-bin must be an absolute path to an existing file")
@@ -755,6 +785,10 @@ def main():
     if args.rust_mixed_test_bin is not None and (not args.rust_mixed_test_bin.is_absolute()
                                                or not args.rust_mixed_test_bin.is_file()):
         parser.error("--rust-mixed-test-bin must be an absolute path to an existing file")
+    if args.rust_cpu_ram_disk_test_bin is not None and (
+            not args.rust_cpu_ram_disk_test_bin.is_absolute()
+            or not args.rust_cpu_ram_disk_test_bin.is_file()):
+        parser.error("--rust-cpu-ram-disk-test-bin must be an absolute path to an existing file")
     if hashlib.sha256(compiler.read_bytes()).hexdigest() != COMPILER_SHA256:
         parser.error("hemlockc checksum differs from the pinned build")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -768,7 +802,8 @@ def main():
 
     corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
     run_oracle(compiler, corpus, args.rust_test_bin, args.rust_nvidia_test_bin,
-               args.rust_amd_test_bin, args.rust_mixed_test_bin, args.cpu_temp_registration_only)
+               args.rust_amd_test_bin, args.rust_mixed_test_bin, args.cpu_temp_registration_only,
+               args.rust_cpu_ram_disk_test_bin)
 
 
 if __name__ == "__main__":
