@@ -250,6 +250,7 @@ mod linux_collection {
                     _ => Some(DF.to_owned()),
                 }
             },
+            None,
         )
         .unwrap();
         assert!(samples.next().is_none());
@@ -280,6 +281,21 @@ mod linux_collection {
     }
 
     #[test]
+    fn attaches_injected_temperature_to_successful_collection() {
+        let inventory = collect_with(
+            None,
+            &[],
+            || 1,
+            || Ok(sample()),
+            |_| panic!("no paths configured"),
+            |_| panic!("no paths configured"),
+            Some("coretemp 51000\n"),
+        )
+        .unwrap();
+        assert_eq!(inventory.cpu_temp_c, Some(51));
+    }
+
+    #[test]
     fn nonpositive_sysconf_falls_back_to_one() {
         for count in [-1, 0] {
             let inventory = collect_with(
@@ -289,6 +305,7 @@ mod linux_collection {
                 || Ok(sample()),
                 |_| panic!("no paths configured"),
                 |_| panic!("no paths configured"),
+                None,
             )
             .unwrap();
             assert_eq!(inventory.cpu_cores, 1);
@@ -314,6 +331,7 @@ mod linux_collection {
                 },
                 |_| panic!("RAM failure ends collection"),
                 |_| panic!("RAM failure ends collection"),
+                None,
             );
             let Err(InventoryError::MemoryUnavailable(actual_field, err)) = result else {
                 panic!("expected sysinfo error");
@@ -339,6 +357,7 @@ mod linux_collection {
             },
             |_| panic!("no paths configured"),
             |_| panic!("no paths configured"),
+            None,
         );
         assert!(matches!(
             result,
@@ -359,6 +378,7 @@ mod linux_collection {
             },
             |_| panic!("no paths configured"),
             |_| panic!("no paths configured"),
+            None,
         );
         assert!(matches!(
             result,
@@ -383,6 +403,7 @@ mod linux_collection {
                     DF.to_owned()
                 })
             },
+            None,
         );
         let Err(InventoryError::Disk(err)) = result else {
             panic!("expected invalid disk error");

@@ -73,7 +73,7 @@ def build_registration(compiler, scratch, env):
     )
 
 
-def post_with_hardware(cpu, total, free, disks):
+def post_with_hardware(cpu, total, free, disks, temperature=None):
     return {
         "url": "http://127.0.0.1:8765/register",
         "payload": {
@@ -83,7 +83,7 @@ def post_with_hardware(cpu, total, free, disks):
             "unmanaged_processes": [], "auto_restart": True, "local_services": [],
             "role": "cpu",
             "hardware": {
-                "role": "cpu", "cpu_cores": cpu, "cpu_temp_c": None,
+                "role": "cpu", "cpu_cores": cpu, "cpu_temp_c": temperature,
                 "ram_total_mb": total, "ram_free_mb": free, "gpus": [], "disks": disks,
             },
         },
@@ -93,10 +93,15 @@ def post_with_hardware(cpu, total, free, disks):
 def check_registration(scratch, env, corpus):
     ordered_disks = corpus["ordered"]
     unavailable = ["missing", "failed", "header-only", "wrapped-short"]
+    ordered_scans = unavailable + ["scan with space", "models"]
     errors = {case["name"]: case["source_error"] for case in corpus["cases"]
               if "source_error" in case}
+    temperatures = {
+        "cpu-sensor-preferred": ("board 98000\ncoretemp 52499\nzenpower 61199\n", 61),
+        "thermal-zone-fallback": ("k10temp 121000\nacpitz 51000\nboard 34000\n", 51),
+    }
     cases = [
-        ("ordered", {}, "models", unavailable + ["scan with space", "models"],
+        ("ordered", {}, "models", ordered_scans,
          post_with_hardware(8, 8, 4, ordered_disks)),
         ("unavailable-disks", {}, "missing", unavailable,
          post_with_hardware(8, 8, 4, [])),
@@ -107,6 +112,9 @@ def check_registration(scratch, env, corpus):
         ("RAM zero", {"ORACLE_RAM": "zero"}, "models", [],
          post_with_hardware(8, 0, 0, ordered_disks[:1])),
     ]
+    for name, (output, temperature) in temperatures.items():
+        cases.append((name, {"ORACLE_CPU_TEMP": output}, "models", ordered_scans,
+                      post_with_hardware(8, 8, 4, ordered_disks, temperature)))
     for name in ("malformed-total", "malformed-free", "mib-overflow", "byte-overflow"):
         cases.append((name, {}, "models", unavailable + [name, "models"], {"end": errors[name]}))
     for field in ("total", "free"):
@@ -117,13 +125,14 @@ def check_registration(scratch, env, corpus):
             name = f"{kind}-{field}"
             cases.append((name, {"ORACLE_RAM": name}, "models", [], outcome))
 
-    ordered_posts = []
+    ordered_posts = {}
     for phase in ("boot", "heartbeat"):
         for name, samples, canonical, scans, outcome in cases:
             expected = []
             if phase == "heartbeat":
                 initial_disks = ordered_disks[:1] if canonical == "models" else []
-                expected.append(post_with_hardware(7, 8, 4, initial_disks))
+                temperature = temperatures[name][1] if name in temperatures else None
+                expected.append(post_with_hardware(7, 8, 4, initial_disks, temperature))
             stderr = ""
             if isinstance(outcome, str):
                 code, stderr = 1, outcome
@@ -150,8 +159,12 @@ def check_registration(scratch, env, corpus):
                     f"Observed exit {result.returncode}, stderr {result.stderr!r}, "
                     f"stdout {result.stdout!r}"
                 )
-            if name == "ordered":
-                ordered_posts.append(observed[0]["payload"])
+            if name == "ordered" or name in temperatures:
+                payload = observed[0]["payload"]
+                ordered_posts[phase, name] = (
+                    samples.get("ORACLE_CPU_TEMP"),
+                    {key: payload[key] for key in ("role", "hardware")},
+                )
     print(f"v0.9.7 source oracle passed: {len(cases)} hardware cases each at boot and heartbeat")
     return ordered_posts
 
@@ -194,6 +207,16 @@ fi
             encoding="utf-8",
         )
         df.chmod(0o700)
+        sh = scratch / "bin/sh"
+        sh.write_text(
+            """#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = -c ] && [ -n "${ORACLE_CPU_TEMP-}" ] || exit 64
+# Return fixture stdout without executing the sysfs command.
+printf '%s' "$ORACLE_CPU_TEMP"
+""",
+            encoding="utf-8",
+        )
+        sh.chmod(0o700)
         subprocess.run(
             [compiler, "inventory_source.hml", "--runtime", compiler.parent, "-o", "inventory-source"],
             cwd=scratch, env=env, check=True, timeout=60,
@@ -206,23 +229,35 @@ fi
         ordered_posts = check_registration(scratch, fixture_env, corpus)
         check_disks(actual, corpus)
         if rust_test_bin is not None:
-            for name in ("data", "declarations"):
-                (scratch / name).mkdir()
-            test = "registration::tests::injected_hardware_matches_source_over_loopback"
-            result = subprocess.run(
-                [rust_test_bin, "--ignored", "--exact", test],
-                cwd=scratch, env={**env, "WITCHGRID_DATA_DIR": str(scratch / "data"),
-                                  "WITCHGRID_LOCAL_SERVICES": str(scratch / "declarations"),
-                                  "WITCHGRID_NODE_ID": "inventory-fixture",
-                                  "WITCHGRID_HEARTBEAT_SECONDS": "1"},
-                input=json.dumps([{key: post[key] for key in ("role", "hardware")}
-                                  for post in ordered_posts]),
-                text=True, capture_output=True, start_new_session=True, timeout=15,
-            )
-            if result.returncode or f"test {test} ... ok" not in result.stdout:
-                raise SystemExit(f"Rust loopback test exit {result.returncode}\n"
-                                 f"{result.stdout}{result.stderr}")
-            print(result.stdout, end="")
+            check_rust_posts(rust_test_bin, scratch, env, ordered_posts)
+
+
+def check_rust_posts(test_bin, scratch, env, posts):
+    declarations = scratch / "declarations"
+    declarations.mkdir()
+    test = "registration::tests::injected_hardware_matches_source_over_loopback"
+    for boot, heartbeat in (
+        ("cpu-sensor-preferred", "thermal-zone-fallback"),
+        ("thermal-zone-fallback", "cpu-sensor-preferred"),
+        ("ordered", "ordered"),
+    ):
+        data = scratch / f"data-{boot}"
+        data.mkdir()
+        result = subprocess.run(
+            [test_bin, "--ignored", "--exact", test],
+            cwd=scratch, env={**env, "WITCHGRID_DATA_DIR": str(data),
+                              "WITCHGRID_LOCAL_SERVICES": str(declarations),
+                              "WITCHGRID_NODE_ID": "inventory-fixture",
+                              "WITCHGRID_HEARTBEAT_SECONDS": "1"},
+            input=json.dumps([posts["boot", boot], posts["heartbeat", heartbeat]]),
+            text=True, capture_output=True, start_new_session=True, timeout=15,
+        )
+        label = f"boot {boot}, heartbeat {heartbeat}"
+        if result.returncode or f"test {test} ... ok" not in result.stdout:
+            raise SystemExit(f"Rust loopback test exit {result.returncode} ({label})\n"
+                             f"{result.stdout}{result.stderr}")
+        print(f"Rust loopback test passed ({label})", flush=True)
+        print(result.stdout, end="")
 
 
 def expected_case(case):

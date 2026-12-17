@@ -164,6 +164,7 @@ fn collection_skips_unavailable_and_surfaces_invalid_numeric_output() {
             invoked.push(argv[3].to_owned());
             run_df(&fixture.executable, argv)
         },
+        None,
     );
     let Err(InventoryError::Disk(err)) = result else {
         panic!("expected invalid disk output");

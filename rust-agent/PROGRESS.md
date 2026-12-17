@@ -974,3 +974,30 @@ The focused test is opt-in because it needs the pinned source observations and a
 **Independent review, 2026-12-16.** Reviewer reran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, inventory-target strict clippy, `cargo test --offline`, and `cargo build --offline --locked`: all passed. The source runner with `--rust-test-bin` passed all source cases and the actual Rust loopback boot/heartbeat hardware comparison (one focused test). Packaged `BootRegistrationRelease` and `HeartbeatRegistrationRelease` passed seven tests; `OracleValidation` passed three. Private HOME/TMPDIR and fixture data only. Evidence: reviewer logs `witchgrid-nominal-hardware-independent.log` and `witchgrid-hardware-posts-independent.log`, both rc 0. The sandbox bind failure above was resolved by this independent execution, not by weakening assertions. Trial merge against fetched main `bf54c6156` was clean before this increment; merged-tree execution and packaged hardware collection remain unverified.
 
 **Remaining gate.** Decide the treatment of out-of-range CPU and typed collection errors before enabling native sampling. The reference exits for failed RAM reads and probe errors can escape before POST. Suppressing one registration attempt, keeping the supervisor available and sampling again on the next heartbeat remains a proposed Rust policy. Native sampling, packaged hardware registration, temperature, macOS and GPU inventory are outside this slice.
+
+## Injected Linux CPU temperature
+
+**2026-12-16 · Gate 3 partial · working tree based on `2f285a1`.** The Linux collector accepts optional fixture sensor stdout and passes it through the existing `parse_cpu_temp` when assembling a successful snapshot. The standalone native adapter supplies no temperature sample, and normal registration supplies no hardware sampler. CPU narrowing and typed collection errors keep their existing behavior. [Linux collector](src/inventory/linux.rs) · [Registration fixture](src/registration.rs)
+
+The checksum-pinned Hemlock 2.16.0 source fixture masks host thermal directories and substitutes a private `sh` that emits fixture stdout. The unmodified v0.9.7 probe produced `null` with no sensors, 61 °C from the hottest valid CPU-named sensor despite a hotter board reading, and 51 °C from the hottest plausible fallback zone when the CPU reading was out of range. The runner checks complete source registrations and passes the captured top-level role and complete hardware objects to Rust. The opt-in Rust test compares both received POSTs for preference followed by fallback, the reverse sequence, and the original absent-sensor sequence. [Source runner](tests/run_inventory_source.py) · [Syscall fixture](tests/inventory_registration_syscalls.c)
+
+From `rust-agent/`, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, and `cargo test --offline` exited 0 with Rust and Cargo 1.94.0. Cargo passed 55 tests, including the new socket-free collection test, and left the loopback test opt-in. The run used isolated HOME, TMPDIR, data and declarations. `git diff --check` passed from the repository root.
+
+From the repository root, the following source-only command exited 0 with Python 3.10.12. It passed 15 cases each at boot and heartbeat and the ordered batch plus all 14 disk cases.
+
+```sh
+/usr/bin/python3 -I rust-agent/tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc
+```
+
+The combined command below repeated the successful source checks. The sandbox denied the first Rust fixture's fake CP bind with `EPERM` before agent startup. The Rust test exited 101 and the runner exited 1, so the POST comparisons remain unverified. Run the same command on a loopback-capable runner after building the tests with `cargo test --offline` from `rust-agent/`. Use the absolute path Cargo prints for the `src/main.rs` test executable if its hash differs. The runner creates private HOME, TMPDIR, declarations and per-case data.
+
+```sh
+/usr/bin/python3 -I rust-agent/tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc \
+  --rust-test-bin "$PWD/rust-agent/target/debug/deps/witchgrid_rust_agent-4e74dbf457ccb61e"
+```
+
+**Independent review, 2026-12-16.** All eight changed files reviewed; `witchgrid-cpu-temperature-independent.log` and `.rc` record exit 0. Reviewer ran `bash reviews/witchgrid-inventory-correction-independent.sh`: fmt, strict clippy (including inventory test target), all Cargo tests, locked offline build, source oracle and packaged OracleValidation (three tests) passed. Then the combined source command above with `--rust-test-bin` passed all three Rust loopback sequences: preference → fallback, fallback → preference, and absent → absent. Complete hardware and role comparisons remain intact. These independent executions resolve the sandbox bind denial, without changing assertions. Source checks passed 15 boot and 15 heartbeat cases plus the ordered disk batch and 14 disk cases. All fixtures used private HOME/data; no live sensor reads. Trial merge against fetched main `bf54c6156` was clean before this increment; merged-tree tests and packaged hardware registration were not run.
+
+Live sensors, native sampling, packaged hardware registration, GPU inventory and real CP interoperability remain outside this milestone.

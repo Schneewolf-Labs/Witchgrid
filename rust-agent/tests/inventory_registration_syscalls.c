@@ -49,8 +49,11 @@ int __wrap_sysinfo(struct sysinfo *info) {
 }
 
 int __wrap_stat(const char *path, struct stat *buf) {
-    /* Disable the host thermal probes. Disk existence uses private paths. */
+    /* Report synthetic thermal directories only for cases with fixture stdout. */
     if (strcmp(path, "/sys/class/thermal") == 0 || strcmp(path, "/sys/class/hwmon") == 0) {
+        if (getenv("ORACLE_CPU_TEMP")) {
+            return __real_stat(".", buf);
+        }
         errno = ENOENT;
         return -1;
     }

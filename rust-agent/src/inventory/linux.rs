@@ -6,7 +6,7 @@ pub use df::run_df;
 
 use std::{fs, io, mem::MaybeUninit};
 
-use super::{DiskParseError, DiskRole, Inventory, bytes_to_mib, parse_disk};
+use super::{DiskParseError, DiskRole, Inventory, bytes_to_mib, parse_cpu_temp, parse_disk};
 
 /// The Linux sysinfo counters used by the Hemlock runtime.
 pub struct SysinfoSample {
@@ -43,10 +43,13 @@ pub fn collect<'a>(
         read_sysinfo,
         |path| fs::metadata(path).is_ok(),
         run_df,
+        None,
     )
 }
 
 /// Collect with injected sysconf, sysinfo, existence and command samples.
+/// Temperature output is optional successful sensor stdout. This adapter does
+/// not read thermal devices.
 pub fn collect_with<'a>(
     canonical: Option<&'a str>,
     extras: &[&'a str],
@@ -54,6 +57,7 @@ pub fn collect_with<'a>(
     mut sysinfo: impl FnMut() -> io::Result<SysinfoSample>,
     mut exists: impl FnMut(&str) -> bool,
     mut run_df: impl FnMut([&str; 4]) -> Option<String>,
+    cpu_temp_output: Option<&str>,
 ) -> Result<Inventory<'a>, InventoryError<'a>> {
     // Hemlock reads sysinfo separately for total and free memory.
     let total =
@@ -87,7 +91,7 @@ pub fn collect_with<'a>(
 
     Ok(Inventory {
         cpu_cores: online_cpus().max(1) as i32,
-        cpu_temp_c: None,
+        cpu_temp_c: cpu_temp_output.and_then(parse_cpu_temp),
         ram_total_mb,
         ram_free_mb,
         disks,

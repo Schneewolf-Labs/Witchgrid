@@ -174,7 +174,9 @@ mod tests {
         use tokio::{net::TcpListener, sync::mpsc};
         use witchgrid_rust_agent::inventory::linux::{SysinfoSample, collect_with};
 
-        let expected: [Value; 2] = serde_json::from_reader(std::io::stdin().lock()).unwrap();
+        let [(boot_temp, boot), (heartbeat_temp, heartbeat)]: [(Option<String>, Value); 2] =
+            serde_json::from_reader(std::io::stdin().lock()).unwrap();
+        let expected = [boot, heartbeat];
         assert_ne!(expected[0]["hardware"], expected[1]["hardware"]);
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -182,14 +184,19 @@ mod tests {
             .expect("bind fake loopback CP");
         // The source's ordered boot has both scans. Its first heartbeat sees
         // just the canonical path before the fixture switches the live scans.
-        let mut samples = [(8, &["scan with space", "models"][..]), (7, &[][..])].into_iter();
+        let mut samples = [
+            (8, &["scan with space", "models"][..], boot_temp),
+            (7, &[][..], heartbeat_temp),
+        ]
+        .into_iter();
         let registration = Registration {
             cp: listener.local_addr().unwrap(),
             agent_url: "http://127.0.0.1:8766".into(),
             hostname: "fixture".into(),
             credential: None,
             hardware: Some(Box::new(move || {
-                let (cpu, scans) = samples.next().expect("boot and first heartbeat samples");
+                let (cpu, scans, cpu_temp) =
+                    samples.next().expect("boot and first heartbeat samples");
                 let mut ram = [
                     SysinfoSample {
                         totalram: 4097,
@@ -212,6 +219,7 @@ mod tests {
                     || Ok(ram.next().unwrap()),
                     |_| true,
                     |_| Some(include_str!("../tests/fixtures/inventory_df.txt").into()),
+                    cpu_temp.as_deref(),
                 )
                 .expect("nominal injected sample")
             })),
