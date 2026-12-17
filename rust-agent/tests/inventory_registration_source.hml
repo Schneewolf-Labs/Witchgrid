@@ -1,0 +1,73 @@
+// The runner replaces the two markers with verbatim v0.9.7 source slices.
+import { probe } from "./hardware";
+import { json_tree } from "./fingerprint";
+import { WITCHGRID_VERSION } from "./version";
+import { parse, stringify } from "@stdlib/json";
+import { getenv, setenv } from "@stdlib/env";
+
+let fixture = {
+	cp_url: "http://127.0.0.1:8765",
+	node_id: "inventory-fixture",
+	hostname: "fixture",
+	agent_url: "http://127.0.0.1:8766",
+};
+let extra_dirs = parse(getenv("ORACLE_SCAN_DIRS"));
+let ticks = 0;
+
+fn emit(event) {
+	print("ORACLE " + stringify(event));
+}
+
+fn shared_secret() { return ""; }
+fn post(url, body, headers) {
+	emit({url: url, payload: parse(body)});
+	return {status_code: 200, body: "fixture acknowledged"};
+}
+
+// No database, service supervision, or native process inventory.
+fn reconcile_services(db, caps) {}
+fn finish_stops(db) {}
+fn collect_known_pids(db) { return []; }
+fn probe_unmanaged_procs(gpus, known_pids) { return []; }
+fn measure_vram(db, gpus) { return {services: [], gpus: []}; }
+fn get_auto_restart(db) { return true; }
+fn local_services_public() { return []; }
+fn live_get(db, key, fallback) {
+	if (key == "scan_dirs" && ticks == 2) { return extra_dirs; }
+	return fallback;
+}
+
+// First heartbeat is nominal, the second uses the case, and a third
+// sleep ends a successful run. The original loop and try scopes are intact.
+fn sleep(seconds) {
+	ticks += 1;
+	if (ticks == 2) { setenv("ORACLE_ACTIVE", "1"); }
+	if (ticks == 3) { throw "fixture complete"; }
+}
+
+// INSERT REGISTRATION FUNCTIONS
+
+fn boot(canonical_dir) {
+	let cp_url = fixture.cp_url;
+	let node_id = fixture.node_id;
+	let hostname = fixture.hostname;
+	let agent_url = fixture.agent_url;
+	let db = null;
+	let models_ref = {entries: []};
+	let runtime_ref = {value: {}};
+	// INSERT BOOT PROBE AND REGISTER
+}
+
+try {
+	if (getenv("ORACLE_PHASE") == "boot") {
+		setenv("ORACLE_ACTIVE", "1");
+		boot(getenv("ORACLE_CANONICAL"));
+		emit({end: "boot returned"});
+	} else {
+		await spawn(heartbeat_loop, fixture.cp_url, fixture.node_id, fixture.hostname, fixture.agent_url,
+		            getenv("ORACLE_CANONICAL"), null, 1);
+		emit({end: "heartbeat returned"});
+	}
+} catch (e) {
+	emit({end: e});
+}

@@ -1,8 +1,9 @@
-"""Offline regression against v0.9.7 hardware.hml with the pinned Hemlock build."""
+"""Offline disk and registration source regressions for v0.9.7 on Linux x86-64."""
 
 import argparse
 import hashlib
 import json
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -11,6 +12,144 @@ from pathlib import Path
 TESTS = Path(__file__).resolve().parent
 REVISION = "bf54c615694463ba42e10b794ae2649388003ecb"
 COMPILER_SHA256 = "68123ac01687d14e2bae20123c1d3f4f24269b1b7c59ff446a6d5d055deef884"
+RUNTIME_SHA256 = "b7797f9e60c88891aface160c3a492007b1f7fda9aa990e55c586ee3e305d929"
+SOURCE_SHA256 = {
+    "agent/hardware.hml": "0dc021a8c74e4880b54f5410fe066ca7100aa0807567a8738191c5af28092b7e",
+    "agent/agent.hml": "9829bfc70762d80028c7058e40f23cec16def12938eb68578b05b8a6de858410",
+    "agent/fingerprint.hml": "89c8bbda37a05047e185f505670966c9315c93768c20c0320d74c0d0c1f58ef6",
+    "version.hml": "d5d129543072a61af59f479860633dc0ce36aa2aba2cc86984eff888f3bfe200",
+}
+
+
+def pinned_source(path, env):
+    source = subprocess.check_output(
+        ["git", "show", f"{REVISION}:{path}"], cwd=TESTS, env=env, timeout=10
+    )
+    if hashlib.sha256(source).hexdigest() != SOURCE_SHA256[path]:
+        raise SystemExit(f"{path} checksum differs from the pinned source")
+    return source
+
+
+def source_slice(source, start, end):
+    """Extract one exact slice delimited by anchors in the checksum-pinned text."""
+    if source.count(start) != 1:
+        raise SystemExit(f"Ambiguous or missing source anchor: {start!r}")
+    offset = source.index(start)
+    return source[offset:source.index(end, offset) + len(end)]
+
+
+def build_registration(compiler, scratch, env):
+    agent = pinned_source("agent/agent.hml", env).decode("utf-8")
+    functions = [
+        source_slice(agent, start, "\n}")
+        for start in ("fn cp_post_json(", "fn register_with_cp(", "async fn heartbeat_loop(")
+    ]
+    boot_probe = source_slice(agent, "\tlet hw = probe(canonical_dir, extra_dirs);", "\n")
+    boot_register = source_slice(agent, "\tlet boot_vram = measure_vram(", "\n\t});")
+    fixture = (TESTS / "inventory_registration_source.hml").read_text(encoding="utf-8")
+    fixture = fixture.replace("// INSERT REGISTRATION FUNCTIONS", "\n\n".join(functions))
+    fixture = fixture.replace("\t// INSERT BOOT PROBE AND REGISTER", boot_probe + boot_register)
+    (scratch / "registration_source.hml").write_text(fixture, encoding="utf-8")
+    for path in ("agent/fingerprint.hml", "version.hml"):
+        (scratch / Path(path).name).write_bytes(pinned_source(path, env))
+
+    subprocess.run(
+        ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c",
+         TESTS / "inventory_registration_syscalls.c", "-o", "syscalls.o"],
+        cwd=scratch, env=env, check=True, timeout=20,
+    )
+    cc = scratch / "link-registration"
+    cc.write_text(
+        '#!/bin/sh\n'
+        'case "$1" in --print-file-name=*) exec gcc "$@";; esac\n'
+        'exec gcc "$@" syscalls.o -Wl,--wrap=sysconf,--wrap=sysinfo,--wrap=stat\n',
+        encoding="utf-8",
+    )
+    cc.chmod(0o700)
+    subprocess.run(
+        [compiler, "registration_source.hml", "--cc", cc, "--runtime", compiler.parent,
+         "-o", "registration-source"],
+        cwd=scratch, env=env, check=True, timeout=60,
+    )
+
+
+def post_with_hardware(cpu, total, free, disks):
+    return {
+        "url": "http://127.0.0.1:8765/register",
+        "payload": {
+            "service_vram": [], "gpu_usage": [], "node_id": "inventory-fixture",
+            "hostname": "fixture", "agent_url": "http://127.0.0.1:8766",
+            "agent_version": "0.9.7", "models": [], "runtime": {},
+            "unmanaged_processes": [], "auto_restart": True, "local_services": [],
+            "role": "cpu",
+            "hardware": {
+                "role": "cpu", "cpu_cores": cpu, "cpu_temp_c": None,
+                "ram_total_mb": total, "ram_free_mb": free, "gpus": [], "disks": disks,
+            },
+        },
+    }
+
+
+def check_registration(scratch, env, corpus):
+    ordered_disks = corpus["ordered"]
+    unavailable = ["missing", "failed", "header-only", "wrapped-short"]
+    errors = {case["name"]: case["source_error"] for case in corpus["cases"]
+              if "source_error" in case}
+    cases = [
+        ("ordered", {}, "models", unavailable + ["scan with space", "models"],
+         post_with_hardware(8, 8, 4, ordered_disks)),
+        ("unavailable-disks", {}, "missing", unavailable,
+         post_with_hardware(8, 8, 4, [])),
+        ("CPU unavailable", {"ORACLE_CPU": "-1"}, "models", [],
+         post_with_hardware(1, 8, 4, ordered_disks[:1])),
+        ("CPU outside i32", {"ORACLE_CPU": "2147483648"}, "models", [],
+         post_with_hardware(-2147483648, 8, 4, ordered_disks[:1])),
+        ("RAM zero", {"ORACLE_RAM": "zero"}, "models", [],
+         post_with_hardware(8, 0, 0, ordered_disks[:1])),
+    ]
+    for name in ("malformed-total", "malformed-free", "mib-overflow", "byte-overflow"):
+        cases.append((name, {}, "models", unavailable + [name, "models"], {"end": errors[name]}))
+    for field in ("total", "free"):
+        for kind, outcome in (
+            ("unavailable", f"Error: {field}_memory() failed: Input/output error\n"),
+            ("overflow", {"end": errors["mib-overflow"]}),
+        ):
+            name = f"{kind}-{field}"
+            cases.append((name, {"ORACLE_RAM": name}, "models", [], outcome))
+
+    for phase in ("boot", "heartbeat"):
+        for name, samples, canonical, scans, outcome in cases:
+            expected = []
+            if phase == "heartbeat":
+                initial_disks = ordered_disks[:1] if canonical == "models" else []
+                expected.append(post_with_hardware(7, 8, 4, initial_disks))
+            stderr = ""
+            if isinstance(outcome, str):
+                code, stderr = 1, outcome
+            else:
+                code = 0
+                expected.append(outcome)
+                if "url" in outcome:
+                    expected.append({"end": "boot returned" if phase == "boot" else "fixture complete"})
+
+            result = subprocess.run(
+                ["./registration-source"], cwd=scratch, capture_output=True, text=True,
+                env={**env, "ORACLE_PHASE": phase, "ORACLE_CANONICAL": canonical,
+                     "ORACLE_SCAN_DIRS": json.dumps(scans), "ORACLE_CPU": "8", **samples},
+                timeout=10,
+            )
+            observed = [json.loads(line[len("ORACLE "):]) for line in result.stdout.splitlines()
+                        if line.startswith("ORACLE ")]
+            # Compare JSON types as well as values (Python treats 1 and True as equal).
+            if (result.returncode != code or result.stderr != stderr
+                    or json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True)):
+                raise SystemExit(
+                    f"Registration oracle mismatch for {phase}, {name}\n"
+                    f"Expected exit {code}, stderr {stderr!r}, events {expected}\n"
+                    f"Observed exit {result.returncode}, stderr {result.stderr!r}, "
+                    f"stdout {result.stdout!r}"
+                )
+    print(f"v0.9.7 source oracle passed: {len(cases)} hardware cases each at boot and heartbeat")
 
 
 def run_oracle(compiler, corpus):
@@ -24,10 +163,7 @@ def run_oracle(compiler, corpus):
             "PATH": "/usr/bin:/bin",
             "LANG": "C",
         }
-        source = subprocess.check_output(
-            ["git", "show", f"{REVISION}:agent/hardware.hml"], cwd=TESTS, env=env
-        )
-        (scratch / "hardware.hml").write_bytes(source)
+        (scratch / "hardware.hml").write_bytes(pinned_source("agent/hardware.hml", env))
         shutil.copyfile(TESTS / "inventory_source.hml", scratch / "inventory_source.hml")
         (scratch / "cases.json").write_text(json.dumps(corpus), encoding="utf-8")
 
@@ -55,11 +191,16 @@ fi
         )
         df.chmod(0o700)
         subprocess.run(
-            [compiler, "inventory_source.hml", "-o", "inventory-source"],
-            cwd=scratch, env=env, check=True,
+            [compiler, "inventory_source.hml", "--runtime", compiler.parent, "-o", "inventory-source"],
+            cwd=scratch, env=env, check=True, timeout=60,
         )
-        env["PATH"] = str(scratch / "bin")
-        return json.loads(subprocess.check_output(["./inventory-source"], cwd=scratch, env=env))
+        build_registration(compiler, scratch, env)
+        fixture_env = {**env, "PATH": str(scratch / "bin")}
+        actual = json.loads(subprocess.check_output(
+            ["./inventory-source"], cwd=scratch, env=fixture_env, timeout=20
+        ))
+        check_registration(scratch, fixture_env, corpus)
+        return actual
 
 
 def expected_case(case):
@@ -82,6 +223,11 @@ def main():
         parser.error("hemlockc must be an absolute path to an existing file")
     if hashlib.sha256(compiler.read_bytes()).hexdigest() != COMPILER_SHA256:
         parser.error("hemlockc checksum differs from the pinned build")
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        parser.error("the pinned runtime and injected syscall fixture require Linux x86-64")
+    runtime = compiler.parent / "libhemlock_runtime.a"
+    if not runtime.is_file() or hashlib.sha256(runtime.read_bytes()).hexdigest() != RUNTIME_SHA256:
+        parser.error("libhemlock_runtime.a beside hemlockc must match the pinned build")
 
     corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
     actual = run_oracle(compiler, corpus)
