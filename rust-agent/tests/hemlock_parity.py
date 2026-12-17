@@ -2223,6 +2223,46 @@ class PortCheckRelease(JsonDispatchTestCase):
                 self.check_port(lab, {"port": 0, "_auth_token": "wrong"}, 401, denied)
 
 
+class ServiceLogDispatchRelease(EmptyServicesDispatchTestCase):
+    path = "/services/log/"
+
+    def check_dispatch(self, lab, engine, token):
+        bearer, wrong = "Bearer " + token, "Bearer wrong"
+        fallback = json.dumps({"_auth_token": token}).encode()
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        denied, missing = b'{"error":"unauthorized"}', b'{"error":"not found"}'
+        # Only the empty suffix lacks an ID. Even a lone '?' reaches lookup.
+        for suffix in (
+            "", "nonexistent", "/", "%2F", "%00", "%FF", "nonexistent/row%2Fv1%3Fx",
+            "?", "?probe=1", "nonexistent?", "nonexistent?probe=1",
+            "?token=" + token, "nonexistent?token=" + digest,
+        ):
+            result = (404, b'{"error":"no such service"}') if suffix else (400, b'{"error":"id required"}')
+            for label, cred, body, authorized in (
+                ("missing", None, b"", False),
+                ("wrong bearer", wrong, b"", False),
+                ("wrong token", None, b'{"_auth_token":"wrong"}', False),
+                ("malformed", wrong, b"{", False),
+                ("bearer", bearer, b"", True),
+                ("bearer with malformed body", bearer, b"{", True),
+                ("body token", None, fallback, True),
+                ("body after wrong bearer", wrong, fallback, True),
+            ):
+                with self.subTest(suffix=suffix.partition("=")[0], auth=label):
+                    status, expected = (401, denied) if lab.secret and not authorized else result
+                    self.check_wire(lab, engine, "GET", status, expected, suffix=suffix, auth=cred, body=body)
+
+        # Neither the bare prefix nor the wildcard should dispatch HEAD to GET.
+        for method in ("HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "get"):
+            for suffix in ("", "nonexistent", "nonexistent%2Fid?probe=1"):
+                for cred in (None, bearer):
+                    with self.subTest(method=method, suffix=suffix, valid_bearer=cred == bearer):
+                        self.check_wire(lab, engine, method, 404, missing, suffix=suffix, auth=cred)
+
+    def test_get_prefix_and_raw_suffix_before_lookup(self):
+        self.check_with_empty_services(self.check_dispatch)
+
+
 class ServiceLogRelease(unittest.TestCase):
     prefix = "/services/log/"
 

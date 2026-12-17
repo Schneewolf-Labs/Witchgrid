@@ -13,7 +13,7 @@ use axum::extract::{FromRequest, Request, State};
 use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::any;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{json, value::RawValue};
 use std::error::Error;
@@ -189,6 +189,14 @@ async fn run_agent(
     let auth = auth::Auth::new(std::env::var_os("WITCHGRID_SHARED_SECRET").as_deref());
     // Apply after method selection so unmatched requests never trigger auth.
     let protected = middleware::from_fn_with_state(auth, auth::check);
+    // Queries belong to the raw log ID. Override GET's implicit HEAD outside auth.
+    let log_routes = any(route_miss)
+        .get(service_log)
+        .route_layer(protected.clone())
+        .head(route_miss)
+        .layer(middleware::map_response(async |response: Response| {
+            ([(header::CONNECTION, "close")], response)
+        }));
     let routes = Router::new()
         .route("/healthz", any(healthz))
         .route(
@@ -217,14 +225,8 @@ async fn run_agent(
                 .route_layer(protected.clone())
                 .layer(middleware::from_fn(exact_dispatch)),
         )
-        .route(
-            SERVICE_LOG_PREFIX,
-            get(service_log).route_layer(protected.clone()),
-        )
-        .route(
-            "/services/log/{*id}",
-            get(service_log).route_layer(protected.clone()),
-        )
+        .route(SERVICE_LOG_PREFIX, log_routes.clone())
+        .route("/services/log/{*id}", log_routes)
         .route(
             "/port_check",
             any(route_miss)
