@@ -16,7 +16,7 @@
 //   GET  /services                                               → [...]
 //                          (aggregated from every registered agent;
 //                           each entry tagged with node_id)
-//   POST /services/stop    { id, node_id }                       → 204
+//   POST /services/stop    { id, node_id, grace_s? }             → 204
 //                          (proxied to the named agent)
 //
 //   * /v1/llama/{profile}/{...}                                  → proxy
@@ -30,6 +30,7 @@
 
 import { open_db, exec, exec as db_exec, query, close_db } from "@stdlib/sqlite";
 import { parse, stringify } from "@stdlib/json";
+import { INF } from "@stdlib/math";
 import { post_json, post, get, request as http_request, stream as http_stream, request_timeout as http_request_timeout, url_encode } from "@stdlib/http";
 import { sleep, time_ms as unix_ms } from "@stdlib/time";
 import { exists, make_dirs, list_dir, remove_file } from "@stdlib/fs";
@@ -2886,8 +2887,15 @@ fn handle_stop_proxy(req): object {
 	if (agent_url == null) {
 		return { status: 404, body: stringify({ error: "no agent for node_id: " + node_id }) };
 	}
+	// Only explicit, finite, nonnegative seconds override the agent's default.
+	// Preserve zero (immediate escalation) and fractional grace periods.
+	let stop = { id: id };
+	let grace = payload?.grace_s;
+	if ((is_int_value(grace) || typeof(grace) == "f64") && grace >= 0 && grace < INF) {
+		stop["grace_s"] = grace;
+	}
 	try {
-		let resp = cp_post_json(agent_url + "/services/stop", { id: id });
+		let resp = cp_post_json(agent_url + "/services/stop", stop);
 		return { status: resp.status_code, body: resp.body };
 	} catch (e) {
 		return { status: 502, body: stringify({ error: "agent unreachable: " + e }) };

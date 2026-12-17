@@ -32,8 +32,10 @@ POST /services        { profile, node_id?, model?, port?, gpus?, ignore_pin? } �
 GET  /services                                                              → [...]  (vram_mb per GPU, profile_fp, uptime_s;
 #       x-witchgrid-unreachable: node_ids that didn't answer; their last known services
 #       are still listed with "stale": true — x-witchgrid-stale names those nodes)
-POST /services/stop   { id, node_id, grace_s?, report? }                    → 204 once the process is gone
-#       (SIGTERM → grace (10 s; 1 s if SIGTERM is blocked/ignored) → SIGKILL → reap); 202 + report if it outlived SIGKILL
+POST /services/stop   { id, node_id, grace_s? }                             → 204 once the process is gone
+#       The CP forwards finite nonnegative seconds, including zero. Omitted, null, negative and nonnumeric
+#       values leave the agent default (10 s, shortened to 1 s if SIGTERM is blocked/ignored). The CP ignores
+#       report and retains its 60 s request timeout. The agent returns 202 with a report if the target outlives SIGKILL.
 GET  /services/log/{id}                                                     → text/plain (public)
 
 # ── declarative layout (see docs/operations.md#declarative-layout) ──

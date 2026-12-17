@@ -1972,3 +1972,56 @@ sha256sum target/debug/witchgrid-rust-agent
 "${python[@]}" tests/hemlock_parity.py OracleValidation LongGraceRelease StopDispatchRelease ReleaseParity
 git diff --check
 ```
+
+## CP stop grace forwarding
+
+**2026-12-17 · Hemlock reference correction pending review · starting HEAD `19d581a5a`.** The [CP](../cp/cp.hml#L2879) and [agent](../agent/services.hml#L2260) use `grace_s`. The 120000 and 180000 ms cases therefore send 120 and 180 seconds. There is no `grace_ms` wire field. At tag `v0.9.7` (`bf54c615694463ba42e10b794ae2649388003ecb`), the CP builds only `{id}` before outbound auth. The packaged CP confirmed that it drops both grace and `report`. The working CP adds only an explicit finite, nonnegative numeric `grace_s`. No Rust implementation or parity status changed.
+
+The [regression](../tests/integration/test_cp_stop_grace.py) starts each CP from a private copy with a fresh HOME, CWD and SQLite directory. It verifies the [package checksum](PARITY.md#baselines-and-evidence) before execution and the release version at health check. A recording HTTP agent registers on 127.0.0.1. With the secret unset and enabled the test checks exactly one POST, the full decoded body (including the CP's own `_auth_token` when enabled), and the upstream status and body.
+
+| Stop request | Packaged v0.9.7 | Working Hemlock CP |
+| --- | --- | --- |
+| `grace_s` of 120, 180, 0, 0.5 or 10, with and without `report: true` | Only ID before auth | ID and the same numeric seconds. Zero remains immediate. |
+| Omitted, null, negative, boolean, string, array, object or `1e309` grace | Only ID before auth | Same. The agent selects its default, normally 10 s. These requests still issue a stop. |
+| Missing ID or node, unknown node, malformed JSON or bare `NaN`, missing required auth | 400, 404, 500 or 401 respectively, no agent call | Same |
+| Agent replies 204, 202 with report, or 404 with error | Pass through status and body | Same |
+
+### Verification and replay
+
+Linux `7.2.10-sabre+` x86-64, Python 3.10.12. Private scratch `/tmp/witchgrid-cp-grace.Lu4K61Xf` holds builds and logs. The cached Linux CP package matched both local v0.9.7 manifests. Its SHA-256 is `3c30cf3e3578749263eae400946a9103e5fed34d2a1f8e9112f595fe681259de`. The pinned Hemlock 2.16.0 [compiler and runtime hashes](tests/run_inventory_source.py#L14) matched. The tagged source build and both branch builds exited 0. The comparison used the packaged release asset, independently of the tagged rebuild.
+
+- The sandbox denied loopback socket creation (`EPERM`, exit 1). Approved retries used the same isolated fixtures. Before the handler edit the package passed its contract and the branch failed all five forwarding cases. Replaying the final test matrix against that retained branch build (`before-cp`, SHA-256 `2b81120985897eeabf3edf4b3dfff6e7b4719236ee1ed57fe45f7ac040535f18`) failed exactly 22 forwarding subcases, including the 202 case in both auth modes (`before-final.log`, exit 1).
+- The corrected build (`after-cp`, SHA-256 `dc45a5bb5848111f83c5140e7b35e45a0fa00dcfd0b541779991ebf08d615fb9`) and package passed all four tests in 0.628 s (`after-final.log`, exit 0). The Hemlock 2.16.0 interpreter built in scratch and installed 2.18.0 interpreter each passed all 151 unit tests (`units216.log`, `units.log`, exit 0).
+- The separate direct-agent selection passed all five tests in 144.441 s (`agent-loopback.log`, exit 0), including a 61 s drain with 120 s grace, 180 s grace, short escalation and invalid input. It used the pinned v0.9.7 agent and the existing Rust debug binary. `git diff --check` passed.
+
+From the repository root, with the existing local toolchain, packages and debug binary:
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-cp-grace.XXXXXXXX)
+mkdir "$scratch"/{home,tmp,data,declarations}
+hml=/tmp/witchgrid-extremes-source.YjovUY/hemlock
+pkg=/tmp/wg-cp-oracle-dl/witchgrid-cp-linux-x86_64
+agent=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+clean=(env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations")
+sha256sum "$hml"/{hemlockc,libhemlock_runtime.a} "$pkg" "$agent"
+(cd cp && "${clean[@]}" "$hml/hemlockc" cp.hml -o "$scratch/after-cp")
+cp -a "$hml" "$scratch/hml216"
+"${clean[@]}" make -C "$scratch/hml216" -j4 hemlock
+"${clean[@]}" "$scratch/hml216/hemlock" tests/run.hml
+"${clean[@]}" /usr/local/bin/hemlock tests/run.hml
+"${clean[@]}" WITCHGRID_HEMLOCK_CP_ORACLE="$pkg" WITCHGRID_CP_BIN="$scratch/after-cp" \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/integration/test_cp_stop_grace.py
+"${clean[@]}" WITCHGRID_HEMLOCK_ORACLE="$agent" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  rust-agent/tests/hemlock_parity.py OracleValidation LongGraceRelease.test_long_grace_and_short_escalation \
+  LongGraceRelease.test_invalid_grace_leaves_group_and_intent_untouched
+git diff --check
+```
+
+**Remaining limits.** The recording agent replies immediately. The [CP request timeout](../cp/cp.hml#L301) stays at 60 s and the [packaged watchdog](#repeated-stop-during-a-watchdog-tick) can still escalate on a tick after 15 s. A long drain through both real handlers remains unverified. The layout stop path, `report` filtering, agent lifecycle and inference code are unchanged.
+
+### Independent CP stop review
+
+2026-12-17: Reviewed all five changed files, including the complete new test. Rebuilt the working CP with the checksum-pinned Hemlock 2.16.0 compiler/runtime. Replayed the commands above with a new private scratch `/tmp/witchgrid-cp-review.LhROki5s`: Hemlock 2.16.0 and 2.18.0 unit suites each passed 151/151; packaged/working CP tests passed 4/4 in 0.632 s; packaged-agent/Rust direct-grace selection passed 5/5 in 144.850 s. Sanitized environment and loopback fixtures only. Durable independent log and rc: `reviews/witchgrid-cp-grace-independent.{log,rc}` in the reviewer workspace (rc 0). No Rust source changed; cargo fmt/clippy/test were not rerun for this Hemlock-only correction. Fresh trial merge of starting HEAD `19d581a5a` against fetched main `bf54c6156` was clean; this does not establish merged-tree runtime parity. Review is complete for forwarding only, superseding pending-review labels above and in the matrix. This is an intentional Hemlock reference correction, not exact packaged behavior or Rust CP implementation. The 60 s CP timeout remains the next concrete integration gap.
