@@ -2072,3 +2072,53 @@ git diff --check
 **Independent review, 2026-12-17.** Reviewed the full eight-file patch. Rebuilt CP with checksum-pinned Hemlock 2.16.0; both 2.16.0 and 2.18.0 unit suites passed 151/151. Independent `python3 -I -B tests/integration/test_cp_stop_grace.py` passed 6/6; `test_cp_stop_drain.py` passed 2/2 (working CP 204 after 61.104 s with completed drain; package 204 after 10.052 s without completed drain). `rust-agent/tests/hemlock_parity.py OracleValidation FixtureRegressions StopDispatchRelease ReleaseParity` passed 8/8, retaining identity-preserving handoff checks. Private sanitized scratch `/tmp/witchgrid-cp-timeout-review.jVMNzBCs`; durable reviewer log/rc `reviews/witchgrid-cp-timeout-independent.{log,rc}`, rc 0. No Rust source changed; this reviewer did not rerun cargo checks (the code agent's separate cargo evidence above is not independent verification). Starting HEAD trial-merged cleanly against fetched main `bf54c6156`; merged-tree runtime not tested. This completes independent review of the narrow deadline correction, not Rust CP parity.
 
 **Limits.** The fixture covers one local fake service on Linux. Other CP/agent combinations, the packaged agent's [watchdog escalation](#repeated-stop-during-a-watchdog-tick), full fleet behavior and merged-tree runtime remain open.
+
+## Packaged CP outage and restart
+
+Starting HEAD `bfea79b3f`. The [reconnect regression](../tests/integration/test_cp_reconnect.py) uses the checksum-pinned Linux x86-64 v0.9.7 CP and the existing private Rust agent and fake workload fixture. It checks that the CP denies anonymous registration and accepts the agent's authenticated registration. It then stops and reaps the CP, checks that the port refuses connections and waits for two failed Rust heartbeats, one on each side of the settings and declaration edits. The second CP listens on the original port with a fresh private DB. Its registry must contain the same node ID, advertised URL and Rust version, with `auto_restart: false` and the updated public declaration.
+
+Before, during and after the outage, the test checks agent identity and health, the running service ID, PID, start time and port, and the leader and worker process group, session and kernel start ticks. It also checks the direct loopback endpoint response, the persisted service row, the launch markers and the absence of a drain signal. The shared CP launcher now accepts an existing port and returns the child process so the test can stop it before relaunch. No Rust runtime defect was demonstrated and no Rust source changed.
+
+### Fixture diagnosis and local verification
+
+- The cached CP SHA-256 matched `3c30cf3e3578749263eae400946a9103e5fed34d2a1f8e9112f595fe681259de`. The offline locked Rust debug build, Python AST checks for both changed fixtures and `git diff --check` passed.
+- The reconnect test and the existing packaged stop-drain case each exited 1. The sandbox denied the initial socket creation for the loopback bind with `EPERM` before CP or agent startup.
+- `OracleValidation FixtureRegressions HeartbeatRegistrationRelease` exited 1. All three checksum and path checks and the socket-free HTTP helper check passed. Six fixture or subtest errors were all `EPERM` during fake CP socket creation.
+
+The original `available_port()` binds only `127.0.0.1` and releases the port before declaration, agent startup and initial registration. The agent allocator already excludes the declared workload port. The specific 409 comes from the Rust placement check, which reads `/proc/self/net/tcp` and `tcp6` for any LISTEN entry with the requested local port. A loopback-only bind has narrower address coverage and the early release leaves the port open to other binders during startup. The failed run did not capture the port or listener. The historical cause remains unknown and no runtime defect was established.
+
+The reconnect test now holds a non-listening wildcard reservation across declaration, startup and initial registration. It explicitly enables dual-stack binding and falls back to an IPv4 wildcard when the IPv6 socket family or protocol is unavailable. The reservation closes just before the single POST. The handoff to the workload still has a short unreserved interval. The 201 and continuity assertions are unchanged. A 409 now reports the workload, agent and CP ports and matching listener addresses and inodes observed after the reply. A listener may disappear before the snapshot. The focused reservation regression checks exclusion on both IPv4 loopback addresses and on IPv6 loopback when supported.
+
+- Follow-up checks passed the pinned CP checksum, Python AST parsing, synthetic listener filtering, mocked reservation setup, lifetime and IPv4 fallback, and `git diff --check`.
+- The controlled alternate-address experiment exited 1 at socket creation with `EPERM`. One post-change run of `python3 -I -B tests/integration/test_cp_reconnect.py` exited 1 with two socket-creation `EPERM` errors. Neither the reservation regression nor the packaged restart reached its assertions. No further socket tests were attempted in this sandbox. Commands and output: `/tmp/witchgrid-cp-reconnect-finish.J6v3vYgm/{verify.sh,verification.log}`.
+
+### Post-change independent qualification
+
+From the repository root on a Linux x86-64 host that permits loopback sockets, with the cached binaries and Rust toolchain available:
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-cp-reconnect.XXXXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch"/{home,tmp,data,declarations}
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+clean=(env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LANG=C
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations")
+"${clean[@]}" PATH="$toolchain:/usr/bin:/bin" CARGO_HOME=/home/nbeerbower/.cargo \
+  cargo build --offline --locked --manifest-path rust-agent/Cargo.toml
+pkg=/tmp/wg-cp-oracle-dl/witchgrid-cp-linux-x86_64
+agent=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+sha256sum "$pkg"
+python=("${clean[@]}" PATH=/usr/bin:/bin WITCHGRID_HEMLOCK_CP_ORACLE="$pkg"
+  WITCHGRID_HEMLOCK_ORACLE="$agent" /usr/bin/setsid --wait /usr/bin/python3 -I -B)
+"${python[@]}" tests/integration/test_cp_reconnect.py
+"${python[@]}" tests/integration/test_cp_stop_drain.py StopDrain.test_packaged_cp_uses_agent_default
+"${python[@]}" rust-agent/tests/hemlock_parity.py OracleValidation FixtureRegressions HeartbeatRegistrationRelease
+```
+
+**Independent review of the original fixture, 2026-12-17.** The first sanitized run failed before service creation. POST /services returned 409 `port already has a TCP listener` instead of 201. Durable evidence in `reviews/witchgrid-cp-reconnect-independent.{log,rc}` records rc 1. An immediate unchanged replay and five further unchanged runs passed. Each passing run exercised packaged CP recovery, fresh registration and process continuity. The packaged stop-drain regression passed 1/1 and `OracleValidation FixtureRegressions HeartbeatRegistrationRelease` passed 8/8. Durable repeat evidence in `reviews/witchgrid-cp-reconnect-repeat.{log,rc}` records rc 0 with scratch `/tmp/witchgrid-cp-reconnect-check.a8nx2jVS`. The historical conflict remains unexplained. Publication remains held pending independent review and the post-change loopback checks above. No Rust source changed and the reviewer did not run fmt/clippy/test. Starting HEAD trial-merged cleanly against fetched main bf54c6156. Merged-tree runtime remains unverified.
+
+The prior independent CP stop review applies to its own slice. Successful reconnect evidence covers only this isolated fresh-DB package restart. Restart with a retained CP DB, wider fleet behavior, native inventory, Rust CP and merged-tree runtime remain open.
+
+**Post-correction independent review, 2026-12-17.** Reviewed the complete reconnect test and shared CP launcher diff. A controlled private experiment confirmed that binding `127.0.0.1` succeeds while `127.0.0.2` has a listener on the same port, demonstrating the old allocator's address-coverage gap; this does not establish the historical failure's cause. The new wildcard reservation regression and packaged CP restart passed together in five consecutive runs (2/2 each). Packaged stop-drain passed 1/1; agent `OracleValidation FixtureRegressions HeartbeatRegistrationRelease` passed 8/8. Exact sanitized commands and output: `reviews/witchgrid-reconnect-fixture-independent.{sh,log,rc}`, rc 0; scratch `/tmp/witchgrid-reconnect-fixture-review.C0gLSwPz`. No assertion was weakened or failed create retried. The historical 409 remains unexplained, and the short release-to-spawn race remains possible; diagnostics now preserve port/listener evidence. Publication hold lifted for this bounded fixture and reconnect evidence, not a claim to have proved the original cause. No Rust source changed; fmt/clippy/test were not rerun. Fetched main remains bf54c6156 with a clean trial merge; merged runtime remains untested.

@@ -71,7 +71,7 @@ class CPTestCase(unittest.TestCase):
         finally:
             conn.close()
 
-    def start_cp(self, variable, *, release):
+    def start_cp(self, variable, *, release, port=None):
         source = Path(os.environ.get(variable, ""))
         self.assertTrue(source.is_absolute() and source.is_file(), f"set {variable} to an absolute file")
         temp = tempfile.TemporaryDirectory(prefix="witchgrid-cp-stop-")
@@ -85,9 +85,11 @@ class CPTestCase(unittest.TestCase):
         for name in ("home", "data"):
             (root / name).mkdir(mode=0o700)
 
-        with socket.socket() as sock:
-            sock.bind((HOST, 0))
-            self.port = sock.getsockname()[1]
+        if port is None:
+            with socket.socket() as sock:
+                sock.bind((HOST, 0))
+                port = sock.getsockname()[1]
+        self.port = port
         env = {
             "HOME": str(root / "home"), "TMPDIR": str(root), "PATH": f"{root}/bin:/usr/bin:/bin",
             "WITCHGRID_DATA_DIR": str(root / "data"),
@@ -113,6 +115,7 @@ class CPTestCase(unittest.TestCase):
         if release:
             self.assertEqual(json.loads(body)["version"], "0.9.7")
         self.assertTrue((root / "data/witchgrid.db").is_file())
+        return cp
 
 
 class StopGrace(CPTestCase):
