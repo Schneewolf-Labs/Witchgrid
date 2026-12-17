@@ -1547,3 +1547,76 @@ env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
 **Independent review.** The supervisor reviewed the four-file diff, exact Hemlock route/dispatch and before/verified declaration-open traces (Hemlock 4/4/2; Rust before 12/12/6, after 4/4/2). Independent `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` and `cargo build --offline --locked` passed. The sanitized packaged command above expanded to `OracleValidation LocalServicesDispatchRelease PortCheckRelease SettingsDispatchRelease InboundAuthRelease HealthzRelease` passed all 17 tests in 30.057 s, exit 0. Durable log and exit status: supervisor workspace `reviews/witchgrid-local-dispatch-independent.{log,rc}`. No full-suite or merged-tree runtime claim.
 
 **Next bounded route.** Compare exact GET and POST dispatch on `/services` before auth and write extraction, using an empty private service table and payloads that cannot launch a worker. The existing inbound auth test records Hemlock 404 versus Rust 401 on unauthenticated `GET /services?token=…`. Leave service creation and listing semantics for separate work. Full packaged regression and merged-tree tests were outside this run.
+
+## Agent services HTTP dispatch
+
+**2026-12-17 · Gate 3 partial · clean starting HEAD `30f8ba194`.** The [v0.9.7 routes](../agent/agent.hml#L838) register GET and POST on `/services`. The [dispatcher](../agent/http_server.hml#L161) matches the method and full request target before calling auth. [ServicesDispatchRelease](tests/hemlock_parity.py) sent 112 raw HTTP/1.1 requests per engine across unset, empty and enabled secrets. Each fixture used temporary HOME, data, empty declarations, an empty agent PATH directory and a fake loopback CP. The fixture verified the private Linux x86-64 v0.9.7 copy against SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb` before execution.
+
+| Requests per engine | Packaged v0.9.7 and corrected Rust | Rust before the change |
+| --- | --- | --- |
+| 12 bare GETs | Ten 200s with `[]`, two challenged 401s | Same statuses, missing `Connection: close` |
+| 13 bare POSTs | Ten 400s for an empty profile, three challenged 401s including malformed JSON with a wrong bearer | Same statuses, missing `Connection: close` |
+| 18 GETs with a query | 404 | Fifteen 200s, three 401s |
+| 21 POSTs with a query, including malformed JSON with a valid bearer | 404 | Eighteen 400s, three 401s |
+| Six HEADs | 404 | Five 200s, one 401 |
+| 42 PUT, DELETE, PATCH, OPTIONS, TRACE, lowercase `get` or `post` requests | 404 | 405 |
+
+For each bare method the four credential cases were missing bearer, wrong bearer, valid bearer and a valid JSON `_auth_token` after a wrong bearer. Only the first two were denied with auth enabled. The shared raw helper checks the status line, header names, JSON type, length, challenge on 401, body bytes and EOF without requesting closure. All misses, including a trailing `?`, `?probe=1` and `?token=<digest>`, return `{"error":"not found"}` without `Allow` or a challenge, subject to the HEAD body difference below. The existing `InboundAuthRelease` test now requires 404 and those exact bytes for both the raw secret and its digest in the GET query, retaining its privacy and absent-challenge checks. This supersedes the earlier Rust 401 observation.
+
+[Only the Rust `/services` route](src/main.rs#L203) changed. It now uses the existing `exact_dispatch` guard outside the protected GET and POST branches and `route_miss` for other methods. The test uses `{"profile":{}}` with or without a body token, or incomplete JSON. None can launch a worker. Read-only SQLite checks found zero service rows and zero Rust identities before and after each matrix, with no worker markers.
+
+**Open differences.** The [release create handler](../agent/services.hml#L2184) returns `{"error":"profile+model required (CP must inline profile object since v0.7)"}` for the empty profile. Rust returns `{"error":"unsupported engine; only binary 'local' is implemented"}`. Each 400 body is pinned separately. Hemlock sends the 21-byte JSON error on HEAD and uses `401 OK`. Rust advertises length 21 but suppresses the HEAD body, adds Hyper's `Date` and uses `401 Unauthorized`. These differences remain unapproved. Listing, creation, other routes and global transport are unchanged.
+
+### Verification
+
+From `rust-agent/` on Linux `7.2.10-sabre+`, Rust and Cargo 1.94.0 and Python 3.10.12, the private scratch directory was `/tmp/witchgrid-services-dispatch.2ekzuKa7`. Setup and the original locked build exited 0. The original Rust debug binary had SHA-256 `815d87804d4738877b8eb743cd138ae921afa65e20c327d3b7fc6f40acdd3654`.
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-services-dispatch.XXXXXXXX)
+mkdir -m 700 "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+sha256sum "$oracle"
+printf '%s\n' "$scratch"
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'rustc -V && cargo -V && /usr/bin/python3 -V && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+```
+
+With the new tests and original Rust route, the sandbox passed all three oracle checks but denied the fake CP socket before agent startup (`EPERM`, six subtest errors, 0.060 s, exit 1). The approved loopback retry used the same command with output redirected to `"$scratch/before.log"`. All Hemlock cases passed and 112 Rust subtests failed as detailed above (3.397 s, exit 1).
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation ServicesDispatchRelease
+```
+
+After the route edit, the first `cargo fmt --check` requested a line wrap (exit 1). Formatting, the repeated check, strict offline Clippy, Cargo tests (74 passed, six opt-in ignored), the locked build and `git diff --check` then exited 0. The corrected Rust debug binary had SHA-256 `fb2b7bf84f0a842bf8fed02cd8e81f966fa7519c259d80c4e224296a0da923a1`. The focused packaged run with approved loopback access passed all 11 tests in 20.836 s (exit 0).
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt'
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+git diff --check
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation ServicesDispatchRelease \
+  InboundAuthRelease.test_public_health_and_protected_dispatch \
+  InboundAuthRelease.test_unset_and_empty_leave_reads_and_writes_open \
+  InboundAuthRelease.test_body_fallback_and_write_admission \
+  LocalServicesDispatchRelease PortCheckRelease.test_exact_post_and_target_before_auth \
+  SettingsDispatchRelease HealthzRelease
+```
+
+The full packaged suite and merged-tree runtime tests were outside this run. The prior clean trial merge with `bf54c6156` covers the starting commit only. **Next bounded route.** Compare `POST /services/stop` method and query dispatch before auth using an empty private table and no live service IDs. Stop behavior and the outstanding service list/create differences remain separate work.

@@ -202,9 +202,13 @@ async fn run_agent(
         )
         .route(
             "/services",
-            get(async |State(state): State<Shared>| run(state, Supervisor::list).await.map(Json))
+            any(route_miss)
+                .get(async |State(state): State<Shared>| {
+                    run(state, Supervisor::list).await.map(Json)
+                })
                 .post(start)
-                .route_layer(protected.clone()),
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
         )
         .route("/services/stop", post(stop).route_layer(protected.clone()))
         .route(

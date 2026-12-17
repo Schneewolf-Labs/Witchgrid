@@ -1647,10 +1647,9 @@ class InboundAuthRelease(unittest.TestCase):
                     self.call(lab, "GET", "/settings", auth=header, status=401)
                 self.call(lab, "GET", "/profiles", status=404)
                 self.call(lab, "DELETE", "/settings", status=404)
-                # /services still matches only the path in Rust.
                 for token in (self.secret, self.digest):
-                    self.call(lab, "GET", "/services?token=" + token,
-                              status=404 if engine == "hemlock" else 401)
+                    self.assertEqual(self.call(lab, "GET", "/services?token=" + token, status=404),
+                                     b'{"error":"not found"}')
 
     def test_body_fallback_and_write_admission(self):
         for engine in ("hemlock", "rust"):
@@ -1923,6 +1922,78 @@ class LocalServicesDispatchRelease(JsonDispatchTestCase):
                         for cred in (None, bearer):
                             with self.subTest(method=method, valid_bearer=cred == bearer):
                                 self.check_wire(lab, engine, method, 404, missing, auth=cred)
+
+
+class ServicesDispatchRelease(JsonDispatchTestCase):
+    path = "/services"
+
+    def assert_empty(self, lab, engine):
+        with lab.read_db() as db:
+            self.assertEqual(db.execute("select count(*) from services").fetchone(), (0,))
+            if engine == "rust":
+                self.assertEqual(db.execute("select count(*) from rust_local_identity").fetchone(), (0,))
+        self.assertEqual(list(lab.markers()), [])
+
+    def check_dispatch(self, lab, engine, token):
+        bearer, wrong = "Bearer " + token, "Bearer wrong"
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        denied, missing = b'{"error":"unauthorized"}', b'{"error":"not found"}'
+        # No binary, model, port or declaration. Pin the existing handler errors separately.
+        invalid = b'{"profile":{}}'
+        fallback = json.dumps({"profile": {}, "_auth_token": token}).encode()
+        rejected = {
+            "hemlock": b'{"error":"profile+model required (CP must inline profile object since v0.7)"}',
+            "rust": b'{"error":"unsupported engine; only binary \'local\' is implemented"}',
+        }[engine]
+        for method, payload, status, expected in (("GET", b"", 200, b"[]"), ("POST", invalid, 400, rejected)):
+            for label, cred, body in (
+                ("missing", None, payload),
+                ("wrong", wrong, payload),
+                ("bearer", bearer, payload),
+                ("body token", wrong, fallback),
+            ):
+                with self.subTest(method=method, bare=label):
+                    if lab.secret and cred != bearer and body != fallback:
+                        self.check_wire(lab, engine, method, 401, denied, auth=cred, body=body)
+                    else:
+                        self.check_wire(lab, engine, method, status, expected, auth=cred, body=body)
+
+            for suffix, cred, body in (
+                ("?", None, payload),
+                ("?", bearer, payload),
+                ("?probe=1", wrong, payload),
+                ("?token=" + digest, None, payload),
+                ("?probe=1", bearer, payload),
+                ("?probe=1", wrong, fallback),
+            ):
+                with self.subTest(method=method, query=suffix.partition("=")[0],
+                                  valid_bearer=cred == bearer, fallback=body == fallback):
+                    self.check_wire(lab, engine, method, 404, missing, suffix=suffix, auth=cred, body=body)
+
+        # Neither an auth failure nor a target miss should reach JSON extraction.
+        if lab.secret:
+            with self.subTest(malformed="unauthorized"):
+                self.check_wire(lab, engine, "POST", 401, denied, auth=wrong, body=b"{")
+        with self.subTest(malformed="query"):
+            self.check_wire(lab, engine, "POST", 404, missing, suffix="?", auth=bearer, body=b"{")
+        for method in ("HEAD", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "get", "post"):
+            for cred in (None, bearer):
+                with self.subTest(method=method, valid_bearer=cred == bearer):
+                    self.check_wire(lab, engine, method, 404, missing, auth=cred,
+                                    body=b"" if method == "HEAD" else invalid)
+
+    def test_exact_methods_and_target_before_auth(self):
+        token = secrets.token_hex(24)
+        for engine in ("hemlock", "rust"):
+            for mode, secret in (("unset", None), ("empty", ""), ("enabled", token)):
+                with self.subTest(engine=engine, mode=mode), fixture(secret=secret) as lab:
+                    empty_bin = lab.root / "empty-bin"
+                    empty_bin.mkdir(mode=0o700)
+                    with mock.patch.object(lab, "env", return_value=lab.env() | {"PATH": str(empty_bin)}):
+                        lab.agent(engine, heartbeat_seconds=120)
+                    self.assert_empty(lab, engine)
+                    self.check_dispatch(lab, engine, token)
+                    self.assert_empty(lab, engine)
 
 
 class PortCheckRelease(JsonDispatchTestCase):
