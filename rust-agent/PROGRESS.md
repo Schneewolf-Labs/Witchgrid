@@ -1116,6 +1116,35 @@ env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C python3 -I ru
   --rust-amd-test-bin "$inventory_test" --rust-nvidia-test-bin "$inventory_test"
 ```
 
-**Next gate.** Qualify a standalone Linux AMD command adapter against a private fake executable, including the fixed argv, capture bounds and child cleanup. AMD registration, live sampling and packaged-release behavior remain open.
+The subsequent [standalone Linux AMD command adapter](#standalone-linux-amd-command-adapter) qualifies the fixed argv, capture bounds and child cleanup with private fakes.
 
 Independent review passed on 2026-12-17: `bash reviews/witchgrid-inventory-correction-independent.sh` (workspace-relative review script) ran fmt, default and inventory-target strict clippy, all offline Cargo tests, locked offline build, source regressions and three packaged OracleValidation tests. `reviews/witchgrid-amd-parser-independent.{log,rc}` records exit 0. A separate isolated source run with `--rust-amd-test-bin` and `--rust-nvidia-test-bin` both pointing to the freshly built `target/debug/deps/inventory-bf640b48f058fa29` passed the seven AMD and eleven NVIDIA observations against Rust; `reviews/witchgrid-amd-parser-differential.{log,rc}` records exact command and exit 0. Reviewed all eight changed/new files; no oracle checksums or assertions weakened. No full packaged runtime suite, merged-tree tests, live hardware or native registration qualification in this slice. Trial merge of starting HEAD against fetched main bf54c6156 was clean.
+
+## Standalone Linux AMD command adapter
+
+**2026-12-17 · Gate 3 partial · working tree based on `53c17d3`.** `inventory::linux::run_rocm_smi` accepts a trusted absolute executable path and invokes it directly with `--showmeminfo vram --showproductname --showpower --showtemp --json`, matching v0.9.7 `probe_gpus_amd`. It shares NVIDIA's command capture with `LC_ALL=C`, null stdin and stderr, a 65,536-byte UTF-8 stdout limit, and a two-second deadline for stdout and process exit. Cleanup signals the dedicated process group before reaping the direct child. Unavailable captures and nonzero exits yield empty GPU lists through the existing parser. The caller supplies `start_index`, and the parser's typed errors and numeric policy still apply. [AMD adapter](src/inventory/linux/amd.rs) · [Shared capture](src/inventory/linux/gpu_command.rs)
+
+Private fake executables assert the exact argv and test the exact stdout limit, overflow, active writer cleanup, invalid UTF-8, signal exit, stderr disposal, a timeout after stdout closes, and a timeout when a descendant holds stdout open. The seven existing AMD fixtures run through the parser and command adapter, including cards in non-sorted key order numbered from index 7, missing and failed commands, and empty or invalid responses. The source differential supplies fresh observations from the checksum-pinned compiler, runtime and v0.9.7 source to both Rust paths. [AMD process tests](tests/inventory/amd_command.rs) · [Source runner](tests/run_inventory_source.py)
+
+Validation followed the isolation in `reviews/witchgrid-inventory-correction-independent.sh`, using a private HOME, TMPDIR, Cargo cache copy and target directory. The source runner used `PATH=/usr/bin:/bin` for compilation and fixture-only PATHs for the source probes. From `rust-agent/`:
+
+```sh
+cargo fmt --check
+cargo clippy --offline -- -D warnings
+cargo clippy --offline --test inventory --test inventory_df -- -D warnings
+cargo test --offline
+cargo build --offline --locked
+
+scratch=/tmp/witchgrid-amd-command.ssMzWh
+inventory_test="$scratch/target/debug/deps/inventory-bf640b48f058fa29"
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc \
+  --rust-amd-test-bin "$inventory_test" --rust-nvidia-test-bin "$inventory_test"
+```
+
+All five Cargo commands and `git diff --check` exited 0. Cargo passed 68 tests and left four opt-in tests ignored. The source runner exited 0 after running both GPU differentials, with seven AMD and eleven NVIDIA cases matched. The existing source regressions passed the ordered disk batch and 14 disk cases, 15 hardware cases each at the extracted boot and heartbeat boundaries, and two NVIDIA boot cases plus two changing heartbeat posts.
+
+**Next gate.** In a separate change, compare mixed injected AMD/NVIDIA boot and heartbeat registration against the pinned source, including combined GPU order, AMD index offset, and both role fields. This slice covers standalone command execution with private fakes and the existing source regressions. Live GPU sampling, packaged-release behavior, and registration integration remain outside its evidence.
+
+Independent review on 2026-12-17 passed `bash reviews/witchgrid-inventory-correction-independent.sh`: fmt, default and inventory-target strict clippy, all offline Cargo tests (68 passed, four opt-in ignored), locked offline build, source regressions and three packaged OracleValidation tests. Evidence: workspace `reviews/witchgrid-amd-adapter-independent.{log,rc}` (exit 0). A separate isolated run of `tests/run_inventory_source.py` with `--rust-amd-test-bin` and `--rust-nvidia-test-bin` both pointing to the freshly built `target/debug/deps/inventory-bf640b48f058fa29` passed both actual source comparisons (seven AMD, eleven NVIDIA); exact command and exit 0 are in `reviews/witchgrid-amd-adapter-differential.{log,rc}`. Reviewed all nine changed/new files; shared capture is the existing NVIDIA implementation parameterized by argv, and assertions/checksums are not weakened. Trial merge of starting HEAD with fetched main bf54c6156 was clean. No full packaged runtime suite, merged-tree test run, all-target clippy or live hardware qualification; the pre-existing all-target lint remains open.

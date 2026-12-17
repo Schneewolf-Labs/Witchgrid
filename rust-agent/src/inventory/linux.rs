@@ -1,8 +1,11 @@
 //! Standalone Linux inventory collection and bounded command execution.
 
+mod amd;
 mod df;
+mod gpu_command;
 mod nvidia;
 
+pub use amd::{AmdCommandOutput, run_rocm_smi};
 pub use df::run_df;
 pub use nvidia::{NvidiaCommandOutput, run_nvidia_smi};
 

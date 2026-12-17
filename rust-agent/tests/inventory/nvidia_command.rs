@@ -2,7 +2,7 @@ use std::{
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
-    sync::{Mutex, MutexGuard},
+    sync::MutexGuard,
     thread,
     time::{Duration, Instant},
 };
@@ -13,9 +13,7 @@ use witchgrid_rust_agent::inventory::{
     nvidia::NvidiaOutput,
 };
 
-// Serialize script creation and execution to avoid inherited write descriptors
-// from concurrent fixture creation causing ETXTBSY.
-static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
+use super::GPU_FIXTURE_LOCK;
 
 const HEADER: &str = r#"#!/bin/sh
 [ "$#" -eq 2 ] &&
@@ -33,7 +31,9 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, script: Option<&str>) -> Self {
-        let lock = FIXTURE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let lock = GPU_FIXTURE_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir =
             std::env::temp_dir().join(format!("witchgrid-nvidia-{}-{name}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();

@@ -13,8 +13,16 @@ use witchgrid_rust_agent::inventory::{
 };
 
 #[cfg(target_os = "linux")]
+#[path = "inventory/amd_command.rs"]
+mod amd_command;
+#[cfg(target_os = "linux")]
 #[path = "inventory/nvidia_command.rs"]
 mod nvidia_command;
+
+// Serialize GPU script creation and execution to avoid inherited write
+// descriptors causing ETXTBSY when tests fork concurrently.
+#[cfg(target_os = "linux")]
+static GPU_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const DF: &str = include_str!("fixtures/inventory_df.txt");
 const MEMINFO: &str = "MemTotal: 16777217 kB\nMemFree: 3071750 kB\nMemAvailable: 9000000 kB\n\
@@ -94,6 +102,11 @@ fn check_amd_samples(source: Option<&Value>) {
             stdout: case["stdout"].as_str().unwrap(),
         });
         let start_index = i32::try_from(case["start_index"].as_i64().unwrap()).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let gpus = amd_command::run_fixture(name, input.as_ref(), start_index).expect(name);
+            assert_eq!(json!({ "gpus": gpus }), *expected, "rocm-smi case {name}");
+        }
         let gpus = parse_amd_json(input, start_index).expect(name);
         assert_eq!(json!({ "gpus": gpus }), *expected, "{name}");
     }
@@ -117,14 +130,17 @@ fn amd_unsupported_reading_returns_typed_error() {
         exit_code: 0,
         stdout: r#"{"card0":{},"card1":{"VRAM Total Memory (B)":1048576}}"#,
     };
+    let expected = AmdParseError::Field {
+        card: "card1".into(),
+        field: AmdField::TotalMb,
+        kind: AmdParseErrorKind::UnsupportedValue,
+    };
+    #[cfg(target_os = "linux")]
     assert_eq!(
-        parse_amd_json(Some(input), 0).unwrap_err(),
-        AmdParseError::Field {
-            card: "card1".into(),
-            field: AmdField::TotalMb,
-            kind: AmdParseErrorKind::UnsupportedValue,
-        }
+        amd_command::run_fixture("unsupported-reading", Some(&input), 0).unwrap_err(),
+        expected,
     );
+    assert_eq!(parse_amd_json(Some(input), 0).unwrap_err(), expected);
 }
 
 #[test]
