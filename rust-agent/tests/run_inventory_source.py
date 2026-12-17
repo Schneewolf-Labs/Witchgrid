@@ -236,6 +236,80 @@ def check_nvidia_registration(scratch, env, ordered_disks, cases):
             "ordered NVIDIA boot": [boots[1], *heartbeats]}
 
 
+def check_mixed_registration(scratch, env, ordered_disks, nvidia_case):
+    # Use sparse NVIDIA indices that differ from the row count. The second
+    # heartbeat loses one NVIDIA row, reorders AMD cards, and changes readings.
+    alpha, beta = nvidia_case["source"]["gpus"]
+    nvidia_stdout = nvidia_case["stdout"].replace("\n2,", "\n5,")
+    updated_nvidia_stdout = "7, NVIDIA Fixture A, 24576, 16384, GPU-alpha, 83.25, 250.5, 57\n"
+    card = {"VRAM Total Memory (B)": "8388608", "VRAM Total Used Memory (B)": "2097152",
+            "Temperature (Sensor edge) (C)": "52"}
+    amd_stdout = json.dumps({"card10": {**card, "Card series": "Fixture AMD A"},
+                             "card2": {**card, "Card series": "Fixture AMD B"}})
+    updated_amd_stdout = json.dumps({
+        "card2": {**card, "Card series": "Fixture AMD B", "VRAM Total Used Memory (B)": "3145728",
+                  "Temperature (Sensor edge) (C)": "58"},
+        "card10": {**card, "Card series": "Fixture AMD A"},
+    })
+    amd_a = {"index": 2, "name": "Fixture AMD A", "total_mb": 8, "free_mb": 6,
+             "uuid": "card10", "power_draw_w": None, "power_limit_w": None, "temp_c": 52}
+    amd_b = {**amd_a, "index": 3, "name": "Fixture AMD B", "uuid": "card2"}
+    gpus = [alpha, {**beta, "index": 5}, amd_a, amd_b]
+    updated_gpus = [
+        {**alpha, "free_mb": 16384, "used_mb": 8192, "temp_c": 57},
+        {**amd_b, "index": 1, "free_mb": 5, "temp_c": 58},
+        amd_a,
+    ]
+
+    env = {**env, "ORACLE_CANONICAL": "models",
+           "ORACLE_SCAN_DIRS": json.dumps(["scan with space", "models"]), "ORACLE_CPU": "8",
+           "ORACLE_NVIDIA_STATUS": "0", "ORACLE_AMD_STATUS": "0",
+           "ORACLE_NVIDIA_STDOUT": nvidia_stdout, "ORACLE_AMD_STDOUT": amd_stdout}
+    markers = [scratch / "nvidia-invoked", scratch / "amd-invoked"]
+    for marker in markers:
+        marker.unlink(missing_ok=True)
+    boot = observe_registration(
+        scratch, {**env, "ORACLE_PHASE": "boot"}, "mixed GPUs",
+        [post_with_hardware(8, 8, 4, ordered_disks, gpus=gpus), {"end": "boot returned"}],
+    )[0]
+    for marker in markers:
+        if marker.read_bytes() != b"invoked\n":
+            raise SystemExit(f"Expected one mixed boot query in {marker.name}")
+        marker.unlink()
+    first, second, _ = observe_registration(
+        scratch, {**env, "ORACLE_PHASE": "heartbeat", "ORACLE_NVIDIA_INITIAL_STDOUT": nvidia_stdout,
+                  "ORACLE_AMD_INITIAL_STDOUT": amd_stdout, "ORACLE_NVIDIA_STDOUT": updated_nvidia_stdout,
+                  "ORACLE_AMD_STDOUT": updated_amd_stdout},
+        "changing mixed GPUs", [
+            post_with_hardware(7, 8, 4, ordered_disks[:1], gpus=gpus),
+            post_with_hardware(8, 8, 4, ordered_disks, gpus=updated_gpus),
+            {"end": "fixture complete"},
+        ],
+    )
+    for marker in markers:
+        if marker.read_bytes() != b"invoked\ninvoked\n":
+            raise SystemExit(f"Expected one mixed query per heartbeat in {marker.name}")
+    print("v0.9.7 source oracle passed: mixed GPU boot and 2 changing heartbeat posts", flush=True)
+
+    # The Rust adapters take absolute paths. Give each snapshot its own fake
+    # stdout so it can run without the Hemlock fixture's phase environment.
+    for name, nvidia, amd in (
+        ("mixed-initial", nvidia_stdout, amd_stdout),
+        ("mixed-updated", updated_nvidia_stdout, updated_amd_stdout),
+    ):
+        commands = scratch / name
+        commands.mkdir()
+        write_fake_nvidia(commands)
+        write_fake_amd(commands)
+        (commands / "nvidia-smi.stdout").write_text(nvidia, encoding="utf-8")
+        (commands / "rocm-smi.stdout").write_text(amd, encoding="utf-8")
+    return [
+        {**rust_sample(boot), "gpu_commands": str(scratch / "mixed-initial")},
+        {**rust_sample(first), "gpu_commands": str(scratch / "mixed-initial")},
+        {**rust_sample(second), "gpu_commands": str(scratch / "mixed-updated")},
+    ]
+
+
 def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin, rust_amd_test_bin):
     with tempfile.TemporaryDirectory(prefix="witchgrid-inventory-", dir="/tmp") as directory:
         scratch = Path(directory)
@@ -298,6 +372,10 @@ printf '%s' "$ORACLE_CPU_TEMP"
         cases = json.loads((TESTS / "fixtures/inventory_nvidia_cases.json").read_bytes())
         write_fake_nvidia(scratch / "bin")
         sequences = check_nvidia_registration(scratch, fixture_env, corpus["ordered"], cases)
+        write_fake_amd(scratch / "bin")
+        sequences["mixed GPU boot and changing heartbeats"] = check_mixed_registration(
+            scratch, fixture_env, corpus["ordered"], next(case for case in cases if case["name"] == "ordered")
+        )
         check_nvidia(scratch, env, cases, rust_nvidia_test_bin)
         check_amd(scratch, env, rust_amd_test_bin)
         if rust_test_bin is not None:
@@ -319,6 +397,9 @@ def write_fake_nvidia(commands):
 [ "$#" -eq 2 ] &&
 [ "$1" = "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu" ] &&
 [ "$2" = "--format=csv,noheader,nounits" ] || exit 64
+if [ -f "$0.stdout" ]; then
+    exec /bin/cat -- "$0.stdout"
+fi
 printf '%s\\n' invoked >> nvidia-invoked
 if [ -z "${ORACLE_ACTIVE-}" ] && [ "${ORACLE_NVIDIA_INITIAL_STDOUT+x}" ]; then
     printf '%s' "$ORACLE_NVIDIA_INITIAL_STDOUT"
@@ -364,25 +445,36 @@ def check_nvidia(scratch, env, cases, rust_test_bin):
     check_rust_inventory(rust_test_bin, scratch, env, "NVIDIA", observed)
 
 
-def check_amd(scratch, env, rust_test_bin):
-    cases = json.loads((TESTS / "fixtures/inventory_amd_cases.json").read_bytes())
-    commands = scratch / "amd-bin"
-    commands.mkdir()
-    empty_path = scratch / "amd-empty-bin"
-    empty_path.mkdir()
+def write_fake_amd(commands):
     fake = commands / "rocm-smi"
     fake.write_text(
         """#!/bin/sh
 [ "$#" -eq 6 ] && [ "$1" = --showmeminfo ] && [ "$2" = vram ] &&
 [ "$3" = --showproductname ] && [ "$4" = --showpower ] &&
 [ "$5" = --showtemp ] && [ "$6" = --json ] || exit 64
+if [ -f "$0.stdout" ]; then
+    exec /bin/cat -- "$0.stdout"
+fi
 printf '%s\\n' invoked >> amd-invoked
-printf '%s' "$ORACLE_AMD_STDOUT"
+if [ -z "${ORACLE_ACTIVE-}" ] && [ "${ORACLE_AMD_INITIAL_STDOUT+x}" ]; then
+    printf '%s' "$ORACLE_AMD_INITIAL_STDOUT"
+else
+    printf '%s' "$ORACLE_AMD_STDOUT"
+fi
 exit "$ORACLE_AMD_STATUS"
 """,
         encoding="utf-8",
     )
     fake.chmod(0o700)
+
+
+def check_amd(scratch, env, rust_test_bin):
+    cases = json.loads((TESTS / "fixtures/inventory_amd_cases.json").read_bytes())
+    commands = scratch / "amd-bin"
+    commands.mkdir()
+    empty_path = scratch / "amd-empty-bin"
+    empty_path.mkdir()
+    write_fake_amd(commands)
     invoked = scratch / "amd-invoked"
     observed = {}
     for case in cases:
