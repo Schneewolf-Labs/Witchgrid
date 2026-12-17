@@ -1235,3 +1235,38 @@ git diff --check
 ```
 
 Cargo passed 71 tests with six opt-in tests ignored. The focused oracle passed all nine source expectations and the opt-in Rust differential. Normal collection, boot and heartbeat remain unchanged. Native sampling, registration error handling, packaged hardware registration and real CP interoperability remain open. The broader registration and GPU source oracles and packaged runtime suite were outside this run.
+
+## Synthetic sysfs class links
+
+**2026-12-17 · Gate 3 partial · based on `c73d8af`.** The [standalone reader](src/inventory/linux/cpu_temp.rs) still requires an absolute, trusted, private fixture root that stays fixed during each call. In addition to ordinary directories, `class/hwmon/hwmon*` and `class/thermal/thermal_zone*` can each be one relative link of up to 1,024 bytes to `../../devices/...`. The reader checks the ordinary link's size before reading its target, then walks from the root through real directories only. It skips absolute targets, further `..` components, nested links, loops, missing targets and linked attributes. This assumes an ordinary static filesystem and offers no protection against concurrent replacement.
+
+The shared 1,024-entry scan budget includes unrelated entries and counts each hwmon alias's children again. Overflow discards the sample. Regular UTF-8 attributes still have a 256-byte limit with one extra byte read to detect overflow. [Rust-only tests](tests/inventory_cpu_temp.rs) cover those bounds, redirects and traversal into a fabricated sibling, invalid links and fallback. The shell has no such containment guarantee.
+
+The [source runner](tests/run_inventory_source.py) now builds the device files before creating class links. It retains all checksum, source relocation, stderr and result checks. The pinned v0.9.7 probe, built with Hemlock 2.16.0 and run with real `sh` and `cat`, produced 63 °C for linked platform hwmon, 66 °C for a CPU zone competing with PCI hwmon and 52 °C for thermal fallback with a dangling link and an implausible reading. Before the reader change, the first new Rust comparison failed at 96 °C versus 63 °C. Afterward all [12 trees](tests/fixtures/inventory_cpu_temp_cases.json) matched.
+
+Verification used Rust and Cargo 1.94.0 and Python 3.10.12. From the repository root, setup printed `/tmp/witchgrid-temp-links.fG11jIKi`. For a repeat run keep the new scratch path and use the test binary printed by Cargo.
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-temp-links.XXXXXXXX)
+printf '%s\n' "$scratch"
+mkdir -m 700 "$scratch"/{home,tmp,cargo,rustup}
+cp -a /tmp/witchgrid-temp-acquisition.M5ilwB75/cargo/registry "$scratch/cargo/"
+cd rust-agent
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" CARGO_TARGET_DIR="$scratch/target" \
+  PATH="$toolchain:/usr/bin:/bin" LANG=C /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check
+cargo clippy --offline -- -D warnings
+cargo clippy --offline --test inventory_cpu_temp -- -D warnings
+cargo test --offline
+/usr/bin/python3 -I tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc \
+  --cpu-temp-only "$CARGO_TARGET_DIR/debug/deps/inventory_cpu_temp-74b9c0d3038d3944"'
+git diff --check
+```
+
+All final checks exited 0 with no sandbox blocks. Cargo passed 74 tests and ignored six opt-in tests. The focused runner then passed the 12 source expectations and the opt-in Rust CPU differential on those same trees. Only fabricated trees were used. Runtime sampling and collection failure policy are unchanged. Live sysfs qualification, hardware registration and real CP interoperability remain open.
+
+Independent review on 2026-12-17 passed `bash reviews/witchgrid-inventory-correction-independent.sh`, followed by strict clippy for `inventory_cpu_temp` and the focused source runner with the absolute freshly built CPU test binary. Workspace evidence: `witchgrid-cpu-links-independent.log` and `.rc` (0). This reran fmt, default strict offline clippy plus inventory/CPU targets, offline tests, locked build, broader hardware/disk/GPU source expectations, three packaged OracleValidation tests and all 12 direct CPU acquisition differentials, with private HOME/TMPDIR and sanitized environment. Broader Rust registration/GPU comparisons, the full packaged runtime suite, all-target lint and merged-tree tests were not rerun. Reviewed all six changed files; source checksums and assertions were preserved. Starting HEAD c73d8af39 trial-merged cleanly against fetched main bf54c6156. No live collection or runtime integration is claimed.

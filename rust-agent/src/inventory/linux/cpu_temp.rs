@@ -3,17 +3,20 @@ use std::{
     fs::{self, File},
     io::Read,
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Component, Path, PathBuf},
 };
 
 use super::parse_cpu_temp;
 
 const MAX_ENTRIES: usize = 1024;
 const MAX_ATTRIBUTE_BYTES: u64 = 256;
+const MAX_LINK_BYTES: u64 = 1024;
 
-/// Read a trusted, static synthetic sysfs tree at an absolute path above `class/`.
-/// Skip links, nonregular files and attributes over 256 bytes. Return no sample
-/// if the scan exceeds 1,024 directory entries, including unrelated entries.
+/// Read a trusted, private, static synthetic sysfs tree at an absolute path above `class/`.
+/// Only `hwmon*` and `thermal_zone*` entries may link, once, to `../../devices/...` (up to
+/// 1,024 target bytes). All other directories must be real. Skip invalid entries and
+/// nonregular, non-UTF-8 or over-256-byte attributes. Return no sample above 1,024
+/// directory entries, counting unrelated entries and repeated scans of linked devices.
 pub fn read_cpu_temp(sysfs_root: &Path) -> Option<i32> {
     let class = sysfs_root.join("class");
     if !sysfs_root.is_absolute() || !is_dir(sysfs_root) || !is_dir(&class) {
@@ -23,10 +26,9 @@ pub fn read_cpu_temp(sysfs_root: &Path) -> Option<i32> {
     let mut remaining = MAX_ENTRIES;
     let mut output = String::new();
     for device in entries(&class.join("hwmon"), &mut remaining)? {
-        let path = device.path();
-        if !device.file_name().as_encoded_bytes().starts_with(b"hwmon") || !is_dir(&path) {
+        let Some(path) = sensor_dir(sysfs_root, &device, b"hwmon") else {
             continue;
-        }
+        };
         let Some(name) = attribute(&path.join("name")) else {
             continue;
         };
@@ -42,10 +44,7 @@ pub fn read_cpu_temp(sysfs_root: &Path) -> Option<i32> {
         }
     }
     for zone in entries(&class.join("thermal"), &mut remaining)? {
-        let path = zone.path();
-        let file = zone.file_name();
-        if file.as_encoded_bytes().starts_with(b"thermal_zone")
-            && is_dir(&path)
+        if let Some(path) = sensor_dir(sysfs_root, &zone, b"thermal_zone")
             && let Some(name) = attribute(&path.join("type"))
             && let Some(value) = attribute(&path.join("temp"))
         {
@@ -53,6 +52,39 @@ pub fn read_cpu_temp(sysfs_root: &Path) -> Option<i32> {
         }
     }
     parse_cpu_temp(&output)
+}
+
+fn sensor_dir(root: &Path, entry: &fs::DirEntry, prefix: &[u8]) -> Option<PathBuf> {
+    if !entry.file_name().as_encoded_bytes().starts_with(prefix) {
+        return None;
+    }
+    let path = entry.path();
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if metadata.is_dir() {
+        return Some(path);
+    }
+    // Ordinary, immutable fixture links report their byte length before read_link.
+    if !metadata.is_symlink() || !(1..=MAX_LINK_BYTES).contains(&metadata.len()) {
+        return None;
+    }
+    let target = fs::read_link(path).ok()?;
+    let relative = target.strip_prefix("../../devices").ok()?;
+    let mut dir = root.join("devices");
+    if relative.as_os_str().is_empty() || !is_dir(&dir) {
+        return None;
+    }
+    // Rebuild from the trusted root. Never follow the link or look up a child
+    // through an unchecked parent, even if a later ".." would come back inside.
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        dir.push(name);
+        if !is_dir(&dir) {
+            return None;
+        }
+    }
+    Some(dir)
 }
 
 fn is_dir(path: &Path) -> bool {

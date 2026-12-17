@@ -71,10 +71,18 @@ def check_cpu_temp(compiler, rust_test_bin):
             name = case["name"]
             root = scratch / name
             root.mkdir()
-            for file, contents in case["files"].items():
-                path = root / "class" / file
+            for base, files in (("class", case["files"]), ("devices", case.get("devices", {}))):
+                for file, contents in files.items():
+                    path = root / base / file
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(contents, encoding="utf-8")
+            # Only fabricated device targets go to the shell. Escape cases are Rust-only.
+            for entry, target in case.get("links", {}).items():
+                path = root / "class" / entry
+                if not (path.parent / target).resolve().is_relative_to(root / "devices"):
+                    raise SystemExit(f"Unexpected class link in {name}: {entry} -> {target}")
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(contents, encoding="utf-8")
+                path.symlink_to(target)
             result = subprocess.run(
                 [scratch / "temperature"], cwd=root, env=env, check=True,
                 capture_output=True, text=True, timeout=10,

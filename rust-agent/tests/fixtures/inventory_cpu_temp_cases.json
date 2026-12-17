@@ -101,5 +101,58 @@
       "thermal/thermal_zone2/temp": "-23000\n"
     },
     "source": null
+  },
+  {
+    "name": "linked-platform-hwmon",
+    "files": {
+      "thermal/thermal_zone0/type": "acpitz\n",
+      "thermal/thermal_zone0/temp": "96000\n"
+    },
+    "links": {
+      "hwmon/hwmon3": "../../devices/platform/coretemp.0/hwmon/hwmon3"
+    },
+    "devices": {
+      "platform/coretemp.0/hwmon/hwmon3/name": "coretemp\n",
+      "platform/coretemp.0/hwmon/hwmon3/temp1_input": "51600\n",
+      "platform/coretemp.0/hwmon/hwmon3/temp2_input": "63999\n",
+      "platform/coretemp.0/hwmon/hwmon3/temp2_max": "100000\n",
+      "platform/coretemp.1/hwmon/hwmon4/name": "coretemp\n",
+      "platform/coretemp.1/hwmon/hwmon4/temp1_input": "98000\n"
+    },
+    "source": 63
+  },
+  {
+    "name": "linked-cpu-zone-beats-pci-hwmon",
+    "files": {},
+    "links": {
+      "hwmon/hwmon1": "../../devices/pci0000:00/0000:00:18.3/hwmon/hwmon1",
+      "thermal/thermal_zone2": "../../devices/virtual/thermal/thermal_zone2"
+    },
+    "devices": {
+      "pci0000:00/0000:00:18.3/hwmon/hwmon1/name": "k10temp\n",
+      "pci0000:00/0000:00:18.3/hwmon/hwmon1/temp1_input": "58000\n",
+      "virtual/thermal/thermal_zone2/type": "x86_pkg_temp\n",
+      "virtual/thermal/thermal_zone2/temp": "66900\n"
+    },
+    "source": 66
+  },
+  {
+    "name": "linked-zone-fallback",
+    "files": {},
+    "links": {
+      "hwmon/hwmon0": "../../devices/platform/missing/hwmon/hwmon0",
+      "hwmon/hwmon1": "../../devices/platform/coretemp.0/hwmon/hwmon1",
+      "thermal/thermal_zone0": "../../devices/virtual/thermal/thermal_zone0",
+      "thermal/thermal_zone1": "../../devices/virtual/thermal/thermal_zone1"
+    },
+    "devices": {
+      "platform/coretemp.0/hwmon/hwmon1/name": "coretemp\n",
+      "platform/coretemp.0/hwmon/hwmon1/temp1_input": "121000\n",
+      "virtual/thermal/thermal_zone0/type": "acpitz\n",
+      "virtual/thermal/thermal_zone0/temp": "47200\n",
+      "virtual/thermal/thermal_zone1/type": "board\n",
+      "virtual/thermal/thermal_zone1/temp": "52700\n"
+    },
+    "source": 52
   }
 ]
