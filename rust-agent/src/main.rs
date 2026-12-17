@@ -122,6 +122,12 @@ fn absolute_env(key: &str) -> Result<PathBuf> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    run_agent(registration::Registration::from_env).await
+}
+
+async fn run_agent(
+    registration: impl FnOnce() -> Result<Option<registration::Registration>>,
+) -> Result<()> {
     let home = absolute_env("HOME")?;
     let data = absolute_env("WITCHGRID_DATA_DIR")?;
     let declarations = absolute_env("WITCHGRID_LOCAL_SERVICES")?;
@@ -141,7 +147,7 @@ async fn main() -> Result<()> {
     let heartbeat_interval = registration::heartbeat_interval(
         &std::env::var_os("WITCHGRID_HEARTBEAT_SECONDS").unwrap_or_default(),
     )?;
-    let registration = registration::Registration::from_env().unwrap_or_else(|_| {
+    let mut registration = registration().unwrap_or_else(|_| {
         eprintln!("[register] cannot build loopback registration, continuing");
         None
     });
@@ -149,7 +155,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
     let addr = listener.local_addr()?;
     let mut agent = Supervisor::open(capabilities, data, declarations, home, node, addr.port())?;
-    if let Some(registration) = &registration {
+    if let Some(registration) = &mut registration {
         registration.send(agent.registration().ok()).await;
     }
     agent.reconcile()?;

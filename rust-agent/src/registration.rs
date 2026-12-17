@@ -3,14 +3,19 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Request, header};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::env;
 use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
+use witchgrid_rust_agent::inventory::Inventory;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+// Accept only successful CPU-only snapshots. A native collector needs a separate
+// policy for deciding what to do when sampling fails.
+type HardwareSampler = Box<dyn FnMut() -> Inventory<'static> + Send>;
 
 pub fn heartbeat_interval(value: &OsStr) -> Result<Duration> {
     if value.is_empty() {
@@ -36,6 +41,7 @@ pub struct Registration {
     agent_url: String,
     hostname: String,
     credential: Option<(HeaderValue, String)>,
+    hardware: Option<HardwareSampler>,
 }
 
 impl Registration {
@@ -68,12 +74,20 @@ impl Registration {
             agent_url,
             hostname,
             credential,
+            hardware: None,
         }))
     }
 
-    fn request(&self, mut payload: Value) -> Result<Request<Body>> {
+    fn request(&mut self, mut payload: Value) -> Result<Request<Body>> {
         payload["hostname"] = self.hostname.as_str().into();
         payload["agent_url"] = self.agent_url.as_str().into();
+        if let Some(sample) = &mut self.hardware {
+            let mut hardware = serde_json::to_value(sample())?;
+            hardware["role"] = json!("cpu");
+            hardware["gpus"] = json!([]);
+            payload["role"] = hardware["role"].clone();
+            payload["hardware"] = hardware;
+        }
         let mut request = Request::post(format!("http://{}/register", self.cp))
             .header(header::CONTENT_TYPE, "application/json");
         if let Some((bearer, secret)) = &self.credential {
@@ -83,7 +97,7 @@ impl Registration {
         Ok(request.body(Body::from(serde_json::to_vec(&payload)?))?)
     }
 
-    pub async fn send(&self, payload: Option<Value>) {
+    pub async fn send(&mut self, payload: Option<Value>) {
         let Some(request) = payload.and_then(|payload| self.request(payload).ok()) else {
             eprintln!("[register] cannot build loopback registration, continuing");
             return;
@@ -102,7 +116,7 @@ impl Registration {
         }
     }
 
-    pub async fn heartbeat_loop(self, state: Shared, interval: Duration) {
+    pub async fn heartbeat_loop(mut self, state: Shared, interval: Duration) {
         loop {
             // The release sleeps before each heartbeat, including after failures.
             sleep(interval).await;
@@ -149,6 +163,82 @@ mod tests {
             "https://127.0.0.1:8765",
         ] {
             assert!(loopback(url).is_none(), "{url}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run_inventory_source.py supplies the pinned source observations and private paths"]
+    async fn injected_hardware_matches_source_over_loopback() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use tokio::{net::TcpListener, sync::mpsc};
+        use witchgrid_rust_agent::inventory::linux::{SysinfoSample, collect_with};
+
+        let expected: [Value; 2] = serde_json::from_reader(std::io::stdin().lock()).unwrap();
+        assert_ne!(expected[0]["hardware"], expected[1]["hardware"]);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake loopback CP");
+        // The source's ordered boot has both scans. Its first heartbeat sees
+        // just the canonical path before the fixture switches the live scans.
+        let mut samples = [(8, &["scan with space", "models"][..]), (7, &[][..])].into_iter();
+        let registration = Registration {
+            cp: listener.local_addr().unwrap(),
+            agent_url: "http://127.0.0.1:8766".into(),
+            hostname: "fixture".into(),
+            credential: None,
+            hardware: Some(Box::new(move || {
+                let (cpu, scans) = samples.next().expect("boot and first heartbeat samples");
+                let mut ram = [
+                    SysinfoSample {
+                        totalram: 4097,
+                        freeram: 0,
+                        bufferram: 0,
+                        mem_unit: 2048,
+                    },
+                    SysinfoSample {
+                        totalram: 0,
+                        freeram: 3073,
+                        bufferram: 1023,
+                        mem_unit: 1024,
+                    },
+                ]
+                .into_iter();
+                collect_with(
+                    Some("models"),
+                    scans,
+                    || cpu,
+                    || Ok(ram.next().unwrap()),
+                    |_| true,
+                    |_| Some(include_str!("../tests/fixtures/inventory_df.txt").into()),
+                )
+                .expect("nominal injected sample")
+            })),
+        };
+
+        let (sent, mut received) = mpsc::channel(2);
+        let cp = Router::new()
+            .route(
+                "/register",
+                post(
+                    async |State(sent): State<mpsc::Sender<Value>>, Json(payload): Json<Value>| {
+                        sent.send(payload).await.unwrap();
+                    },
+                ),
+            )
+            .with_state(sent);
+        let check_posts = async {
+            for source in expected {
+                let payload = received.recv().await.unwrap();
+                assert_eq!(payload["role"], source["role"]);
+                assert_eq!(payload["hardware"], source["hardware"]);
+            }
+        };
+        tokio::select! {
+            result = crate::run_agent(|| Ok(Some(registration))) => panic!("agent stopped: {result:?}"),
+            result = axum::serve(listener, cp) => panic!("fake CP stopped: {result:?}"),
+            result = timeout(Duration::from_secs(8), check_posts) => result.expect("boot and heartbeat POSTs"),
         }
     }
 }

@@ -117,6 +117,7 @@ def check_registration(scratch, env, corpus):
             name = f"{kind}-{field}"
             cases.append((name, {"ORACLE_RAM": name}, "models", [], outcome))
 
+    ordered_posts = []
     for phase in ("boot", "heartbeat"):
         for name, samples, canonical, scans, outcome in cases:
             expected = []
@@ -149,10 +150,13 @@ def check_registration(scratch, env, corpus):
                     f"Observed exit {result.returncode}, stderr {result.stderr!r}, "
                     f"stdout {result.stdout!r}"
                 )
+            if name == "ordered":
+                ordered_posts.append(observed[0]["payload"])
     print(f"v0.9.7 source oracle passed: {len(cases)} hardware cases each at boot and heartbeat")
+    return ordered_posts
 
 
-def run_oracle(compiler, corpus):
+def run_oracle(compiler, corpus, rust_test_bin):
     with tempfile.TemporaryDirectory(prefix="witchgrid-inventory-", dir="/tmp") as directory:
         scratch = Path(directory)
         for name in ("home", "tmp", "bin", "models", "scan with space", "failed", "header-only"):
@@ -199,8 +203,26 @@ fi
         actual = json.loads(subprocess.check_output(
             ["./inventory-source"], cwd=scratch, env=fixture_env, timeout=20
         ))
-        check_registration(scratch, fixture_env, corpus)
-        return actual
+        ordered_posts = check_registration(scratch, fixture_env, corpus)
+        check_disks(actual, corpus)
+        if rust_test_bin is not None:
+            for name in ("data", "declarations"):
+                (scratch / name).mkdir()
+            test = "registration::tests::injected_hardware_matches_source_over_loopback"
+            result = subprocess.run(
+                [rust_test_bin, "--ignored", "--exact", test],
+                cwd=scratch, env={**env, "WITCHGRID_DATA_DIR": str(scratch / "data"),
+                                  "WITCHGRID_LOCAL_SERVICES": str(scratch / "declarations"),
+                                  "WITCHGRID_NODE_ID": "inventory-fixture",
+                                  "WITCHGRID_HEARTBEAT_SECONDS": "1"},
+                input=json.dumps([{key: post[key] for key in ("role", "hardware")}
+                                  for post in ordered_posts]),
+                text=True, capture_output=True, start_new_session=True, timeout=15,
+            )
+            if result.returncode or f"test {test} ... ok" not in result.stdout:
+                raise SystemExit(f"Rust loopback test exit {result.returncode}\n"
+                                 f"{result.stdout}{result.stderr}")
+            print(result.stdout, end="")
 
 
 def expected_case(case):
@@ -215,22 +237,7 @@ def expected_case(case):
     ]}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("hemlockc", type=Path, help="absolute path to the pinned compiler")
-    compiler = parser.parse_args().hemlockc
-    if not compiler.is_absolute() or not compiler.is_file():
-        parser.error("hemlockc must be an absolute path to an existing file")
-    if hashlib.sha256(compiler.read_bytes()).hexdigest() != COMPILER_SHA256:
-        parser.error("hemlockc checksum differs from the pinned build")
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
-        parser.error("the pinned runtime and injected syscall fixture require Linux x86-64")
-    runtime = compiler.parent / "libhemlock_runtime.a"
-    if not runtime.is_file() or hashlib.sha256(runtime.read_bytes()).hexdigest() != RUNTIME_SHA256:
-        parser.error("libhemlock_runtime.a beside hemlockc must match the pinned build")
-
-    corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
-    actual = run_oracle(compiler, corpus)
+def check_disks(actual, corpus):
     expected = {
         "ordered": corpus["ordered"],
         "cases": {case["name"]: expected_case(case) for case in corpus["cases"]},
@@ -241,6 +248,30 @@ def main():
             f"\nObserved {json.dumps(actual, sort_keys=True)}"
         )
     print(f"v0.9.7 source oracle passed: ordered batch and {len(expected['cases'])} disk cases")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("hemlockc", type=Path, help="absolute path to the pinned compiler")
+    parser.add_argument("--rust-test-bin", type=Path,
+                        help="absolute path to the Rust agent's Cargo unit test executable")
+    args = parser.parse_args()
+    compiler = args.hemlockc
+    if not compiler.is_absolute() or not compiler.is_file():
+        parser.error("hemlockc must be an absolute path to an existing file")
+    if args.rust_test_bin is not None and (not args.rust_test_bin.is_absolute()
+                                         or not args.rust_test_bin.is_file()):
+        parser.error("--rust-test-bin must be an absolute path to an existing file")
+    if hashlib.sha256(compiler.read_bytes()).hexdigest() != COMPILER_SHA256:
+        parser.error("hemlockc checksum differs from the pinned build")
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        parser.error("the pinned runtime and injected syscall fixture require Linux x86-64")
+    runtime = compiler.parent / "libhemlock_runtime.a"
+    if not runtime.is_file() or hashlib.sha256(runtime.read_bytes()).hexdigest() != RUNTIME_SHA256:
+        parser.error("libhemlock_runtime.a beside hemlockc must match the pinned build")
+
+    corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
+    run_oracle(compiler, corpus, args.rust_test_bin)
 
 
 if __name__ == "__main__":
