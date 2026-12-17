@@ -340,6 +340,7 @@ fn graceful_stop_drains_the_descendant_and_leaves_the_other_group_alive() {
 fn watchdog_and_repeat_leave_the_pending_stop_in_control() {
     let mut lab = Lab::new();
     lab.declare("service", PORT, "drain", "repeat");
+    lab.declare("sentinel", PORT, "drain", "same-port");
     let service = lab.service("service", PORT, &[]);
     lab.read_ready("service");
     let agent = lab.agent();
@@ -352,6 +353,14 @@ fn watchdog_and_repeat_leave_the_pending_stop_in_control() {
     agent.reconcile().unwrap();
     let repeat = agent.stop(stop(&service, 0.0)).err().unwrap();
     assert_eq!(repeat.status, StatusCode::NOT_FOUND);
+    // Neither fixture binds a socket. The pending stop itself must reserve
+    // the port, even for a different profile and after the group exits.
+    let assert_reserved = |agent: &mut Supervisor| {
+        let error = agent.start(start("sentinel", PORT, &[])).unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.message, "port is still held by a stopping service");
+    };
+    assert_reserved(agent);
     let rows = agent.list().unwrap();
     assert_eq!(rows[0]["id"], id);
     assert_eq!(rows[0]["state"], "stopping");
@@ -359,6 +368,7 @@ fn watchdog_and_repeat_leave_the_pending_stop_in_control() {
     assert_eq!(agent.db.identity(id).unwrap(), Some(identity));
 
     pending.terminate();
+    assert_reserved(agent);
     let report = agent.finish_stop(pending).unwrap();
     assert!(report.gone && !report.killed);
     agent.reconcile().unwrap();

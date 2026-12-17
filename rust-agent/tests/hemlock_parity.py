@@ -882,7 +882,7 @@ class LongGraceRelease(unittest.TestCase):
         self.assertEqual(lab.inspect(port)["pgid"], record["pid"])
         return record
 
-    def check_stopped(self, lab, record, *, killed=False):
+    def check_stopped(self, lab, record, *, killed=False, expected_processes=2):
         self.assertEqual(lab.call("GET", "/services"), (200, []))
         row = lab.row(record["id"])
         self.assertEqual(row["state"], "stopped")
@@ -890,7 +890,7 @@ class LongGraceRelease(unittest.TestCase):
         self.assertTrue((lab.root / "work/draining").exists())
         self.assertEqual((lab.root / "work/drained").exists(), not killed)
         markers = list(lab.markers())
-        self.assertEqual(len(markers), 2)
+        self.assertEqual(len(markers), expected_processes)
         self.assertFalse(any(lab.marker_alive(rec) for _, rec in markers))
 
     def test_long_grace_and_short_escalation(self):
@@ -952,9 +952,65 @@ class LongGraceRelease(unittest.TestCase):
                     self.assertEqual(lab.row(record["id"])["stopped_at"], row["stopped_at"])
 
     def test_repeat_during_drain_across_watchdog_tick(self):
+        self.check_during_drain(same_port=False)
+
+    def test_same_port_during_drain_across_watchdog_tick(self):
+        self.check_during_drain(same_port=True)
+
+    def check_port_conflict(self, lab, engine, result, elapsed, markers):
+        if engine == "rust":
+            self.assertLess(elapsed, 2, result)
+            self.assertEqual(result, (409, {"error": "port is still held by a stopping service"}))
+            self.assertCountEqual(list(lab.markers()), markers)
+            return []
+
+        # v0.9.7 tries to spawn. Account for the failed group explicitly so
+        # a transient duplicate launch cannot pass as a pre-spawn refusal.
+        status, body = result
+        self.assertEqual(status, 502, body)
+        self.assertIn(f"[Errno {errno.EADDRINUSE}]", body["error"])
+        failed = [entry for entry in lab.markers() if entry not in markers]
+        self.assertEqual(len(failed), 2, failed)
+        [leader] = [m["pid"] for _, m in failed if m["pgid"] == m["pid"]]
+        self.assertTrue(body["error"].startswith(f"spawn died immediately (pid {leader} "))
+        for _, marker in failed:
+            self.assertEqual(marker["pgid"], leader)
+            self.assertFalse(lab.marker_alive(marker))
+        return failed
+
+    def check_port_reuse(self, lab, contender, stopped, previous):
+        port = contender["port"]
+        status, created = lab.call("POST", "/services", contender)
+        self.assertEqual(status, 201, created)
+        self.assertNotEqual(created["id"], stopped["id"])
+        self.assertEqual((created["profile"], created["port"]), (contender["profile_name"], port))
+        worker = lab.inspect(port)
+        leader = created["pid"]
+        self.assertEqual((worker["bind"], worker["pgid"]), (["127.0.0.1", port], leader))
+        self.assertNotEqual(worker["pid"], leader)
+        fresh = [entry for entry in lab.markers() if entry not in previous]
+        self.assertCountEqual([(m["pid"], m["pgid"]) for _, m in fresh], [(leader, leader), (worker["pid"], leader)])
+        self.assertTrue(all(lab.marker_alive(m) for _, m in fresh))
+        status, rows = lab.call("GET", "/services")
+        self.assertEqual(status, 200)
+        self.assertEqual([(r["id"], r["pid"], r["port"], r["state"], r["alive"]) for r in rows],
+                         [(created["id"], leader, port, "running", True)])
+        with lab.read_db() as db:
+            self.assertCountEqual(db.execute("select id, state, restart_count from services").fetchall(),
+                                  [(stopped["id"], "stopped", 0), (created["id"], "running", 0)])
+        self.assertEqual(durable_fields(lab.row(stopped["id"])), stopped)
+        status, report = request(lab.agent_port, "POST", "/services/stop",
+                                 {"id": created["id"], "report": True}, timeout=12)
+        self.assertEqual(status, 200, report)
+        self.assertEqual((report["pid"], report["gone"], report["killed"]), (leader, True, False))
+        self.assertEqual(lab.call("GET", "/services"), (200, []))
+        self.assertCountEqual(list(lab.markers()), previous + fresh)
+        self.assertFalse(any(lab.marker_alive(m) for _, m in lab.markers()))
+
+    def check_during_drain(self, *, same_port):
         for engine in ("hemlock", "rust"):
             with self.subTest(engine=engine), fixture() as lab:
-                drain = 5
+                drain = 6 if same_port else 5
                 record = self.launch(lab, engine, drain, hemlock_heartbeat=1)
                 service_id, pid, port = record["id"], record["pid"], record["port"]
                 worker = lab.inspect(port)["pid"]
@@ -986,18 +1042,31 @@ class LongGraceRelease(unittest.TestCase):
                     baseline = len(lab.server.registrations)
                     # Cross a one-second watchdog interval and a SQLite timestamp boundary.
                     time.sleep(1.25)
+                    if same_port:
+                        # Use a different profile to isolate the port reservation.
+                        contender = placement(port, []) | {"profile_name": "same-port"}
+                        deadline(lambda: len(lab.server.registrations) > baseline, limit=2)
+                        self.assertCountEqual(list(lab.markers()), markers)
                     repeat = time.monotonic()
-                    result = lab.call("POST", path, payload | {"grace_s": 0})
+                    result = (lab.call("POST", "/services", contender) if same_port else
+                              lab.call("POST", path, payload | {"grace_s": 0}))
                     repeat_s = time.monotonic() - repeat
-                    self.assertLess(repeat_s, 2, result)
-                    self.assertEqual(result, (404, {"error": "not found"}))
+                    failed = []
+                    if same_port:
+                        failed = self.check_port_conflict(lab, engine, result, repeat_s, markers)
+                    else:
+                        self.assertLess(repeat_s, 2, result)
+                        self.assertEqual(result, (404, {"error": "not found"}))
                     deadline(lambda: len(lab.server.registrations) >= baseline + 2, limit=2.5)
                     status, rows = lab.call("GET", "/services")
                     self.assertEqual(status, 200)
-                    self.assertEqual([(r["id"], r["pid"], r["state"], r["alive"], r["stopped_at"]) for r in rows],
-                                     [(service_id, pid, "stopping", False, stopped["stopped_at"])])
+                    self.assertEqual([(r["id"], r["pid"], r["port"], r["state"], r["alive"], r["stopped_at"]) for r in rows],
+                                     [(service_id, pid, port, "stopping", False, stopped["stopped_at"])])
                     self.assertEqual(select.select([first.sock], [], [], 0)[0], [], "first stop replied during drain")
                     self.assertFalse((lab.root / "work/drained").exists())
+                    self.assertCountEqual(list(lab.markers()), markers + failed)
+                    with lab.read_db() as db:
+                        self.assertEqual(db.execute("select id from services").fetchall(), [(service_id,)])
                     self.assertEqual(durable_fields(lab.row(service_id)), stopped)
                     self.assertEqual(identities(), identity)
                     for _, marker in markers:
@@ -1013,21 +1082,24 @@ class LongGraceRelease(unittest.TestCase):
                     self.assertFalse(report["killed"] or report["sigterm_unreceivable"])
                     self.assertGreaterEqual(elapsed, drain)
                     self.assertGreaterEqual(report["waited_s"], drain - 0.01)
-                    print(json.dumps({"engine": engine, "repeat_s": repeat_s, "first_s": elapsed,
-                                      "repeat": result, "first": report}), flush=True)
+                    action = "same_port" if same_port else "repeat"
+                    print(json.dumps({"engine": engine, action + "_s": repeat_s, "first_s": elapsed,
+                                      action: result[0] if same_port else result, "first": report}), flush=True)
 
                 self.assertEqual(draining.stat().st_mtime_ns, term)
                 self.assertEqual((lab.root / "work/drained").read_text(), "done")
                 self.assertEqual(identities(), [] if engine == "rust" else identity)
                 baseline = len(lab.server.registrations)
                 deadline(lambda: len(lab.server.registrations) >= baseline + 2, limit=5)
-                self.check_stopped(lab, record)
-                self.assertCountEqual(list(lab.markers()), markers)
+                self.check_stopped(lab, record, expected_processes=2 + len(failed))
+                self.assertCountEqual(list(lab.markers()), markers + failed)
                 self.assertEqual(durable_fields(lab.row(service_id)), stopped)
                 with lab.read_db() as db:
                     self.assertEqual(db.execute("select id from services").fetchall(), [(service_id,)])
                 with self.assertRaises(ConnectionRefusedError):
                     request(port, "GET", "/inspect", timeout=0.7)
+                if same_port:
+                    self.check_port_reuse(lab, contender, stopped, markers + failed)
 
 
 class StartupReadinessRelease(unittest.TestCase):

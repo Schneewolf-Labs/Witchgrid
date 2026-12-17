@@ -1923,3 +1923,52 @@ git diff --check
 Formatting, strict offline Clippy, Cargo tests (75 passed, six opt-in inventory tests ignored, zero failed), the locked build and `git diff --check` exited 0.
 
 Independent reviewer verification repeated `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (75 passed, six ignored) and `cargo build --offline --locked` successfully. With sanitized private HOME/data/declarations, `python3 -I tests/hemlock_parity.py OracleValidation LongGraceRelease StopDispatchRelease ReleaseParity` passed 10 tests in 189.405 s, exit 0, against checksum-pinned packaged v0.9.7. Reviewer logs and rc: `reviews/witchgrid-repeat-stop-independent.{log,rc}` in the Oxana workspace. Pre-fix and 18-second threshold observations above were reviewed from code-agent logs, not independently rerun. The full packaged suite, merged-tree runtime and all-target lint were not run. The starting commit trial-merged cleanly into freshly fetched main `bf54c6156`. Next bounded stage: check a same-port start during an active drain, preserving group identity and port reservation; CP grace forwarding remains separate.
+
+## Same-port start during a watchdog tick
+
+**2026-12-17 · Gate 4 partial · clean starting HEAD `0e50075c344c1e2835b114c7d57a0539ff4b4a92`.** Before editing the repository, a private probe launched a fake wrapper and loopback worker with Rust, then either kept Rust or handed the group to packaged v0.9.7. After TERM, 1.25 s and a new registration, a second profile requested the same port with `POST /services`. The different name isolates port ownership from duplicate-profile rules. The first stop requested 120 s grace for a six-second drain with one-second heartbeats and auto-restart enabled.
+
+| Pre-change observation | Packaged v0.9.7 | Rust |
+| --- | --- | --- |
+| Competing start during the drain | 502 in 2.002 s. A second wrapper and worker started and exited on `EADDRINUSE`. | 409 in 1.3 ms with `port is still held by a stopping service`. No extra launch. |
+| Original stop | 200 in 6.203 s, graceful | 200 in 6.037 s, graceful |
+| Same request after cleanup | 201, new group served the original port | 201, new group served the original port |
+
+**Decision.** Keep Rust’s existing reservation. [Hemlock’s local spawn](../agent/services.hml#L982) attempts a launch before [checking child survival](../agent/services.hml#L900). Its bind failure prevented publication in this fixture. [Rust placement](src/supervisor.rs#L404) rejects the start when [the pending stop owns the group](src/supervisor.rs#L285). Reproducing the extra spawn would violate the safety requirement. The 409/502 difference remains open for review. This increment leaves the runtime and [long-drain safety policy](#repeated-stop-during-a-watchdog-tick) unchanged.
+
+**Regression.** The [same-port case](tests/hemlock_parity.py#L957) shares the repeat-stop checks. While the first response is pending, both original processes must retain their PIDs, group, session and start ticks. The stored boot identity, TERM marker, stopped row and stop timestamp must stay unchanged across heartbeats, with zero restarts and one non-routable `stopping` listing. Only the package produces two extra launch markers. The test ties them to the group named in the 502 and verifies both processes are gone. Neither agent publishes another row during the drain.
+
+After the graceful report, two more heartbeats, group cleanup, an empty listing and a refused connection, the identical request must create exactly one new wrapper and worker, serve the original port and stop cleanly. The original stopped row remains unchanged. The [Rust unit test](src/supervisor_tests.rs#L340) runs reconcile explicitly because Rust’s registration and watchdog timers are independent. Its workers never bind. It checks reservation both after reconcile and after group exit before `finish_stop`.
+
+### Verification and replay
+
+Linux `7.2.10-sabre+` x86-64, Rust/Cargo 1.94.0, Python 3.10.12. Private scratch `/tmp/witchgrid-same-port.RME4nKXB` retains `observe.py`, its executable copy of [fake_service.py](tests/fake_service.py), and logs. The sandbox denied the fake CP socket before startup (`before.log`, EPERM). Python runs used approved loopback access with disposable fixtures under `/tmp/witchgrid-parity-*`. The package matched SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`. The debug binary had SHA-256 `cfc94fe2ec1a1127f1942865f3d3f7953e33d4e4f225bc66049fb5c2071510cd` before and after the test changes.
+
+The probe (`probe.log`), formatting, strict offline Clippy, Cargo tests (75 passed, six opt-in tests ignored), locked build (`cargo.log`) and focused same-port replay (`same-port.log`, four tests in 36.936 s) exited 0. The standalone replay measured a packaged 502 in 2.001 s and Rust 409 in 1.27 ms. The repository regression uses the repository worker directly and can run without the optional scratch probe.
+
+The combined focused run (`oracle.log`) passed all 11 tests in 225.803 s, exit 0. It covered validation, disconnect, invalid grace, long grace and short escalation, repeat stop, same-port contention and reuse, stop dispatch and both handoffs. The same-port requests returned 502 in 2.002 s on the package and 409 in 1.44 ms on Rust. Both stops completed gracefully. `git diff --check` passed. The full packaged suite and merged-tree runtime were outside this increment.
+
+Independent review (2026-12-17) confirmed the source/test diff and repeated `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (75 passed, six ignored), and `cargo build --offline --locked`; all exited 0. With sanitized private HOME/data/declarations, `python3 -I tests/hemlock_parity.py OracleValidation LongGraceRelease StopDispatchRelease ReleaseParity` passed all 11 tests in 226.055 s, exit 0. The 409-without-spawn versus 502-after-failed-spawn difference reproduced; assertions track the reference-only failed group explicitly rather than relaxing existing no-duplicate checks. Logs/rc: `reviews/witchgrid-port-drain-independent.{log,rc}` in the Oxana workspace. The previous writer had exited; its promised final result file was absent, so review relied on the actual diff, retained logs and independent rerun. Starting HEAD trial-merged cleanly into fetched main `bf54c6156`; merged-tree runtime was not tested. No runtime behavior changed in this increment. The mismatch remains an unapproved deviation, not a closed parity gate. Next bounded slice: CP stop grace forwarding and its isolated fake-agent contract test, separately reviewed from agent behavior.
+
+```bash
+set -e
+cd /home/nbeerbower/Projects/Witchgrid/rust-agent
+umask 077
+probe=/tmp/witchgrid-same-port.RME4nKXB
+scratch=$(mktemp -d /tmp/witchgrid-same-port.XXXXXXXX)
+mkdir -m 700 "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+sha256sum "$oracle"
+private=(env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations")
+rust=("${private[@]}" CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C /usr/bin/setsid --wait /bin/bash -ec)
+python=("${private[@]}" PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I)
+"${rust[@]}" 'rustc -V && cargo -V && /usr/bin/python3 -V && uname -srmo && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+"${python[@]}" "$probe/observe.py"
+"${rust[@]}" 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+"${python[@]}" tests/hemlock_parity.py OracleValidation LongGraceRelease.test_same_port_during_drain_across_watchdog_tick
+"${python[@]}" tests/hemlock_parity.py OracleValidation LongGraceRelease StopDispatchRelease ReleaseParity
+git diff --check
+```
