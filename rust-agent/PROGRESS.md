@@ -588,7 +588,7 @@ The [release tests](tests/hemlock_parity.py#L1391) use temporary state, a fake l
 - Unset and empty secrets allow reads and writes. Missing and incorrect credentials leave health public and protected requests unauthorized. Malformed writes reach extraction only after authentication.
 - Hemlock uses the first matching decoded member, truncates keys at NUL and converts non-null tokens to text. The two agents agree on the tested string, integer, array and object examples. A valid fallback with a duplicate decoded key in an ignored object still produces Rust's approved 422 and leaves settings unchanged. Hemlock accepts that write. Rust also rejects ambiguous keys inside a container used as the credential. Arbitrary malformed JSON and coercions remain unqualified.
 - Denied settings and service writes leave the setting, stored rows, launch markers, listener and running fake worker unchanged. An authenticated create preserves the pinned signed-zero profile bytes and listing fingerprint. A valid stop succeeds. The tests check normal response bodies and headers, agent logs, SQLite dumps and worker inspection for fixture credentials and verify that the worker did not inherit the secret.
-- Query credentials never authorize these routes. The release matches the full request target and returns 404 for the tested query-bearing requests. Axum matches the path and returns 401 without header or body credentials. An unmatched method on `/settings` returns 404 in Hemlock and 405 in Rust. Both return 404 for `/profiles`. Routing remains unchanged.
+- Query credentials never authorize these routes. The release matched the full target and returned 404 for the tested queries. Rust initially returned 401 without header or body credentials and 405 for `DELETE /settings`. Both returned 404 for `/profiles`. The [settings dispatch follow-up](#agent-settings-http-dispatch) supersedes the two `/settings` differences only.
 
 ### Body limit evidence
 
@@ -1364,3 +1364,34 @@ git diff --check
 **Next gate.** Review the HEAD body and `Date` differences before claiming full health wire parity. The full packaged suite and merged-tree tests were outside this run. The previously reported clean trial merge with `bf54c6156` covers the starting commit only.
 
 Independent publication review on 2026-12-17 inspected all four changed files and the prior independent exit-0 log, then reran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (74 passed, six opt-in ignored), `cargo build --offline --locked`, and the six focused Python tests above under sanitized private HOME/TMPDIR with the checksum-pinned packaged oracle. All passed (Python: 4.986 s); `git diff --check` passed. Commands, output and exit 0 are saved in workspace `reviews/witchgrid-healthz-publication.{log,rc}`. No existing assertions were weakened. Both wire differences remain explicitly unapproved. Full packaged regression, all-target lint and merged-tree execution were not rerun.
+
+## Agent settings HTTP dispatch
+
+Independent review on 2026-12-17 inspected the route, test and documentation diffs and reran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline`, and `cargo build --offline --locked`, all exit 0. Under private HOME/TMPDIR, checksum-pinned packaged `OracleValidation SettingsDispatchRelease SettingsHandoffRelease InboundAuthRelease HealthzRelease` passed all 13 tests in 25.464 s. Workspace evidence: `reviews/witchgrid-settings-dispatch-independent.{log,rc}`. Existing mismatch assertions were tightened to common 404 expectations, not weakened. Full packaged regression and merged-tree execution remain unrun; HEAD/Date/401 reason-phrase differences remain unapproved.
+
+**2026-12-17 · Gate 3 partial · based on `139fa3ac0`.** Before edits, a raw HTTP/1.1 probe compared Rust with packaged v0.9.7 Linux x86-64 (SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`). Hemlock matched only bare GET and PUT, then checked auth. Even an empty query returned JSON 404 without a challenge. Rust returned 401 or reached the handler, including a query PUT that changed the private SQLite value with auth off or a valid bearer. HEAD reached GET or auth. Other tested method misses gave 405 with `Allow`. Rust also left connections open.
+
+[SettingsDispatchRelease](tests/hemlock_parity.py) checks unset, empty and enabled secrets, bare 200 reads and writes, challenged 401s, empty and populated queries, bearer and body credentials, a malformed query PUT and eight method misses. It checks status lines, headers, bytes, EOF, GET readback and stored `false`. [The route](src/main.rs) now rejects misses before auth and JSON extraction, returns `{"error":"not found"}` without `Allow` or a challenge, and closes each settings connection. The two existing auth cases now require 404 from both agents. Payload handling and persistence are unchanged. On a fresh database Hemlock seeds `true` and Rust defaults to true without a row.
+
+**Unapproved wire differences.** Hemlock sends 21 error bytes on HEAD. Rust keeps the length but suppresses the body, adds Hyper's `Date` and sends `401 Unauthorized` where Hemlock sends `401 OK`. No global transport changes. The full packaged suite was outside this run.
+
+The sandbox denied the initial fake CP socket (`EPERM`) before startup. Approved loopback runs used private temporary state and checksum-verified copies. Before the Rust change, `OracleValidation SettingsDispatchRelease` passed all Hemlock cases and failed three Rust subtests on missing `Connection: close` (exit 1). The same command then passed all four tests in 3.397 s. The focused run below passed 12 tests in 24.307 s, including both handoffs and all six inbound auth tests. Formatting, strict Clippy, offline tests (74 passed, six opt-in ignored), locked build and diff check all exited 0.
+
+The verification commands ran from `rust-agent/` with Rust and Cargo 1.94.0 and Python 3.10.12.
+
+```bash
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-settings.XXXXXXXX)
+mkdir -m 700 "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation SettingsDispatchRelease SettingsHandoffRelease InboundAuthRelease
+git diff --check
+```

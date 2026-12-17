@@ -1646,8 +1646,8 @@ class InboundAuthRelease(unittest.TestCase):
                                "Bearer " + self.wrong, "Bearer " + self.digest, self.bearer + "x"):
                     self.call(lab, "GET", "/settings", auth=header, status=401)
                 self.call(lab, "GET", "/profiles", status=404)
-                self.call(lab, "DELETE", "/settings", status=404 if engine == "hemlock" else 405)
-                # Hemlock matches the full request target. Axum routes on the path alone.
+                self.call(lab, "DELETE", "/settings", status=404)
+                # /services still matches only the path in Rust.
                 for token in (self.secret, self.digest):
                     self.call(lab, "GET", "/services?token=" + token,
                               status=404 if engine == "hemlock" else 401)
@@ -1748,8 +1748,7 @@ class InboundAuthRelease(unittest.TestCase):
                 with lab.read_db() as db:
                     before = db.execute("select * from agent_settings where key='auto_restart'").fetchall()
                 self.call(lab, "PUT", "/settings", {"auto_restart": False}, status=401)
-                self.call(lab, "PUT", "/settings?token=" + self.digest, {"auto_restart": False},
-                          status=404 if engine == "hemlock" else 401)
+                self.call(lab, "PUT", "/settings?token=" + self.digest, {"auto_restart": False}, status=404)
                 self.call(lab, "POST", "/services", raw, auth="Bearer " + self.wrong, status=401)
                 self.call(lab, "POST", "/services/stop", b"{", status=401)
                 self.assertEqual(json.loads(self.call(lab, "GET", "/settings", auth=self.bearer)),
@@ -2046,6 +2045,90 @@ class ServiceLogRelease(unittest.TestCase):
                 self.check_log(lab, "fixture", 200, b"private service output\n", auth="Bearer " + secret)
                 self.check_log(lab, "fixture", 200, b"private service output\n",
                                payload={"_auth_token": secret})
+
+
+class SettingsDispatchRelease(unittest.TestCase):
+    def check_wire(self, lab, engine, method, status, expected, *, suffix="", auth=None, body=b""):
+        # No client-requested close. Read through EOF even on HEAD.
+        request = (f"{method} /settings{suffix} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                   f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n")
+        if auth is not None:
+            request += f"Authorization: {auth}\r\n"
+        with socket.create_connection(("127.0.0.1", lab.agent_port), timeout=4) as conn:
+            conn.sendall((request + "\r\n").encode() + body)
+            with conn.makefile("rb") as stream:
+                # The packaged status_text falls back to OK for 401.
+                reason = "OK" if engine == "hemlock" and status == 401 else http.client.responses[status]
+                self.assertEqual(stream.readline(128), f"HTTP/1.1 {status} {reason}\r\n".encode())
+                headers = http.client.parse_headers(stream)
+                names = ["connection", "content-length", "content-type"]
+                if engine == "rust":
+                    names.append("date")
+                if status == 401:
+                    names.append("www-authenticate")
+                    self.assertEqual(headers["WWW-Authenticate"], 'Bearer realm="witchgrid"')
+                self.assertEqual(sorted(name.lower() for name in headers), names)
+                self.assertEqual(headers["Connection"], "close")
+                self.assertEqual(headers["Content-Type"], "application/json")
+                self.assertEqual(headers["Content-Length"], str(len(expected)))
+                # Hemlock sends the 404 body on HEAD. Axum retains only its length.
+                wire = b"" if engine == "rust" and method == "HEAD" else expected
+                self.assertEqual(stream.read(len(wire) + 1), wire)
+
+    def check_dispatch(self, lab, engine, token):
+        bearer = "Bearer " + token
+        wrong = "Bearer wrong"
+        auth = bearer if lab.secret else None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        on, off = b'{"auto_restart":true}', b'{"auto_restart":false}'
+        fallback = json.dumps({"_auth_token": token, "auto_restart": True}).encode()
+        denied, missing = b'{"error":"unauthorized"}', b'{"error":"not found"}'
+
+        self.check_wire(lab, engine, "GET", 200, on, auth=auth)
+        self.check_wire(lab, engine, "PUT", 200, off, auth=auth, body=off)
+        self.check_wire(lab, engine, "GET", 200, off, auth=auth)
+        if lab.secret:
+            for cred in (None, wrong):
+                self.check_wire(lab, engine, "GET", 401, denied, auth=cred)
+                self.check_wire(lab, engine, "PUT", 401, denied, auth=cred, body=on)
+            self.check_wire(lab, engine, "GET", 200, off, auth=wrong, body=fallback)
+
+        for method in ("GET", "PUT"):
+            payload = on if method == "PUT" else b""
+            for suffix, cred, body in (
+                ("?", None, payload),
+                ("?probe=1", wrong, payload),
+                ("?token=" + digest, None, payload),
+                ("?probe=1", bearer, payload),
+                ("?probe=1", wrong, fallback),
+            ):
+                with self.subTest(method=method, query=suffix.partition("=")[0],
+                                  valid_bearer=cred == bearer, fallback=body == fallback):
+                    self.check_wire(lab, engine, method, 404, missing, suffix=suffix, auth=cred, body=body)
+        # A query miss must precede even authenticated JSON extraction.
+        self.check_wire(lab, engine, "PUT", 404, missing, suffix="?", auth=bearer, body=b"{")
+        for method in ("HEAD", "POST", "DELETE", "PATCH", "OPTIONS", "TRACE", "get", "put"):
+            for cred in (None, bearer):
+                with self.subTest(method=method, valid_bearer=cred == bearer):
+                    self.check_wire(lab, engine, method, 404, missing, auth=cred,
+                                    body=b"" if method == "HEAD" else on)
+
+        # Every rejected write attempts the opposite value.
+        self.check_wire(lab, engine, "GET", 200, off, auth=auth)
+        with lab.read_db() as db:
+            rows = db.execute("select value from agent_settings where key = 'auto_restart'").fetchall()
+        self.assertEqual(rows, [("false",)])
+
+    def test_exact_methods_and_target_before_auth(self):
+        token = secrets.token_hex(24)
+        for engine in ("hemlock", "rust"):
+            for mode, secret in (("unset", None), ("empty", ""), ("enabled", token)):
+                with self.subTest(engine=engine, mode=mode), fixture(secret=secret) as lab:
+                    empty_bin = lab.root / "empty-bin"
+                    empty_bin.mkdir(mode=0o700)
+                    with mock.patch.object(lab, "env", return_value=lab.env() | {"PATH": str(empty_bin)}):
+                        lab.agent(engine, heartbeat_seconds=120)
+                    self.check_dispatch(lab, engine, token)
 
 
 class SettingsHandoffRelease(unittest.TestCase):

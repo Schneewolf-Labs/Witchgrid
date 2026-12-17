@@ -118,6 +118,21 @@ struct Settings {
     auto_restart: bool,
 }
 
+async fn settings_miss() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response()
+}
+
+async fn settings_dispatch(req: Request, next: middleware::Next) -> impl IntoResponse {
+    // Axum sends HEAD to GET and ignores queries during path matching.
+    // Reject both before auth or WriteJson, including a trailing '?'.
+    let response = if req.method() == Method::HEAD || req.uri().query().is_some() {
+        settings_miss().await
+    } else {
+        next.run(req).await
+    };
+    ([(header::CONNECTION, "close")], response)
+}
+
 fn absolute_env(key: &str) -> Result<PathBuf> {
     let path = std::env::var_os(key)
         .map(PathBuf::from)
@@ -204,19 +219,23 @@ async fn run_agent(
         )
         .route(
             "/settings",
-            get(async |State(state): State<Shared>| {
-                run(state, |agent| agent.settings(None)).await.map(Json)
-            })
-            .put(
-                async |State(state): State<Shared>, WriteJson(settings): WriteJson<Settings>| {
-                    run(state, move |agent| {
-                        agent.settings(Some(settings.auto_restart))
-                    })
-                    .await
-                    .map(Json)
-                },
-            )
-            .route_layer(protected),
+            // any() replaces the default 405 and its Allow header.
+            any(settings_miss)
+                .get(async |State(state): State<Shared>| {
+                    run(state, |agent| agent.settings(None)).await.map(Json)
+                })
+                .put(
+                    async |State(state): State<Shared>,
+                           WriteJson(settings): WriteJson<Settings>| {
+                        run(state, move |agent| {
+                            agent.settings(Some(settings.auto_restart))
+                        })
+                        .await
+                        .map(Json)
+                    },
+                )
+                .route_layer(protected)
+                .layer(middleware::from_fn(settings_dispatch)),
         )
         .with_state(state.clone());
     if let Some(registration) = registration {
