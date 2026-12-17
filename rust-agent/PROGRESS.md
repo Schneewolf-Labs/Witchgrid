@@ -1206,3 +1206,32 @@ git diff --check
 ```
 
 Cargo passed 68 tests with five opt-in tests ignored. The source run passed all three GPU comparisons, including the 11 NVIDIA and seven AMD cases, and all existing disk and registration source checks. The three oracle path and checksum tests passed. A separate socket-free replay fed all six fresh source sequences to `injected_hardware_matches_source_in_request_body` and passed the complete hardware and role assertions. Independent review subsequently passed on 2026-12-17 (`witchgrid-composition-independent.log`/`.rc` in the review workspace, exit 0): `bash reviews/witchgrid-mixed-gpu-independent.sh`, followed by the source runner with all four absolute Rust test-binary flags, including `--rust-mixed-test-bin`. This reran fmt, default strict offline clippy plus inventory and inventory_df target checks, offline tests, locked build, and three packaged OracleValidation checks. Fresh pinned-source observations matched the direct composition helper, NVIDIA and AMD adapters, all six request-body sequences and all six actual loopback sequences. Private HOME/TMPDIR and sanitized environment were retained. Reviewed all seven changed files; no source checksum or existing assertion was weakened. Starting HEAD trial-merged cleanly with fetched main bf54c6156; merged-tree tests and the full packaged runtime suite were not run. The prior native code-agent process and children were absent; its final tool result was unavailable, so validation rests on the inspected diff and independent log, not its completion claim. Live sampling, packaged hardware registration and collection failure policy remain open.
+
+## Standalone Linux CPU temperature acquisition
+
+**2026-12-17 · Gate 3 partial · based on `ed4574800`.** [`inventory::linux::read_cpu_temp`](src/inventory/linux/cpu_temp.rs) takes an explicit absolute path to a trusted, static synthetic sysfs tree. It pairs `class/hwmon/hwmon*/name` with each `temp*_input` and `class/thermal/thermal_zone*/type` with `temp`. The existing `parse_cpu_temp` chooses the hottest plausible CPU-named reading across both classes, then the hottest plausible reading from either class if none qualifies. The range is 20–120 °C after truncating millidegrees.
+
+The [Rust tests](tests/inventory_cpu_temp.rs) check fresh reads, skipped symlinks and the acquisition bounds. Attributes over 256 bytes are skipped. Scanning more than 1,024 directory entries across both classes, including unrelated entries, yields no sample. These limits apply to the Rust helper only. It uses ordinary directories and regular UTF-8 files. Real sysfs links, live sensor reads and nondecimal numeric coercions remain unverified.
+
+The [focused runner](tests/run_inventory_source.py) checks the existing source, compiler and runtime hashes, then extracts v0.9.7 `probe_cpu_temp`. In a temporary copy it changes just the four `/sys/class/` prefixes to `class/` for the two existence checks and two globs. The probe runs in each fixture root with only `sh` and `cat` on PATH. The [nine trees](tests/fixtures/inventory_cpu_temp_cases.json) cover missing or incomplete sensors, glob filtering, all five preferred names, competing readings, invalid values, both range endpoints and fallback to a zone or board. Rust reads the same trees and compares with the fresh source observations. The [earlier registration tests](#injected-linux-cpu-temperature) still inject stdout.
+
+From the repository root with Rust and Cargo 1.94.0 and Python 3.10.12, the verification commands below exited 0. The private directory came from `mktemp -d /tmp/witchgrid-temp-acquisition.XXXXXXXX`. Subdirectories `home`, `tmp` and `cargo` were created with mode 0700, and `cp -a /tmp/witchgrid-gpu-compose.g0Xbwzuz/cargo/registry "$scratch/cargo/"` supplied the offline cache. For a fresh run use the absolute test binary printed by Cargo.
+
+```sh
+cd rust-agent
+scratch=/tmp/witchgrid-temp-acquisition.M5ilwB75
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  CARGO_HOME="$scratch/cargo" CARGO_TARGET_DIR="$scratch/target" \
+  PATH="$toolchain:/usr/bin:/bin" LANG=C /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check
+cargo clippy --offline -- -D warnings
+cargo clippy --offline --test inventory_cpu_temp -- -D warnings
+cargo test --offline'
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc \
+  --cpu-temp-only "$scratch/target/debug/deps/inventory_cpu_temp-74b9c0d3038d3944"
+git diff --check
+```
+
+Cargo passed 71 tests with six opt-in tests ignored. The focused oracle passed all nine source expectations and the opt-in Rust differential. Normal collection, boot and heartbeat remain unchanged. Native sampling, registration error handling, packaged hardware registration and real CP interoperability remain open. The broader registration and GPU source oracles and packaged runtime suite were outside this run.

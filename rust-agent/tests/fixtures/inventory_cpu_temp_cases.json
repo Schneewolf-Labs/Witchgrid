@@ -1,0 +1,105 @@
+[
+  {
+    "name": "absent",
+    "files": {},
+    "source": null
+  },
+  {
+    "name": "hwmon-only",
+    "files": {
+      "hwmon/hwmon0/name": "coretemp\n\n",
+      "hwmon/hwmon0/temp1_input": "39250\n",
+      "hwmon/hwmon0/temp10_input": "61999\n",
+      "hwmon/hwmon0/temp2_max": "110000\n",
+      "hwmon/hwmon0/temp2_input.bad": "112000\n",
+      "hwmon/other/name": "coretemp\n",
+      "hwmon/other/temp1_input": "115000\n",
+      "hwmon/hwmon1/name": "board\n",
+      "hwmon/hwmon1/temp1_input": "97000\n"
+    },
+    "source": 61
+  },
+  {
+    "name": "exact-cpu-name",
+    "files": {
+      "hwmon/hwmon3/name": "k10temp\n",
+      "hwmon/hwmon3/temp1_input": "47999\n",
+      "hwmon/hwmon4/name": "k10temp_aux\n",
+      "hwmon/hwmon4/temp1_input": "92000\n"
+    },
+    "source": 47
+  },
+  {
+    "name": "multiple-cpu-devices",
+    "files": {
+      "hwmon/hwmon1/name": "k10temp\n",
+      "hwmon/hwmon1/temp1_input": "54000\n",
+      "hwmon/hwmon7/name": "zenpower\n",
+      "hwmon/hwmon7/temp_hot_input": "67250\n",
+      "thermal/thermal_zone0/type": "acpitz\n",
+      "thermal/thermal_zone0/temp": "99000\n"
+    },
+    "source": 67
+  },
+  {
+    "name": "cpu-zone-beats-hwmon",
+    "files": {
+      "hwmon/hwmon0/name": "k10temp\n",
+      "hwmon/hwmon0/temp1_input": "56000\n",
+      "thermal/thermal_zone2/type": "x86_pkg_temp\n",
+      "thermal/thermal_zone2/temp": "58400\n",
+      "thermal/thermal_zone3/type": "acpitz\n",
+      "thermal/thermal_zone3/temp": "93000\n"
+    },
+    "source": 58
+  },
+  {
+    "name": "thermal-only-lower-bound",
+    "files": {
+      "thermal/thermal_zone0/type": "cpu_thermal\n",
+      "thermal/thermal_zone0/temp": "20000\n",
+      "thermal/thermal_zone1/type": "acpitz\n",
+      "thermal/thermal_zone1/temp": "82000\n",
+      "thermal/cooling_device0/type": "cpu_thermal\n",
+      "thermal/cooling_device0/temp": "101000\n"
+    },
+    "source": 20
+  },
+  {
+    "name": "fallback-to-hottest-zone",
+    "files": {
+      "hwmon/hwmon0/name": "k10temp\n",
+      "hwmon/hwmon0/temp1_input": "19999\n",
+      "hwmon/hwmon0/temp2_input": "121000\n",
+      "hwmon/hwmon0/temp3_input": "bad\n",
+      "thermal/thermal_zone0/type": "acpitz\n",
+      "thermal/thermal_zone0/temp": "51999\n",
+      "thermal/thermal_zone4/type": "board\n",
+      "thermal/thermal_zone4/temp": "34000\n"
+    },
+    "source": 51
+  },
+  {
+    "name": "fallback-includes-hwmon",
+    "files": {
+      "hwmon/hwmon0/name": "board\n",
+      "hwmon/hwmon0/temp1_input": "120999\n",
+      "thermal/thermal_zone0/type": "acpitz\n",
+      "thermal/thermal_zone0/temp": "89000\n"
+    },
+    "source": 120
+  },
+  {
+    "name": "incomplete-or-invalid",
+    "files": {
+      "hwmon/hwmon0/temp1_input": "57000\n",
+      "hwmon/hwmon1/name": "coretemp\n",
+      "hwmon/hwmon1/temp1_input": "99999999999\n",
+      "thermal/thermal_zone0/type": "cpu_thermal\n",
+      "thermal/thermal_zone1/temp": "69000\n",
+      "thermal/thermal_zone2/type": "acpitz\n",
+      "thermal/thermal_zone2/temp": "-23000\n"
+    },
+    "source": null
+  }
+]

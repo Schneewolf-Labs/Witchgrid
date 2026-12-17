@@ -38,6 +38,56 @@ def source_slice(source, start, end):
     return source[offset:source.index(end, offset) + len(end)]
 
 
+def check_cpu_temp(compiler, rust_test_bin):
+    with tempfile.TemporaryDirectory(prefix="witchgrid-cpu-temp-", dir="/tmp") as directory:
+        scratch = Path(directory)
+        for name in ("home", "tmp", "bin"):
+            (scratch / name).mkdir()
+        env = {"HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp"),
+               "PATH": "/usr/bin:/bin", "LANG": "C"}
+        hardware = pinned_source("agent/hardware.hml", env).decode("utf-8")
+        probe = source_slice(hardware, "fn probe_cpu_temp()", "\n}")
+        # Relocate both exists checks and both shell globs to the case cwd.
+        # Run the real sh and cat, with no injected sensor stdout.
+        if probe.count("/sys/class/") != 4 or probe.count("/sys") != 4:
+            raise SystemExit("Unexpected sysfs paths in probe_cpu_temp")
+        (scratch / "temperature.hml").write_text(
+            'import { exec_argv } from "@stdlib/process";\n'
+            'import { exists } from "@stdlib/fs";\n'
+            'import { stringify } from "@stdlib/json";\n'
+            + probe.replace("/sys/class/", "class/")
+            + '\nprint(stringify(probe_cpu_temp()));\n', encoding="utf-8",
+        )
+        subprocess.run(
+            [compiler, "temperature.hml", "--runtime", compiler.parent, "-o", "temperature"],
+            cwd=scratch, env=env, check=True, timeout=60,
+        )
+        for command in ("sh", "cat"):
+            (scratch / "bin" / command).symlink_to(Path("/bin") / command)
+        env["PATH"] = str(scratch / "bin")
+        cases = json.loads((TESTS / "fixtures/inventory_cpu_temp_cases.json").read_bytes())
+        observed = {}
+        for case in cases:
+            name = case["name"]
+            root = scratch / name
+            root.mkdir()
+            for file, contents in case["files"].items():
+                path = root / "class" / file
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(contents, encoding="utf-8")
+            result = subprocess.run(
+                [scratch / "temperature"], cwd=root, env=env, check=True,
+                capture_output=True, text=True, timeout=10,
+            )
+            actual = json.loads(result.stdout)
+            if result.stderr or json.dumps(actual) != json.dumps(case["source"]):
+                raise SystemExit(f"CPU temperature mismatch for {name}: expected {case['source']}, "
+                                 f"observed {actual!r}, stderr {result.stderr!r}")
+            observed[name] = actual
+        print(f"v0.9.7 source oracle passed: {len(observed)} CPU temperature trees", flush=True)
+        check_rust_inventory(rust_test_bin, scratch, env, "cpu_temp", observed)
+
+
 def build_registration(compiler, scratch, env):
     agent = pinned_source("agent/agent.hml", env).decode("utf-8")
     functions = [
@@ -581,6 +631,8 @@ def check_disks(actual, corpus):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hemlockc", type=Path, help="absolute path to the pinned compiler")
+    parser.add_argument("--cpu-temp-only", type=Path, metavar="RUST_TEST_BIN",
+                        help="run only the synthetic sysfs oracle and inventory_cpu_temp test")
     parser.add_argument("--rust-test-bin", type=Path,
                         help="absolute path to the Rust agent's Cargo unit test executable")
     parser.add_argument("--rust-nvidia-test-bin", type=Path,
@@ -593,6 +645,12 @@ def main():
     compiler = args.hemlockc
     if not compiler.is_absolute() or not compiler.is_file():
         parser.error("hemlockc must be an absolute path to an existing file")
+    if args.cpu_temp_only is not None:
+        if not args.cpu_temp_only.is_absolute() or not args.cpu_temp_only.is_file():
+            parser.error("--cpu-temp-only requires an absolute path to an existing file")
+        if any((args.rust_test_bin, args.rust_nvidia_test_bin, args.rust_amd_test_bin,
+                args.rust_mixed_test_bin)):
+            parser.error("--cpu-temp-only cannot be combined with registration or GPU tests")
     if args.rust_test_bin is not None and (not args.rust_test_bin.is_absolute()
                                          or not args.rust_test_bin.is_file()):
         parser.error("--rust-test-bin must be an absolute path to an existing file")
@@ -612,6 +670,9 @@ def main():
     runtime = compiler.parent / "libhemlock_runtime.a"
     if not runtime.is_file() or hashlib.sha256(runtime.read_bytes()).hexdigest() != RUNTIME_SHA256:
         parser.error("libhemlock_runtime.a beside hemlockc must match the pinned build")
+
+    if args.cpu_temp_only is not None:
+        return check_cpu_temp(compiler, args.cpu_temp_only)
 
     corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
     run_oracle(compiler, corpus, args.rust_test_bin, args.rust_nvidia_test_bin,
