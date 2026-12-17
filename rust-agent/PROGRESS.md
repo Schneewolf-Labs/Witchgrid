@@ -1182,4 +1182,27 @@ The successful source and standalone adapter run used the same command with the 
 
 Independent review on 2026-12-17 subsequently passed `bash reviews/witchgrid-mixed-gpu-independent.sh` (workspace evidence `.log`/`.rc`, exit 0): fmt, default strict clippy plus inventory and inventory_df targets, offline tests (68 passed, four opt-in ignored), locked build, source regressions, and three packaged OracleValidation tests. The full source runner used absolute paths to freshly built Cargo binaries and passed both GPU adapter differentials plus all six request-body and all six actual loopback sequences, including mixed boot and two changing heartbeats. This resolves the sandbox-only HTTP verification gap above; it is not real CP or native collection qualification. The first independent invocation used relative test paths and was correctly rejected; retained as `witchgrid-mixed-gpu-independent-first.log`, then corrected and rerun in full. Reviewed the four-file diff: only test injection and fixtures, source checksums and assertions preserved. Trial merge of starting HEAD with fetched main bf54c6156 was clean; no merged-tree tests or full packaged runtime suite this run.
 
-Next bounded gate: extract successful mixed GPU composition into a standalone injectable Linux library helper, retaining NVIDIA-first ordering and current-count AMD offset, and test that helper against these source observations. No native runtime activation or new error-policy decisions in that slice.
+## Standalone Linux GPU composition
+
+**2026-12-17 · Gate 3 partial · working tree based on `dff4afc`.** [`inventory::linux::run_gpu_commands`](src/inventory/linux/gpus.rs) accepts two trusted absolute executable paths and runs the existing bounded NVIDIA and AMD adapters in order. The returned capture's `parse()` keeps each vendor's row order and wire fields, with AMD numbering starting at the current parsed NVIDIA count. It preserves each parser's typed errors. Only the [test injector](src/registration.rs) uses this helper for registration. Normal boot and heartbeat still omit hardware and role.
+
+The [direct Rust comparison](tests/inventory.rs) reused the [source runner's](tests/run_inventory_source.py) actual mixed boot and heartbeat observations from checksum-pinned v0.9.7 source compiled with Hemlock 2.16.0. The full GPU arrays matched at all three samples. NVIDIA indices `[7, 5]` preceded AMD indices `[2, 3]` at boot and the first heartbeat. The second heartbeat had NVIDIA `[7]` followed by AMD `[1, 2]` in reversed card order. The private executables recorded exactly one NVIDIA query followed by one AMD query per sample.
+
+From `rust-agent/` with Rust and Cargo 1.94.0, Python 3.10.12, private HOME and TMPDIR, a copied offline Cargo registry and a fresh target directory, these checks exited 0. Use the absolute inventory test executable printed by Cargo.
+
+```sh
+cargo fmt --check
+cargo clippy --offline -- -D warnings
+cargo clippy --offline --test inventory --test inventory_df -- -D warnings
+cargo test --offline
+inventory_test="$CARGO_TARGET_DIR/debug/deps/inventory-bf640b48f058fa29"
+env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin LANG=C \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc \
+  --rust-mixed-test-bin "$inventory_test" --rust-nvidia-test-bin "$inventory_test" \
+  --rust-amd-test-bin "$inventory_test"
+/usr/bin/python3 -I tests/hemlock_parity.py OracleValidation
+git diff --check
+```
+
+Cargo passed 68 tests with five opt-in tests ignored. The source run passed all three GPU comparisons, including the 11 NVIDIA and seven AMD cases, and all existing disk and registration source checks. The three oracle path and checksum tests passed. A separate socket-free replay fed all six fresh source sequences to `injected_hardware_matches_source_in_request_body` and passed the complete hardware and role assertions. Independent review subsequently passed on 2026-12-17 (`witchgrid-composition-independent.log`/`.rc` in the review workspace, exit 0): `bash reviews/witchgrid-mixed-gpu-independent.sh`, followed by the source runner with all four absolute Rust test-binary flags, including `--rust-mixed-test-bin`. This reran fmt, default strict offline clippy plus inventory and inventory_df target checks, offline tests, locked build, and three packaged OracleValidation checks. Fresh pinned-source observations matched the direct composition helper, NVIDIA and AMD adapters, all six request-body sequences and all six actual loopback sequences. Private HOME/TMPDIR and sanitized environment were retained. Reviewed all seven changed files; no source checksum or existing assertion was weakened. Starting HEAD trial-merged cleanly with fetched main bf54c6156; merged-tree tests and the full packaged runtime suite were not run. The prior native code-agent process and children were absent; its final tool result was unavailable, so validation rests on the inspected diff and independent log, not its completion claim. Live sampling, packaged hardware registration and collection failure policy remain open.

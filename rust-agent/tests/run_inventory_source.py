@@ -310,7 +310,8 @@ def check_mixed_registration(scratch, env, ordered_disks, nvidia_case):
     ]
 
 
-def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin, rust_amd_test_bin):
+def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin, rust_amd_test_bin,
+               rust_mixed_test_bin):
     with tempfile.TemporaryDirectory(prefix="witchgrid-inventory-", dir="/tmp") as directory:
         scratch = Path(directory)
         for name in ("home", "tmp", "bin", "models", "scan with space", "failed", "header-only"):
@@ -373,9 +374,14 @@ printf '%s' "$ORACLE_CPU_TEMP"
         write_fake_nvidia(scratch / "bin")
         sequences = check_nvidia_registration(scratch, fixture_env, corpus["ordered"], cases)
         write_fake_amd(scratch / "bin")
-        sequences["mixed GPU boot and changing heartbeats"] = check_mixed_registration(
+        mixed = check_mixed_registration(
             scratch, fixture_env, corpus["ordered"], next(case for case in cases if case["name"] == "ordered")
         )
+        sequences["mixed GPU boot and changing heartbeats"] = mixed
+        if rust_mixed_test_bin is not None:
+            check_rust_inventory(rust_mixed_test_bin, scratch, env, "mixed", mixed)
+            if (scratch / "mixed-queries").read_bytes() != b"nvidia\namd\n" * len(mixed):
+                raise SystemExit("Expected one Rust NVIDIA query then one AMD query per mixed sample")
         check_nvidia(scratch, env, cases, rust_nvidia_test_bin)
         check_amd(scratch, env, rust_amd_test_bin)
         if rust_test_bin is not None:
@@ -398,6 +404,7 @@ def write_fake_nvidia(commands):
 [ "$1" = "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu" ] &&
 [ "$2" = "--format=csv,noheader,nounits" ] || exit 64
 if [ -f "$0.stdout" ]; then
+    printf '%s\\n' nvidia >> mixed-queries
     exec /bin/cat -- "$0.stdout"
 fi
 printf '%s\\n' invoked >> nvidia-invoked
@@ -453,6 +460,7 @@ def write_fake_amd(commands):
 [ "$3" = --showproductname ] && [ "$4" = --showpower ] &&
 [ "$5" = --showtemp ] && [ "$6" = --json ] || exit 64
 if [ -f "$0.stdout" ]; then
+    printf '%s\\n' amd >> mixed-queries
     exec /bin/cat -- "$0.stdout"
 fi
 printf '%s\\n' invoked >> amd-invoked
@@ -579,6 +587,8 @@ def main():
                         help="absolute path to Cargo's inventory integration test executable")
     parser.add_argument("--rust-amd-test-bin", type=Path,
                         help="absolute path to Cargo's inventory integration test executable")
+    parser.add_argument("--rust-mixed-test-bin", type=Path,
+                        help="absolute path to Cargo's inventory integration test executable for mixed GPUs")
     args = parser.parse_args()
     compiler = args.hemlockc
     if not compiler.is_absolute() or not compiler.is_file():
@@ -592,6 +602,9 @@ def main():
     if args.rust_amd_test_bin is not None and (not args.rust_amd_test_bin.is_absolute()
                                              or not args.rust_amd_test_bin.is_file()):
         parser.error("--rust-amd-test-bin must be an absolute path to an existing file")
+    if args.rust_mixed_test_bin is not None and (not args.rust_mixed_test_bin.is_absolute()
+                                               or not args.rust_mixed_test_bin.is_file()):
+        parser.error("--rust-mixed-test-bin must be an absolute path to an existing file")
     if hashlib.sha256(compiler.read_bytes()).hexdigest() != COMPILER_SHA256:
         parser.error("hemlockc checksum differs from the pinned build")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -602,7 +615,7 @@ def main():
 
     corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
     run_oracle(compiler, corpus, args.rust_test_bin, args.rust_nvidia_test_bin,
-               args.rust_amd_test_bin)
+               args.rust_amd_test_bin, args.rust_mixed_test_bin)
 
 
 if __name__ == "__main__":

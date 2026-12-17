@@ -174,9 +174,8 @@ mod tests {
         use tokio::{net::TcpListener, sync::mpsc};
         use witchgrid_rust_agent::inventory::{
             Inventory,
-            amd::AmdGpu,
-            linux::{SysinfoSample, collect_with, run_nvidia_smi, run_rocm_smi},
-            nvidia::{NvidiaGpu, NvidiaOutput, parse_nvidia_csv},
+            linux::{Gpu, SysinfoSample, collect_with, run_gpu_commands},
+            nvidia::{NvidiaOutput, parse_nvidia_csv},
         };
 
         #[derive(serde::Deserialize)]
@@ -185,13 +184,6 @@ mod tests {
             nvidia_stdout: Option<String>,
             gpu_commands: Option<PathBuf>,
             expected: Value,
-        }
-
-        #[derive(serde::Serialize)]
-        #[serde(untagged)]
-        enum Gpu<'a> {
-            Nvidia(NvidiaGpu<'a>),
-            Amd(AmdGpu),
         }
 
         #[derive(serde::Serialize)]
@@ -245,25 +237,21 @@ mod tests {
                     sample.cpu_temp.as_deref(),
                 )
                 .expect("nominal injected CPU, RAM and disk sample");
-                let nvidia_capture;
-                let nvidia = if let Some(commands) = &sample.gpu_commands {
-                    nvidia_capture = run_nvidia_smi(&commands.join("nvidia-smi"));
-                    nvidia_capture.parse()
+                let capture;
+                let gpus = if let Some(commands) = &sample.gpu_commands {
+                    capture =
+                        run_gpu_commands(&commands.join("nvidia-smi"), &commands.join("rocm-smi"));
+                    capture.parse().expect("successful mixed GPU sample")
                 } else {
                     parse_nvidia_csv(sample.nvidia_stdout.as_deref().map(|stdout| NvidiaOutput {
                         exit_code: 0,
                         stdout,
                     }))
-                }
-                .expect("successful NVIDIA sample");
-                let start_index = i32::try_from(nvidia.len()).expect("bounded NVIDIA fixture");
-                let mut gpus: Vec<_> = nvidia.into_iter().map(Gpu::Nvidia).collect();
-                if let Some(commands) = &sample.gpu_commands {
-                    let amd = run_rocm_smi(&commands.join("rocm-smi"))
-                        .parse(start_index)
-                        .expect("successful AMD sample");
-                    gpus.extend(amd.into_iter().map(Gpu::Amd));
-                }
+                    .expect("successful NVIDIA sample")
+                    .into_iter()
+                    .map(Gpu::Nvidia)
+                    .collect()
+                };
                 let role = if gpus.is_empty() { "cpu" } else { "gpu" };
                 serde_json::to_value(Hardware {
                     inventory,

@@ -124,6 +124,26 @@ fn amd_samples_match_pinned_source() {
     check_amd_samples(Some(&observed));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run_inventory_source.py supplies private commands and fresh pinned Hemlock observations"]
+fn mixed_samples_match_pinned_source() {
+    use std::path::Path;
+    use witchgrid_rust_agent::inventory::linux::run_gpu_commands;
+
+    let samples: Vec<Value> = serde_json::from_reader(io::stdin().lock()).unwrap();
+    assert_eq!(samples.len(), 3, "boot and two heartbeats");
+    for (index, sample) in samples.iter().enumerate() {
+        let commands = Path::new(sample["gpu_commands"].as_str().unwrap());
+        let capture = run_gpu_commands(&commands.join("nvidia-smi"), &commands.join("rocm-smi"));
+        assert_eq!(
+            to_value(capture.parse().unwrap()).unwrap(),
+            sample["expected"]["hardware"]["gpus"],
+            "mixed sample {index}"
+        );
+    }
+}
+
 #[test]
 fn amd_unsupported_reading_returns_typed_error() {
     let input = AmdOutput {

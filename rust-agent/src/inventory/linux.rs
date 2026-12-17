@@ -3,10 +3,12 @@
 mod amd;
 mod df;
 mod gpu_command;
+mod gpus;
 mod nvidia;
 
 pub use amd::{AmdCommandOutput, run_rocm_smi};
 pub use df::run_df;
+pub use gpus::{Gpu, GpuCommandOutput, GpuParseError, run_gpu_commands};
 pub use nvidia::{NvidiaCommandOutput, run_nvidia_smi};
 
 use std::{fs, io, mem::MaybeUninit, os::fd::AsRawFd};
