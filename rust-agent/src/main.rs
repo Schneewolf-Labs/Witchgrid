@@ -118,15 +118,15 @@ struct Settings {
     auto_restart: bool,
 }
 
-async fn settings_miss() -> Response {
+async fn route_miss() -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response()
 }
 
-async fn settings_dispatch(req: Request, next: middleware::Next) -> impl IntoResponse {
+async fn exact_dispatch(req: Request, next: middleware::Next) -> impl IntoResponse {
     // Axum sends HEAD to GET and ignores queries during path matching.
-    // Reject both before auth or WriteJson, including a trailing '?'.
+    // Reject both before auth or body extraction, including a trailing '?'.
     let response = if req.method() == Method::HEAD || req.uri().query().is_some() {
-        settings_miss().await
+        route_miss().await
     } else {
         next.run(req).await
     };
@@ -215,12 +215,15 @@ async fn run_agent(
         )
         .route(
             "/port_check",
-            post(port_check::check).route_layer(protected.clone()),
+            any(route_miss)
+                .post(port_check::check)
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
         )
         .route(
             "/settings",
             // any() replaces the default 405 and its Allow header.
-            any(settings_miss)
+            any(route_miss)
                 .get(async |State(state): State<Shared>| {
                     run(state, |agent| agent.settings(None)).await.map(Json)
                 })
@@ -235,7 +238,7 @@ async fn run_agent(
                     },
                 )
                 .route_layer(protected)
-                .layer(middleware::from_fn(settings_dispatch)),
+                .layer(middleware::from_fn(exact_dispatch)),
         )
         .with_state(state.clone());
     if let Some(registration) = registration {

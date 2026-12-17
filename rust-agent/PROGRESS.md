@@ -778,7 +778,7 @@ Independent verification from `rust-agent/` exited 0 in a sanitized scratch envi
 
 The tagged handler returns 400 with `{"error":"bad json"}` for parse failures and 400 with `{"error":"port required"}` for a null root or an absent or null port. Non-null, non-object roots or failed `i32` conversions yield 500 with `{"error":"internal"}` through dispatch. A successful conversion echoes the original parsed value, then binds using the low 16 bits of the converted integer. For example, port 65536 probes port 0. The implementation reuses the existing first-member lookup and float formatting. The existing libc dependency supplies the release's C numeric string conversions. The packaged binary's handler and runtime calls were inspected statically after verifying its SHA-256. [Dispatcher](../agent/http_server.hml#L161) · [JSON helpers](src/profile.rs)
 
-[`PortCheckRelease`](tests/hemlock_parity.py) asserts exact status, JSON bytes, content type and auth challenge for both engines, with a checksum-verified private copy of v0.9.7. Its four tests cover an occupied agent port, a free port, an unrelated loopback socket before and after listening and after close, `TIME_WAIT` with and without prior reuse, payload errors and coercions, and bearer/body-token auth before validation. The tests use the existing disposable HOME, data, declarations and fake loopback CP. Rust keeps Axum's existing body limit, request framing and path-only dispatch. General HTTP parity, including Hemlock's exact request-target matching, remains open.
+[`PortCheckRelease`](tests/hemlock_parity.py) asserts exact status, JSON bytes, content type and auth challenge for both engines, with a checksum-verified private copy of v0.9.7. Its four tests cover an occupied agent port, a free port, an unrelated loopback socket before and after listening and after close, `TIME_WAIT` with and without prior reuse, payload errors and coercions, and bearer/body-token auth before validation. The tests use the existing disposable HOME, data, declarations and fake loopback CP. At this stage Rust kept Axum's existing body limit, request framing and path-only dispatch. The [port dispatch follow-up](#agent-port_check-http-dispatch) covers method and query matching. General HTTP parity remains open.
 
 The initial sandbox run passed formatting, strict offline Clippy, all 30 Rust unit tests including `port_payload_conversion`, all four preflight tests, the locked offline build and `git diff --check` on Linux `7.2.10-sabre+` with Rust and Cargo 1.94.0. The focused Python 3.10.12 run of `OracleValidation PortCheckRelease` exited 1. All three oracle validation tests passed. Each of the eight `PortCheckRelease` engine subcases verified the private oracle copy and hit `PermissionError: [Errno 1] Operation not permitted` on the fake CP's first IPv4 socket before either agent started. The sandbox run stopped at fixture setup for those subcases.
 
@@ -1394,4 +1394,80 @@ env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
   WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
   tests/hemlock_parity.py OracleValidation SettingsDispatchRelease SettingsHandoffRelease InboundAuthRelease
 git diff --check
+```
+
+## Agent port_check HTTP dispatch
+
+Independent publication review on 2026-12-17 inspected all four changed files and the packaged reference dispatch, plus before/after bind traces. Reran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (74 passed, six opt-in ignored), and `cargo build --offline --locked`, all exit 0. In private HOME/TMPDIR, checksum-pinned `OracleValidation PortCheckRelease SettingsDispatchRelease InboundAuthRelease HealthzRelease` passed 16 tests in 26.641 s. Evidence: workspace `reviews/witchgrid-port-dispatch-independent.{log,rc}`. Existing settings assertions were extracted unchanged to the shared helper; port assertions remain intact. Full packaged regression and merged-tree runtime checks remain unrun.
+
+**2026-12-17 · Gate 3 partial · clean starting HEAD `7a27fc750`.** The [v0.9.7 dispatcher](../agent/http_server.hml#L161) compares the method and full request target before calling auth. The [port handler](../agent/agent.hml#L980) registers only `POST /port_check`. [PortCheckRelease.test_exact_post_and_target_before_auth](tests/hemlock_parity.py) compared the checksum-pinned packaged Linux x86-64 agent (SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`) with Rust using private HOME, data, declarations, an empty agent PATH directory and a fake loopback CP. Each agent received 75 HTTP/1.1 requests across unset, empty and enabled secrets.
+
+| Cases per agent | Packaged v0.9.7 and corrected Rust | Rust before the fix |
+| --- | --- | --- |
+| Nine bare POSTs | The agent's own port returns 200 with `available:false` when auth is off or a bearer or body token succeeds. Malformed JSON after authorization gives 400. Missing credentials or a wrong bearer without a valid fallback give 401 with `WWW-Authenticate: Bearer realm="witchgrid"`, even for malformed JSON. | Same statuses, missing `Connection: close` |
+| 18 POSTs with trailing `?`, `?probe=1` or `?token=<digest>` | 404 even with valid credentials, a body token following a wrong bearer, or malformed JSON | Twelve 200s, three 400s and three 401s |
+| 48 requests using GET, HEAD, PUT, DELETE, PATCH, OPTIONS, TRACE or lowercase `post`, with and without a bearer | 404 | 405 |
+
+[The Rust route](src/main.rs) reuses the settings guard and JSON fallback. Only the explicit POST branch has auth. The outer guard rejects queries before auth and the `Bytes` extractor. Method misses also bypass the handler. The shared wire assertions check the status line, complete header names, JSON type, length, bytes and EOF without requesting closure. Misses return `{"error":"not found"}` with neither `Allow` nor a challenge. No change to port conversion, the bind probe, settings behavior or global transport.
+
+**Unapproved wire differences remain open.** Hemlock sends the 21-byte 404 body on HEAD. Rust advertises length 21 and suppresses the bytes. Hyper adds `Date` and sends `401 Unauthorized` where Hemlock sends `401 OK`.
+
+The sandbox denied the fake CP socket with `EPERM` before startup. The approved private loopback retry passed the oracle checks and every Hemlock case, then failed 75 Rust subtests (exit 1). A separate `strace` run reproduced those failures. Counting wildcard binds to each occupied agent port in unset, empty and enabled order gave **1, 1, 2** for Hemlock and **6, 6, 4** for the original Rust binary. After the change both produced **1, 1, 2**, exactly the four successful bare POSTs per engine, with no extra binds for misses. The traced run passed four tests in 3.775 s. The final untraced run passed all nine tests in 11.327 s, including the four existing port tests and the settings regression. Formatting, strict offline Clippy, Cargo tests (74 passed, six opt-in ignored), locked build and diff check all exited 0. Rust debug binary SHA-256 changed from `2109695783c2b96fa9563b14d170d48e4fe2c0df085089fe81f4f65c77f781f1` to `6e59df2eb68c1d199f00336d168ae9c4414626d146074825251159ecad2bbf0c`. Full packaged and merged-tree runs were outside this milestone.
+
+Commands ran from `rust-agent/` on Linux `7.2.10-sabre+` with Rust and Cargo 1.94.0, Python 3.10.12 and strace 5.16. The fixture verifies its private copy before execution.
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-port-dispatch.XXXXXXXX)
+mkdir -m 700 "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+```
+
+Before the Rust edit, build the original binary and run the new regression. The final command here is expected to fail on the original binary.
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'rustc -V && cargo -V && /usr/bin/python3 -V && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation PortCheckRelease.test_exact_post_and_target_before_auth
+```
+
+After the Rust edit, run the checks and focused packaged suite.
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+git diff --check
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation PortCheckRelease SettingsDispatchRelease
+```
+
+For the separate bind measurements, run this block once per build, setting `phase=before` for the original and `phase=after` for the corrected binary. The first invocation preserves the expected failure exit.
+
+```bash
+phase=after
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/strace -f -qq -e trace=bind -o "$scratch/$phase.bind" \
+  /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation PortCheckRelease.test_exact_post_and_target_before_auth >"$scratch/$phase.log" 2>&1 || { result=$?; tail -4 "$scratch/$phase.log"; exit "$result"; }
+tail -4 "$scratch/$phase.log"
+```
+
+Count the probes by port in fixture order, Hemlock first and Rust second.
+
+```bash
+for phase in before after; do
+  grep -F 'inet_addr("0.0.0.0")' "$scratch/$phase.bind" | cut -d'(' -f3 | cut -d')' -f1 | uniq -c
+done
 ```

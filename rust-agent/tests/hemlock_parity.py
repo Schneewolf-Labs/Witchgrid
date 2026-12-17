@@ -1838,7 +1838,86 @@ class HealthzRelease(unittest.TestCase):
                         self.check_health(lab, engine, method, "", 404)
 
 
-class PortCheckRelease(unittest.TestCase):
+class JsonDispatchTestCase(unittest.TestCase):
+    def check_wire(self, lab, engine, method, status, expected, *, suffix="", auth=None, body=b""):
+        # No client-requested close. Read through EOF even on HEAD.
+        request = (f"{method} {self.path}{suffix} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                   f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n")
+        if auth is not None:
+            request += f"Authorization: {auth}\r\n"
+        with socket.create_connection(("127.0.0.1", lab.agent_port), timeout=4) as conn:
+            conn.sendall((request + "\r\n").encode() + body)
+            with conn.makefile("rb") as stream:
+                # The packaged status_text falls back to OK for 401.
+                reason = "OK" if engine == "hemlock" and status == 401 else http.client.responses[status]
+                self.assertEqual(stream.readline(128), f"HTTP/1.1 {status} {reason}\r\n".encode())
+                headers = http.client.parse_headers(stream)
+                names = ["connection", "content-length", "content-type"]
+                if engine == "rust":
+                    names.append("date")
+                if status == 401:
+                    names.append("www-authenticate")
+                    self.assertEqual(headers["WWW-Authenticate"], 'Bearer realm="witchgrid"')
+                self.assertEqual(sorted(name.lower() for name in headers), names)
+                self.assertEqual(headers["Connection"], "close")
+                self.assertEqual(headers["Content-Type"], "application/json")
+                self.assertEqual(headers["Content-Length"], str(len(expected)))
+                # Hemlock sends the 404 body on HEAD. Axum retains only its length.
+                wire = b"" if engine == "rust" and method == "HEAD" else expected
+                self.assertEqual(stream.read(len(wire) + 1), wire)
+
+
+class PortCheckRelease(JsonDispatchTestCase):
+    path = "/port_check"
+
+    def test_exact_post_and_target_before_auth(self):
+        token = secrets.token_hex(24)
+        bearer, wrong = "Bearer " + token, "Bearer wrong"
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        denied, missing = b'{"error":"unauthorized"}', b'{"error":"not found"}'
+        for engine in ("hemlock", "rust"):
+            for mode, secret in (("unset", None), ("empty", ""), ("enabled", token)):
+                with self.subTest(engine=engine, mode=mode), fixture(secret=secret) as lab:
+                    empty_bin = lab.root / "empty-bin"
+                    empty_bin.mkdir(mode=0o700)
+                    with mock.patch.object(lab, "env", return_value=lab.env() | {"PATH": str(empty_bin)}):
+                        lab.agent(engine, heartbeat_seconds=120)
+
+                    # A dispatched, valid request would probe the agent's own occupied port.
+                    payload = json.dumps({"port": lab.agent_port}).encode()
+                    fallback = json.dumps({"port": lab.agent_port, "_auth_token": token}).encode()
+                    occupied = f'{{"port":{lab.agent_port},"available":false}}'.encode()
+                    auth = bearer if secret else None
+                    with self.subTest(bare="occupied"):
+                        self.check_wire(lab, engine, "POST", 200, occupied, auth=auth, body=payload)
+                    with self.subTest(bare="malformed"):
+                        self.check_wire(lab, engine, "POST", 400, b'{"error":"bad json"}',
+                                        auth=auth, body=b"{")
+                    if secret:
+                        with self.subTest(bare="missing bearer"):
+                            self.check_wire(lab, engine, "POST", 401, denied, body=payload)
+                        with self.subTest(bare="wrong bearer"):
+                            self.check_wire(lab, engine, "POST", 401, denied, auth=wrong, body=b"{")
+                        with self.subTest(bare="body token"):
+                            self.check_wire(lab, engine, "POST", 200, occupied, auth=wrong, body=fallback)
+
+                    for suffix, cred, body in (
+                        ("?", None, payload),
+                        ("?probe=1", wrong, payload),
+                        ("?token=" + digest, None, payload),
+                        ("?probe=1", bearer, payload),
+                        ("?probe=1", wrong, fallback),
+                        ("?", bearer, b"{"),
+                    ):
+                        with self.subTest(query=suffix.partition("=")[0], valid_bearer=cred == bearer,
+                                          fallback=body == fallback):
+                            self.check_wire(lab, engine, "POST", 404, missing,
+                                            suffix=suffix, auth=cred, body=body)
+                    for method in ("GET", "HEAD", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "post"):
+                        for cred in (None, bearer):
+                            with self.subTest(method=method, valid_bearer=cred == bearer):
+                                self.check_wire(lab, engine, method, 404, missing, auth=cred, body=payload)
+
     def check_port(self, lab, payload, status, expected, *, auth=None):
         response, body = exchange(lab.agent_port, "POST", "/port_check", payload,
                                   authorization=auth)
@@ -2047,33 +2126,8 @@ class ServiceLogRelease(unittest.TestCase):
                                payload={"_auth_token": secret})
 
 
-class SettingsDispatchRelease(unittest.TestCase):
-    def check_wire(self, lab, engine, method, status, expected, *, suffix="", auth=None, body=b""):
-        # No client-requested close. Read through EOF even on HEAD.
-        request = (f"{method} /settings{suffix} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                   f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n")
-        if auth is not None:
-            request += f"Authorization: {auth}\r\n"
-        with socket.create_connection(("127.0.0.1", lab.agent_port), timeout=4) as conn:
-            conn.sendall((request + "\r\n").encode() + body)
-            with conn.makefile("rb") as stream:
-                # The packaged status_text falls back to OK for 401.
-                reason = "OK" if engine == "hemlock" and status == 401 else http.client.responses[status]
-                self.assertEqual(stream.readline(128), f"HTTP/1.1 {status} {reason}\r\n".encode())
-                headers = http.client.parse_headers(stream)
-                names = ["connection", "content-length", "content-type"]
-                if engine == "rust":
-                    names.append("date")
-                if status == 401:
-                    names.append("www-authenticate")
-                    self.assertEqual(headers["WWW-Authenticate"], 'Bearer realm="witchgrid"')
-                self.assertEqual(sorted(name.lower() for name in headers), names)
-                self.assertEqual(headers["Connection"], "close")
-                self.assertEqual(headers["Content-Type"], "application/json")
-                self.assertEqual(headers["Content-Length"], str(len(expected)))
-                # Hemlock sends the 404 body on HEAD. Axum retains only its length.
-                wire = b"" if engine == "rust" and method == "HEAD" else expected
-                self.assertEqual(stream.read(len(wire) + 1), wire)
+class SettingsDispatchRelease(JsonDispatchTestCase):
+    path = "/settings"
 
     def check_dispatch(self, lab, engine, token):
         bearer = "Bearer " + token
