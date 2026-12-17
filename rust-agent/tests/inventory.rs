@@ -1,4 +1,7 @@
+use std::io;
+
 use serde_json::{Value, from_str, json, to_value};
+use witchgrid_rust_agent::inventory::nvidia::{NvidiaOutput, parse_nvidia_csv};
 use witchgrid_rust_agent::inventory::{
     DiskField, DiskInput, DiskParseError, DiskParseErrorKind, Inventory, Memory, parse_cpu_count,
     parse_cpu_temp, parse_disks, parse_linux_memory, parse_macos_memory,
@@ -12,6 +15,49 @@ const VM_STAT: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes
 
 fn disk_corpus() -> Value {
     from_str(include_str!("fixtures/inventory_disk_cases.json")).unwrap()
+}
+
+fn check_nvidia_samples(source: Option<&Value>) {
+    let corpus: Vec<Value> =
+        from_str(include_str!("fixtures/inventory_nvidia_cases.json")).unwrap();
+    if let Some(source) = source {
+        assert_eq!(source.as_object().unwrap().len(), corpus.len());
+    }
+    for case in &corpus {
+        let name = case["name"].as_str().unwrap();
+        let expected = source.map_or(&case["source"], |source| &source[name]);
+        assert_eq!(expected, &case["source"], "pinned source case {name}");
+        let result = parse_nvidia_csv(case["exit_code"].as_i64().map(|exit_code| NvidiaOutput {
+            exit_code: i32::try_from(exit_code).unwrap(),
+            stdout: case["stdout"].as_str().unwrap(),
+        }));
+        if let Some(expected_error) = case.get("rust_error") {
+            let error = result.expect_err(name);
+            assert_eq!(
+                &json!([
+                    error.line,
+                    format!("{:?}", error.field),
+                    format!("{:?}", error.kind)
+                ]),
+                expected_error,
+                "{name}",
+            );
+        } else {
+            assert_eq!(json!({ "gpus": result.expect(name) }), *expected, "{name}");
+        }
+    }
+}
+
+#[test]
+fn nvidia_samples_match_shared_fixtures() {
+    check_nvidia_samples(None);
+}
+
+#[test]
+#[ignore = "run_inventory_source.py supplies fresh pinned Hemlock observations on stdin"]
+fn nvidia_samples_match_pinned_source() {
+    let observed = serde_json::from_reader(io::stdin().lock()).unwrap();
+    check_nvidia_samples(Some(&observed));
 }
 
 #[test]

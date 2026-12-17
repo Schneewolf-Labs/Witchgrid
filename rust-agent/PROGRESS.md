@@ -1001,3 +1001,39 @@ The combined command below repeated the successful source checks. The sandbox de
 **Independent review, 2026-12-16.** All eight changed files reviewed; `witchgrid-cpu-temperature-independent.log` and `.rc` record exit 0. Reviewer ran `bash reviews/witchgrid-inventory-correction-independent.sh`: fmt, strict clippy (including inventory test target), all Cargo tests, locked offline build, source oracle and packaged OracleValidation (three tests) passed. Then the combined source command above with `--rust-test-bin` passed all three Rust loopback sequences: preference → fallback, fallback → preference, and absent → absent. Complete hardware and role comparisons remain intact. These independent executions resolve the sandbox bind denial, without changing assertions. Source checks passed 15 boot and 15 heartbeat cases plus the ordered disk batch and 14 disk cases. All fixtures used private HOME/data; no live sensor reads. Trial merge against fetched main `bf54c6156` was clean before this increment; merged-tree tests and packaged hardware registration were not run.
 
 Live sensors, native sampling, packaged hardware registration, GPU inventory and real CP interoperability remain outside this milestone.
+
+## Standalone NVIDIA CSV inventory
+
+**2026-12-16 · Gate 3 partial · working tree based on `6cbdabed5`.** The Rust library exposes `inventory::nvidia::parse_nvidia_csv` for supplied stdout and exit status. Rows retain command order and the nine NVIDIA wire fields, including checked `used_mb`. An unavailable command or nonzero exit yields an empty list. Blank and short rows are skipped. The source reads power only when both power columns exist and reads temperature from the eighth column. Missing, empty and `[N/A]` readings serialize as null. [Parser](src/inventory/nvidia.rs) · [Shared cases](tests/fixtures/inventory_nvidia_cases.json)
+
+The existing [source runner](tests/run_inventory_source.py) loads `agent/hardware.hml` directly from Witchgrid v0.9.7 commit `bf54c615694463ba42e10b794ae2649388003ecb` and calls its unmodified `probe_gpus_nvidia` in the compiled [fixture](tests/inventory_source.hml). The fixture uses the existing Linux x86-64 Hemlock 2.16.0 compiler and runtime pins. The runner checks the SHA-256 of the source blob (`0dc021a8c74e4880b54f5410fe066ca7100aa0807567a8738191c5af28092b7e`), `hemlockc` (`68123ac01687d14e2bae20123c1d3f4f24269b1b7c59ff446a6d5d055deef884`) and `libhemlock_runtime.a` (`b7797f9e60c88891aface160c3a492007b1f7fda9aa990e55c586ee3e305d929`). The private `nvidia-smi` validates the exact query arguments before emitting fixture stdout and returning a fixture exit code. The missing-command case uses an empty private PATH. The runner checks the actual source observations and feeds them to the Rust test over stdin.
+
+Malformed numbers and signed 32-bit overflow fail the whole batch. Rust reports the line, field and error kind, and the runner checks Hemlock's exception text separately. Rust accepts decimal integer text and finite decimal power readings. Base-auto integer forms and float-to-integer coercion are unsupported. In the differential cases, Hemlock reads index `010` as 8 and truncates temperature `45.8` to 45. Rust returns `UnsupportedNumberFormat` for both. Non-finite power readings produce typed Rust errors. Full numeric coercion and byte-level JSON formatting parity remain open.
+
+### Verification
+
+From `rust-agent/`, with Rust and Cargo 1.94.0 and private HOME, TMPDIR, Cargo registry copy and target directory:
+
+```sh
+cargo fmt --check
+cargo clippy --offline -- -D warnings
+cargo clippy --offline --test inventory -- -D warnings
+cargo test --offline
+```
+
+All four commands exited 0. Cargo passed 56 tests, including `nvidia_samples_match_shared_fixtures`. Cargo left the NVIDIA differential and the existing Rust loopback test opt-in. The command below runs the NVIDIA differential. No verification command encountered a sandbox denial.
+
+From the repository root:
+
+```sh
+/usr/bin/python3 -I rust-agent/tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc \
+  --rust-nvidia-test-bin /tmp/witchgrid-nvidia-check.zr2Fi9/target/debug/deps/inventory-bf640b48f058fa29
+git diff --check
+```
+
+The source run passed 11 NVIDIA cases, the ordered disk batch and all 14 disk cases, and 15 hardware cases each at the existing stubbed boot and heartbeat boundaries. `nvidia_samples_match_pinned_source` passed with the actual NVIDIA observations. Use the absolute path reported by Cargo for the inventory integration test executable when rerunning with a different target directory.
+
+Native command execution and collection, registration integration, packaged NVIDIA evidence, AMD and Metal inventory, and GPU workload or PID attribution remain open.
+
+**Independent review, 2026-12-17.** Reviewed all eight changed/new files against the source probe. `reviews/witchgrid-nvidia-independent.{log,rc}` in the maintainer workspace records exit 0: `bash reviews/witchgrid-inventory-correction-independent.sh` passed fmt, strict offline clippy (including inventory target), Cargo tests, locked offline build, the source oracle and packaged OracleValidation (three tests). Then `env -i PATH=/usr/bin:/bin LANG=C python3 -I tests/run_inventory_source.py /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc --rust-nvidia-test-bin /home/nbeerbower/Projects/Witchgrid/rust-agent/target/debug/deps/inventory-bf640b48f058fa29` passed the 11 NVIDIA observations and Rust comparison, preserving the explicit unsupported-number cases rather than treating them as parity. Source checks also passed 15 boot plus 15 heartbeat cases and ordered disk plus 14 disk cases. No native GPU execution or registration activation. Latest-main trial merge was clean before this increment; merged-tree execution, packaged NVIDIA behavior and full runtime suite were not tested.

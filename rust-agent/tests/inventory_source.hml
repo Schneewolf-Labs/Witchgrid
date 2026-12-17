@@ -1,19 +1,28 @@
 // Compile beside the unmodified v0.9.7 hardware.hml.
-// The runner supplies synthetic paths and a private df.
-import { probe_disks } from "./hardware";
+// The runner supplies synthetic paths and private command fixtures.
+import { probe_disks, probe_gpus_nvidia } from "./hardware";
 import { parse, stringify } from "@stdlib/json";
 import { read_file } from "@stdlib/fs";
+import { getenv } from "@stdlib/env";
 
-let corpus = parse(read_file("cases.json"));
-let results = {
-	ordered: probe_disks("models", ["missing", "failed", "header-only", "scan with space", "models"]),
-	cases: {},
-};
-for (entry in corpus.cases) {
+if (getenv("ORACLE_NVIDIA") == "1") {
 	try {
-		results.cases[entry.name] = { disks: probe_disks(entry.name, []) };
+		print(stringify({gpus: probe_gpus_nvidia()}));
 	} catch (e) {
-		results.cases[entry.name] = { error: e };
+		print(stringify({error: e}));
 	}
+} else {
+	let corpus = parse(read_file("cases.json"));
+	let results = {
+		ordered: probe_disks("models", ["missing", "failed", "header-only", "scan with space", "models"]),
+		cases: {},
+	};
+	for (entry in corpus.cases) {
+		try {
+			results.cases[entry.name] = { disks: probe_disks(entry.name, []) };
+		} catch (e) {
+			results.cases[entry.name] = { error: e };
+		}
+	}
+	print(stringify(results));
 }
-print(stringify(results));

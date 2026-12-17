@@ -1,4 +1,4 @@
-"""Offline disk and registration source regressions for v0.9.7 on Linux x86-64."""
+"""Offline inventory and registration source regressions for v0.9.7 on Linux x86-64."""
 
 import argparse
 import hashlib
@@ -169,7 +169,7 @@ def check_registration(scratch, env, corpus):
     return ordered_posts
 
 
-def run_oracle(compiler, corpus, rust_test_bin):
+def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin):
     with tempfile.TemporaryDirectory(prefix="witchgrid-inventory-", dir="/tmp") as directory:
         scratch = Path(directory)
         for name in ("home", "tmp", "bin", "models", "scan with space", "failed", "header-only"):
@@ -228,8 +228,64 @@ printf '%s' "$ORACLE_CPU_TEMP"
         ))
         ordered_posts = check_registration(scratch, fixture_env, corpus)
         check_disks(actual, corpus)
+        check_nvidia(scratch, env, rust_nvidia_test_bin)
         if rust_test_bin is not None:
             check_rust_posts(rust_test_bin, scratch, env, ordered_posts)
+
+
+def check_nvidia(scratch, env, rust_test_bin):
+    cases = json.loads((TESTS / "fixtures/inventory_nvidia_cases.json").read_bytes())
+    commands = scratch / "nvidia-bin"
+    commands.mkdir()
+    empty_path = scratch / "empty-bin"
+    empty_path.mkdir()
+    fake = commands / "nvidia-smi"
+    invoked = scratch / "nvidia-invoked"
+    fake.write_text(
+        """#!/bin/sh
+[ "$#" -eq 2 ] &&
+[ "$1" = "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu" ] &&
+[ "$2" = "--format=csv,noheader,nounits" ] || exit 64
+printf '%s' invoked > nvidia-invoked
+printf '%s' "$ORACLE_NVIDIA_STDOUT"
+exit "$ORACLE_NVIDIA_STATUS"
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
+    observed = {}
+    for case in cases:
+        name = case["name"]
+        status = case["exit_code"]
+        invoked.unlink(missing_ok=True)
+        path = empty_path if status is None else commands
+        result = subprocess.run(
+            ["./inventory-source"], cwd=scratch, capture_output=True, text=True,
+            env={**env, "PATH": str(path), "ORACLE_NVIDIA": "1",
+                 "ORACLE_NVIDIA_STDOUT": case["stdout"], "ORACLE_NVIDIA_STATUS": str(status)},
+            check=True, timeout=10,
+        )
+        actual = json.loads(result.stdout)
+        if (result.stderr or invoked.exists() != (status is not None)
+                or actual != case["source"]):
+            raise SystemExit(
+                f"NVIDIA oracle mismatch for {name}\nExpected {case['source']!r}\n"
+                f"Observed {actual!r}, stderr {result.stderr!r}, fixture invoked {invoked.exists()}"
+            )
+        observed[name] = actual
+    print(f"v0.9.7 source oracle passed: {len(cases)} NVIDIA cases", flush=True)
+
+    if rust_test_bin is not None:
+        test = "nvidia_samples_match_pinned_source"
+        result = subprocess.run(
+            [rust_test_bin, "--ignored", "--exact", test],
+            cwd=scratch, env=env, input=json.dumps(observed),
+            text=True, capture_output=True, timeout=15,
+        )
+        if result.returncode or f"test {test} ... ok" not in result.stdout:
+            raise SystemExit(f"Rust NVIDIA differential exit {result.returncode}\n"
+                             f"{result.stdout}{result.stderr}")
+        print(result.stdout, end="")
 
 
 def check_rust_posts(test_bin, scratch, env, posts):
@@ -290,6 +346,8 @@ def main():
     parser.add_argument("hemlockc", type=Path, help="absolute path to the pinned compiler")
     parser.add_argument("--rust-test-bin", type=Path,
                         help="absolute path to the Rust agent's Cargo unit test executable")
+    parser.add_argument("--rust-nvidia-test-bin", type=Path,
+                        help="absolute path to Cargo's inventory integration test executable")
     args = parser.parse_args()
     compiler = args.hemlockc
     if not compiler.is_absolute() or not compiler.is_file():
@@ -297,6 +355,9 @@ def main():
     if args.rust_test_bin is not None and (not args.rust_test_bin.is_absolute()
                                          or not args.rust_test_bin.is_file()):
         parser.error("--rust-test-bin must be an absolute path to an existing file")
+    if args.rust_nvidia_test_bin is not None and (not args.rust_nvidia_test_bin.is_absolute()
+                                                or not args.rust_nvidia_test_bin.is_file()):
+        parser.error("--rust-nvidia-test-bin must be an absolute path to an existing file")
     if hashlib.sha256(compiler.read_bytes()).hexdigest() != COMPILER_SHA256:
         parser.error("hemlockc checksum differs from the pinned build")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -306,7 +367,7 @@ def main():
         parser.error("libhemlock_runtime.a beside hemlockc must match the pinned build")
 
     corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
-    run_oracle(compiler, corpus, args.rust_test_bin)
+    run_oracle(compiler, corpus, args.rust_test_bin, args.rust_nvidia_test_bin)
 
 
 if __name__ == "__main__":

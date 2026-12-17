@@ -1,7 +1,8 @@
-//! CPU, RAM and disk fields of the v0.9.7 hardware object.
+//! Standalone parsers and collection helpers for v0.9.7 hardware fields.
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod nvidia;
 
 use std::num::IntErrorKind;
 
@@ -152,14 +153,14 @@ fn parse_disk<'a>(
     };
     let Some(data) = output
         .rsplit('\n')
-        .map(trim_df)
+        .map(trim_hemlock)
         .find(|line| !line.is_empty() && !line.starts_with("Filesystem"))
     else {
         return Ok(None);
     };
     let mut fields = data
         .split(' ')
-        .map(trim_df)
+        .map(trim_hemlock)
         .filter(|field| !field.is_empty());
     let [Some(_), Some(total), Some(_), Some(free), Some(_)] =
         std::array::from_fn(|_| fields.next())
@@ -191,7 +192,7 @@ fn parse_disk<'a>(
     }))
 }
 
-fn trim_df(text: &str) -> &str {
+fn trim_hemlock(text: &str) -> &str {
     text.trim_matches([' ', '\t', '\n', '\r'])
 }
 
