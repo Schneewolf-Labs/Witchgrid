@@ -170,7 +170,7 @@ class FakeCP(BaseHTTPRequestHandler):
 
 
 class Fixture:
-    def __init__(self, root, *, require_rust=True, secret=None):
+    def __init__(self, root, *, require_rust=True, secret=None, cp_port=None):
         self.root = root
         self.secret = secret
         self.owner = None
@@ -184,20 +184,25 @@ class Fixture:
             utility = Path("/usr/bin") / name
             if utility.is_file():
                 (root / "bin" / name).symlink_to(utility)
-        self.oracle = root / "hemlock-agent"
-        copy_verified_oracle(self.oracle)
         if require_rust and not RUST.is_file():
             raise AssertionError(f"build the Rust binary first: {RUST}")
 
-        self.server = HTTPServer(("127.0.0.1", 0), FakeCP)
-        self.server.expected_secret = secret
-        self.server.envelopes = []
-        self.server.registrations = []
-        self.server.reply = None
-        self.cp_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        # The CP integration runs only Rust and supplies its own loopback CP.
+        self.server = None
+        if cp_port is None:
+            self.oracle = root / "hemlock-agent"
+            copy_verified_oracle(self.oracle)
+            self.server = HTTPServer(("127.0.0.1", 0), FakeCP)
+            self.server.expected_secret = secret
+            self.server.envelopes = []
+            self.server.registrations = []
+            self.server.reply = None
+            self.cp_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.cp_thread.start()
+            cp_port = self.server.server_port
+        self.cp_port = cp_port
         self.reaper_stop = threading.Event()
         self.reaper = threading.Thread(target=self.reap_workers, daemon=True)
-        self.cp_thread.start()
         self.reaper.start()
 
     def markers(self):
@@ -294,9 +299,10 @@ class Fixture:
         finally:
             self.reaper_stop.set()
             self.reaper.join(timeout=2)
-            self.server.shutdown()
-            self.server.server_close()
-            self.cp_thread.join(timeout=2)
+            if self.server is not None:
+                self.server.shutdown()
+                self.server.server_close()
+                self.cp_thread.join(timeout=2)
 
     @staticmethod
     def marker_alive(rec):
@@ -329,11 +335,13 @@ class Fixture:
 
     def agent(self, engine, *, heartbeat_seconds=1, workload_ports=()):
         assert self.owner is None, "previous agent must be reaped before any handoff"
+        if self.server is None and engine != "rust":
+            raise ValueError("only the Rust agent can use the external test CP")
         self.agent_port = available_port()
         while self.agent_port in workload_ports:
             self.agent_port = available_port()
         env = self.env() | {
-            "WITCHGRID_CP_URL": f"http://127.0.0.1:{self.server.server_port}",
+            "WITCHGRID_CP_URL": f"http://127.0.0.1:{self.cp_port}",
             "WITCHGRID_AGENT_URL": f"http://127.0.0.1:{self.agent_port}",
             "WITCHGRID_AGENT_HOST": "127.0.0.1", "WITCHGRID_AGENT_PORT": str(self.agent_port),
             "WITCHGRID_NODE_ID": NODE, "WITCHGRID_HEARTBEAT_SECONDS": str(heartbeat_seconds),
@@ -401,9 +409,9 @@ class Fixture:
 
 
 @contextlib.contextmanager
-def fixture(*, require_rust=True, secret=None):
+def fixture(*, require_rust=True, secret=None, cp_port=None):
     with tempfile.TemporaryDirectory(prefix="witchgrid-parity-", dir="/tmp") as directory:
-        lab = Fixture(Path(directory), require_rust=require_rust, secret=secret)
+        lab = Fixture(Path(directory), require_rust=require_rust, secret=secret, cp_port=cp_port)
         try:
             yield lab
         except Exception:
@@ -2885,8 +2893,12 @@ class HeartbeatRegistrationRelease(unittest.TestCase):
             self.assertTrue(recovered.wait(8), "CP did not receive the next heartbeat")
 
 
-if __name__ == "__main__":
+def enable_child_reaping():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise OSError(ctypes.get_errno(), "cannot enable fixture child reaping")
+
+
+if __name__ == "__main__":
+    enable_child_reaping()
     unittest.main(verbosity=2)

@@ -31,6 +31,9 @@ class RecordingAgent(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         self.server.calls.append((self.path, json.loads(body)))
+        self.server.bearer = self.headers.get_all("Authorization", [])
+        if self.server.reply is None:
+            return  # Simulate a disconnect after receiving the stop.
         status, data = self.server.reply
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
@@ -50,17 +53,17 @@ def stop_process(process):
         process.wait(timeout=4)
 
 
-class StopGrace(unittest.TestCase):
+class CPTestCase(unittest.TestCase):
     secret = "fixture-only"
 
-    def request(self, path, payload=None, *, authorized=True):
+    def request(self, path, payload=None, *, authorized=True, timeout=4):
         headers = {"Content-Type": "application/json"}
         if self.secret and authorized:
             headers["Authorization"] = "Bearer " + self.secret
         method = "GET" if payload is None else "POST"
         if isinstance(payload, dict):
             payload = json.dumps(payload)
-        conn = http.client.HTTPConnection(HOST, self.port, timeout=4)
+        conn = http.client.HTTPConnection(HOST, self.port, timeout=timeout)
         try:
             conn.request(method, path, payload, headers)
             response = conn.getresponse()
@@ -68,12 +71,12 @@ class StopGrace(unittest.TestCase):
         finally:
             conn.close()
 
-    def start(self, variable, *, release):
+    def start_cp(self, variable, *, release):
         source = Path(os.environ.get(variable, ""))
         self.assertTrue(source.is_absolute() and source.is_file(), f"set {variable} to an absolute file")
         temp = tempfile.TemporaryDirectory(prefix="witchgrid-cp-stop-")
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        self.root = root = Path(temp.name)
         binary = root / "cp"
         shutil.copyfile(source, binary)
         if release:
@@ -82,18 +85,11 @@ class StopGrace(unittest.TestCase):
         for name in ("home", "data"):
             (root / name).mkdir(mode=0o700)
 
-        self.agent = HTTPServer((HOST, 0), RecordingAgent)
-        self.addCleanup(self.agent.server_close)
-        self.agent.calls = []
-        thread = threading.Thread(target=self.agent.serve_forever, args=(0.05,), daemon=True)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(self.agent.shutdown)
         with socket.socket() as sock:
             sock.bind((HOST, 0))
             self.port = sock.getsockname()[1]
         env = {
-            "HOME": str(root / "home"), "TMPDIR": str(root), "PATH": "/usr/bin:/bin",
+            "HOME": str(root / "home"), "TMPDIR": str(root), "PATH": f"{root}/bin:/usr/bin:/bin",
             "WITCHGRID_DATA_DIR": str(root / "data"),
             "WITCHGRID_CP_HOST": HOST, "WITCHGRID_CP_PORT": str(self.port),
         }
@@ -117,6 +113,18 @@ class StopGrace(unittest.TestCase):
         if release:
             self.assertEqual(json.loads(body)["version"], "0.9.7")
         self.assertTrue((root / "data/witchgrid.db").is_file())
+
+
+class StopGrace(CPTestCase):
+    def start(self, variable, *, release):
+        self.start_cp(variable, release=release)
+        self.agent = HTTPServer((HOST, 0), RecordingAgent)
+        self.addCleanup(self.agent.server_close)
+        self.agent.calls = []
+        thread = threading.Thread(target=self.agent.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.agent.shutdown)
         status, body = self.request("/register", {
             "node_id": SERVICE["node_id"], "hostname": "fixture",
             "agent_url": f"http://{HOST}:{self.agent.server_port}",
@@ -136,6 +144,7 @@ class StopGrace(unittest.TestCase):
         self.assertEqual(self.agent.calls, [(STOP, body)])
         if "grace_s" in expected:
             self.assertIn(type(self.agent.calls[0][1]["grace_s"]), (int, float))
+            self.assertEqual(self.agent.bearer, ["Bearer " + self.secret] if self.secret else [])
 
     def check_contract(self, *, release):
         # No grace field means the agent, not the CP, selects the default.
@@ -183,6 +192,42 @@ class StopGrace(unittest.TestCase):
     def test_working_cp_forwards_grace(self):
         self.start("WITCHGRID_CP_BIN", release=False)
         self.check_contract(release=False)
+
+    def test_working_cp_stop_deadlines(self):
+        self.start("WITCHGRID_CP_BIN", release=False)
+        # Observe the actual budget without sleeping for each grace period.
+        # Forward stdin untouched to real curl and never log the credentials.
+        shim = self.root / "bin/curl"
+        shim.parent.mkdir(mode=0o700)
+        shim.write_text("""#!/usr/bin/python3 -I
+import os, sys
+secret = os.getenv("WITCHGRID_SHARED_SECRET")
+if secret and any(secret in arg for arg in sys.argv):
+    sys.exit(1)
+with open("timeouts", "a") as log:
+    print(sys.argv[sys.argv.index("--max-time") + 1], file=log)
+os.execv("/usr/bin/curl", sys.argv)
+""")
+        shim.chmod(0o700)
+        trace = self.root / "timeouts"
+        self.check_proxy({}, {})
+        self.check_proxy({"grace_s": "120"}, {})
+        self.assertFalse(trace.exists())
+        for seconds, timeout in ((0, 60), (0.5, 60), (40, 60), (40.001, 61),
+                                 (120, 140), (180, 200), (2147462.5, 2147483),
+                                 (2147463, 2147483), (2**40, 2147483), (1e300, 2147483)):
+            with self.subTest(seconds=seconds):
+                trace.write_text("")
+                grace = {"grace_s": seconds}
+                self.check_proxy(grace, grace, (404, '{"error":"absent ☃"}\n'.encode()))
+                self.assertEqual(trace.read_text().splitlines(), [str(timeout)])
+
+        self.agent.calls.clear()
+        self.agent.reply = None
+        status, data = self.request(STOP, SERVICE | {"grace_s": 120})
+        self.assertEqual((status, json.loads(data)),
+                         (502, {"error": "agent unreachable: HTTP request failed or timed out"}))
+        self.assertEqual(len(self.agent.calls), 1, "never retry an ambiguous stop")
 
 
 class StopGraceWithoutAuth(StopGrace):
