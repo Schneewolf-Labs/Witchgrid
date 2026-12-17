@@ -13,7 +13,7 @@ use axum::extract::{FromRequest, Request, State};
 use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{json, value::RawValue};
 use std::error::Error;
@@ -210,7 +210,13 @@ async fn run_agent(
                 .route_layer(protected.clone())
                 .layer(middleware::from_fn(exact_dispatch)),
         )
-        .route("/services/stop", post(stop).route_layer(protected.clone()))
+        .route(
+            "/services/stop",
+            any(route_miss)
+                .post(stop)
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
+        )
         .route(
             SERVICE_LOG_PREFIX,
             get(service_log).route_layer(protected.clone()),

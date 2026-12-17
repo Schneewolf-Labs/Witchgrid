@@ -1924,15 +1924,30 @@ class LocalServicesDispatchRelease(JsonDispatchTestCase):
                                 self.check_wire(lab, engine, method, 404, missing, auth=cred)
 
 
-class ServicesDispatchRelease(JsonDispatchTestCase):
-    path = "/services"
-
+class EmptyServicesDispatchTestCase(JsonDispatchTestCase):
     def assert_empty(self, lab, engine):
         with lab.read_db() as db:
             self.assertEqual(db.execute("select count(*) from services").fetchone(), (0,))
             if engine == "rust":
                 self.assertEqual(db.execute("select count(*) from rust_local_identity").fetchone(), (0,))
         self.assertEqual(list(lab.markers()), [])
+
+    def check_with_empty_services(self, check_dispatch):
+        token = secrets.token_hex(24)
+        for engine in ("hemlock", "rust"):
+            for mode, secret in (("unset", None), ("empty", ""), ("enabled", token)):
+                with self.subTest(engine=engine, mode=mode), fixture(secret=secret) as lab:
+                    empty_bin = lab.root / "empty-bin"
+                    empty_bin.mkdir(mode=0o700)
+                    with mock.patch.object(lab, "env", return_value=lab.env() | {"PATH": str(empty_bin)}):
+                        lab.agent(engine, heartbeat_seconds=120)
+                    self.assert_empty(lab, engine)
+                    check_dispatch(lab, engine, token)
+                    self.assert_empty(lab, engine)
+
+
+class ServicesDispatchRelease(EmptyServicesDispatchTestCase):
+    path = "/services"
 
     def check_dispatch(self, lab, engine, token):
         bearer, wrong = "Bearer " + token, "Bearer wrong"
@@ -1983,17 +1998,56 @@ class ServicesDispatchRelease(JsonDispatchTestCase):
                                     body=b"" if method == "HEAD" else invalid)
 
     def test_exact_methods_and_target_before_auth(self):
-        token = secrets.token_hex(24)
-        for engine in ("hemlock", "rust"):
-            for mode, secret in (("unset", None), ("empty", ""), ("enabled", token)):
-                with self.subTest(engine=engine, mode=mode), fixture(secret=secret) as lab:
-                    empty_bin = lab.root / "empty-bin"
-                    empty_bin.mkdir(mode=0o700)
-                    with mock.patch.object(lab, "env", return_value=lab.env() | {"PATH": str(empty_bin)}):
-                        lab.agent(engine, heartbeat_seconds=120)
-                    self.assert_empty(lab, engine)
-                    self.check_dispatch(lab, engine, token)
-                    self.assert_empty(lab, engine)
+        self.check_with_empty_services(self.check_dispatch)
+
+
+class StopDispatchRelease(EmptyServicesDispatchTestCase):
+    path = "/services/stop"
+
+    def check_dispatch(self, lab, engine, token):
+        bearer, wrong = "Bearer " + token, "Bearer wrong"
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        denied, missing = b'{"error":"unauthorized"}', b'{"error":"not found"}'
+        payload = b'{"id":"nonexistent"}'
+        fallback = json.dumps({"id": "nonexistent", "_auth_token": token}).encode()
+        # Only Hemlock uses the route-miss body for an unknown service too.
+        unknown = missing if engine == "hemlock" else b'{"error":"local service not found"}'
+        for label, cred, body, authorized in (
+            ("missing", None, payload, False),
+            ("wrong bearer", wrong, payload, False),
+            ("wrong token", None, b'{"id":"nonexistent","_auth_token":"wrong"}', False),
+            ("bearer", bearer, payload, True),
+            ("body token", wrong, fallback, True),
+        ):
+            with self.subTest(bare=label):
+                if lab.secret and not authorized:
+                    self.check_wire(lab, engine, "POST", 401, denied, auth=cred, body=body)
+                else:
+                    self.check_wire(lab, engine, "POST", 404, unknown, auth=cred, body=body)
+        if lab.secret:
+            with self.subTest(bare="wrong bearer and malformed JSON"):
+                self.check_wire(lab, engine, "POST", 401, denied, auth=wrong, body=b"{")
+
+        for suffix, cred, body in (
+            ("?", None, payload),
+            ("?", bearer, payload),
+            ("?probe=1", wrong, payload),
+            ("?token=" + digest, None, payload),
+            ("?probe=1", bearer, payload),
+            ("?probe=1", wrong, fallback),
+            ("?", bearer, b"{"),
+        ):
+            with self.subTest(query=suffix.partition("=")[0], valid_bearer=cred == bearer,
+                              fallback=body == fallback, malformed=body == b"{"):
+                self.check_wire(lab, engine, "POST", 404, missing, suffix=suffix, auth=cred, body=body)
+        for method in ("GET", "HEAD", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "post"):
+            for cred in (None, bearer):
+                with self.subTest(method=method, valid_bearer=cred == bearer):
+                    self.check_wire(lab, engine, method, 404, missing, auth=cred,
+                                    body=b"" if method == "HEAD" else payload)
+
+    def test_exact_post_and_target_before_auth(self):
+        self.check_with_empty_services(self.check_dispatch)
 
 
 class PortCheckRelease(JsonDispatchTestCase):

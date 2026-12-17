@@ -1620,3 +1620,77 @@ env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
 ```
 
 The full packaged suite and merged-tree runtime tests were outside this run. The prior clean trial merge with `bf54c6156` covers the starting commit only. **Next bounded route.** Compare `POST /services/stop` method and query dispatch before auth using an empty private table and no live service IDs. Stop behavior and the outstanding service list/create differences remain separate work.
+
+## Agent stop HTTP dispatch
+
+**2026-12-17 · Gate 3 partial · clean starting HEAD `1d6e1c5b3`.** The [v0.9.7 route](../agent/agent.hml#L840) registers only `POST /services/stop`. The [dispatcher](../agent/http_server.hml#L161) checks the method and full target before auth. The [Rust route](src/main.rs#L213) now uses the existing `exact_dispatch` guard outside the protected POST and `route_miss` for other methods. The stop handler, supervisor, shared auth and transport are unchanged.
+
+[StopDispatchRelease](tests/hemlock_parity.py) shares the empty-table fixture and raw HTTP/1.1 assertions with `ServicesDispatchRelease`. Each agent ran once per secret mode (unset, empty, enabled) with private temporary HOME and state, empty declarations and PATH directory, and a fake loopback CP. Read-only SQLite checks found zero services and, on Rust, zero local identities before and after every matrix. There were no worker markers. All complete stop payloads used ID `nonexistent`.
+
+| Requests per agent | Packaged v0.9.7 and corrected Rust | Original Rust |
+| --- | --- | --- |
+| 16 bare POSTs | 12 unknown-ID 404s and four challenged 401s | Same statuses, missing `Connection: close` |
+| 21 POSTs with a query | 21 route 404s | 15 responses with 404 and no `Connection: close`, three 401s and three 400s |
+| 48 GET, HEAD, PUT, DELETE, PATCH, OPTIONS, TRACE or lowercase `post` requests | 48 route 404s | 48 responses with 405 |
+
+With auth enabled, a valid bearer or a valid body `_auth_token` after a wrong bearer admitted the bare request. Missing credentials, a wrong bearer, a wrong body token and malformed JSON with a wrong bearer returned 401 with `WWW-Authenticate: Bearer realm="witchgrid"`. The last case checks that auth precedes write extraction. A trailing `?`, `?probe=1` and `?token=<digest>` missed the route. A valid bearer with malformed JSON and a trailing `?` also returned 404. This distinguishes a query miss from body parsing even though Hemlock uses the same 404 body for a route miss and an unknown ID. The tests check status lines, complete header names, JSON type, byte length, body and EOF without requesting close. Misses have neither `Allow` nor a challenge.
+
+**Open differences.** The [packaged unknown-ID response](../agent/services.hml#L2268) is `{"error":"not found"}`. [Rust](src/supervisor.rs#L538) returns `{"error":"local service not found"}` for a dispatched unknown ID. The test pins each separately and requires `{"error":"not found"}` on route misses. Hemlock sends those 21 bytes on HEAD and uses `401 OK`. Rust advertises length 21 but suppresses the HEAD body, adds Hyper's `Date` and uses `401 Unauthorized`. These differences remain unapproved.
+
+### Verification
+
+From `rust-agent/` on Linux `7.2.10-sabre+` x86-64, setup and the baseline build exited 0. The scratch directory was `/tmp/witchgrid-stop-dispatch.niYrzK3G`. The packaged Linux x86-64 v0.9.7 SHA-256 was `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`. The fixture verified each private copy before execution. Rust and Cargo were 1.94.0 and Python was 3.10.12. The original debug binary SHA-256 was `746bdc1353532b8b197356985cd103b0e7897ba822b0640ad223e94e37e5b8d2`.
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-stop-dispatch.XXXXXXXX)
+mkdir -m 700 "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+sha256sum "$oracle"
+printf '%s\n' "$scratch"
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'rustc -V && cargo -V && /usr/bin/python3 -V && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+```
+
+With the new test and original Rust route, the sandbox passed the three oracle checks but denied the fake CP socket before agent startup (`EPERM`, six errors, 0.061 s, exit 1). The separately approved loopback retry passed all Hemlock cases and failed 85 Rust subtests (3.675 s, exit 1). For the 31 responses missing the connection header, the assertion stopped before comparing the body.
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation StopDispatchRelease >"$scratch/before.log" 2>&1
+```
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation StopDispatchRelease >"$scratch/before-loopback.log" 2>&1
+```
+
+After the route change, formatting, strict offline Clippy, Cargo tests (74 passed, six opt-in ignored), the locked build and `git diff --check` exited 0. The updated debug binary SHA-256 was `1f5a1995caba90d24165acd94191d027a8269350cf2f676440ee5bbb9a1fe9ec`. The approved loopback run passed 12 tests in 22.639 s (exit 0), including all 85 stop requests per agent.
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+git diff --check
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation StopDispatchRelease ServicesDispatchRelease \
+  InboundAuthRelease.test_public_health_and_protected_dispatch \
+  InboundAuthRelease.test_unset_and_empty_leave_reads_and_writes_open \
+  InboundAuthRelease.test_body_fallback_and_write_admission \
+  LocalServicesDispatchRelease PortCheckRelease.test_exact_post_and_target_before_auth \
+  SettingsDispatchRelease HealthzRelease
+```
+
+**Independent review.** Reviewed all four changed files, the reference dispatcher and stop handler, and the preserved raw-wire assertions. Independently reran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (74 passed, six opt-in ignored), and `cargo build --offline --locked` with private HOME/data/declarations and explicit stable toolchain. Sanitized packaged `OracleValidation StopDispatchRelease ServicesDispatchRelease InboundAuthRelease LocalServicesDispatchRelease PortCheckRelease SettingsDispatchRelease HealthzRelease` passed all 19 tests in 36.806 s, exit 0. Log and rc: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-stop-dispatch-independent.{log,rc}`. Starting HEAD `1d6e1c5b3` trial-merged cleanly into freshly fetched main `bf54c6156`. The reported pre-fix count was inspected in the retained log but not independently rerun.
+
+No live stops, full packaged suite or merged-tree runtime tests were part of this comparison. **Next bounded route.** Compare method and raw suffix handling on the `GET /services/log/` prefix before auth. Keep log reading and shared transport separate.
