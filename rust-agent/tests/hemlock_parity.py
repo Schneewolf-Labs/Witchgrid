@@ -1867,6 +1867,64 @@ class JsonDispatchTestCase(unittest.TestCase):
                 self.assertEqual(stream.read(len(wire) + 1), wire)
 
 
+class LocalServicesDispatchRelease(JsonDispatchTestCase):
+    path = "/local-services"
+
+    def test_exact_get_and_target_before_auth(self):
+        token = secrets.token_hex(24)
+        bearer, wrong = "Bearer " + token, "Bearer wrong"
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        fallback = json.dumps({"_auth_token": token}).encode()
+        denied, missing = b'{"error":"unauthorized"}', b'{"error":"not found"}'
+        for engine in ("hemlock", "rust"):
+            for mode, secret in (("unset", None), ("empty", ""), ("enabled", token)):
+                with self.subTest(engine=engine, mode=mode), fixture(secret=secret) as lab:
+                    empty_bin = lab.root / "empty-bin"
+                    empty_bin.mkdir(mode=0o700)
+                    with mock.patch.object(lab, "env", return_value=lab.env() | {"PATH": str(empty_bin)}):
+                        lab.agent(engine, heartbeat_seconds=120)
+
+                    # Declare after boot so registration cannot read the test file.
+                    port = available_port()
+                    lab.declare(port, "private-env-value")
+                    public = {
+                        "name": "fake", "description": "", "program": str(CRATE / "tests/fake_service.py"),
+                        "cwd": str(lab.root / "work"), "env_keys": ["DEVICE", "DRAIN"], "port": port,
+                        "health_path": "/ready-test", "vram_mb": 0, "startup_timeout_s": 60,
+                    }
+                    listing = {"dir": str(lab.root / "declarations"), "services": [public], "errors": []}
+                    # Hemlock preserves field order. Rust's serde_json::Value sorts object keys.
+                    listed = json.dumps(listing, separators=(",", ":"), sort_keys=engine == "rust").encode()
+                    for label, cred, body in (
+                        ("missing", None, b""),
+                        ("wrong", wrong, b""),
+                        ("bearer", bearer, b""),
+                        ("body token", wrong, fallback),
+                    ):
+                        with self.subTest(bare=label):
+                            if secret and cred != bearer and not body:
+                                self.check_wire(lab, engine, "GET", 401, denied, auth=cred)
+                            else:
+                                self.check_wire(lab, engine, "GET", 200, listed, auth=cred, body=body)
+
+                    for suffix, cred, body in (
+                        ("?", None, b""),
+                        ("?", bearer, b""),
+                        ("?probe=1", wrong, b""),
+                        ("?token=" + digest, None, b""),
+                        ("?probe=1", bearer, b""),
+                        ("?probe=1", wrong, fallback),
+                    ):
+                        with self.subTest(query=suffix.partition("=")[0], valid_bearer=cred == bearer,
+                                          fallback=bool(body)):
+                            self.check_wire(lab, engine, "GET", 404, missing,
+                                            suffix=suffix, auth=cred, body=body)
+                    for method in ("HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "get"):
+                        for cred in (None, bearer):
+                            with self.subTest(method=method, valid_bearer=cred == bearer):
+                                self.check_wire(lab, engine, method, 404, missing, auth=cred)
+
+
 class PortCheckRelease(JsonDispatchTestCase):
     path = "/port_check"
 

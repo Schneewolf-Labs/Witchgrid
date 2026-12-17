@@ -1471,3 +1471,79 @@ for phase in before after; do
   grep -F 'inet_addr("0.0.0.0")' "$scratch/$phase.bind" | cut -d'(' -f3 | cut -d')' -f1 | uniq -c
 done
 ```
+
+## Agent local-services HTTP dispatch
+
+**2026-12-17 · Gate 3 partial · starting HEAD `00e7f490d`.** The [v0.9.7 dispatcher](../agent/http_server.hml#L161) compares the method and full target before auth. The [declaration route](../agent/agent.hml#L875) registers only `GET /local-services`. [LocalServicesDispatchRelease](tests/hemlock_parity.py) sent 78 raw HTTP/1.1 requests per engine against the packaged Linux x86-64 agent (SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`) and Rust. Each run used a checksum-verified private copy, temporary HOME, data and declarations, an empty agent PATH directory and a fake loopback CP. The fixture wrote one valid `fake.json` after boot to exclude registration reads.
+
+| Requests per agent across unset, empty and enabled secrets | Packaged v0.9.7 and corrected Rust | Original Rust |
+| --- | --- | --- |
+| 12 bare GETs | All four cases return 200 with auth off. With auth enabled, a valid bearer or valid JSON `_auth_token` after a wrong bearer returns 200. Missing or wrong bearer alone returns 401 with `WWW-Authenticate: Bearer realm="witchgrid"`. | Same statuses, missing `Connection: close` |
+| 18 GETs with `?`, `?probe=1` or `?token=<digest>` | 404 even with a valid bearer or body token | Fifteen 200s and three 401s |
+| Six HEADs with and without a bearer | 404 | Five 200s and one 401 |
+| 42 POST, PUT, DELETE, PATCH, OPTIONS, TRACE and lowercase `get` requests with and without a bearer | 404 | 405 |
+
+[The Rust route](src/main.rs) now uses the existing `exact_dispatch` guard around the protected GET and the existing JSON fallback for other methods. Misses bypass auth and listing. The shared wire helper checks the status line, complete header names, JSON type, length, response bytes and EOF without requesting closure. All misses have the `{"error":"not found"}` response with no challenge or `Allow`. **Open wire differences** remain explicit in the tests. Hemlock sends 21 bytes on HEAD while Rust keeps the length and suppresses the bytes. Hyper adds `Date` and sends `401 Unauthorized` where Hemlock sends `401 OK`. The successful fixture listing has the same fields and values, with Hemlock preserving field order and Rust sorting object keys. Declaration handling, listing, other routes and shared transport are unchanged.
+
+The sandbox denied the fake CP socket with `EPERM` before agent startup. The approved loopback retry passed the three oracle checks and all Hemlock cases, then failed 78 Rust subtests (3.396 s, exit 1). The baseline trace reproduced those failures (3.843 s). In unset, empty and enabled order, read-only opens of the private declaration were **4, 4, 2** for Hemlock and **12, 12, 6** for Rust. After the change both agents opened it **4, 4, 2** times, matching only the successful bare GETs. The first corrected trace logged four passes but its shell wrapper returned 1. A direct rerun under `set -e` confirmed the counts and passed all four tests in 3.835 s (exit 0). The untraced focused suite passed all nine tests in 14.727 s (exit 0). Formatting, strict Clippy, offline Cargo tests (74 passed, six opt-in ignored), the locked build and `git diff --check` passed. The Rust debug binary SHA-256 changed from `3264cc2403752e7dac1e18957206f1ed8525540ee343f52afc6fabee2ca02669` to `e29ecbe165a6354d91e0598bd62d82988a3dfbac7f1835118f3b95139679a12c`.
+
+Commands ran from `rust-agent/` on Linux `7.2.10-sabre+` with Rust and Cargo 1.94.0, Python 3.10.12 and strace 5.16. The private scratch directory for this run was `/tmp/witchgrid-local-dispatch.5leo4Kl7`.
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-local-dispatch.XXXXXXXX)
+mkdir -m 700 "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+sha256sum "$oracle"
+```
+
+With the new test and the original Rust route, the two Python runs below each exit 1. Run them separately with the same scratch directory.
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'rustc -V && cargo -V && /usr/bin/python3 -V && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation LocalServicesDispatchRelease >"$scratch/before.log" 2>&1
+```
+
+```bash
+phase=before
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/strace -f -qq -e trace=openat -o "$scratch/$phase.open" \
+  /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation LocalServicesDispatchRelease \
+  >"$scratch/$phase-traced.log" 2>&1
+```
+
+After the route edit, run the Cargo checks, compare opens in fixture order (Hemlock first, Rust second), then run the focused regressions.
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+git diff --check
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/strace -f -qq -e trace=openat -o "$scratch/verified.open" \
+  /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation LocalServicesDispatchRelease
+for phase in before verified; do
+  grep -F '/declarations/fake.json", O_RDONLY' "$scratch/$phase.open" | cut -d'"' -f2 | uniq -c
+done
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_ORACLE="$oracle" /usr/bin/setsid --wait /usr/bin/python3 -I \
+  tests/hemlock_parity.py OracleValidation LocalServicesDispatchRelease \
+  PortCheckRelease.test_exact_post_and_target_before_auth SettingsDispatchRelease HealthzRelease \
+  InboundAuthRelease.test_public_health_and_protected_dispatch \
+  InboundAuthRelease.test_unset_and_empty_leave_reads_and_writes_open
+```
+
+**Independent review.** The supervisor reviewed the four-file diff, exact Hemlock route/dispatch and before/verified declaration-open traces (Hemlock 4/4/2; Rust before 12/12/6, after 4/4/2). Independent `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` and `cargo build --offline --locked` passed. The sanitized packaged command above expanded to `OracleValidation LocalServicesDispatchRelease PortCheckRelease SettingsDispatchRelease InboundAuthRelease HealthzRelease` passed all 17 tests in 30.057 s, exit 0. Durable log and exit status: supervisor workspace `reviews/witchgrid-local-dispatch-independent.{log,rc}`. No full-suite or merged-tree runtime claim.
+
+**Next bounded route.** Compare exact GET and POST dispatch on `/services` before auth and write extraction, using an empty private service table and payloads that cannot launch a worker. The existing inbound auth test records Hemlock 404 versus Rust 401 on unauthenticated `GET /services?token=…`. Leave service creation and listing semantics for separate work. Full packaged regression and merged-tree tests were outside this run.

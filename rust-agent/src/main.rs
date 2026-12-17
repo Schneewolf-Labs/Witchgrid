@@ -193,10 +193,12 @@ async fn run_agent(
         .route("/healthz", any(healthz))
         .route(
             "/local-services",
-            get(async |State(state): State<Shared>| {
-                run(state, |agent| Ok(agent.declarations())).await.map(Json)
-            })
-            .route_layer(protected.clone()),
+            any(route_miss)
+                .get(async |State(state): State<Shared>| {
+                    run(state, |agent| Ok(agent.declarations())).await.map(Json)
+                })
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
         )
         .route(
             "/services",
