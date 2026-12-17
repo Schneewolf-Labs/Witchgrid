@@ -254,6 +254,7 @@ async fn run_agent(
                 .route_layer(protected)
                 .layer(middleware::from_fn(exact_dispatch)),
         )
+        .fallback(async || ([(header::CONNECTION, "close")], route_miss().await))
         .with_state(state.clone());
     if let Some(registration) = registration {
         tokio::spawn(registration.heartbeat_loop(state.clone(), heartbeat_interval));

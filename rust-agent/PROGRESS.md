@@ -1769,3 +1769,79 @@ env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
 Independent review reran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (74 passed, six opt-in ignored), and `cargo build --offline --locked`; all exited 0. A sanitized private HOME/data/declarations run of `python3 -I tests/hemlock_parity.py OracleValidation ServiceLogDispatchRelease ServiceLogRelease StopDispatchRelease ServicesDispatchRelease InboundAuthRelease LocalServicesDispatchRelease PortCheckRelease SettingsDispatchRelease HealthzRelease` passed all 23 tests in 46.015 s, exit 0. This includes the existing stored-log tests and complete inbound-auth cases, not just empty-table dispatch. Independent output and rc are retained in the reviewer workspace as `reviews/witchgrid-log-dispatch-independent.{log,rc}`. The original-binary failure run above was reported by the code agent, not independently repeated. The starting `debc83a27` trial-merged cleanly into fetched main `bf54c6156`.
 
 The full packaged suite and merged-tree runtime tests were outside this run. **Next small gate.** Characterize unmatched GET targets just outside the log prefix, including `/services/log` and an encoded separator in place of its final slash. Check auth ordering and the fallback response with empty private tables before considering any shared fallback change.
+
+## Agent unmatched target fallback
+
+**2026-12-17 · Gate 3 partial · clean starting HEAD `894b2cd66`.** The [release dispatcher](../agent/http_server.hml#L161) checks exact and prefix routes before auth. Neither `/services/log` nor `/services/log%2F` completes the [literal log prefix](../agent/agent.hml#L842). The [Rust router fallback](src/main.rs#L257) now uses the existing `route_miss` response with `Connection: close`. Matched routes, auth, log lookup and shared transport are unchanged.
+
+[UnmatchedDispatchRelease](tests/hemlock_parity.py#L2266) reuses the empty-table fixture and raw HTTP/1.1 assertions. GET covered `/services/log`, `/services/log%2F`, `/services/log%2Fnonexistent`, retired `/profiles` and `/unknown?probe=1`. HEAD and POST targeted `/unknown`, with malformed JSON on POST. Missing, wrong and valid bearer headers crossed unset, empty and enabled secrets for 63 requests per agent. The fixtures used private temporary HOME, data, empty declarations and an empty PATH directory with a fake loopback CP. Read-only checks before and after each matrix found zero service rows, zero Rust identities where applicable and no worker markers. No workloads were launched by the differential.
+
+**Before the change.** Both agents returned `404 Not Found` for every case. The package sent `application/json`, length 21, `Connection: close`, the bytes `{"error":"not found"}` and EOF, including on HEAD. Rust sent only `Content-Length` and `Date` on the 45 GETs and nine POSTs, and only `Date` on the nine HEADs. All 63 Rust assertions stopped at the header names. A separate raw GET of `/services/log` without credentials under an enabled secret confirmed the package body and EOF. Rust advertised length 0 and the read after the empty body timed out after 0.5 s. Neither client asked for close.
+
+**After the change.** Both agents passed all 63 cases, including the complete header set with no challenge or `Allow`, JSON type, length, expected wire bytes and EOF. The unapproved differences remain explicit. Rust adds Hyper's `Date` and advertises 21 bytes on HEAD while suppressing the body. The previously recorded 401 reason phrase difference on protected routes is unchanged. This closes the bounded dispatch batch only.
+
+### Verification
+
+From `rust-agent/` on Linux `7.2.10-sabre+` x86-64, Rust and Cargo 1.94.0, Python 3.10.12. Scratch was `/tmp/witchgrid-unmatched.J2y1wig5`. The Linux x86-64 v0.9.7 package matched SHA-256 `9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb`. The fixture checks each private executable copy. The original debug binary SHA-256 was `a0b64b4874e921f6cfbf4448a44ad74ab861f0f1bb42abe2f5ec834020c1756c`.
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-unmatched.XXXXXXXX)
+printf '%s\n' "$scratch"
+mkdir -m 700 "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+oracle=/home/nbeerbower/.egirl/personas/oxana/staging/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64
+sha256sum "$oracle"
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'rustc -V && cargo -V && /usr/bin/python3 -V && cargo build --offline --locked'
+sha256sum target/debug/witchgrid-rust-agent
+```
+
+After adding the test, the sandbox passed three oracle checks but denied the fake CP socket before startup (`EPERM`, six errors in 0.059 s, exit 1). With approved loopback access, the scratch-only `observe.py` used the same empty fixture for the single GET observation above. The pre-fix differential passed all packaged cases and failed 63 Rust subtests in 3.719 s (exit 1). Run each failing check separately.
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation UnmatchedDispatchRelease >"$scratch/before.log" 2>&1
+```
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/setsid --wait /usr/bin/python3 -I "$scratch/observe.py" >"$scratch/observe.log" 2>&1 && \
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/hemlock_parity.py OracleValidation UnmatchedDispatchRelease >"$scratch/before-loopback.log" 2>&1
+```
+
+After the fallback edit, formatting, strict offline Clippy, Cargo tests (74 passed, six opt-in ignored), locked build and `git diff --check` exited 0. The updated debug binary SHA-256 was `5678c8cacb6b461242b356bceac88b4a12a1c2df24f45c9eec3dc3270eb01421`. The focused packaged regression with approved loopback access passed 14 tests in 29.462 s (exit 0).
+
+```bash
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  CARGO_HOME="$scratch/cargo" RUSTUP_HOME="$scratch/rustup" PATH="$toolchain:/usr/bin:/bin" LANG=C \
+  /usr/bin/setsid --wait /bin/bash -ec 'cargo fmt --check && cargo clippy --offline -- -D warnings && cargo test --offline && cargo build --offline --locked' >"$scratch/cargo.log" 2>&1
+sha256sum target/debug/witchgrid-rust-agent
+git diff --check
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations" \
+  PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE="$oracle" \
+  /usr/bin/setsid --wait /usr/bin/python3 -I tests/hemlock_parity.py \
+  OracleValidation UnmatchedDispatchRelease ServiceLogDispatchRelease StopDispatchRelease ServicesDispatchRelease \
+  InboundAuthRelease.test_public_health_and_protected_dispatch \
+  InboundAuthRelease.test_unset_and_empty_leave_reads_and_writes_open \
+  InboundAuthRelease.test_body_fallback_and_write_admission \
+  LocalServicesDispatchRelease PortCheckRelease.test_exact_post_and_target_before_auth \
+  SettingsDispatchRelease HealthzRelease >"$scratch/after.log" 2>&1
+```
+
+Independent review passed `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (74 passed, six opt-in ignored), and `cargo build --offline --locked`. Sanitized private HOME/data/declarations verification of `python3 -I tests/hemlock_parity.py OracleValidation UnmatchedDispatchRelease ServiceLogDispatchRelease ServiceLogRelease StopDispatchRelease ServicesDispatchRelease InboundAuthRelease LocalServicesDispatchRelease PortCheckRelease SettingsDispatchRelease HealthzRelease` passed 24 tests in 47.043 s, exit 0, against checksum-pinned packaged v0.9.7. Logs and rc: reviewer workspace `reviews/witchgrid-fallback-independent.{log,rc}`. Pre-fix observations above remain code-agent evidence, not independently repeated.
+
+The full packaged suite and merged-tree runtime were outside this run. The independently checked clean trial merge with `bf54c6156` applies to the starting commit only. **Next lifecycle slice.** Compare a repeated stop while the first request is draining across a watchdog tick. Use a disposable local service to check durable stopped intent, response timing, group identity and absence of respawn. Keep CP grace forwarding separate.

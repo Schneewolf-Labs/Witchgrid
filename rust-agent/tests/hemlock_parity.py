@@ -2263,6 +2263,29 @@ class ServiceLogDispatchRelease(EmptyServicesDispatchTestCase):
         self.check_with_empty_services(self.check_dispatch)
 
 
+class UnmatchedDispatchRelease(EmptyServicesDispatchTestCase):
+    path = ""  # Each case supplies the entire request target.
+
+    def check_dispatch(self, lab, engine, token):
+        # An encoded slash cannot complete the literal /services/log/ prefix.
+        for method, target, body in (
+            ("GET", "/services/log", b""),
+            ("GET", "/services/log%2F", b""),
+            ("GET", "/services/log%2Fnonexistent", b""),
+            ("GET", "/profiles", b""),
+            ("GET", "/unknown?probe=1", b""),
+            ("HEAD", "/unknown", b""),
+            ("POST", "/unknown", b"{"),
+        ):
+            for label, auth in (("missing", None), ("wrong", "Bearer wrong"), ("bearer", "Bearer " + token)):
+                with self.subTest(method=method, target=target, auth=label):
+                    self.check_wire(lab, engine, method, 404, b'{"error":"not found"}',
+                                    suffix=target, auth=auth, body=body)
+
+    def test_unmatched_targets_before_auth_and_extraction(self):
+        self.check_with_empty_services(self.check_dispatch)
+
+
 class ServiceLogRelease(unittest.TestCase):
     prefix = "/services/log/"
 
