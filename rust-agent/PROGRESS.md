@@ -859,7 +859,7 @@ Gate 3 remains open. The next bounded slice is offline inventory and capabilitie
 **2026-12-16 · Gate 3 partial · working tree based on `1e8fad247`.** The inventory schema covers `cpu_cores`, nullable `cpu_temp_c`, `ram_total_mb`, `ram_free_mb` and `disks`. Disk entries retain the requested `path`, `canonical` or `scan` role, and `total_mb` and `free_mb`. All `*_mb` fields are whole MiB. The module is compiled through the offline Rust integration test. The agent's runtime and registration payload are unchanged. [Schema and parsers](src/inventory.rs) · [Rust fixtures](tests/inventory.rs)
 
 - Logical CPU count comes from decimal text with a one-core fallback. Synthetic Linux sensor lines use the hottest plausible reading from a known CPU sensor, falling back to the hottest plausible reading from any sensor. The parser truncates milli-°C before applying the 20–120 °C range. Unavailable temperature serializes as `null`, including for macOS fixtures. [Tagged hardware source](../agent/hardware.hml#L596)
-- Linux `MemTotal`, `MemFree` and `Buffers` represent the pinned runtime's `sysinfo` values. Free RAM is `MemFree + Buffers`. The macOS fixtures map `hw.memsize` bytes and `vm_stat` page size, free pages and inactive pages to the runtime's `sysctl` and Mach calls. An explicitly unavailable VM sample uses the source's 10% fallback. Malformed or unrepresentable RAM text yields an absent sample. These are fixture mappings derived from Hemlock 2.16.0 at `c139c6c186002dbcd40616a5e24e729c6679e30c`, `runtime/src/builtins_io.c::hml_cpu_count, hml_total_memory, hml_free_memory`.
+- Synthetic Linux `MemTotal`, `MemFree` and `Buffers` approximate the shape of the pinned runtime's `sysinfo` values for parser fixtures. The fixture sums `MemFree + Buffers` and uses KiB input. The native adapter follows the runtime's separate `sysinfo` calls and applies each call's `mem_unit`. The macOS fixtures map `hw.memsize` bytes and `vm_stat` page size, free pages and inactive pages to the runtime's `sysctl` and Mach calls. An explicitly unavailable VM sample uses the source's 10% fallback. Malformed or unrepresentable RAM text yields an absent sample. These are fixture mappings derived from Hemlock 2.16.0 at `c139c6c186002dbcd40616a5e24e729c6679e30c`, `runtime/src/builtins_io.c::hml_cpu_count, hml_total_memory, hml_free_memory`.
 - The disk parser requires a newline in stdout and picks the last nonempty line whose trimmed text does not start with `Filesystem`. It splits on literal spaces, trims each piece, discards empty pieces and requires at least five fields. It reads only fields 1 (total) and 3 (available), counting from zero. Both byte counts are signed and truncate toward zero when converted to whole MiB. Canonical comes first, followed by scan paths in input order, including duplicates. [Tagged disk parser](../agent/hardware.hml#L242)
 - Missing paths and failed commands supply no stdout. Those inputs, header-only output and rows with fewer than five fields yield no entry. A malformed selected number returns `DiskParseError` with the path, field and error kind, and fails the batch. A wrapped row can therefore be unavailable or invalid depending on how many fields remain on its last line.
 - Overflow samples are unsupported. Rust returns `OutOfRange` for a byte count outside signed `i64` or a whole-MiB count outside signed `i32`. The two pinned source overflow fixtures also throw. This slice covers signed decimal byte text as emitted by `df -B1`. Hemlock's other numeric spellings, including base-zero octal/hexadecimal and floating-point forms, are outside that fixture contract. Native BSD `df` units remain unverified.
@@ -881,4 +881,31 @@ CPU count, RAM and temperature evidence remains source-derived with synthetic Ru
 
 Independent review reran all five Cargo commands above, the source oracle (ordered batch and 14 cases), and the three packaged `OracleValidation` harness checks; all passed, exit 0. Exact wrapper, output and exit status: `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-inventory-correction-independent.{sh,log,rc}`. The harness checks do not execute packaged inventory. No full HTTP suite or merged-tree runtime tests were run for this offline-only increment. The trial merge of starting HEAD `1e8fad247` into fetched main `bf54c6156` was clean; it excluded this uncommitted increment.
 
-The next narrow gate is a Linux CPU/RAM/disk collection adapter and boot and heartbeat verification through a fake loopback CP. Define how unavailable and invalid samples affect the payload at that boundary.
+## Linux CPU, RAM and disk collection adapter
+
+**2026-12-16 · Gate 3 partial · working tree based on `705d43bec`.** The library exposes standalone Linux collection and an entry point with injected inputs. The agent still omits hardware from boot and heartbeat registration. [Adapter](src/inventory/linux.rs) · [Integration tests](tests/inventory.rs)
+
+- CPU uses `libc::sysconf(_SC_NPROCESSORS_ONLN)` with a fallback of one for results below one, followed by the same `i32` narrowing as Hemlock 2.16.0 `runtime/src/builtins_io.c::hml_cpu_count`.
+- RAM uses separate `libc::sysinfo` reads for `totalram * mem_unit` and `(freeram + bufferram) * mem_unit`, following `hml_total_memory` and `hml_free_memory`. It adds the free and buffer counts before truncating bytes to whole MiB, as in `hardware.hml::probe`. Hemlock exits on either syscall failure. Rust returns `MemoryUnavailable` with the field and OS error. Values outside signed `i64` bytes or signed `i32` MiB return `MemoryOutOfRange` for that field. [Pinned hardware probe](../agent/hardware.hml#L646)
+- Disk collection checks each path with the equivalent of the release's `stat` existence check. Any failed check skips the path. The runner receives `df`, `-B1`, `--` and the path as separate argv entries. Rust adds `--` to protect option-like operands. The runner supplies `None` for command failure and stdout on success. The existing parser skips unavailable or structurally incomplete samples and stops at the first invalid selected number with the typed path, field and error kind. Canonical precedes scans, including duplicates. CPU temperature is `null`. [Pinned disk probe](../agent/hardware.hml#L242)
+
+### Verification
+
+From `rust-agent/`, with Rust and Cargo 1.94.0, a sanitized environment and private `HOME` and `TMPDIR`, these commands exited 0:
+
+```sh
+cargo fmt --check
+cargo clippy --offline -- -D warnings
+cargo clippy --offline --test inventory -- -D warnings
+cargo test --offline
+```
+
+Rust passed 31 agent unit tests, 11 inventory integration tests and 4 preflight tests. The five new inventory tests inject CPU, RAM, path existence and `df` results. They cover separate RAM reads and unit scaling, CPU fallback, RAM error and range handling, disk order and unavailable samples, literal path arguments, and stopping at the first invalid disk sample.
+
+From the repository root, the checksum-verified Hemlock 2.16.0 source oracle exited 0 for the ordered batch and all 14 disk cases:
+
+```sh
+/usr/bin/python3 -I rust-agent/tests/run_inventory_source.py /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc
+```
+
+The oracle exercises only pinned disk behavior with a fixture `df`. Native CPU/RAM calls were compiled and linted, with source-derived fixture evidence for conversions and fallbacks. Live hardware sampling, packaged inventory and boot/heartbeat inventory remain unverified. The next slice needs a real `df` executor with bounded output, timeout and child reaping, then boot and heartbeat payload tests through a fake loopback CP with an explicit policy for collection errors. Temperature, macOS collection, GPU and unmanaged-process inventory remain open.

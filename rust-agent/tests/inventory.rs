@@ -1,11 +1,8 @@
-#[path = "../src/inventory.rs"]
-mod inventory;
-
-use inventory::{
+use serde_json::{Value, from_str, json, to_value};
+use witchgrid_rust_agent::inventory::{
     DiskField, DiskInput, DiskParseError, DiskParseErrorKind, Inventory, Memory, parse_cpu_count,
     parse_cpu_temp, parse_disks, parse_linux_memory, parse_macos_memory,
 };
-use serde_json::{Value, from_str, json, to_value};
 
 const DF: &str = include_str!("fixtures/inventory_df.txt");
 const MEMINFO: &str = "MemTotal: 16777217 kB\nMemFree: 3071750 kB\nMemAvailable: 9000000 kB\n\
@@ -200,4 +197,204 @@ fn invalid_scan_sample_fails_the_batch() {
             kind: DiskParseErrorKind::InvalidNumber,
         }
     );
+}
+
+#[cfg(target_os = "linux")]
+mod linux_collection {
+    use std::io;
+
+    use super::*;
+    use witchgrid_rust_agent::inventory::linux::{
+        InventoryError, MemoryField, SysinfoSample, collect_with,
+    };
+
+    fn sample() -> SysinfoSample {
+        SysinfoSample {
+            totalram: 4097,
+            freeram: 1023,
+            bufferram: 1,
+            mem_unit: 4096,
+        }
+    }
+
+    #[test]
+    fn collects_ordered_disks_and_separate_memory_samples() {
+        let literal_path = "-scan with space;$(touch fixture)";
+        let mut checked = Vec::new();
+        let mut invoked = Vec::new();
+        let mut samples = [
+            sample(),
+            SysinfoSample {
+                totalram: 0,
+                freeram: 2047,
+                bufferram: 1,
+                mem_unit: 1024,
+            },
+        ]
+        .into_iter();
+        let inventory = collect_with(
+            Some("models"),
+            &["missing", "failed", "header-only", literal_path, "models"],
+            || 16,
+            || Ok(samples.next().unwrap()),
+            |path| {
+                checked.push(path.to_owned());
+                path != "missing"
+            },
+            |[program, bytes, end_options, path]| {
+                assert_eq!([program, bytes, end_options], ["df", "-B1", "--"]);
+                invoked.push(path.to_owned());
+                match path {
+                    "failed" => None,
+                    "header-only" => Some(DF.lines().next().unwrap().to_owned() + "\n"),
+                    _ => Some(DF.to_owned()),
+                }
+            },
+        )
+        .unwrap();
+        assert!(samples.next().is_none());
+        assert_eq!(
+            checked,
+            [
+                "models",
+                "missing",
+                "failed",
+                "header-only",
+                literal_path,
+                "models"
+            ]
+        );
+        assert_eq!(
+            invoked,
+            ["models", "failed", "header-only", literal_path, "models"]
+        );
+        let mut disks = disk_corpus()["ordered"].clone();
+        disks[1]["path"] = json!(literal_path);
+        assert_eq!(
+            to_value(inventory).unwrap(),
+            json!({
+                "cpu_cores": 16, "cpu_temp_c": null, "ram_total_mb": 16, "ram_free_mb": 2,
+                "disks": disks,
+            })
+        );
+    }
+
+    #[test]
+    fn nonpositive_sysconf_falls_back_to_one() {
+        for count in [-1, 0] {
+            let inventory = collect_with(
+                None,
+                &[],
+                || count,
+                || Ok(sample()),
+                |_| panic!("no paths configured"),
+                |_| panic!("no paths configured"),
+            )
+            .unwrap();
+            assert_eq!(inventory.cpu_cores, 1);
+            assert!(inventory.disks.is_empty());
+        }
+    }
+
+    #[test]
+    fn sysinfo_failure_surfaces_the_field_and_os_error() {
+        for (failure_call, field) in [(1, MemoryField::Total), (2, MemoryField::Free)] {
+            let mut calls = 0;
+            let result = collect_with(
+                Some("models"),
+                &[],
+                || panic!("RAM failure ends collection"),
+                || {
+                    calls += 1;
+                    if calls == failure_call {
+                        Err(io::Error::from_raw_os_error(libc::EIO))
+                    } else {
+                        Ok(sample())
+                    }
+                },
+                |_| panic!("RAM failure ends collection"),
+                |_| panic!("RAM failure ends collection"),
+            );
+            let Err(InventoryError::MemoryUnavailable(actual_field, err)) = result else {
+                panic!("expected sysinfo error");
+            };
+            assert_eq!(actual_field, field);
+            assert_eq!(err.raw_os_error(), Some(libc::EIO));
+            assert_eq!(calls, failure_call);
+        }
+    }
+
+    #[test]
+    fn unrepresentable_memory_is_a_typed_error() {
+        let result = collect_with(
+            None,
+            &[],
+            || panic!("invalid RAM ends collection"),
+            || {
+                Ok(SysinfoSample {
+                    totalram: libc::c_ulong::MAX,
+                    mem_unit: libc::c_uint::MAX,
+                    ..sample()
+                })
+            },
+            |_| panic!("no paths configured"),
+            |_| panic!("no paths configured"),
+        );
+        assert!(matches!(
+            result,
+            Err(InventoryError::MemoryOutOfRange(MemoryField::Total))
+        ));
+
+        let result = collect_with(
+            None,
+            &[],
+            || panic!("invalid RAM ends collection"),
+            || {
+                Ok(SysinfoSample {
+                    totalram: 1,
+                    freeram: 1 << 31,
+                    mem_unit: 1 << 20,
+                    ..sample()
+                })
+            },
+            |_| panic!("no paths configured"),
+            |_| panic!("no paths configured"),
+        );
+        assert!(matches!(
+            result,
+            Err(InventoryError::MemoryOutOfRange(MemoryField::Free))
+        ));
+    }
+
+    #[test]
+    fn invalid_disk_sample_stops_the_batch() {
+        let mut invoked = Vec::new();
+        let result = collect_with(
+            Some("models"),
+            &["invalid", "later"],
+            || panic!("invalid disk ends collection"),
+            || Ok(sample()),
+            |_| true,
+            |[_, _, _, path]| {
+                invoked.push(path.to_owned());
+                Some(if path == "invalid" {
+                    "/dev/fixture 4194304 ignored bad ignored\n".to_owned()
+                } else {
+                    DF.to_owned()
+                })
+            },
+        );
+        let Err(InventoryError::Disk(err)) = result else {
+            panic!("expected invalid disk error");
+        };
+        assert_eq!(
+            err,
+            DiskParseError {
+                path: "invalid",
+                field: DiskField::Free,
+                kind: DiskParseErrorKind::InvalidNumber,
+            }
+        );
+        assert_eq!(invoked, ["models", "invalid"]);
+    }
 }

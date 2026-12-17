@@ -1,4 +1,7 @@
-//! CPU, RAM and disk fields of the v0.9.7 hardware object, from supplied text.
+//! CPU, RAM and disk fields of the v0.9.7 hardware object.
+
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 use std::num::IntErrorKind;
 
@@ -88,7 +91,7 @@ pub fn parse_cpu_temp(output: &str) -> Option<i32> {
         .map(|(_, celsius)| celsius)
 }
 
-/// Linux sysinfo semantics represented by /proc/meminfo's KiB fields.
+/// Synthetic /proc/meminfo fixture mapping. Native collection uses sysinfo.
 pub fn parse_linux_memory(meminfo: &str) -> Option<Memory> {
     let kib = |key| {
         let mut fields = label_value(meminfo, key)?.split_whitespace();
@@ -135,15 +138,16 @@ pub fn parse_disks<'a>(
         .iter()
         .map(|input| (input, DiskRole::Canonical))
         .chain(extras.iter().map(|input| (input, DiskRole::Scan)))
-        .filter_map(|(input, role)| parse_disk(input, role).transpose())
+        .filter_map(|(input, role)| parse_disk(input.path, input.output, role).transpose())
         .collect()
 }
 
 fn parse_disk<'a>(
-    input: &DiskInput<'a>,
+    path: &'a str,
+    output: Option<&str>,
     role: DiskRole,
 ) -> Result<Option<Disk<'a>>, DiskParseError<'a>> {
-    let Some(output) = input.output.filter(|output| output.contains('\n')) else {
+    let Some(output) = output.filter(|output| output.contains('\n')) else {
         return Ok(None);
     };
     let Some(data) = output
@@ -162,11 +166,7 @@ fn parse_disk<'a>(
     else {
         return Ok(None);
     };
-    let error = |field, kind| DiskParseError {
-        path: input.path,
-        field,
-        kind,
-    };
+    let error = |field, kind| DiskParseError { path, field, kind };
     let parse_bytes = |token: &str, field| {
         token.parse::<i64>().map_err(|err| {
             let kind = match err.kind() {
@@ -184,7 +184,7 @@ fn parse_disk<'a>(
         bytes_to_mib(bytes).ok_or_else(|| error(field, DiskParseErrorKind::OutOfRange))
     };
     Ok(Some(Disk {
-        path: input.path,
+        path,
         role,
         total_mb: to_mib(total, DiskField::Total)?,
         free_mb: to_mib(free, DiskField::Free)?,
