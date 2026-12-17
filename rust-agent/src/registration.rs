@@ -3,19 +3,18 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Request, header};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::env;
 use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
-use witchgrid_rust_agent::inventory::Inventory;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
-// Accept only successful CPU-only snapshots. A native collector needs a separate
-// policy for deciding what to do when sampling fails.
-type HardwareSampler = Box<dyn FnMut() -> Inventory<'static> + Send>;
+// Tests inject complete, successful snapshots.
+#[cfg(all(test, target_os = "linux"))]
+type HardwareSampler = Box<dyn FnMut() -> Value + Send>;
 
 pub fn heartbeat_interval(value: &OsStr) -> Result<Duration> {
     if value.is_empty() {
@@ -41,6 +40,7 @@ pub struct Registration {
     agent_url: String,
     hostname: String,
     credential: Option<(HeaderValue, String)>,
+    #[cfg(all(test, target_os = "linux"))]
     hardware: Option<HardwareSampler>,
 }
 
@@ -74,6 +74,7 @@ impl Registration {
             agent_url,
             hostname,
             credential,
+            #[cfg(all(test, target_os = "linux"))]
             hardware: None,
         }))
     }
@@ -81,10 +82,9 @@ impl Registration {
     fn request(&mut self, mut payload: Value) -> Result<Request<Body>> {
         payload["hostname"] = self.hostname.as_str().into();
         payload["agent_url"] = self.agent_url.as_str().into();
+        #[cfg(all(test, target_os = "linux"))]
         if let Some(sample) = &mut self.hardware {
-            let mut hardware = serde_json::to_value(sample())?;
-            hardware["role"] = json!("cpu");
-            hardware["gpus"] = json!([]);
+            let hardware = sample();
             payload["role"] = hardware["role"].clone();
             payload["hardware"] = hardware;
         }
@@ -167,36 +167,49 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "run_inventory_source.py supplies the pinned source observations and private paths"]
-    async fn injected_hardware_matches_source_over_loopback() {
+    mod hardware {
+        use super::*;
         use axum::{Json, Router, extract::State, routing::post};
         use tokio::{net::TcpListener, sync::mpsc};
-        use witchgrid_rust_agent::inventory::linux::{SysinfoSample, collect_with};
+        use witchgrid_rust_agent::inventory::{
+            Inventory,
+            linux::{SysinfoSample, collect_with},
+            nvidia::{NvidiaGpu, NvidiaOutput, parse_nvidia_csv},
+        };
 
-        let [(boot_temp, boot), (heartbeat_temp, heartbeat)]: [(Option<String>, Value); 2] =
-            serde_json::from_reader(std::io::stdin().lock()).unwrap();
-        let expected = [boot, heartbeat];
-        assert_ne!(expected[0]["hardware"], expected[1]["hardware"]);
+        #[derive(serde::Deserialize)]
+        struct Sample {
+            cpu_temp: Option<String>,
+            nvidia_stdout: Option<String>,
+            expected: Value,
+        }
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind fake loopback CP");
-        // The source's ordered boot has both scans. Its first heartbeat sees
-        // just the canonical path before the fixture switches the live scans.
-        let mut samples = [
-            (8, &["scan with space", "models"][..], boot_temp),
-            (7, &[][..], heartbeat_temp),
-        ]
-        .into_iter();
-        let registration = Registration {
-            cp: listener.local_addr().unwrap(),
-            agent_url: "http://127.0.0.1:8766".into(),
-            hostname: "fixture".into(),
-            credential: None,
-            hardware: Some(Box::new(move || {
-                let (cpu, scans, cpu_temp) =
-                    samples.next().expect("boot and first heartbeat samples");
+        #[derive(serde::Serialize)]
+        struct Hardware<'a> {
+            #[serde(flatten)]
+            inventory: Inventory<'a>,
+            role: &'static str,
+            gpus: Vec<NvidiaGpu<'a>>,
+        }
+
+        fn fixture(cp: SocketAddr) -> (Registration, Vec<Value>) {
+            let samples: Vec<Sample> = serde_json::from_reader(std::io::stdin().lock()).unwrap();
+            assert!((2..=3).contains(&samples.len()));
+            let expected: Vec<_> = samples
+                .iter()
+                .map(|sample| sample.expected.clone())
+                .collect();
+            for pair in expected.windows(2) {
+                assert_ne!(pair[0]["hardware"], pair[1]["hardware"]);
+            }
+            // The first heartbeat sees only the canonical path, before the
+            // pinned source fixture updates the live scans and CPU count.
+            let scans = &["scan with space", "models"][..];
+            let mut samples = [(8, scans), (7, &[][..]), (8, scans)]
+                .into_iter()
+                .zip(samples);
+            let sampler: HardwareSampler = Box::new(move || {
+                let ((cpu, scans), sample) = samples.next().expect("boot or heartbeat sample");
                 let mut ram = [
                     SysinfoSample {
                         totalram: 4097,
@@ -212,41 +225,87 @@ mod tests {
                     },
                 ]
                 .into_iter();
-                collect_with(
+                let inventory = collect_with(
                     Some("models"),
                     scans,
                     || cpu,
                     || Ok(ram.next().unwrap()),
                     |_| true,
                     |_| Some(include_str!("../tests/fixtures/inventory_df.txt").into()),
-                    cpu_temp.as_deref(),
+                    sample.cpu_temp.as_deref(),
                 )
-                .expect("nominal injected sample")
-            })),
-        };
+                .expect("nominal injected CPU, RAM and disk sample");
+                let gpus =
+                    parse_nvidia_csv(sample.nvidia_stdout.as_deref().map(|stdout| NvidiaOutput {
+                        exit_code: 0,
+                        stdout,
+                    }))
+                    .expect("successful NVIDIA sample");
+                let role = if gpus.is_empty() { "cpu" } else { "gpu" };
+                serde_json::to_value(Hardware {
+                    inventory,
+                    role,
+                    gpus,
+                })
+                .unwrap()
+            });
+            let registration = Registration {
+                cp,
+                agent_url: "http://127.0.0.1:8766".into(),
+                hostname: "fixture".into(),
+                credential: None,
+                hardware: Some(sampler),
+            };
+            (registration, expected)
+        }
 
-        let (sent, mut received) = mpsc::channel(2);
-        let cp = Router::new()
-            .route(
-                "/register",
-                post(
-                    async |State(sent): State<mpsc::Sender<Value>>, Json(payload): Json<Value>| {
-                        sent.send(payload).await.unwrap();
-                    },
-                ),
-            )
-            .with_state(sent);
-        let check_posts = async {
+        fn check_hardware(payload: Value, source: Value) {
+            assert_eq!(payload["role"], source["role"]);
+            assert_eq!(payload["hardware"], source["hardware"]);
+        }
+
+        #[tokio::test]
+        #[ignore = "run_inventory_source.py supplies the pinned source observations"]
+        async fn injected_hardware_matches_source_in_request_body() {
+            let (mut registration, expected) = fixture("127.0.0.1:8765".parse().unwrap());
             for source in expected {
-                let payload = received.recv().await.unwrap();
-                assert_eq!(payload["role"], source["role"]);
-                assert_eq!(payload["hardware"], source["hardware"]);
+                let request = registration.request(serde_json::json!({})).unwrap();
+                let body = axum::body::to_bytes(request.into_body(), 65536)
+                    .await
+                    .unwrap();
+                check_hardware(serde_json::from_slice(&body).unwrap(), source);
             }
-        };
-        tokio::select! {
-            result = crate::run_agent(|| Ok(Some(registration))) => panic!("agent stopped: {result:?}"),
-            result = axum::serve(listener, cp) => panic!("fake CP stopped: {result:?}"),
-            result = timeout(Duration::from_secs(8), check_posts) => result.expect("boot and heartbeat POSTs"),
+        }
+
+        #[tokio::test]
+        #[ignore = "run_inventory_source.py supplies the pinned source observations and private paths"]
+        async fn injected_hardware_matches_source_over_loopback() {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fake loopback CP");
+            let (registration, expected) = fixture(listener.local_addr().unwrap());
+            let (sent, mut received) = mpsc::channel(expected.len());
+            let cp = Router::new()
+                .route(
+                    "/register",
+                    post(
+                        async |State(sent): State<mpsc::Sender<Value>>,
+                               Json(payload): Json<Value>| {
+                            sent.send(payload).await.unwrap();
+                        },
+                    ),
+                )
+                .with_state(sent);
+            let check_posts = async {
+                for source in expected {
+                    check_hardware(received.recv().await.unwrap(), source);
+                }
+            };
+            tokio::select! {
+                result = crate::run_agent(|| Ok(Some(registration))) => panic!("agent stopped: {result:?}"),
+                result = axum::serve(listener, cp) => panic!("fake CP stopped: {result:?}"),
+                result = timeout(Duration::from_secs(8), check_posts) => result.expect("boot and heartbeat POSTs"),
+            }
         }
     }
 }

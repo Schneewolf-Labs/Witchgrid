@@ -1055,3 +1055,30 @@ env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
 ```
 
 The adapter is standalone. Live GPU validation, registration and its collection failure policy, packaged NVIDIA evidence, AMD and Metal, and GPU PID attribution remain open. Cleanup targets members of the dedicated process group, which covers the tested inherited-stdout case.
+
+## Injected NVIDIA hardware registration
+
+**2026-12-17 · Gate 3 partial · working tree based on `5a623fc`.** The Linux test-only injector builds a complete CPU, RAM, disk and GPU snapshot for each registration request. It reuses the Linux CPU/RAM/disk collector and NVIDIA CSV parser. The ordered GPU list determines `hardware.role`, which the request builder copies to the top-level `role`. The sampler is compiled only into Linux tests. [Registration fixture](src/registration.rs)
+
+The existing checksum-pinned v0.9.7 Hemlock source fixture ran the extracted boot and heartbeat code with its unmodified hardware probe. A private `nvidia-smi` checked the exact query and returned successful stdout. The new cases observed a boot with empty stdout and a boot with GPU indices `[7, 2]`. Two heartbeats returned `[7, 2]` followed by `[2, 7]` with changed free/used memory and temperatures for both cards. Each successful probe invoked the fake command once. Both Rust sequences use the same captured heartbeats and compare both role fields and the full hardware object against the actual Hemlock observations. The three existing CPU-only sequences still run. [Source runner](tests/run_inventory_source.py)
+
+From `rust-agent/`, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo clippy --offline --test inventory --test inventory_df -- -D warnings`, and `cargo test --offline` passed with private HOME and TMPDIR and Rust 1.94.0. Cargo reported 60 passed and three opt-in tests. The additional `cargo clippy --offline --all-targets -- -D warnings` command failed on the existing `items_after_test_module` lint in `src/process.rs`. No lint allowance was added.
+
+From the repository root, running the command below without the two test binary flags exited 0. It passed 15 existing cases each at boot and heartbeat, the ordered disk batch and all 14 disk cases, all 11 standalone NVIDIA cases, and the new two NVIDIA boot cases and two heartbeat posts. With both flags, all source checks passed again, the standalone Rust NVIDIA differential passed, and the socket-free Rust request-body comparison passed all five sequences. The sandbox denied the fake CP listener bind with `EPERM` before agent startup in all five loopback runs. Each loopback test executable invocation exited 101, and the combined runner exited 1. HTTP delivery and scheduling for these new sequences remain unverified.
+
+```sh
+scratch=/tmp/witchgrid-nvidia-registration.gP63uY
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  /usr/bin/python3 -I rust-agent/tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc \
+  --rust-nvidia-test-bin "$scratch/target/debug/deps/inventory-bf640b48f058fa29" \
+  --rust-test-bin "$scratch/target/debug/deps/witchgrid_rust_agent-4e74dbf457ccb61e"
+```
+
+**Next gate.** On a runner that permits loopback binds, build the tests and rerun the combined command with Cargo's absolute test executable paths. Confirm receipt at the fake CP of boot plus both heartbeats in each NVIDIA sequence, with both roles and the complete hardware object equal to the pinned observations. Native sampling, failure policy and unsupported numeric coercions, packaged hardware registration, other GPU vendors, PID attribution and real CP interoperability remain outside this slice.
+
+### Independent NVIDIA registration verification
+
+The subsequent unsandboxed, isolated review run supersedes the loopback blocker above: all five request-body and all five fake-CP sequences passed, including boot plus two changing NVIDIA heartbeats. `reviews/witchgrid-nvidia-registration-loopback.{log,rc}` records exit 0. Command from `rust-agent/`: `env -i HOME="$scratch" TMPDIR="$scratch" PATH=/usr/bin:/bin LANG=C /usr/bin/setsid --wait python3 -I tests/run_inventory_source.py /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc --rust-test-bin "$PWD/target/debug/deps/witchgrid_rust_agent-4e74dbf457ccb61e" --rust-nvidia-test-bin "$PWD/target/debug/deps/inventory-bf640b48f058fa29"`, with private `mktemp` scratch. Parser and fake NVIDIA command comparisons also passed.
+
+`bash reviews/witchgrid-inventory-correction-independent.sh` independently passed fmt, strict default and inventory-target clippy, cargo test, locked offline build, source regressions and three packaged oracle validation tests (exit 0; `reviews/witchgrid-nvidia-registration-independent.log`). No full packaged runtime suite or merged-tree tests rerun. No native collector activation. The reported existing all-target lint remains open. Next bounded implementation gate: source-backed standalone Linux AMD inventory, fake inputs only; retain NVIDIA numeric gaps and collection failure decisions explicitly.

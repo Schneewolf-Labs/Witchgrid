@@ -73,7 +73,9 @@ def build_registration(compiler, scratch, env):
     )
 
 
-def post_with_hardware(cpu, total, free, disks, temperature=None):
+def post_with_hardware(cpu, total, free, disks, temperature=None, gpus=None):
+    gpus = [] if gpus is None else gpus
+    role = "gpu" if gpus else "cpu"
     return {
         "url": "http://127.0.0.1:8765/register",
         "payload": {
@@ -81,12 +83,39 @@ def post_with_hardware(cpu, total, free, disks, temperature=None):
             "hostname": "fixture", "agent_url": "http://127.0.0.1:8766",
             "agent_version": "0.9.7", "models": [], "runtime": {},
             "unmanaged_processes": [], "auto_restart": True, "local_services": [],
-            "role": "cpu",
+            "role": role,
             "hardware": {
-                "role": "cpu", "cpu_cores": cpu, "cpu_temp_c": temperature,
-                "ram_total_mb": total, "ram_free_mb": free, "gpus": [], "disks": disks,
+                "role": role, "cpu_cores": cpu, "cpu_temp_c": temperature,
+                "ram_total_mb": total, "ram_free_mb": free, "gpus": gpus, "disks": disks,
             },
         },
+    }
+
+
+def observe_registration(scratch, env, name, expected, *, code=0, stderr=""):
+    result = subprocess.run(
+        ["./registration-source"], cwd=scratch, capture_output=True, text=True,
+        env=env, timeout=10,
+    )
+    observed = [json.loads(line[len("ORACLE "):]) for line in result.stdout.splitlines()
+                if line.startswith("ORACLE ")]
+    # Compare JSON types as well as values (Python treats 1 and True as equal).
+    if (result.returncode != code or result.stderr != stderr
+            or json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True)):
+        raise SystemExit(
+            f"Registration oracle mismatch for {env['ORACLE_PHASE']}, {name}\n"
+            f"Expected exit {code}, stderr {stderr!r}, events {expected}\n"
+            f"Observed exit {result.returncode}, stderr {result.stderr!r}, "
+            f"stdout {result.stdout!r}"
+        )
+    return observed
+
+
+def rust_sample(post, *, cpu_temp=None, nvidia_stdout=None):
+    return {
+        "cpu_temp": cpu_temp,
+        "nvidia_stdout": nvidia_stdout,
+        "expected": {key: post["payload"][key] for key in ("role", "hardware")},
     }
 
 
@@ -142,31 +171,69 @@ def check_registration(scratch, env, corpus):
                 if "url" in outcome:
                     expected.append({"end": "boot returned" if phase == "boot" else "fixture complete"})
 
-            result = subprocess.run(
-                ["./registration-source"], cwd=scratch, capture_output=True, text=True,
-                env={**env, "ORACLE_PHASE": phase, "ORACLE_CANONICAL": canonical,
-                     "ORACLE_SCAN_DIRS": json.dumps(scans), "ORACLE_CPU": "8", **samples},
-                timeout=10,
+            observed = observe_registration(
+                scratch, {**env, "ORACLE_PHASE": phase, "ORACLE_CANONICAL": canonical,
+                          "ORACLE_SCAN_DIRS": json.dumps(scans), "ORACLE_CPU": "8", **samples},
+                name, expected, code=code, stderr=stderr,
             )
-            observed = [json.loads(line[len("ORACLE "):]) for line in result.stdout.splitlines()
-                        if line.startswith("ORACLE ")]
-            # Compare JSON types as well as values (Python treats 1 and True as equal).
-            if (result.returncode != code or result.stderr != stderr
-                    or json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True)):
-                raise SystemExit(
-                    f"Registration oracle mismatch for {phase}, {name}\n"
-                    f"Expected exit {code}, stderr {stderr!r}, events {expected}\n"
-                    f"Observed exit {result.returncode}, stderr {result.stderr!r}, "
-                    f"stdout {result.stdout!r}"
-                )
             if name == "ordered" or name in temperatures:
-                payload = observed[0]["payload"]
-                ordered_posts[phase, name] = (
-                    samples.get("ORACLE_CPU_TEMP"),
-                    {key: payload[key] for key in ("role", "hardware")},
+                ordered_posts[phase, name] = rust_sample(
+                    observed[0], cpu_temp=samples.get("ORACLE_CPU_TEMP"),
                 )
     print(f"v0.9.7 source oracle passed: {len(cases)} hardware cases each at boot and heartbeat")
     return ordered_posts
+
+
+def check_nvidia_registration(scratch, env, ordered_disks, cases):
+    by_name = {case["name"]: case for case in cases}
+    empty = by_name["empty-stdout"]
+    ordered = by_name["ordered"]
+    alpha, beta = ordered["source"]["gpus"]
+    updated_stdout = (
+        "2, NVIDIA Fixture B, 8192, 1024, GPU-beta, 15.75, 120.5, 41\n"
+        "7, NVIDIA Fixture A, 24576, 16384, GPU-alpha, 83.25, 250.5, 57\n"
+    )
+    updated_gpus = [
+        {**beta, "free_mb": 1024, "used_mb": 7168, "temp_c": 41},
+        {**alpha, "free_mb": 16384, "used_mb": 8192, "temp_c": 57},
+    ]
+    # The existing heartbeat fixture sets ORACLE_ACTIVE before the second
+    # probe. The fake executable uses that marker to switch stdout samples.
+    env = {**env, "ORACLE_CANONICAL": "models",
+           "ORACLE_SCAN_DIRS": json.dumps(["scan with space", "models"]),
+           "ORACLE_CPU": "8", "ORACLE_NVIDIA_STATUS": "0"}
+    invoked = scratch / "nvidia-invoked"
+    boots = []
+    for case in (empty, ordered):
+        invoked.unlink(missing_ok=True)
+        stdout = case["stdout"]
+        observed = observe_registration(
+            scratch, {**env, "ORACLE_PHASE": "boot", "ORACLE_NVIDIA_STDOUT": stdout},
+            case["name"], [post_with_hardware(8, 8, 4, ordered_disks, gpus=case["source"]["gpus"]),
+                           {"end": "boot returned"}],
+        )
+        if invoked.read_bytes() != b"invoked\n":
+            raise SystemExit(f"Expected one NVIDIA query at boot for {case['name']}")
+        boots.append(rust_sample(observed[0], nvidia_stdout=stdout))
+
+    invoked.unlink()
+    observed = observe_registration(
+        scratch, {**env, "ORACLE_PHASE": "heartbeat", "ORACLE_NVIDIA_INITIAL_STDOUT": ordered["stdout"],
+                  "ORACLE_NVIDIA_STDOUT": updated_stdout},
+        "ordered to reordered NVIDIA", [
+            post_with_hardware(7, 8, 4, ordered_disks[:1], gpus=ordered["source"]["gpus"]),
+            post_with_hardware(8, 8, 4, ordered_disks, gpus=updated_gpus),
+            {"end": "fixture complete"},
+        ],
+    )
+    if invoked.read_bytes() != b"invoked\ninvoked\n":
+        raise SystemExit("Expected one NVIDIA query per heartbeat")
+    heartbeats = [rust_sample(observed[0], nvidia_stdout=ordered["stdout"]),
+                  rust_sample(observed[1], nvidia_stdout=updated_stdout)]
+    print("v0.9.7 source oracle passed: 2 successful NVIDIA boot cases and 2 changing heartbeat posts",
+          flush=True)
+    return {"empty NVIDIA boot": [boots[0], *heartbeats],
+            "ordered NVIDIA boot": [boots[1], *heartbeats]}
 
 
 def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin):
@@ -226,33 +293,51 @@ printf '%s' "$ORACLE_CPU_TEMP"
         actual = json.loads(subprocess.check_output(
             ["./inventory-source"], cwd=scratch, env=fixture_env, timeout=20
         ))
-        ordered_posts = check_registration(scratch, fixture_env, corpus)
+        posts = check_registration(scratch, fixture_env, corpus)
         check_disks(actual, corpus)
-        check_nvidia(scratch, env, rust_nvidia_test_bin)
+        cases = json.loads((TESTS / "fixtures/inventory_nvidia_cases.json").read_bytes())
+        write_fake_nvidia(scratch / "bin")
+        sequences = check_nvidia_registration(scratch, fixture_env, corpus["ordered"], cases)
+        check_nvidia(scratch, env, cases, rust_nvidia_test_bin)
         if rust_test_bin is not None:
-            check_rust_posts(rust_test_bin, scratch, env, ordered_posts)
+            for boot, heartbeat in (
+                ("cpu-sensor-preferred", "thermal-zone-fallback"),
+                ("thermal-zone-fallback", "cpu-sensor-preferred"),
+                ("ordered", "ordered"),
+            ):
+                sequences[f"boot {boot}, heartbeat {heartbeat}"] = [
+                    posts["boot", boot], posts["heartbeat", heartbeat],
+                ]
+            check_rust_posts(rust_test_bin, scratch, env, sequences)
 
 
-def check_nvidia(scratch, env, rust_test_bin):
-    cases = json.loads((TESTS / "fixtures/inventory_nvidia_cases.json").read_bytes())
-    commands = scratch / "nvidia-bin"
-    commands.mkdir()
-    empty_path = scratch / "empty-bin"
-    empty_path.mkdir()
+def write_fake_nvidia(commands):
     fake = commands / "nvidia-smi"
-    invoked = scratch / "nvidia-invoked"
     fake.write_text(
         """#!/bin/sh
 [ "$#" -eq 2 ] &&
 [ "$1" = "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu" ] &&
 [ "$2" = "--format=csv,noheader,nounits" ] || exit 64
-printf '%s' invoked > nvidia-invoked
-printf '%s' "$ORACLE_NVIDIA_STDOUT"
+printf '%s\\n' invoked >> nvidia-invoked
+if [ -z "${ORACLE_ACTIVE-}" ] && [ "${ORACLE_NVIDIA_INITIAL_STDOUT+x}" ]; then
+    printf '%s' "$ORACLE_NVIDIA_INITIAL_STDOUT"
+else
+    printf '%s' "$ORACLE_NVIDIA_STDOUT"
+fi
 exit "$ORACLE_NVIDIA_STATUS"
 """,
         encoding="utf-8",
     )
     fake.chmod(0o700)
+
+
+def check_nvidia(scratch, env, cases, rust_test_bin):
+    commands = scratch / "nvidia-bin"
+    commands.mkdir()
+    empty_path = scratch / "empty-bin"
+    empty_path.mkdir()
+    invoked = scratch / "nvidia-invoked"
+    write_fake_nvidia(commands)
     observed = {}
     for case in cases:
         name = case["name"]
@@ -288,32 +373,32 @@ exit "$ORACLE_NVIDIA_STATUS"
         print(result.stdout, end="")
 
 
-def check_rust_posts(test_bin, scratch, env, posts):
+def check_rust_posts(test_bin, scratch, env, sequences):
     declarations = scratch / "declarations"
     declarations.mkdir()
-    test = "registration::tests::injected_hardware_matches_source_over_loopback"
-    for boot, heartbeat in (
-        ("cpu-sensor-preferred", "thermal-zone-fallback"),
-        ("thermal-zone-fallback", "cpu-sensor-preferred"),
-        ("ordered", "ordered"),
-    ):
-        data = scratch / f"data-{boot}"
-        data.mkdir()
-        result = subprocess.run(
-            [test_bin, "--ignored", "--exact", test],
-            cwd=scratch, env={**env, "WITCHGRID_DATA_DIR": str(data),
-                              "WITCHGRID_LOCAL_SERVICES": str(declarations),
-                              "WITCHGRID_NODE_ID": "inventory-fixture",
-                              "WITCHGRID_HEARTBEAT_SECONDS": "1"},
-            input=json.dumps([posts["boot", boot], posts["heartbeat", heartbeat]]),
-            text=True, capture_output=True, start_new_session=True, timeout=15,
-        )
-        label = f"boot {boot}, heartbeat {heartbeat}"
-        if result.returncode or f"test {test} ... ok" not in result.stdout:
-            raise SystemExit(f"Rust loopback test exit {result.returncode} ({label})\n"
-                             f"{result.stdout}{result.stderr}")
-        print(f"Rust loopback test passed ({label})", flush=True)
-        print(result.stdout, end="")
+    failures = []
+    for boundary in ("in_request_body", "over_loopback"):
+        test = f"registration::tests::hardware::injected_hardware_matches_source_{boundary}"
+        for index, (label, samples) in enumerate(sequences.items()):
+            data = scratch / f"data-{boundary}-{index}"
+            data.mkdir()
+            result = subprocess.run(
+                [test_bin, "--ignored", "--exact", test],
+                cwd=scratch, env={**env, "WITCHGRID_DATA_DIR": str(data),
+                                  "WITCHGRID_LOCAL_SERVICES": str(declarations),
+                                  "WITCHGRID_NODE_ID": "inventory-fixture",
+                                  "WITCHGRID_HEARTBEAT_SECONDS": "1"},
+                input=json.dumps(samples), text=True, capture_output=True,
+                start_new_session=True, timeout=15,
+            )
+            if result.returncode or f"test {test} ... ok" not in result.stdout:
+                failures.append(f"Rust {boundary} test exit {result.returncode} ({label})\n"
+                                f"{result.stdout}{result.stderr}")
+                continue
+            print(f"Rust {boundary} test passed ({label})", flush=True)
+            print(result.stdout, end="")
+    if failures:
+        raise SystemExit("\n".join(failures))
 
 
 def expected_case(case):
