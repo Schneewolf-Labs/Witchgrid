@@ -1037,3 +1037,21 @@ The source run passed 11 NVIDIA cases, the ordered disk batch and all 14 disk ca
 Native command execution and collection, registration integration, packaged NVIDIA evidence, AMD and Metal inventory, and GPU workload or PID attribution remain open.
 
 **Independent review, 2026-12-17.** Reviewed all eight changed/new files against the source probe. `reviews/witchgrid-nvidia-independent.{log,rc}` in the maintainer workspace records exit 0: `bash reviews/witchgrid-inventory-correction-independent.sh` passed fmt, strict offline clippy (including inventory target), Cargo tests, locked offline build, the source oracle and packaged OracleValidation (three tests). Then `env -i PATH=/usr/bin:/bin LANG=C python3 -I tests/run_inventory_source.py /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc --rust-nvidia-test-bin /home/nbeerbower/Projects/Witchgrid/rust-agent/target/debug/deps/inventory-bf640b48f058fa29` passed the 11 NVIDIA observations and Rust comparison, preserving the explicit unsupported-number cases rather than treating them as parity. Source checks also passed 15 boot plus 15 heartbeat cases and ordered disk plus 14 disk cases. No native GPU execution or registration activation. Latest-main trial merge was clean before this increment; merged-tree execution, packaged NVIDIA behavior and full runtime suite were not tested.
+
+## Standalone Linux NVIDIA command adapter
+
+**2026-12-17 · Gate 3 partial · working tree based on `8ce70e7`.** `inventory::linux::run_nvidia_smi` takes a trusted absolute executable path and passes the pinned two-argument query directly to it with `LC_ALL=C` and null stdin and stderr. It shares the nonblocking pipe setup with `df`. Capture accepts up to 65,536 bytes of UTF-8 stdout, with a two-second deadline for complete stdout and command exit. The adapter signals its dedicated process group before reaping the direct child, including when a descendant holds stdout open after the leader exits. The caller can parse the captured stdout and exit code through the existing parser. Missing executables, capture failure and unsuccessful commands yield empty GPU lists. Successful malformed or overflowing numeric samples still return typed errors. The base-auto index `010` and fractional temperature `45.8` still return `UnsupportedNumberFormat`. [Adapter](src/inventory/linux/nvidia.rs) · [Process fixtures](tests/inventory/nvidia_command.rs)
+
+The shared corpus exercises the parser directly and through fake executables that enforce the exact query arguments. Process fixtures also check the exact output cap, overflow by one byte, termination of an active writer, a timeout after stdout closes, cleanup when a descendant inherits stdout, and direct child reaping. The pinned source run passed 11 NVIDIA cases and the Rust differential through both entry points. The same run passed the ordered disk batch, 14 disk cases, and 15 hardware cases each at the extracted boot and heartbeat boundaries. The runner used private HOME and TMPDIR, with `PATH=/usr/bin:/bin` for compilation and fixture-only PATHs for the source probes. [Oracle and compiler pins](#standalone-nvidia-csv-inventory)
+
+From `rust-agent/`, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo clippy --offline --test inventory --test inventory_df -- -D warnings`, and `cargo test --offline` all exited 0 with private HOME and TMPDIR. Cargo passed 60 tests and left the NVIDIA differential and loopback hardware test opt-in. The source runner executed the NVIDIA differential separately and exited 0:
+
+```sh
+scratch=/tmp/witchgrid-nvidia-adapter.zEfZPs
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH=/usr/bin:/bin LANG=C \
+  /usr/bin/python3 -I tests/run_inventory_source.py \
+  /tmp/witchgrid-extremes-source.YjovUY/hemlock/hemlockc \
+  --rust-nvidia-test-bin "$scratch/target/debug/deps/inventory-bf640b48f058fa29"
+```
+
+The adapter is standalone. Live GPU validation, registration and its collection failure policy, packaged NVIDIA evidence, AMD and Metal, and GPU PID attribution remain open. Cleanup targets members of the dedicated process group, which covers the tested inherited-stdout case.

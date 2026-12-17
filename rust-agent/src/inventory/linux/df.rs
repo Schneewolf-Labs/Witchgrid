@@ -1,11 +1,12 @@
 use std::{
     io::{self, Read},
-    os::fd::AsRawFd,
     path::Path,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+use super::nonblocking_stdout_pipe;
 
 const STDOUT_LIMIT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -19,12 +20,7 @@ pub fn run_df(executable: &Path, argv: [&str; 4]) -> Option<String> {
         return None;
     }
 
-    let (stdout, writer) = io::pipe().ok()?;
-    // SAFETY: stdout owns this fresh pipe read descriptor. F_SETFL takes an
-    // integer flag and changes only the read end, leaving child writes blocking.
-    if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
-        return None;
-    }
+    let (stdout, writer) = nonblocking_stdout_pipe().ok()?;
 
     let start = Instant::now();
     let child = Command::new(executable)

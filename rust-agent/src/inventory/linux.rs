@@ -1,12 +1,23 @@
-//! Standalone Linux inventory collection and bounded `df` execution.
+//! Standalone Linux inventory collection and bounded command execution.
 
 mod df;
+mod nvidia;
 
 pub use df::run_df;
+pub use nvidia::{NvidiaCommandOutput, run_nvidia_smi};
 
-use std::{fs, io, mem::MaybeUninit};
+use std::{fs, io, mem::MaybeUninit, os::fd::AsRawFd};
 
 use super::{DiskParseError, DiskRole, Inventory, bytes_to_mib, parse_cpu_temp, parse_disk};
+
+fn nonblocking_stdout_pipe() -> io::Result<(io::PipeReader, io::PipeWriter)> {
+    let (reader, writer) = io::pipe()?;
+    // SAFETY: reader owns the fresh descriptor. Only the read end becomes nonblocking.
+    if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((reader, writer))
+}
 
 /// The Linux sysinfo counters used by the Hemlock runtime.
 pub struct SysinfoSample {
