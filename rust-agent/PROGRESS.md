@@ -909,3 +909,24 @@ From the repository root, the checksum-verified Hemlock 2.16.0 source oracle exi
 ```
 
 The oracle exercises only pinned disk behavior with a fixture `df`. Native CPU/RAM calls were compiled and linted, with source-derived fixture evidence for conversions and fallbacks. Live hardware sampling, packaged inventory and boot/heartbeat inventory remain unverified. The next slice needs a real `df` executor with bounded output, timeout and child reaping, then boot and heartbeat payload tests through a fake loopback CP with an explicit policy for collection errors. Temperature, macOS collection, GPU and unmanaged-process inventory remain open.
+
+## Bounded Linux df executor
+
+**2026-12-16 · Gate 3 partial · working tree based on `4297c27c8`.** The library exposes `inventory::linux::run_df` for the existing injected seam. Callers supply a trusted absolute executable path. The executor passes `-B1`, `--` and the path as literal arguments via `Command`, sets `LC_ALL=C` and discards stderr. Boot and heartbeat registration still omit hardware. [Executor](src/inventory/linux/df.rs)
+
+The executor accepts up to 65,536 bytes of complete UTF-8 stdout from a successful exit, with a two-second deadline for the command and stdout capture. Spawn, exit, pipe, timeout, encoding and output-limit failures yield an unavailable sample. Successfully decoded output still goes through the existing parser, preserving typed errors for invalid selected numbers. The nonblocking reader uses the same deadline after the child exits, so stdout inherited by a descendant cannot stall capture. After a capture failure the executor closes the reader, kills the direct child if it is still running and waits to reap it. Cleanup covers the direct child. The deadline governs capture and initiates cleanup, which still depends on Linux completing process exit.
+
+The unchanged [Hemlock source oracle](tests/run_inventory_source.py) expects two operands after the executable, `-B1` and the path, as in the pinned `hardware.hml`. Rust preserves its existing `--` before the path. The Rust process fixture separately asserts all three operands, including a single option-like path containing spaces and shell metacharacters. The checksum-verified Hemlock 2.16.0 compiler ran the pinned v0.9.7 inventory source against the private fixture `df` and passed the full ordered batch and all 14 disk cases. [Rust process tests](tests/inventory_df.rs)
+
+With Rust and Cargo 1.94.0, a private `HOME` and `TMPDIR`, and an isolated offline Cargo cache and target directory, the following commands exited 0 from `rust-agent/`.
+
+```sh
+cargo fmt --check
+cargo clippy --offline -- -D warnings
+cargo clippy --offline --test inventory --test inventory_df -- -D warnings
+cargo test --offline
+```
+
+All 54 Rust tests passed, including seven new process fixture tests and one injected read-error test. Process tests cover literal arguments, missing executable, nonzero exit, invalid UTF-8, exactly 65,536 bytes and one additional byte, terminating an active writer on overflow, timing out a hanging child after stdout closes, inherited stdout after child exit, and collection's unavailable and invalid numeric outcomes. Tests check direct child reaping via `/proc`. The separate `cargo clippy --offline --all-targets -- -D warnings` exited 101 on the existing `items_after_test_module` lint in `src/process.rs`. The packaged HTTP oracle, loopback delivery and native hardware sampling were outside this run.
+
+Independent review reran `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, targeted Clippy for both inventory integration tests, `cargo test --offline`, and `cargo build --offline --locked`; all passed with sanitized temporary HOME. The unchanged checksum-verified source oracle again passed the ordered batch and 14 disk cases. `hemlock_parity.py OracleValidation` passed three harness/checksum checks only, not packaged inventory execution. Reviewed the full executor, new process fixtures and documentation without weakening source or test assertions. The starting branch trial-merged cleanly against fetched main `bf54c6156`; merged-tree runtime tests were not rerun for this standalone increment. Direct-child cleanup is covered; descendant termination is not promised by this trusted-executable seam.

@@ -1,4 +1,8 @@
-//! Standalone Linux inventory collection with a caller-supplied `df` runner.
+//! Standalone Linux inventory collection and bounded `df` execution.
+
+mod df;
+
+pub use df::run_df;
 
 use std::{fs, io, mem::MaybeUninit};
 
