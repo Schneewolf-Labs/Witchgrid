@@ -24,6 +24,8 @@ mod amd_command;
 #[cfg(target_os = "linux")]
 #[path = "inventory/cmdline_reader.rs"]
 mod cmdline_reader;
+#[path = "inventory/cmdline_text.rs"]
+mod cmdline_text;
 #[cfg(target_os = "linux")]
 #[path = "inventory/nvidia_command.rs"]
 mod nvidia_command;

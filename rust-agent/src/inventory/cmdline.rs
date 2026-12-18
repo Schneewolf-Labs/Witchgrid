@@ -1,5 +1,20 @@
 //! Parse supplied command-line bytes as in v0.9.7 hardware.hml::read_cmdline.
 
+use std::string::FromUtf8Error;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CmdlineTextError {
+    /// Hemlock can preserve these bytes, but Rust cannot represent them as text.
+    UnsupportedUtf8(FromUtf8Error),
+}
+
+/// Convert the byte parser or reader result for use as ProcessMetadata.cmdline.
+/// Preserve valid UTF-8 exactly, including whitespace. A failed conversion
+/// retains the original bytes in the error for the caller to handle.
+pub fn decode_cmdline(bytes: Vec<u8>) -> Result<String, CmdlineTextError> {
+    String::from_utf8(bytes).map_err(CmdlineTextError::UnsupportedUtf8)
+}
+
 /// None represents an unavailable read. Only NUL-terminated segments are used.
 /// Return bytes because Hemlock strings can contain invalid UTF-8.
 pub fn parse_cmdline(input: Option<&[u8]>) -> Vec<u8> {
