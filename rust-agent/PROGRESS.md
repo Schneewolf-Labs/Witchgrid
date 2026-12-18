@@ -2389,3 +2389,29 @@ On Linux x86-64 with Rust/Cargo 1.94.0 and Python 3.10.12, `cargo fmt --check`, 
 ```
 
 Evidence is limited to the supplied UTF-8 text, typed identities and static metadata. No native collection, attribution, kill route, registration or policy change. Independent maintainer replay passed fmt, strict Clippy (including the inventory test target), the full offline Rust suite and all 14 fresh extracted/injected oracle cases (rc0; `reviews/witchgrid-unmanaged-parser-independent.log` in the maintainer workspace). The replay used a fresh private HOME and target directory. Full and packaged oracle replay, merged runtime and native collection remain unverified.
+
+## Standalone Linux NVIDIA unmanaged query adapter
+
+**2026-12-18 · Gate 3 partial · starting HEAD `83c430fe5`.** [`run_nvidia_unmanaged_procs`](src/inventory/linux/nvidia.rs) accepts a trusted absolute executable, one optional UUID/index pair per GPU, known PIDs and a fixed per-PID metadata map. It skips an empty GPU slice before executable validation. Any nonempty slice, including one with no UUIDs, triggers one query with `--query-compute-apps=pid,process_name,used_memory,gpu_uuid` and `--format=csv,noheader,nounits`. Only the test harness calls the adapter.
+
+The [shared command runner](src/inventory/linux/gpu_command.rs) returns capture errors directly. The returned `UnmanagedCommandOutput` owns stdout so process names can borrow from it. Its `parse()` method uses the [unchanged parser](src/inventory/unmanaged.rs) and returns rows or a typed batch error without further I/O. Missing commands, nonzero exits and empty stdout yield no rows.
+
+The [Linux command tests](tests/inventory/nvidia_command.rs) record the argument count and values for each invocation of a private fake executable. They check the C locale, null stdin and stderr, and that the recorded direct child is gone on return. They also cover relative-path rejection, accepting 65,536 stdout bytes, rejecting one extra byte, stopping an active writer before the deadline, invalid UTF-8 after a valid row and the two-second timeout after a valid row and closed stdout. These are Rust safeguards. Generic capture I/O failure was not fault-injected.
+
+The [inventory comparison](tests/inventory.rs) now requires the command result to equal the pure parser result for all [14 cases](tests/fixtures/inventory_unmanaged_cases.json). The [extracted/injected oracle](tests/run_unmanaged_source.py) used the [same source, compiler and runtime pins](#standalone-nvidia-compute-app-parser). Three nonempty batches contained 12 rows. Four empty batches covered empty GPUs, a missing executable, exit 9 and empty output. Seven source exceptions matched the existing expectations and the corresponding Rust errors agreed on line, field and kind. The Hemlock caller injects query and PID data. Only the Rust side starts fake commands.
+
+**Serialization remains open.** Hemlock reported a circular reference for whole-array serialization when repeated PIDs shared a ports array. The [caller](tests/inventory_unmanaged_source.hml) encodes each row individually after the batch returns. This comparison covers values and order. It does not qualify whole-array or registration serialization, and no deviation was approved.
+
+On Linux x86-64 with Rust/Cargo 1.94.0, Python 3.10.12 and Hemlock 2.16.0, the following checks passed using a private HOME, temporary fixtures, an offline registry copy and a fresh target. Cargo passed 92 tests and ignored 12 opt-in tests. The source runner then ran and passed `unmanaged_samples_match_pinned_source` separately. The [replay script](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-unmanaged-adapter-result.sh) defines the arrays and paths below and verifies input hashes.
+
+```bash
+"${rust[@]}" fmt --check
+"${rust[@]}" clippy --offline --locked -- -D warnings
+"${rust[@]}" clippy --offline --locked --test inventory -- -D warnings
+/usr/bin/setsid --wait "${rust[@]}" test --offline --locked 2>&1 | tee "$output/cargo-test.log"
+inventory_test=$(sed -n 's/.*Running tests\/inventory.rs (\(.*\))$/\1/p' "$output/cargo-test.log")
+"${python[@]}" tests/run_unmanaged_source.py "$hml/hemlockc" "$inventory_test"
+git diff --check "$base"
+```
+
+Evidence remains limited to the corpus, UTF-8 text without embedded NUL, typed identities and static metadata. No live GPU or PID metadata collection, attribution, kill route, registration activation or policy change. PATH selection, failure policy, full-probe and packaged behavior, merged runtime and deployment qualification remain open. Independent maintainer replay passed fmt, strict Clippy (including the inventory test target), 92 Cargo tests (12 opt-in ignored) and all 14 fresh extracted/injected oracle cases (rc0; `reviews/witchgrid-unmanaged-adapter-independent.log` in the maintainer workspace). Fresh private HOME, fixtures and target: `/tmp/witchgrid-unmanaged-adapter.E1ezKw6I`. Reviewed all six changed files; original parser, capture runner, corpus and source oracle were unchanged.

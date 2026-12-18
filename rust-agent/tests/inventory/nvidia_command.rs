@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -11,10 +12,11 @@ use serde_json::Value;
 use witchgrid_rust_agent::inventory::{
     compute_apps::ComputeApp,
     linux::{
-        ComputeAppsError, GpuCaptureError, NvidiaCommandOutput, run_nvidia_compute_apps,
-        run_nvidia_smi,
+        ComputeAppsError, GpuCaptureError, NvidiaCommandOutput, UnmanagedCommandOutput,
+        run_nvidia_compute_apps, run_nvidia_smi, run_nvidia_unmanaged_procs,
     },
     nvidia::NvidiaOutput,
+    unmanaged::ProcessMetadata,
 };
 
 use super::GPU_FIXTURE_LOCK;
@@ -262,6 +264,114 @@ fn compute_apps_times_out_and_reaps_child_after_valid_row_and_eof() {
     assert_eq!(
         fixture.query_compute_apps(GPUS),
         Err(ComputeAppsError::Capture(GpuCaptureError::Deadline))
+    );
+    assert!((Duration::from_secs(2)..Duration::from_secs(5)).contains(&start.elapsed()));
+}
+
+const UNMANAGED_ROW: &str = "11,worker,32,GPU-a\n";
+
+impl Fixture {
+    fn query_unmanaged<'a>(
+        &self,
+        gpus: &'a [Option<(&'a str, i32)>],
+        known_pids: &'a [i32],
+        metadata: &'a HashMap<i32, ProcessMetadata>,
+    ) -> Result<UnmanagedCommandOutput<'a>, GpuCaptureError> {
+        let args = self.dir.join("args");
+        let should_run = !gpus.is_empty() && self.executable.exists();
+        let result = run_nvidia_unmanaged_procs(&self.executable, gpus, known_pids, metadata);
+        if should_run {
+            assert_eq!(
+                fs::read_to_string(args).unwrap(),
+                "2\n--query-compute-apps=pid,process_name,used_memory,gpu_uuid\n--format=csv,noheader,nounits\n"
+            );
+            self.assert_reaped();
+        } else {
+            assert!(!args.exists(), "unexpected unmanaged invocation");
+        }
+        result
+    }
+}
+
+pub(super) fn run_unmanaged_fixture<'a>(
+    name: &str,
+    gpus: &'a [Option<(&'a str, i32)>],
+    known_pids: &'a [i32],
+    input: Option<&NvidiaOutput<'_>>,
+    metadata: &'a HashMap<i32, ProcessMetadata>,
+) -> UnmanagedCommandOutput<'a> {
+    let script = input.map(output_script);
+    Fixture::compute_apps(name, script.as_deref())
+        .query_unmanaged(gpus, known_pids, metadata)
+        .expect(name)
+}
+
+#[test]
+fn unmanaged_skips_empty_gpus_before_executable_validation() {
+    let relative = Path::new("fake nvidia-smi");
+    let metadata = HashMap::new();
+    let output = run_nvidia_unmanaged_procs(relative, &[], &[], &metadata).unwrap();
+    assert!(output.parse().unwrap().is_empty());
+    assert_eq!(
+        run_nvidia_unmanaged_procs(relative, GPUS, &[], &metadata).unwrap_err(),
+        GpuCaptureError::RelativeExecutable
+    );
+}
+
+#[test]
+fn unmanaged_accepts_exact_limit_and_rejects_extra_byte() {
+    let metadata = HashMap::new();
+    for extra in [0, 1] {
+        let padding = 65_536 + extra - UNMANAGED_ROW.len();
+        let script = format!("printf '%s' '{UNMANAGED_ROW}'\nprintf '%{padding}s' ''\n");
+        let fixture = Fixture::compute_apps("unmanaged-limit", Some(&script));
+        let result = fixture.query_unmanaged(GPUS, &[], &metadata);
+        if extra == 0 {
+            let output = result.unwrap();
+            let rows = output.parse().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].process_name, "worker");
+        } else {
+            assert_eq!(result.unwrap_err(), GpuCaptureError::StdoutLimit);
+        }
+    }
+}
+
+#[test]
+fn unmanaged_reaps_active_writer_on_overflow() {
+    let fixture = Fixture::compute_apps("unmanaged-writer", Some("exec /usr/bin/yes\n"));
+    let start = Instant::now();
+    assert_eq!(
+        fixture
+            .query_unmanaged(GPUS, &[], &HashMap::new())
+            .unwrap_err(),
+        GpuCaptureError::StdoutLimit
+    );
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn unmanaged_propagates_invalid_utf8_after_valid_row() {
+    let script = format!("printf '%s' '{UNMANAGED_ROW}'\nprintf '\\377'\n");
+    let fixture = Fixture::compute_apps("unmanaged-utf8", Some(&script));
+    assert_eq!(
+        fixture
+            .query_unmanaged(GPUS, &[], &HashMap::new())
+            .unwrap_err(),
+        GpuCaptureError::InvalidUtf8
+    );
+}
+
+#[test]
+fn unmanaged_times_out_and_reaps_child_after_valid_row_and_eof() {
+    let script = format!("printf '%s' '{UNMANAGED_ROW}'\nexec 1>&-\nexec /bin/sleep 8\n");
+    let fixture = Fixture::compute_apps("unmanaged-deadline", Some(&script));
+    let start = Instant::now();
+    assert_eq!(
+        fixture
+            .query_unmanaged(GPUS, &[], &HashMap::new())
+            .unwrap_err(),
+        GpuCaptureError::Deadline
     );
     assert!((Duration::from_secs(2)..Duration::from_secs(5)).contains(&start.elapsed()));
 }

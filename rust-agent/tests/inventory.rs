@@ -179,7 +179,12 @@ fn check_unmanaged_samples(source: Option<&Value>) {
             exit_code: i32::try_from(exit_code).unwrap(),
             stdout: query["output"].as_str().unwrap(),
         });
+        #[cfg(target_os = "linux")]
+        let command =
+            nvidia_command::run_unmanaged_fixture(name, &gpus, &known, output.as_ref(), &metadata);
         let result = parse_unmanaged_procs(&gpus, &known, output, &metadata);
+        #[cfg(target_os = "linux")]
+        assert_eq!(command.parse(), result, "{name}");
         if expected["error"].is_string() {
             let error = result.expect_err(name);
             assert_eq!(

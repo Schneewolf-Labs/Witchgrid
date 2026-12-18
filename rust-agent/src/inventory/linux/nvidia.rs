@@ -1,8 +1,11 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use super::gpu_command::{CommandCapture, GpuCaptureError, capture_command};
 use crate::inventory::compute_apps::{ComputeApp, ComputeAppParseError, parse_compute_apps};
 use crate::inventory::nvidia::{NvidiaGpu, NvidiaOutput, NvidiaParseError, parse_nvidia_csv};
+use crate::inventory::unmanaged::{
+    ProcessMetadata, UnmanagedParseError, UnmanagedProc, parse_unmanaged_procs,
+};
 
 const ARGS: [&str; 2] = [
     "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu",
@@ -62,4 +65,54 @@ pub fn run_nvidia_compute_apps(
         stdout,
     });
     parse_compute_apps(gpus, output).map_err(ComputeAppsError::Parse)
+}
+
+/// Own the query response so process names can borrow from stdout. The caller
+/// supplies the GPU mapping, known PIDs and a fixed snapshot of PID metadata.
+#[derive(Debug)]
+pub struct UnmanagedCommandOutput<'a> {
+    capture: Option<(i32, String)>,
+    gpus: &'a [Option<(&'a str, i32)>],
+    known_pids: &'a [i32],
+    metadata: &'a HashMap<i32, ProcessMetadata>,
+}
+
+impl UnmanagedCommandOutput<'_> {
+    /// Parse the captured batch without running any further commands.
+    pub fn parse(&self) -> Result<Vec<UnmanagedProc<'_>>, UnmanagedParseError> {
+        let output = self
+            .capture
+            .as_ref()
+            .map(|(exit_code, stdout)| NvidiaOutput {
+                exit_code: *exit_code,
+                stdout,
+            });
+        parse_unmanaged_procs(self.gpus, self.known_pids, output, self.metadata)
+    }
+}
+
+/// Run the unmanaged query once with a trusted absolute executable, skipping
+/// empty GPU lists. Missing commands and unsuccessful exits yield no rows.
+/// The 64 KiB stdout limit and two-second deadline are capture errors.
+pub fn run_nvidia_unmanaged_procs<'a>(
+    executable: &Path,
+    gpus: &'a [Option<(&'a str, i32)>],
+    known_pids: &'a [i32],
+    metadata: &'a HashMap<i32, ProcessMetadata>,
+) -> Result<UnmanagedCommandOutput<'a>, GpuCaptureError> {
+    const UNMANAGED_ARGS: [&str; 2] = [
+        "--query-compute-apps=pid,process_name,used_memory,gpu_uuid",
+        "--format=csv,noheader,nounits",
+    ];
+    let capture = if gpus.is_empty() {
+        None
+    } else {
+        capture_command(executable, &UNMANAGED_ARGS)?
+    };
+    Ok(UnmanagedCommandOutput {
+        capture,
+        gpus,
+        known_pids,
+        metadata,
+    })
 }
