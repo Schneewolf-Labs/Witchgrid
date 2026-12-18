@@ -1,6 +1,7 @@
 //! Standalone parsers and collection helpers for v0.9.7 hardware fields.
 
 pub mod amd;
+pub mod app_claims;
 pub mod cmdline;
 pub mod compute_apps;
 #[cfg(target_os = "linux")]
