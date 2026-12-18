@@ -2227,3 +2227,51 @@ oracle=("${clean[@]}" PATH=/usr/bin:/bin /usr/bin/python3 -I -B rust-agent/tests
 ### Independent complete-sampler review
 
 Oxana independently reviewed the nine changed files and ran the sanitized `reviews/witchgrid-native-compose-independent.sh` (workspace-relative); log and rc share that prefix, rc 0. `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (75 passed, eight opt-in ignored) and `cargo build --offline --locked` passed. The pinned source runner passed all 13 complete-hardware boundary observations, CPU/RAM/disk and NVIDIA/AMD/mixed adapter differentials, and seven existing request-body plus seven loopback registration sequences. This supersedes sandbox EPERM for those loopback checks only. Scratch: `/tmp/witchgrid-native-compose-review.T1OrbfZQ`. The new complete sampler itself remains standalone; no packaged-CP or native boot/heartbeat activation was tested. Fetched main `bf54c6156` trial-merged the starting HEAD cleanly; merged runtime remains untested.
+
+## Linux hardware registration provider
+
+**2026-12-17 · Gate 3 partial · starting HEAD `312784cdc`.** [Registration](src/registration.rs) now awaits an optional provider for each available base payload. A successful attempt moves the complete hardware object into the request and copies the same sample’s role to the top level. `send_once` returns the provider’s typed error before encoding or dispatching a request. Request construction and CP transport failures keep their existing handling.
+
+Normal `Registration::from_env` passes no provider. The existing boot and heartbeat drivers accept only `Registration<Infallible>`. Only the successful test fixture asserts that collection must succeed. A caller with a fallible provider can make a single attempt and inspect the result. Nina’s decision on fatal collection at boot and on heartbeat remains open. No native activation, configuration switch, retry, shutdown or fallback policy was added.
+
+The existing injector now uses [`sample_hardware_with`](src/inventory/linux/hardware.rs), the blocking worker shared with `sample_hardware`. It injects the online CPU count and two separate RAM reads. Private disk and GPU commands, ordered scan paths and synthetic sysfs trees supply the other inputs. The fixture turns the earlier raw NVIDIA and sensor outputs into executable and sysfs fixtures before starting the agent. The mixed GPU commands and linked sysfs trees come directly from the [unchanged source runner](tests/run_inventory_source.py). Captured Hemlock payloads supply the expectations. The injector no longer assembles a second hardware object or chooses a role.
+
+### Verification and replay
+
+- On Linux x86-64 `7.2.10-sabre+` with Rust and Cargo 1.94.0, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (77 passed, eight opt-in tests ignored), `cargo build --offline --locked` and `git diff --check` passed. An additional `cargo clippy --offline --all-targets -- -D warnings` exited 101 on the pre-existing `items_after_test_module` lint in unchanged `src/process.rs` at lines 554 and 573.
+- The checksum-pinned Hemlock 2.16.0 compiler and runtime rebuilt the v0.9.7 source oracle at `bf54c615694463ba42e10b794ae2649388003ecb`. The source, CPU/RAM/disk, NVIDIA, AMD, mixed GPU, 13 complete hardware observations and separate 12-tree temperature differential passed.
+- The first sandbox run passed seven request-body comparisons and exited 1 when all seven loopback binds failed with `EPERM`. The approved loopback-capable replay exited 0. All seven sequences matched at both boundaries, covering seven boot and eleven heartbeat payloads at each. The fake CP received the full hardware object and both role fields through `run_agent`. Cases include a CPU boot followed by GPU heartbeats, reordered NVIDIA devices, changed AMD offsets, changing CPU and scan paths, and linked sensor readings of 63, 66 and 52 °C.
+- Before serving each sequence, the fixture submitted a separate failed attempt against the bound fake CP. Injected `EIO` on the second RAM read reached the caller as `HardwareError::Memory` with `MemoryField::Free` and the original OS error. Nonblocking accept returned `WouldBlock`, so the failed attempt queued no connection. A socket-free regression also checks that the error prevents request construction. These checks make no decision about subsequent attempts.
+- A separate private loopback recorder checked the ordinary debug binary with an empty command directory, disposable state and synthetic credentials. Both authenticated boot and the first heartbeat had the exact existing envelope with no hardware or role. Local evidence is under `/tmp/witchgrid-registration-provider.i0TyO5EA` in `cargo-test.log`, `registration-final.log`, `temperature-oracle.log`, `normal-registration.rb` and `normal-final.log`.
+
+Replay from `rust-agent/` with a private Cargo cache and loopback sockets available.
+
+```bash
+set -euo pipefail
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-registration-provider.XXXXXXXX)
+mkdir "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+hml=/tmp/witchgrid-extremes-source.YjovUY/hemlock
+clean=(env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LANG=C
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations")
+rust=("${clean[@]}" PATH="$toolchain:/usr/bin:/bin" CARGO_HOME="$scratch/cargo"
+  RUSTUP_HOME="$scratch/rustup" CARGO_TARGET_DIR="$scratch/target" cargo)
+"${rust[@]}" fmt --check
+"${rust[@]}" clippy --offline -- -D warnings
+"${rust[@]}" test --offline 2>&1 | tee "$scratch/cargo-test.log"
+"${rust[@]}" build --offline --locked
+lib_test=$(sed -n 's/.*Running unittests src\/lib.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+main_test=$(sed -n 's/.*Running unittests src\/main.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+inventory_test=$(sed -n 's/.*Running tests\/inventory.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+temp_test=$(sed -n 's/.*Running tests\/inventory_cpu_temp.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+oracle=("${clean[@]}" PATH=/usr/bin:/bin /usr/bin/python3 -I -B tests/run_inventory_source.py "$hml/hemlockc")
+"${oracle[@]}" --rust-hardware-test-bin "$lib_test" --rust-cpu-ram-disk-test-bin "$lib_test" \
+  --rust-nvidia-test-bin "$inventory_test" --rust-amd-test-bin "$inventory_test" \
+  --rust-mixed-test-bin "$inventory_test" --rust-test-bin "$main_test"
+"${oracle[@]}" --cpu-temp-only "$temp_test"
+git diff --check
+```
+
+**Remaining gates.** Resolve the boot and heartbeat collection policy with Nina, trusted native paths and live scan inputs, and the bounded-command differences before activation. Packaged CP registry and placement behavior, live hardware and merged-tree runtime remain unverified for this milestone.

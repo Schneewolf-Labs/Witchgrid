@@ -52,6 +52,10 @@ impl HardwareSample {
     pub fn hardware(&self) -> &Value {
         &self.hardware
     }
+
+    pub fn into_hardware(self) -> Value {
+        self.hardware
+    }
 }
 
 #[derive(Serialize)]
@@ -65,10 +69,12 @@ struct Hardware<'a> {
 /// Sample fresh inventory on a blocking worker. This has no registration,
 /// database, or startup side effects.
 pub async fn sample_hardware(inputs: HardwareInputs) -> Result<HardwareSample, HardwareError> {
-    sample_on_worker(inputs, online_cpus, read_sysinfo).await
+    sample_hardware_with(inputs, online_cpus, read_sysinfo).await
 }
 
-async fn sample_on_worker(
+/// Use caller-supplied sysconf and sysinfo reads on the same blocking worker
+/// as the disk, GPU and temperature probes.
+pub async fn sample_hardware_with(
     inputs: HardwareInputs,
     online_cpus: impl FnOnce() -> libc::c_long + Send + 'static,
     sysinfo: impl FnMut() -> io::Result<SysinfoSample> + Send + 'static,
@@ -181,7 +187,7 @@ mod tests {
                 rocm_smi: observation.gpu_commands.join("rocm-smi"),
                 sysfs_root: observation.sysfs_root,
             };
-            let result = sample_on_worker(
+            let result = sample_hardware_with(
                 inputs,
                 || 8,
                 move || {
