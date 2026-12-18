@@ -183,3 +183,9 @@ Gate 3 remains partial. Independent maintainer replay of the membership composit
 ### Stopped-row lingering decision
 
 Gate 3 partial. A standalone [supplied-input decision and ordered dependency trace](PROGRESS.md#fixture-only-stopped-row-lingering-decision) covers the v0.9.7 stopped-row rule with typed fields and successful dependencies. Independent maintainer replay is pending. Dynamic conversion and dependency errors, row selection, process/health acquisition and inventory integration remain open.
+
+Independent maintainer replay subsequently completed rc0 at 2026-12-18T23:12:47Z (published `8b1556ace`), with 135 Cargo tests passed, 37 ignored, 18 new actual-source cases and 25 inherited runner invocations passed. The 175-path manifest `65f9a90187d1c7ebf278b71a3c308b8305de8303fbc5c01beb69de2a66bff705` verified before/after. [Independent evidence](PROGRESS.md#fixture-only-stopped-row-lingering-decision).
+
+### Lingering and membership composition
+
+Gate 3 partial. The [fixture-only composition](PROGRESS.md#fixture-only-lingering-and-membership-composition) applies the typed running/stopped non-member predicate, derives stopped-row lingering flags in query order, retains the original query indices and composes existing membership and attribution. It compares complete successful measurements and the ordered lingering dependency trace against pinned v0.9.7 source, with an isolated arithmetic overflow index case. Supplied typed rows, dependency results and process tables bound qualification; SQL selection/acquisition/effects, native process and health acquisition, profile parsing, general effect interleaving and production integration remain open. Independent maintainer replay pending.
