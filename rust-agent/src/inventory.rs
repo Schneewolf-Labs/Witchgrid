@@ -2,6 +2,7 @@
 
 pub mod amd;
 pub mod app_claims;
+pub mod attributed_compose;
 pub mod cmdline;
 pub mod compute_apps;
 pub mod gpu_accum;

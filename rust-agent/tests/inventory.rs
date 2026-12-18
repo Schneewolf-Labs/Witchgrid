@@ -26,6 +26,8 @@ mod acquisition;
 mod amd_command;
 #[path = "inventory/app_claims.rs"]
 mod app_claims;
+#[path = "inventory/attributed_compose.rs"]
+mod attributed_compose;
 #[cfg(target_os = "linux")]
 #[path = "inventory/cmdline_reader.rs"]
 mod cmdline_reader;
