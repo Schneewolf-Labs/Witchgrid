@@ -107,6 +107,59 @@ def check_inputs(compiler, rust_test_bin):
         print(f"v0.9.7 input oracle passed: {len(cases)} boot and live settings sequences")
 
 
+def check_compute_apps(compiler, rust_test_bin):
+    with tempfile.TemporaryDirectory(prefix="witchgrid-compute-apps-", dir="/tmp") as directory:
+        root = Path(directory)
+        for name in ("home", "tmp", "bin", "empty"):
+            (root / name).mkdir()
+        env = {"HOME": str(root / "home"), "TMPDIR": str(root / "tmp"),
+               "PATH": "/usr/bin:/bin", "LANG": "C"}
+        (root / "hardware.hml").write_bytes(pinned_source("agent/hardware.hml", env))
+        shutil.copyfile(TESTS / "inventory_compute_apps_source.hml", root / "compute.hml")
+        subprocess.run([compiler, "compute.hml", "--runtime", compiler.parent, "-o", "compute"],
+                       cwd=root, env=env, check=True, timeout=60)
+
+        fake = root / "bin/nvidia-smi"
+        fake.write_text(
+            """#!/bin/sh
+printf '%s\\n' "$#" "$@" >> invoked
+printf '%s' "$ORACLE_STDOUT"
+exit "$ORACLE_STATUS"
+""", encoding="utf-8",
+        )
+        fake.chmod(0o700)
+        invoked = root / "invoked"
+        query = b"2\n--query-compute-apps=pid,used_memory,gpu_uuid\n--format=csv,noheader,nounits\n"
+        cases = json.loads((TESTS / "fixtures/inventory_compute_apps_cases.json").read_bytes())
+        observed = {}
+        for case in cases:
+            name = case["name"]
+            status = case["exit_code"]
+            invoked.unlink(missing_ok=True)
+            path = root / ("empty" if status is None else "bin")
+            result = subprocess.run(
+                [root / "compute"], cwd=root, check=True, capture_output=True, timeout=10,
+                env={**env, "PATH": str(path), "ORACLE_GPUS": json.dumps(case["gpus"]),
+                     "ORACLE_STDOUT": case["stdout"], "ORACLE_STATUS": str(status)},
+            )
+            actual = json.loads(result.stdout)
+            calls = invoked.read_bytes() if invoked.exists() else b""
+            expected_calls = query if status is not None and case["gpus"] else b""
+            if (result.stderr or calls != expected_calls
+                    or json.dumps(actual, sort_keys=True) != json.dumps(case["source"], sort_keys=True)):
+                raise SystemExit(
+                    f"Compute-app oracle mismatch for {name}\nExpected {case['source']!r}, "
+                    f"calls {expected_calls!r}\nObserved {actual!r}, calls {calls!r}, "
+                    f"stderr {result.stderr!r}"
+                )
+            observed[name] = actual
+        if not cases or len(observed) != len(cases):
+            raise SystemExit("Expected a nonempty compute-app corpus with unique case names")
+        print(f"v0.9.7 source oracle passed: {len(cases)} compute-app cases", flush=True)
+        check_rust_inventory(rust_test_bin, root, {**env, "PATH": str(root / "empty")},
+                             "compute_apps", observed)
+
+
 def cpu_temp_cases():
     return json.loads((TESTS / "fixtures/inventory_cpu_temp_cases.json").read_bytes())
 
@@ -908,6 +961,8 @@ def main():
     parser.add_argument("hemlockc", type=Path, help="absolute path to the pinned compiler")
     parser.add_argument("--inputs-only", type=Path, metavar="RUST_TEST_BIN",
                         help="compare sampler configuration with Cargo's src/lib.rs test executable")
+    parser.add_argument("--compute-apps-only", type=Path, metavar="RUST_TEST_BIN",
+                        help="compare compute-app output with Cargo's inventory test executable")
     parser.add_argument("--cpu-temp-only", type=Path, metavar="RUST_TEST_BIN",
                         help="run only the synthetic sysfs oracle and inventory_cpu_temp test")
     parser.add_argument("--cpu-temp-registration-only", action="store_true",
@@ -927,6 +982,11 @@ def main():
     parser.add_argument("--rust-hardware-test-bin", type=Path,
                         help="absolute path to Cargo's src/lib.rs executable for full Linux samples")
     args = parser.parse_args()
+    if args.compute_apps_only is not None:
+        if not args.compute_apps_only.is_absolute() or not args.compute_apps_only.is_file():
+            parser.error("--compute-apps-only requires an absolute path to an existing file")
+        if any(value for key, value in vars(args).items() if key not in ("hemlockc", "compute_apps_only")):
+            parser.error("--compute-apps-only cannot be combined with other tests")
     if args.inputs_only is not None:
         if not args.inputs_only.is_absolute() or not args.inputs_only.is_file():
             parser.error("--inputs-only requires an absolute path to an existing file")
@@ -974,6 +1034,8 @@ def main():
     if not runtime.is_file() or hashlib.sha256(runtime.read_bytes()).hexdigest() != RUNTIME_SHA256:
         parser.error("libhemlock_runtime.a beside hemlockc must match the pinned build")
 
+    if args.compute_apps_only is not None:
+        return check_compute_apps(compiler, args.compute_apps_only)
     if args.inputs_only is not None:
         return check_inputs(compiler, args.inputs_only)
     if args.cpu_temp_only is not None:

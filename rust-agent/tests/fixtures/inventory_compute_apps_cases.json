@@ -1,0 +1,181 @@
+[
+  {
+    "name": "ordered-repeated-pids-and-rows",
+    "gpus": [{"uuid": "GPU-A", "index": 7}, {"uuid": "GPU-B", "index": 2}],
+    "exit_code": 0,
+    "stdout": " \t321, 4096 , GPU-B \r\n9,11,GPU-A\n321,4096,GPU-B\n321,3,GPU-A\n42,0,GPU-missing",
+    "source": {"apps": [
+      {"pid": 321, "gpu_index": 2, "used_mb": 4096},
+      {"pid": 9, "gpu_index": 7, "used_mb": 11},
+      {"pid": 321, "gpu_index": 2, "used_mb": 4096},
+      {"pid": 321, "gpu_index": 7, "used_mb": 3},
+      {"pid": 42, "gpu_index": -1, "used_mb": 0}
+    ]}
+  },
+  {
+    "name": "last-uuid-wins-and-empty-is-a-key",
+    "gpus": [{"uuid": "GPU-a", "index": 4}, {"uuid": "", "index": 6}, {"uuid": "GPU-a", "index": 0}],
+    "exit_code": 0,
+    "stdout": "1,2,GPU-a\n2,3,GPU-A\n3,4,\n4,5, \t ,GPU-a\n5,6,GPU-a,ignored,more\n",
+    "source": {"apps": [
+      {"pid": 1, "gpu_index": 0, "used_mb": 2},
+      {"pid": 2, "gpu_index": -1, "used_mb": 3},
+      {"pid": 3, "gpu_index": 6, "used_mb": 4},
+      {"pid": 4, "gpu_index": 6, "used_mb": 5},
+      {"pid": 5, "gpu_index": 0, "used_mb": 6}
+    ]}
+  },
+  {
+    "name": "no-usable-uuid-still-parses",
+    "gpus": [null, {"index": 1}, {"index": 2, "uuid": null}],
+    "exit_code": 0,
+    "stdout": "1,2,GPU-a\n2,3,\n",
+    "source": {"apps": [
+      {"pid": 1, "gpu_index": -1, "used_mb": 2},
+      {"pid": 2, "gpu_index": -1, "used_mb": 3}
+    ]}
+  },
+  {
+    "name": "blank-short-extra-and-truncated",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 0,
+    "stdout": "\n \t\r\npid,used_memory,gpu_uuid\n1\n2,3\n4,5,\n6,7,GPU-a,8\n,,GPU-a\n,9,GPU-a\n9,,GPU-a\n10,11,GPU-\n12,13",
+    "source": {"apps": [
+      {"pid": 4, "gpu_index": -1, "used_mb": 5},
+      {"pid": 6, "gpu_index": 7, "used_mb": 7},
+      {"pid": 10, "gpu_index": -1, "used_mb": 11}
+    ]}
+  },
+  {
+    "name": "both-digit-checks-before-conversion",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 0,
+    "stdout": "1,2,GPU-a\n08,[N/A],GPU-a\n2147483648, ,GPU-a\nbad,09,GPU-a\n,2147483648,GPU-a\n-3,4,GPU-a\n+4,5,GPU-a\n5,-6,GPU-a\n6,+7,GPU-a\n7.0,8,GPU-a\n8,1e2,GPU-a\n0x10,2,GPU-a\n9,42 MiB,GPU-a\n1 2,3,GPU-a\n4,5 6,GPU-a\n\"10\",11,GPU-a\n08,09\n12,13,GPU-a",
+    "source": {"apps": [
+      {"pid": 1, "gpu_index": 7, "used_mb": 2},
+      {"pid": 12, "gpu_index": 7, "used_mb": 13}
+    ]}
+  },
+  {
+    "name": "ascii-digits-and-hemlock-trim",
+    "gpus": [{"uuid": "GPU-α", "index": 8}, {"uuid": " GPU-a ", "index": 3}],
+    "exit_code": 0,
+    "stdout": "\t1\r, \t2\r, GPU-α\t\r\n\u00a03,4,GPU-α\n5,\u000b6,GPU-α\n٣,7,GPU-α\n8,９,GPU-α\n10,11,\u00a0GPU-α\n12,13, GPU-a \n",
+    "source": {"apps": [
+      {"pid": 1, "gpu_index": 8, "used_mb": 2},
+      {"pid": 10, "gpu_index": -1, "used_mb": 11},
+      {"pid": 12, "gpu_index": -1, "used_mb": 13}
+    ]}
+  },
+  {
+    "name": "zero-octal-and-i32-max",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 0,
+    "stdout": "0,0,GPU-a\n010,0017,GPU-a\n000,00000000000000000000000000000000000000001,GPU-a\n2147483647,017777777777,GPU-a\n017777777777,2147483647,GPU-a\n",
+    "source": {"apps": [
+      {"pid": 0, "gpu_index": 7, "used_mb": 0},
+      {"pid": 8, "gpu_index": 7, "used_mb": 15},
+      {"pid": 0, "gpu_index": 7, "used_mb": 1},
+      {"pid": 2147483647, "gpu_index": 7, "used_mb": 2147483647},
+      {"pid": 2147483647, "gpu_index": 7, "used_mb": 2147483647}
+    ]}
+  },
+  {
+    "name": "invalid-octal-pid-before-overflowing-memory",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 0,
+    "stdout": "\n1,2,GPU-a\nshort\n08,2147483648,GPU-a\n3,4,GPU-a",
+    "source": {"error": "Cannot parse '08' as integer"},
+    "rust_error": [4, "InvalidOctal(Pid)"]
+  },
+  {
+    "name": "invalid-octal-memory-after-overflowing-prefix",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 0,
+    "stdout": "1,2,GPU-a\n2,077777777777777777777777777799,GPU-a\n",
+    "source": {"error": "Cannot parse '077777777777777777777777777799' as integer"},
+    "rust_error": [2, "InvalidOctal(UsedMb)"]
+  },
+  {
+    "name": "pid-overflow-before-invalid-octal-memory",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 0,
+    "stdout": "2147483648,09,GPU-a\n",
+    "source": {"error": "Value 2147483648 out of range for i32"},
+    "rust_error": [1, "OutOfRange(Pid)"]
+  },
+  {
+    "name": "memory-overflow-discards-batch",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 0,
+    "stdout": "11,1,GPU-a\n12,2147483648,GPU-unknown\n08,09,GPU-a",
+    "source": {"error": "Value 2147483648 out of range for i32"},
+    "rust_error": [2, "OutOfRange(UsedMb)"]
+  },
+  {
+    "name": "octal-overflow",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 0,
+    "stdout": "020000000000,0,GPU-a",
+    "source": {"error": "Value 2147483648 out of range for i32"},
+    "rust_error": [1, "OutOfRange(Pid)"]
+  },
+  {
+    "name": "beyond-i64",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 0,
+    "stdout": "1,9223372036854775808,GPU-a",
+    "source": {"error": "Value 9223372036854775808 out of range for i32"},
+    "rust_error": [1, "OutOfRange(UsedMb)"]
+  },
+  {
+    "name": "uuid-shadows-has-before-number-conversion",
+    "gpus": [{"uuid": "has", "index": 3}],
+    "exit_code": 0,
+    "stdout": "bad\n123,z,GPU-a\n08,09,GPU-a",
+    "source": {"error": "Cannot call non-function value (type: i32)"},
+    "rust_error": [3, "ShadowedHas"]
+  },
+  {
+    "name": "no-lookup-for-rejected-rows",
+    "gpus": [{"uuid": "has", "index": 3}],
+    "exit_code": 0,
+    "stdout": "bad\n123,z,GPU-a\n",
+    "source": {"apps": []}
+  },
+  {
+    "name": "null-gpus",
+    "gpus": null,
+    "exit_code": 0,
+    "stdout": "1,2,GPU-a",
+    "source": {"apps": []}
+  },
+  {
+    "name": "empty-gpus",
+    "gpus": [],
+    "exit_code": 0,
+    "stdout": "08,09,GPU-a",
+    "source": {"apps": []}
+  },
+  {
+    "name": "empty-stdout",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 0,
+    "stdout": "",
+    "source": {"apps": []}
+  },
+  {
+    "name": "missing-command",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": null,
+    "stdout": "1,2,GPU-a",
+    "source": {"apps": []}
+  },
+  {
+    "name": "nonzero-exit",
+    "gpus": [{"uuid": "GPU-a", "index": 7}],
+    "exit_code": 9,
+    "stdout": "1,2,GPU-a\n08,0,GPU-a",
+    "source": {"apps": []}
+  }
+]

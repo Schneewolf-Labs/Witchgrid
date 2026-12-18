@@ -2332,3 +2332,24 @@ python=("${clean[@]}" PATH=/usr/bin:/bin /usr/bin/python3 -I -B -u)
 ```
 
 Normal boot and heartbeat still supply no hardware provider. The catalog writer, native activation, collection failure and retry policy, bounded-command differences, post-failure registry behavior and full replacement remain open. This run made no loopback, packaged CP, live hardware or merged-tree claim.
+
+## Standalone NVIDIA compute-app parser
+
+**2026-12-17 · Gate 3 partial · starting HEAD `7acc1b6d4`.** The [parser](src/inventory/compute_apps.rs) accepts a supplied `NvidiaOutput` and a slice of optional UUID/index pairs. An empty slice covers a null or empty GPU list. A GPU with no UUID keeps its slot, so a nonempty list with no usable keys still parses rows. Unavailable commands, nonzero exits and empty output yield an empty array.
+
+The [20 shared cases](tests/fixtures/inventory_compute_apps_cases.json) exercise `agent/hardware.hml::str_is_digits` and `probe_compute_apps` at v0.9.7 lines 424–433 and 465–495. Rows split on LF and literal commas. The first three fields use Hemlock’s space, tab, CR and LF trim. The probe skips short rows. Both numeric fields must contain only ASCII digits and be nonempty before either is converted. An empty third field counts, extra fields are ignored and a final newline is optional. The last matching UUID supplies the index, including for an empty key. Unknown keys give `-1`. Order, repeated rows, repeated PIDs and zero values survive.
+
+A leading zero selects octal. After both digit checks, a GPU key named `has` hides the source lookup method and causes an exception even for an unrelated UUID. Otherwise PID conversion precedes memory conversion. Invalid octal digits and out-of-range i32 values fail the entire batch. Rust returns a typed error with a one-based line and, for numeric failures, the field. The fixture checks the exact Hemlock exception separately. Rust does not reproduce diagnostic strings.
+
+The [focused runner](tests/run_inventory_source.py) compiles a [small caller](tests/inventory_compute_apps_source.hml) beside the unmodified `agent/hardware.hml` from commit `bf54c615694463ba42e10b794ae2649388003ecb`. It verifies SHA-256 for the source (`0dc021a8c74e4880b54f5410fe066ca7100aa0807567a8738191c5af28092b7e`), Hemlock 2.16.0 `hemlockc` (`68123ac01687d14e2bae20123c1d3f4f24269b1b7c59ff446a6d5d055deef884`) and `libhemlock_runtime.a` (`b7797f9e60c88891aface160c3a492007b1f7fda9aa990e55c586ee3e305d929`). Runtime PATH contains only the fake `nvidia-smi` or is an empty directory. The runner checks exact arguments and invocation counts, empty stderr and complete JSON observations before sending them to the [Rust comparison](tests/inventory.rs). Thirteen arrays with 25 rows in total and seven exceptions matched the fixtures.
+
+On Linux x86-64 with Rust/Cargo 1.94.0 and Python 3.10.12, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo clippy --offline --test inventory -- -D warnings`, `cargo test --offline` (81 passed, 11 opt-in ignored), the new opt-in differential and `git diff --check` exited 0. To repeat the focused comparison from `rust-agent/`, use the private environment and logged Cargo test in the [provider replay](#linux-hardware-registration-provider).
+
+```bash
+inventory_test=$(sed -n 's/.*Running tests\/inventory.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+test -x "$inventory_test"
+"${clean[@]}" PATH=/usr/bin:/bin /usr/bin/python3 -I -B -u tests/run_inventory_source.py \
+  "$hml/hemlockc" --compute-apps-only "$inventory_test"
+```
+
+Evidence covers supplied UTF-8 text without embedded NUL, string UUIDs and i32 indices. Arbitrary dynamic GPU objects, byte capture and packaged or live behavior remain unverified. No compute-app collection, process attribution, unmanaged inventory, kill route or registration change was added. Native activation and collection failure policy remain open, as do engine, storage, platform, CP, CLI and release qualification. No full oracle or merged-tree replay was run for this slice.
