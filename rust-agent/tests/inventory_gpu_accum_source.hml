@@ -1,0 +1,29 @@
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+// Supply the already-selected claims and the same app rows. Explicit i32
+// conversion reproduces the compute-app and GPU index boundary types.
+let sample = parse(getenv("ORACLE_SAMPLE"));
+let services = [];
+let service_index = null;
+let app_index = null;
+let gpu_index = null;
+try {
+    for (claim in sample.claims) {
+        service_index = claim.service_index;
+        let per = {};
+        let types = {};
+        for (index in claim.app_indices) {
+            app_index = index;
+            let row = sample.apps[index];
+            let a = { gpu_index: i32(row.gpu_index), used_mb: i32(row.used_mb) };
+            gpu_index = a.gpu_index;
+// PINNED GPU ACCUMULATION
+            types[gk] = typeof(per[gk]);
+        }
+        services.push({service_index: service_index, per: per, types: types});
+    }
+    print(stringify({services: services}));
+} catch (e) {
+    print(stringify({error: e, service_index: service_index, app_index: app_index, gpu_index: gpu_index}));
+}

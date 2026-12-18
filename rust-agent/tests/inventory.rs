@@ -31,6 +31,8 @@ mod app_claims;
 mod cmdline_reader;
 #[path = "inventory/cmdline_text.rs"]
 mod cmdline_text;
+#[path = "inventory/gpu_accum.rs"]
+mod gpu_accum;
 #[cfg(target_os = "linux")]
 #[path = "inventory/nvidia_command.rs"]
 mod nvidia_command;
