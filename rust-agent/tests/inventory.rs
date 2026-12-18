@@ -22,6 +22,9 @@ use witchgrid_rust_agent::inventory::{
 #[path = "inventory/amd_command.rs"]
 mod amd_command;
 #[cfg(target_os = "linux")]
+#[path = "inventory/cmdline_reader.rs"]
+mod cmdline_reader;
+#[cfg(target_os = "linux")]
 #[path = "inventory/nvidia_command.rs"]
 mod nvidia_command;
 #[cfg(target_os = "linux")]

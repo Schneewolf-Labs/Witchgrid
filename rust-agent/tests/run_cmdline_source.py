@@ -42,6 +42,16 @@ def check_cmdline(compiler, rust_test_bin):
         env["PATH"] = str(root / "empty")
         cases = json.loads((inventory.TESTS / "fixtures/inventory_cmdline_cases.json").read_bytes())
         observed = {}
+
+        def observe(case_dir, name, expected):
+            result = subprocess.run([root / "cmdline"], cwd=case_dir, env=env,
+                                    check=True, capture_output=True, timeout=10)
+            actual = json.loads(result.stdout)
+            if result.stderr or json.dumps(actual) != json.dumps(expected):
+                raise SystemExit(f"Cmdline mismatch for {name}\nExpected {expected!r}\n"
+                                 f"Observed {actual!r}, stderr {result.stderr!r}")
+            observed[name] = actual
+
         for index, case in enumerate(cases):
             case_dir = root / str(index)
             case_dir.mkdir()
@@ -50,18 +60,24 @@ def check_cmdline(compiler, rust_test_bin):
                 sample.mkdir()
             elif case["input"] is not None:
                 sample.write_bytes(bytes(case["input"]))
-            result = subprocess.run([root / "cmdline"], cwd=case_dir, env=env,
-                                    check=True, capture_output=True, timeout=10)
-            actual = json.loads(result.stdout)
-            name = case["name"]
-            if result.stderr or json.dumps(actual) != json.dumps(case["source"]):
-                raise SystemExit(f"Cmdline mismatch for {name}\nExpected {case['source']!r}\n"
-                                 f"Observed {actual!r}, stderr {result.stderr!r}")
-            observed[name] = actual
+            observe(case_dir, case["name"], case["source"])
         if not cases or len(observed) != len(cases):
             raise SystemExit("Expected a nonempty cmdline corpus with unique case names")
         print(f"v0.9.7 extracted/injected cmdline oracle passed: {len(cases)} byte cases", flush=True)
         inventory.check_rust_inventory(rust_test_bin, root, env, "cmdline", observed)
+
+        # The source has no Rust fixture cap. Verify its actual output on both
+        # sides of that boundary before testing the reader's deliberate refusal.
+        sample = b" " * (65536 - 3) + b"a\xff\0"
+        for extra, name in enumerate(("exact_limit", "overflow")):
+            case_dir = root / str(len(cases) + extra)
+            case_dir.mkdir()
+            (case_dir / "cmdline.bin").write_bytes(sample + b"x" * extra)
+            observe(case_dir, name, [97, 255])
+        inventory.check_rust_inventory(rust_test_bin, root, env, "cmdline reader", observed,
+                                       test="cmdline_reader::reader_samples_match_pinned_source")
+        print(f"v0.9.7 cmdline reader oracle passed: {len(observed)} file cases "
+              "(including intentional Rust overflow refusal)", flush=True)
 
 
 def main():

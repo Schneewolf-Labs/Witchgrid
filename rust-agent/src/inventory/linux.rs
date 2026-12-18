@@ -1,6 +1,7 @@
 //! Standalone Linux inventory collection and bounded command execution.
 
 mod amd;
+mod cmdline;
 mod config;
 mod cpu_temp;
 mod df;
@@ -11,6 +12,7 @@ mod nvidia;
 mod ports;
 
 pub use amd::{AmdCommandOutput, run_rocm_smi};
+pub use cmdline::{CmdlineReadError, MAX_CMDLINE_BYTES, read_cmdline};
 pub use config::HardwareConfig;
 pub use cpu_temp::read_cpu_temp;
 pub use df::run_df;
