@@ -51,6 +51,8 @@ mod ports_command;
 #[cfg(target_os = "linux")]
 #[path = "inventory/process_metadata.rs"]
 mod process_metadata;
+#[path = "inventory/row_projection.rs"]
+mod row_projection;
 #[path = "inventory/service_pids.rs"]
 mod service_pids;
 #[cfg(target_os = "linux")]

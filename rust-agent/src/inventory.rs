@@ -11,6 +11,7 @@ pub mod gpu_residual;
 pub mod linux;
 pub mod nvidia;
 pub mod ports;
+pub mod row_projection;
 pub mod service_pids;
 pub mod unmanaged;
 pub mod vram_total;

@@ -1,0 +1,19 @@
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+// PINNED PARSE OR NULL
+
+// Inject successful dependencies at the entry's existing call sites.
+fn vram_total(per): i32 {
+    return i32(parse(getenv("ORACLE_SAMPLE")).total);
+}
+fn row_profile_fp(profile_json): string {
+    return parse(getenv("ORACLE_SAMPLE")).profile_fp;
+}
+
+let sample = parse(getenv("ORACLE_SAMPLE"));
+let row = sample.row;
+let per = sample.per;
+for (key in per.keys()) { per[key] = i32(per[key]); }
+// PINNED MEASUREMENT ENTRY
+print(stringify(entry));
