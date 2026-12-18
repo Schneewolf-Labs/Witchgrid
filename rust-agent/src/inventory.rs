@@ -7,6 +7,7 @@ pub mod compute_apps;
 pub mod linux;
 pub mod nvidia;
 pub mod ports;
+pub mod service_pids;
 pub mod unmanaged;
 
 use std::num::IntErrorKind;

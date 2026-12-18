@@ -1,0 +1,77 @@
+[
+  {
+    "name": "group_and_descendants",
+    "pid": 100,
+    "table": {
+      "100": {"ppid": 1, "pgrp": 100},
+      "101": {"ppid": 100, "pgrp": 100, "state": "T"},
+      "102": {"ppid": 1, "pgrp": 100, "state": "Z"},
+      "103": {"ppid": 102, "pgrp": 100},
+      "104": {"ppid": 101, "pgrp": 100},
+      "200": {"ppid": 1, "pgrp": 200},
+      "201": {"ppid": 200, "pgrp": 200}
+    },
+    "source": ["100", "101", "102", "103", "104"]
+  },
+  {
+    "name": "detached_descendants",
+    "pid": 100,
+    "table": {
+      "100": {"ppid": 1, "pgrp": 90},
+      "101": {"ppid": 100, "pgrp": 101},
+      "102": {"ppid": 101, "pgrp": 102},
+      "103": {"ppid": 1, "pgrp": 100},
+      "104": {"ppid": 103, "pgrp": 104},
+      "105": {"ppid": 1, "pgrp": 101},
+      "106": {"ppid": 1, "pgrp": 90}
+    },
+    "source": ["100", "101", "102", "103", "104"]
+  },
+  {
+    "name": "absent_root",
+    "pid": 100,
+    "table": {
+      "101": {"ppid": 100, "pgrp": 101},
+      "102": {"ppid": 1, "pgrp": 100},
+      "103": {"ppid": 102, "pgrp": 103}
+    },
+    "source": ["100", "101", "102", "103"]
+  },
+  {
+    "name": "cycles_and_overlapping_paths",
+    "pid": 100,
+    "table": {
+      "100": {"ppid": 102, "pgrp": 100},
+      "101": {"ppid": 100, "pgrp": 100},
+      "102": {"ppid": 101, "pgrp": 102},
+      "103": {"ppid": 103, "pgrp": 100},
+      "104": {"ppid": 103, "pgrp": 104},
+      "200": {"ppid": 201, "pgrp": 200},
+      "201": {"ppid": 200, "pgrp": 200}
+    },
+    "source": ["100", "101", "102", "103", "104"]
+  },
+  {
+    "name": "empty_table",
+    "pid": 100,
+    "table": {},
+    "source": ["100"]
+  },
+  {
+    "name": "literal_pid_keys",
+    "pid": 10,
+    "table": {
+      "0010": {"ppid": 1, "pgrp": 90},
+      "0011": {"ppid": 1, "pgrp": 10},
+      "11": {"ppid": 1, "pgrp": 90},
+      "12": {"ppid": 11, "pgrp": 90},
+      "+13": {"ppid": 10, "pgrp": 90},
+      "14": {"ppid": 13, "pgrp": 90},
+      "0xA": {"ppid": 1, "pgrp": 90},
+      "015": {"ppid": 10, "pgrp": 90},
+      "15": {"ppid": 10, "pgrp": 90},
+      "16": {"ppid": 15, "pgrp": 90}
+    },
+    "source": ["10", "0011", "+13", "015", "15", "16"]
+  }
+]
