@@ -1,0 +1,63 @@
+[
+  {
+    "name": "empty",
+    "rows": [],
+    "source": []
+  },
+  {
+    "name": "named_gpu",
+    "rows": [
+      {
+        "gpu": {"index": 2, "name": "GPU α", "total_mb": 16384, "free_mb": 4096, "uuid": "fixture-only"},
+        "residual": {"used_mb": 12000, "services_mb": 9000, "other_mb": 3000}
+      }
+    ],
+    "source": [
+      {"index": 2, "name": "GPU α", "total_mb": 16384, "used_mb": 12000, "free_mb": 4096, "services_mb": 9000, "other_mb": 3000}
+    ]
+  },
+  {
+    "name": "nullable_names",
+    "rows": [
+      {
+        "gpu": {"index": 0, "total_mb": 8192, "free_mb": 8192},
+        "residual": {"used_mb": 0, "services_mb": 0, "other_mb": 0}
+      },
+      {
+        "gpu": {"index": 1, "name": null, "total_mb": 4096, "free_mb": 2048},
+        "residual": {"used_mb": 2048, "services_mb": 2048, "other_mb": 0}
+      },
+      {
+        "gpu": {"index": 2, "name": "", "total_mb": 4096, "free_mb": 3072},
+        "residual": {"used_mb": 1024, "services_mb": 2048, "other_mb": 0}
+      }
+    ],
+    "source": [
+      {"index": 0, "name": null, "total_mb": 8192, "used_mb": 0, "free_mb": 8192, "services_mb": 0, "other_mb": 0},
+      {"index": 1, "name": null, "total_mb": 4096, "used_mb": 2048, "free_mb": 2048, "services_mb": 2048, "other_mb": 0},
+      {"index": 2, "name": "", "total_mb": 4096, "used_mb": 1024, "free_mb": 3072, "services_mb": 2048, "other_mb": 0}
+    ]
+  },
+  {
+    "name": "ordered_repeated_indices",
+    "rows": [
+      {
+        "gpu": {"index": 7, "name": "first", "total_mb": 24000, "free_mb": 16000, "used_mb": 8000, "temp_c": 42},
+        "residual": {"used_mb": 8000, "services_mb": 4000, "other_mb": 4000}
+      },
+      {
+        "gpu": {"index": 1, "name": "second", "total_mb": 8000, "free_mb": 7000},
+        "residual": {"used_mb": 1000, "services_mb": -100, "other_mb": 1100}
+      },
+      {
+        "gpu": {"index": 7, "name": "third", "total_mb": 12000, "free_mb": 10000},
+        "residual": {"used_mb": 2000, "services_mb": 4000, "other_mb": 0}
+      }
+    ],
+    "source": [
+      {"index": 7, "name": "first", "total_mb": 24000, "used_mb": 8000, "free_mb": 16000, "services_mb": 4000, "other_mb": 4000},
+      {"index": 1, "name": "second", "total_mb": 8000, "used_mb": 1000, "free_mb": 7000, "services_mb": -100, "other_mb": 1100},
+      {"index": 7, "name": "third", "total_mb": 12000, "used_mb": 2000, "free_mb": 10000, "services_mb": 4000, "other_mb": 0}
+    ]
+  }
+]

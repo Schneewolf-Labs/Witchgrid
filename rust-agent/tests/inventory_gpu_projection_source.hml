@@ -1,0 +1,16 @@
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+let sample = parse(getenv("ORACLE_SAMPLE"));
+let gout = [];
+for (row in sample.rows) {
+    let g = row.gpu;
+    g.index = i32(g.index);
+    g.total_mb = i32(g.total_mb);
+    g.free_mb = i32(g.free_mb);
+    let used = i32(row.residual.used_mb);
+    let svc_mb = i32(row.residual.services_mb);
+    let oth = i32(row.residual.other_mb);
+    // PINNED GPU PROJECTION
+}
+print(stringify(gout));

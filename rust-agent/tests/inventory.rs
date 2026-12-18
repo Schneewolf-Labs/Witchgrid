@@ -37,6 +37,8 @@ mod gpu_accum;
 mod gpu_compose;
 #[path = "inventory/gpu_order.rs"]
 mod gpu_order;
+#[path = "inventory/gpu_projection.rs"]
+mod gpu_projection;
 #[path = "inventory/gpu_residual.rs"]
 mod gpu_residual;
 #[path = "inventory/members.rs"]
