@@ -10,6 +10,7 @@ mod gpus;
 mod hardware;
 mod metadata;
 mod nvidia;
+mod owner;
 mod ports;
 mod unmanaged_batch;
 
@@ -28,6 +29,7 @@ pub use nvidia::{
     ComputeAppsError, NvidiaCommandOutput, UnmanagedCommandOutput, run_nvidia_compute_apps,
     run_nvidia_smi, run_nvidia_unmanaged_procs,
 };
+pub use owner::run_owner_query;
 pub use ports::{ListeningPortsError, run_listening_ports};
 pub use unmanaged_batch::{
     ProcessMetadataInput, UnmanagedBatch, UnmanagedBatchError, read_unmanaged_batch,

@@ -30,6 +30,9 @@ mod cmdline_text;
 #[path = "inventory/nvidia_command.rs"]
 mod nvidia_command;
 #[cfg(target_os = "linux")]
+#[path = "inventory/owner_command.rs"]
+mod owner_command;
+#[cfg(target_os = "linux")]
 #[path = "inventory/ports_command.rs"]
 mod ports_command;
 #[cfg(target_os = "linux")]
