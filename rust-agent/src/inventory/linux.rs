@@ -8,6 +8,7 @@ mod gpu_command;
 mod gpus;
 mod hardware;
 mod nvidia;
+mod ports;
 
 pub use amd::{AmdCommandOutput, run_rocm_smi};
 pub use config::HardwareConfig;
@@ -22,6 +23,7 @@ pub use nvidia::{
     ComputeAppsError, NvidiaCommandOutput, UnmanagedCommandOutput, run_nvidia_compute_apps,
     run_nvidia_smi, run_nvidia_unmanaged_procs,
 };
+pub use ports::{ListeningPortsError, run_listening_ports};
 
 use std::{fs, io, mem::MaybeUninit, os::fd::AsRawFd, path::Path};
 
