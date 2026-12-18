@@ -43,6 +43,8 @@ mod gpu_order;
 mod gpu_projection;
 #[path = "inventory/gpu_residual.rs"]
 mod gpu_residual;
+#[path = "inventory/lingering.rs"]
+mod lingering;
 #[path = "inventory/measured_compose.rs"]
 mod measured_compose;
 #[path = "inventory/measurement.rs"]

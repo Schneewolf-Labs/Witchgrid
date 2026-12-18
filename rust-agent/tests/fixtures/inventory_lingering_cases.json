@@ -1,0 +1,482 @@
+[
+  {
+    "name": "member_excluded",
+    "row": {
+      "share_role": "member",
+      "since_s": null,
+      "pid": 42,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "local",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": false,
+      "calls": []
+    }
+  },
+  {
+    "name": "member_excluded_even_when_expired",
+    "row": {
+      "share_role": "member",
+      "since_s": 3601,
+      "pid": 1,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": false,
+      "calls": []
+    }
+  },
+  {
+    "name": "expired",
+    "row": {
+      "share_role": null,
+      "since_s": 3601,
+      "pid": 42,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": false,
+      "calls": []
+    }
+  },
+  {
+    "name": "max_i32_since",
+    "row": {
+      "share_role": null,
+      "since_s": 2147483647,
+      "pid": 42,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": false,
+      "calls": []
+    }
+  },
+  {
+    "name": "negative_pid",
+    "row": {
+      "share_role": null,
+      "since_s": null,
+      "pid": -7,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": false,
+      "calls": []
+    }
+  },
+  {
+    "name": "zero_pid",
+    "row": {
+      "share_role": null,
+      "since_s": null,
+      "pid": 0,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": false,
+      "calls": []
+    }
+  },
+  {
+    "name": "one_pid_even_if_self",
+    "row": {
+      "share_role": null,
+      "since_s": null,
+      "pid": 1,
+      "profile_json": null
+    },
+    "agent_pid": 1,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": false,
+      "calls": []
+    }
+  },
+  {
+    "name": "self_pid",
+    "row": {
+      "share_role": null,
+      "since_s": null,
+      "pid": 42,
+      "profile_json": null
+    },
+    "agent_pid": 42,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": false,
+      "calls": [
+        [
+          "get_pid"
+        ]
+      ]
+    }
+  },
+  {
+    "name": "local_alive_null_since",
+    "row": {
+      "share_role": null,
+      "since_s": null,
+      "pid": 42,
+      "profile_json": "opaque local profile"
+    },
+    "agent_pid": 98,
+    "binary": "local",
+    "group_alive": true,
+    "process_alive": false,
+    "service_healthy": false,
+    "expected": {
+      "lingering": true,
+      "calls": [
+        [
+          "get_pid"
+        ],
+        [
+          "row_binary",
+          "opaque local profile"
+        ],
+        [
+          "group_alive",
+          42
+        ]
+      ]
+    }
+  },
+  {
+    "name": "local_dead_at_threshold",
+    "row": {
+      "share_role": "server",
+      "since_s": 3600,
+      "pid": 42,
+      "profile_json": "opaque local profile"
+    },
+    "agent_pid": 98,
+    "binary": "local",
+    "group_alive": false,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": false,
+      "calls": [
+        [
+          "get_pid"
+        ],
+        [
+          "row_binary",
+          "opaque local profile"
+        ],
+        [
+          "group_alive",
+          42
+        ]
+      ]
+    }
+  },
+  {
+    "name": "nonlocal_dead_no_health",
+    "row": {
+      "share_role": null,
+      "since_s": 3599,
+      "pid": 42,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": false,
+    "service_healthy": true,
+    "expected": {
+      "lingering": false,
+      "calls": [
+        [
+          "get_pid"
+        ],
+        [
+          "row_binary",
+          null
+        ],
+        [
+          "process_alive",
+          42
+        ]
+      ]
+    }
+  },
+  {
+    "name": "nonlocal_alive_unhealthy",
+    "row": {
+      "share_role": null,
+      "since_s": 3600,
+      "pid": 42,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": false,
+    "expected": {
+      "lingering": false,
+      "calls": [
+        [
+          "get_pid"
+        ],
+        [
+          "row_binary",
+          null
+        ],
+        [
+          "process_alive",
+          42
+        ],
+        [
+          "service_healthy",
+          42,
+          "llama-server"
+        ]
+      ]
+    }
+  },
+  {
+    "name": "nonlocal_alive_healthy",
+    "row": {
+      "share_role": null,
+      "since_s": 3600,
+      "pid": 42,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": false,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": true,
+      "calls": [
+        [
+          "get_pid"
+        ],
+        [
+          "row_binary",
+          null
+        ],
+        [
+          "process_alive",
+          42
+        ],
+        [
+          "service_healthy",
+          42,
+          "llama-server"
+        ]
+      ]
+    }
+  },
+  {
+    "name": "negative_since",
+    "row": {
+      "share_role": null,
+      "since_s": -1,
+      "pid": 42,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": true,
+      "calls": [
+        [
+          "get_pid"
+        ],
+        [
+          "row_binary",
+          null
+        ],
+        [
+          "process_alive",
+          42
+        ],
+        [
+          "service_healthy",
+          42,
+          "llama-server"
+        ]
+      ]
+    }
+  },
+  {
+    "name": "min_i32_since",
+    "row": {
+      "share_role": null,
+      "since_s": -2147483648,
+      "pid": 42,
+      "profile_json": null
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": true,
+      "calls": [
+        [
+          "get_pid"
+        ],
+        [
+          "row_binary",
+          null
+        ],
+        [
+          "process_alive",
+          42
+        ],
+        [
+          "service_healthy",
+          42,
+          "llama-server"
+        ]
+      ]
+    }
+  },
+  {
+    "name": "case_sensitive_role_and_binary",
+    "row": {
+      "share_role": "Member",
+      "since_s": 0,
+      "pid": 2,
+      "profile_json": ""
+    },
+    "agent_pid": 98,
+    "binary": "Local",
+    "group_alive": false,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": true,
+      "calls": [
+        [
+          "get_pid"
+        ],
+        [
+          "row_binary",
+          ""
+        ],
+        [
+          "process_alive",
+          2
+        ],
+        [
+          "service_healthy",
+          2,
+          "Local"
+        ]
+      ]
+    }
+  },
+  {
+    "name": "missing_role_since_profile",
+    "row": {
+      "pid": 42
+    },
+    "agent_pid": 98,
+    "binary": "llama-server",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": true,
+    "expected": {
+      "lingering": true,
+      "calls": [
+        [
+          "get_pid"
+        ],
+        [
+          "row_binary",
+          null
+        ],
+        [
+          "process_alive",
+          42
+        ],
+        [
+          "service_healthy",
+          42,
+          "llama-server"
+        ]
+      ]
+    }
+  },
+  {
+    "name": "empty_binary_nonlocal",
+    "row": {
+      "share_role": "",
+      "since_s": null,
+      "pid": 42,
+      "profile_json": "opaque"
+    },
+    "agent_pid": 98,
+    "binary": "",
+    "group_alive": true,
+    "process_alive": true,
+    "service_healthy": false,
+    "expected": {
+      "lingering": false,
+      "calls": [
+        [
+          "get_pid"
+        ],
+        [
+          "row_binary",
+          "opaque"
+        ],
+        [
+          "process_alive",
+          42
+        ],
+        [
+          "service_healthy",
+          42,
+          ""
+        ]
+      ]
+    }
+  }
+]

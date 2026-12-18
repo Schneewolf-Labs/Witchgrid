@@ -9,6 +9,7 @@ pub mod gpu_accum;
 pub mod gpu_compose;
 pub mod gpu_projection;
 pub mod gpu_residual;
+pub mod lingering;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod measured_compose;

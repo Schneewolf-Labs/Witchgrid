@@ -1,0 +1,32 @@
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+let sample = parse(getenv("ORACLE_SAMPLE"));
+let calls = [];
+
+fn get_pid(): i32 {
+    calls.push(["get_pid"]);
+    return sample.agent_pid;
+}
+fn row_binary(profile_json): string {
+    calls.push(["row_binary", profile_json]);
+    return sample.binary;
+}
+fn group_alive(pid: i32): bool {
+    calls.push(["group_alive", pid]);
+    return sample.group_alive;
+}
+fn process_alive(pid: i32): bool {
+    calls.push(["process_alive", pid]);
+    return sample.process_alive;
+}
+fn service_healthy(pid: i32, binary: string): bool {
+    calls.push(["service_healthy", pid, binary]);
+    return sample.service_healthy;
+}
+
+// PINNED WINDOW
+// PINNED LINGERING
+
+let lingering = stopped_row_lingering(sample.row);
+print(stringify({lingering: lingering, calls: calls}));

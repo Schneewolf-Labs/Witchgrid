@@ -175,3 +175,11 @@ One bounded item per run. Record the command, versions, result/exit and next ite
 ## Sources inspected and uncertainty
 
 Reviewed `/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-rust-replacement-plan.md` and the Juno handoff, the pinned Git refs and source diff, the agent source and CP route/handler, planner, MCP, dashboard/asset and inspect code paths cited above, release build and operations docs, Rust source, fixture code and existing test entry points. See [PROGRESS.md](PROGRESS.md) for the startup preflight tests and prior parity runs. Exact serializer behavior outside the pinned corpus, authorization-dependent HTTP behavior outside the tested cases, older peer compatibility, supported kernel/OS combinations, real DBs, engine hardware and production rollout remain unqualified by this review.
+
+### Supplied process membership evidence
+
+Gate 3 remains partial. Independent maintainer replay of the membership composition at `2d09dfc` completed rc0 on 2026-12-18 22:32:08 UTC. Formatting, both strict Clippy targets, 134 Cargo tests (36 opt-in ignored), 14 new pinned actual-source cases and inherited runner checks passed. Manifest `49f5e2f8df5508a83bd4553e4d0640ad49b5cd788f8326881a501d2d300b1165` verified 170 source/test/build inputs before/after. The helper derives eligible PID sets from a successful supplied typed table before arithmetic. Source membership/arithmetic interleaving, lingering decisions, SQL effects, native acquisition and production integration remain open. [Independent evidence](PROGRESS.md#fixture-only-supplied-process-membership-composition).
+
+### Stopped-row lingering decision
+
+Gate 3 partial. A standalone [supplied-input decision and ordered dependency trace](PROGRESS.md#fixture-only-stopped-row-lingering-decision) covers the v0.9.7 stopped-row rule with typed fields and successful dependencies. Independent maintainer replay is pending. Dynamic conversion and dependency errors, row selection, process/health acquisition and inventory integration remain open.
