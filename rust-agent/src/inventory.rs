@@ -5,6 +5,7 @@ pub mod compute_apps;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod nvidia;
+pub mod unmanaged;
 
 use std::num::IntErrorKind;
 
