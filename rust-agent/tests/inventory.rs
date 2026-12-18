@@ -32,6 +32,9 @@ mod nvidia_command;
 #[cfg(target_os = "linux")]
 #[path = "inventory/ports_command.rs"]
 mod ports_command;
+#[cfg(target_os = "linux")]
+#[path = "inventory/process_metadata.rs"]
+mod process_metadata;
 
 // Serialize GPU script creation and execution to avoid inherited write
 // descriptors causing ETXTBSY when tests fork concurrently.

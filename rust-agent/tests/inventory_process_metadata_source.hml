@@ -1,0 +1,27 @@
+// Inject one NVIDIA row, listening ports and owner result. The reader opens
+// the private fixture file through the actual pinned read_cmdline function.
+import { open } from "@stdlib/fs";
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+let sample = parse(getenv("ORACLE_SAMPLE"));
+
+fn listening_ports_by_pid() { return {"42": sample.ports}; }
+
+fn exec_argv(argv) {
+	if (argv[0] == "nvidia-smi") {
+		return {exit_code: 0, output: "42, server, 128, GPU-test"};
+	}
+	if (argv[0] != "stat" || argv[3] != "/proc/42") {
+		throw "unexpected fixture query";
+	}
+	if (sample.owner == null) { throw "missing owner"; }
+	return sample.owner;
+}
+
+// PINNED FUNCTIONS
+
+let rows = probe_unmanaged_procs([{uuid: "GPU-test", index: 2}], []);
+if (rows.length != 1) { throw "expected one unmanaged row"; }
+// Observe numeric arrays so invalid UTF-8 survives the outer JSON transport.
+print(stringify({cmdline: rows[0].cmdline.bytes(), row: stringify(rows[0]).bytes()}));
