@@ -14,6 +14,7 @@ pub mod linux;
 pub mod measured_compose;
 pub mod measurement;
 pub mod members;
+pub mod membership_compose;
 pub mod nvidia;
 pub mod ports;
 pub mod projection_compose;

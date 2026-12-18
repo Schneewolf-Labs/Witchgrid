@@ -155,6 +155,10 @@ Missing differentials are the matrix gates above. Use captured status/headers/bo
 
 Fixture-only supplied-claim arithmetic now feeds complete successful measurement projection; 21 pinned-source cases and inherited regressions independently passed. Gate 3 remains partial: claims, selected rows, successful fingerprints, timestamp and unclaimed apps are supplied. No production callers or SQL/DB interleaving qualified. See [independent evidence](PROGRESS.md#fixture-only-measured-inventory-composition).
 
+## Attributed composition increment (2026-12-18)
+
+Fixture-only attribution now feeds measured inventory from one app slice, with original query indices and ordered unclaimed rows. Independent replay of commit `d0a2903` passed 18 pinned-source cases, 23 inherited runner invocations, formatting, strict Clippy and 133 Cargo tests (35 opt-in ignored). The 165-input manifest was verified before/after. Gate 3 remains partial with supplied PID sets, lingering results, query rows, successful fingerprints/member queries and timestamp. Native collection, SQL effects and production integration remain open. See [independent evidence](PROGRESS.md#fixture-only-attributed-inventory-composition).
+
 ## Ordered milestones
 
 One bounded item per run. Record the command, versions, result/exit and next item. Split larger rows into small independently reviewable changes.

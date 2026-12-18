@@ -49,6 +49,8 @@ mod measured_compose;
 mod measurement;
 #[path = "inventory/members.rs"]
 mod members;
+#[path = "inventory/membership_compose.rs"]
+mod membership_compose;
 #[cfg(target_os = "linux")]
 #[path = "inventory/nvidia_command.rs"]
 mod nvidia_command;
