@@ -4,6 +4,7 @@ use serde_json::{Value, from_str, json, to_value};
 use witchgrid_rust_agent::inventory::amd::{
     AmdField, AmdOutput, AmdParseError, AmdParseErrorKind, parse_amd_json,
 };
+use witchgrid_rust_agent::inventory::cmdline::parse_cmdline;
 use witchgrid_rust_agent::inventory::compute_apps::parse_compute_apps;
 #[cfg(target_os = "linux")]
 use witchgrid_rust_agent::inventory::linux::{ComputeAppsError, ListeningPortsError};
@@ -269,6 +270,34 @@ fn ports_samples_match_shared_fixtures() {
 fn ports_samples_match_pinned_source() {
     let observed = serde_json::from_reader(io::stdin().lock()).unwrap();
     check_ports_samples(Some(&observed));
+}
+
+fn check_cmdline_samples(source: Option<&Value>) {
+    let corpus: Vec<Value> =
+        from_str(include_str!("fixtures/inventory_cmdline_cases.json")).unwrap();
+    assert!(!corpus.is_empty());
+    if let Some(source) = source {
+        assert_eq!(source.as_object().unwrap().len(), corpus.len());
+    }
+    for case in &corpus {
+        let name = case["name"].as_str().unwrap();
+        let expected = source.map_or(&case["source"], |source| &source[name]);
+        assert_eq!(expected, &case["source"], "extracted source case {name}");
+        let input: Option<Vec<u8>> = serde_json::from_value(case["input"].clone()).unwrap();
+        assert_eq!(json!(parse_cmdline(input.as_deref())), *expected, "{name}");
+    }
+}
+
+#[test]
+fn cmdline_samples_match_shared_fixtures() {
+    check_cmdline_samples(None);
+}
+
+#[test]
+#[ignore = "run_cmdline_source.py supplies extracted Hemlock output bytes on stdin"]
+fn cmdline_samples_match_pinned_source() {
+    let observed = serde_json::from_reader(io::stdin().lock()).unwrap();
+    check_cmdline_samples(Some(&observed));
 }
 
 fn check_amd_samples(source: Option<&Value>) {

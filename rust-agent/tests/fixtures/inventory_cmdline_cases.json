@@ -1,0 +1,17 @@
+[
+  {"name":"missing_file", "input":null, "source":[]},
+  {"name":"read_error", "input":null, "directory":true, "source":[]},
+  {"name":"empty", "input":[], "source":[]},
+  {"name":"single", "input":[97,0], "source":[97]},
+  {"name":"no_terminator", "input":[97,98,99], "source":[]},
+  {"name":"partial_tail", "input":[97,0,98,255], "source":[97]},
+  {"name":"all_nul", "input":[0,0,0], "source":[]},
+  {"name":"empty_segments", "input":[0,0,97,0,0,98,0,0], "source":[97,32,32,98]},
+  {"name":"trim_and_internal_whitespace", "input":[32,9,13,97,10,98,0,9,99,32,13,10,0], "source":[97,10,98,32,9,99]},
+  {"name":"whitespace_only", "input":[32,9,0,10,13,0], "source":[]},
+  {"name":"other_whitespace", "input":[11,12,194,160,97,194,160,12,11,0], "source":[11,12,194,160,97,194,160,12,11]},
+  {"name":"valid_utf8", "input":[195,169,0,240,159,167,153,0], "source":[195,169,32,240,159,167,153]},
+  {"name":"invalid_lead_and_truncated_utf8", "input":[97,0,255,0,226,130,0,98,0], "source":[97,32,255,32,226,130,32,98]},
+  {"name":"continuation_only_prefix", "input":[128,0,129,0,0,97,0,130,0], "source":[128,129,97,32,130]},
+  {"name":"continuation_only", "input":[128,0,129,0], "source":[128,129]}
+]
