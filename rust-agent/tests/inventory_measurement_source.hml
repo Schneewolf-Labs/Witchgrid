@@ -1,0 +1,9 @@
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+fn assemble(now, svc_out, gout, other): object {
+    // PINNED MEASUREMENT RETURN
+}
+
+let sample = parse(getenv("ORACLE_SAMPLE"));
+print(stringify(assemble(sample.measured_at, sample.services, sample.gpus, sample.other)));

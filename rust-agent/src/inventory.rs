@@ -10,6 +10,7 @@ pub mod gpu_projection;
 pub mod gpu_residual;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod measurement;
 pub mod members;
 pub mod nvidia;
 pub mod ports;

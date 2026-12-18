@@ -41,6 +41,8 @@ mod gpu_order;
 mod gpu_projection;
 #[path = "inventory/gpu_residual.rs"]
 mod gpu_residual;
+#[path = "inventory/measurement.rs"]
+mod measurement;
 #[path = "inventory/members.rs"]
 mod members;
 #[cfg(target_os = "linux")]

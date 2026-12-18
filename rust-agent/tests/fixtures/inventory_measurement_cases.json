@@ -1,0 +1,411 @@
+[
+  {
+    "name": "empty",
+    "measured_at": "2026-12-18T14:30:00Z",
+    "services": [],
+    "gpus": [],
+    "other": [],
+    "source": {
+      "measured_at": "2026-12-18T14:30:00Z",
+      "gpus": [],
+      "services": [],
+      "other": []
+    }
+  },
+  {
+    "name": "supplied_timestamp_and_order",
+    "measured_at": "fixture time α / arbitrary",
+    "services": [
+      {
+        "id": "z-service",
+        "profile": "zeta",
+        "port": 18080,
+        "pid": 712,
+        "state": "stopping",
+        "gpus": [
+          7,
+          1
+        ],
+        "vram_mb": {
+          "7": 900,
+          "1": 50
+        },
+        "vram_total_mb": 950,
+        "uptime_s": null,
+        "profile_fp": "fp-z"
+      },
+      {
+        "id": "a-server",
+        "profile": "shared α",
+        "port": 18081,
+        "pid": 201,
+        "state": "running",
+        "gpus": [
+          7
+        ],
+        "vram_mb": {
+          "7": 1200
+        },
+        "vram_total_mb": 1200,
+        "uptime_s": 45,
+        "profile_fp": "fp-a",
+        "members": [
+          {
+            "profile": "z-member",
+            "fp": "fp-z"
+          },
+          {
+            "profile": "a-member",
+            "fp": ""
+          },
+          {
+            "profile": "z-member",
+            "fp": "fp-z"
+          }
+        ]
+      },
+      {
+        "id": "empty-server",
+        "profile": "empty",
+        "port": 18081,
+        "pid": 201,
+        "state": "running",
+        "gpus": [
+          7
+        ],
+        "vram_mb": {
+          "7": 1200
+        },
+        "vram_total_mb": 1200,
+        "uptime_s": 45,
+        "profile_fp": "fp-a",
+        "members": []
+      }
+    ],
+    "gpus": [
+      {
+        "index": 7,
+        "name": "GPU α",
+        "total_mb": 8192,
+        "used_mb": 4096,
+        "free_mb": 4096,
+        "services_mb": 2100,
+        "other_mb": 1996
+      },
+      {
+        "index": 1,
+        "name": null,
+        "total_mb": 4096,
+        "used_mb": 800,
+        "free_mb": 3296,
+        "services_mb": 50,
+        "other_mb": 750
+      },
+      {
+        "index": 7,
+        "name": "second index 7",
+        "total_mb": 8192,
+        "used_mb": 200,
+        "free_mb": 7992,
+        "services_mb": 2100,
+        "other_mb": 0
+      }
+    ],
+    "other": [
+      {
+        "pid": 901,
+        "gpu_index": 7,
+        "used_mb": 100
+      },
+      {
+        "pid": 15,
+        "gpu_index": -1,
+        "used_mb": 0
+      },
+      {
+        "pid": 901,
+        "gpu_index": 1,
+        "used_mb": 15
+      },
+      {
+        "pid": 901,
+        "gpu_index": 7,
+        "used_mb": 100
+      }
+    ],
+    "source": {
+      "measured_at": "fixture time α / arbitrary",
+      "gpus": [
+        {
+          "index": 7,
+          "name": "GPU α",
+          "total_mb": 8192,
+          "used_mb": 4096,
+          "free_mb": 4096,
+          "services_mb": 2100,
+          "other_mb": 1996
+        },
+        {
+          "index": 1,
+          "name": null,
+          "total_mb": 4096,
+          "used_mb": 800,
+          "free_mb": 3296,
+          "services_mb": 50,
+          "other_mb": 750
+        },
+        {
+          "index": 7,
+          "name": "second index 7",
+          "total_mb": 8192,
+          "used_mb": 200,
+          "free_mb": 7992,
+          "services_mb": 2100,
+          "other_mb": 0
+        }
+      ],
+      "services": [
+        {
+          "id": "z-service",
+          "profile": "zeta",
+          "port": 18080,
+          "pid": 712,
+          "state": "stopping",
+          "gpus": [
+            7,
+            1
+          ],
+          "vram_mb": {
+            "7": 900,
+            "1": 50
+          },
+          "vram_total_mb": 950,
+          "uptime_s": null,
+          "profile_fp": "fp-z"
+        },
+        {
+          "id": "a-server",
+          "profile": "shared α",
+          "port": 18081,
+          "pid": 201,
+          "state": "running",
+          "gpus": [
+            7
+          ],
+          "vram_mb": {
+            "7": 1200
+          },
+          "vram_total_mb": 1200,
+          "uptime_s": 45,
+          "profile_fp": "fp-a",
+          "members": [
+            {
+              "profile": "z-member",
+              "fp": "fp-z"
+            },
+            {
+              "profile": "a-member",
+              "fp": ""
+            },
+            {
+              "profile": "z-member",
+              "fp": "fp-z"
+            }
+          ]
+        },
+        {
+          "id": "empty-server",
+          "profile": "empty",
+          "port": 18081,
+          "pid": 201,
+          "state": "running",
+          "gpus": [
+            7
+          ],
+          "vram_mb": {
+            "7": 1200
+          },
+          "vram_total_mb": 1200,
+          "uptime_s": 45,
+          "profile_fp": "fp-a",
+          "members": []
+        }
+      ],
+      "other": [
+        {
+          "pid": 901,
+          "gpu_index": 7,
+          "used_mb": 100
+        },
+        {
+          "pid": 15,
+          "gpu_index": -1,
+          "used_mb": 0
+        },
+        {
+          "pid": 901,
+          "gpu_index": 1,
+          "used_mb": 15
+        },
+        {
+          "pid": 901,
+          "gpu_index": 7,
+          "used_mb": 100
+        }
+      ]
+    }
+  },
+  {
+    "name": "services_only",
+    "measured_at": "",
+    "services": [
+      {
+        "id": "empty-server",
+        "profile": "empty",
+        "port": 18081,
+        "pid": 201,
+        "state": "running",
+        "gpus": [
+          7
+        ],
+        "vram_mb": {
+          "7": 1200
+        },
+        "vram_total_mb": 1200,
+        "uptime_s": 45,
+        "profile_fp": "fp-a",
+        "members": []
+      },
+      {
+        "id": "z-service",
+        "profile": "zeta",
+        "port": 18080,
+        "pid": 712,
+        "state": "stopping",
+        "gpus": [
+          7,
+          1
+        ],
+        "vram_mb": {
+          "7": 900,
+          "1": 50
+        },
+        "vram_total_mb": 950,
+        "uptime_s": null,
+        "profile_fp": "fp-z"
+      }
+    ],
+    "gpus": [],
+    "other": [],
+    "source": {
+      "measured_at": "",
+      "gpus": [],
+      "services": [
+        {
+          "id": "empty-server",
+          "profile": "empty",
+          "port": 18081,
+          "pid": 201,
+          "state": "running",
+          "gpus": [
+            7
+          ],
+          "vram_mb": {
+            "7": 1200
+          },
+          "vram_total_mb": 1200,
+          "uptime_s": 45,
+          "profile_fp": "fp-a",
+          "members": []
+        },
+        {
+          "id": "z-service",
+          "profile": "zeta",
+          "port": 18080,
+          "pid": 712,
+          "state": "stopping",
+          "gpus": [
+            7,
+            1
+          ],
+          "vram_mb": {
+            "7": 900,
+            "1": 50
+          },
+          "vram_total_mb": 950,
+          "uptime_s": null,
+          "profile_fp": "fp-z"
+        }
+      ],
+      "other": []
+    }
+  },
+  {
+    "name": "gpus_only",
+    "measured_at": "1999-12-31T23:59:59.123+05:30",
+    "services": [],
+    "gpus": [
+      {
+        "index": 1,
+        "name": null,
+        "total_mb": 4096,
+        "used_mb": 800,
+        "free_mb": 3296,
+        "services_mb": 50,
+        "other_mb": 750
+      }
+    ],
+    "other": [],
+    "source": {
+      "measured_at": "1999-12-31T23:59:59.123+05:30",
+      "gpus": [
+        {
+          "index": 1,
+          "name": null,
+          "total_mb": 4096,
+          "used_mb": 800,
+          "free_mb": 3296,
+          "services_mb": 50,
+          "other_mb": 750
+        }
+      ],
+      "services": [],
+      "other": []
+    }
+  },
+  {
+    "name": "other_only",
+    "measured_at": "supplied\nvalue",
+    "services": [],
+    "gpus": [],
+    "other": [
+      {
+        "pid": 901,
+        "gpu_index": 1,
+        "used_mb": 15
+      },
+      {
+        "pid": 15,
+        "gpu_index": -1,
+        "used_mb": 0
+      }
+    ],
+    "source": {
+      "measured_at": "supplied\nvalue",
+      "gpus": [],
+      "services": [],
+      "other": [
+        {
+          "pid": 901,
+          "gpu_index": 1,
+          "used_mb": 15
+        },
+        {
+          "pid": 15,
+          "gpu_index": -1,
+          "used_mb": 0
+        }
+      ]
+    }
+  }
+]
