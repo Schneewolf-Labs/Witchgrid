@@ -31,13 +31,20 @@ impl GpuCommandOutput {
     /// Keep each vendor's order and number AMD cards from this sample's NVIDIA row count.
     pub fn parse(&self) -> Result<Vec<Gpu<'_>>, GpuParseError> {
         let nvidia = self.nvidia.parse().map_err(GpuParseError::Nvidia)?;
-        let start_index = i32::try_from(nvidia.len()).expect("NVIDIA stdout is bounded to 64 KiB");
-        let amd = self.amd.parse(start_index).map_err(GpuParseError::Amd)?;
-        let mut gpus = Vec::with_capacity(nvidia.len() + amd.len());
-        gpus.extend(nvidia.into_iter().map(Gpu::Nvidia));
-        gpus.extend(amd.into_iter().map(Gpu::Amd));
-        Ok(gpus)
+        parse_amd_and_merge(nvidia, &self.amd)
     }
+}
+
+pub(super) fn parse_amd_and_merge<'a>(
+    nvidia: Vec<NvidiaGpu<'a>>,
+    output: &AmdCommandOutput,
+) -> Result<Vec<Gpu<'a>>, GpuParseError> {
+    let start_index = i32::try_from(nvidia.len()).expect("NVIDIA stdout is bounded to 64 KiB");
+    let amd = output.parse(start_index).map_err(GpuParseError::Amd)?;
+    let mut gpus = Vec::with_capacity(nvidia.len() + amd.len());
+    gpus.extend(nvidia.into_iter().map(Gpu::Nvidia));
+    gpus.extend(amd.into_iter().map(Gpu::Amd));
+    Ok(gpus)
 }
 
 /// Query NVIDIA then AMD once each using trusted absolute executable paths.

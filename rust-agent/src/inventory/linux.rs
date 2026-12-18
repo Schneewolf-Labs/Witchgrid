@@ -5,17 +5,22 @@ mod cpu_temp;
 mod df;
 mod gpu_command;
 mod gpus;
+mod hardware;
 mod nvidia;
 
 pub use amd::{AmdCommandOutput, run_rocm_smi};
 pub use cpu_temp::read_cpu_temp;
 pub use df::run_df;
+pub use gpu_command::GpuCaptureError;
 pub use gpus::{Gpu, GpuCommandOutput, GpuParseError, run_gpu_commands};
+pub use hardware::{HardwareError, HardwareInputs, HardwareSample, sample_hardware};
 pub use nvidia::{NvidiaCommandOutput, run_nvidia_smi};
 
 use std::{fs, io, mem::MaybeUninit, os::fd::AsRawFd, path::Path};
 
-use super::{DiskParseError, DiskRole, Inventory, bytes_to_mib, parse_cpu_temp, parse_disk};
+use super::{
+    Disk, DiskParseError, DiskRole, Inventory, Memory, bytes_to_mib, parse_cpu_temp, parse_disk,
+};
 
 fn nonblocking_stdout_pipe() -> io::Result<(io::PipeReader, io::PipeWriter)> {
     let (reader, writer) = io::pipe()?;
@@ -104,11 +109,25 @@ pub fn collect_with<'a>(
     canonical: Option<&'a str>,
     extras: &[&'a str],
     online_cpus: impl FnOnce() -> libc::c_long,
-    mut sysinfo: impl FnMut() -> io::Result<SysinfoSample>,
-    mut exists: impl FnMut(&str) -> bool,
-    mut run_df: impl FnMut([&str; 4]) -> Option<String>,
+    sysinfo: impl FnMut() -> io::Result<SysinfoSample>,
+    exists: impl FnMut(&str) -> bool,
+    run_df: impl FnMut([&str; 4]) -> Option<String>,
     cpu_temp_output: Option<&str>,
 ) -> Result<Inventory<'a>, InventoryError<'a>> {
+    let ram = sample_memory(sysinfo)?;
+    let disks = sample_disks(canonical, extras, exists, run_df).map_err(InventoryError::Disk)?;
+    Ok(Inventory {
+        cpu_cores: cpu_count(online_cpus()),
+        cpu_temp_c: cpu_temp_output.and_then(parse_cpu_temp),
+        ram_total_mb: ram.total_mb,
+        ram_free_mb: ram.free_mb,
+        disks,
+    })
+}
+
+fn sample_memory<'a>(
+    mut sysinfo: impl FnMut() -> io::Result<SysinfoSample>,
+) -> Result<Memory, InventoryError<'a>> {
     // Hemlock reads sysinfo separately for total and free memory.
     let total =
         sysinfo().map_err(|err| InventoryError::MemoryUnavailable(MemoryField::Total, err))?;
@@ -121,7 +140,18 @@ pub fn collect_with<'a>(
         free.mem_unit,
     )
     .ok_or(InventoryError::MemoryOutOfRange(MemoryField::Free))?;
+    Ok(Memory {
+        total_mb: ram_total_mb,
+        free_mb: ram_free_mb,
+    })
+}
 
+fn sample_disks<'a>(
+    canonical: Option<&'a str>,
+    extras: &[&'a str],
+    mut exists: impl FnMut(&str) -> bool,
+    mut run_df: impl FnMut([&str; 4]) -> Option<String>,
+) -> Result<Vec<Disk<'a>>, DiskParseError<'a>> {
     let mut disks = Vec::new();
     let paths = canonical
         .into_iter()
@@ -132,20 +162,16 @@ pub fn collect_with<'a>(
             continue;
         }
         let output = run_df(["df", "-B1", "--", path]);
-        if let Some(disk) =
-            parse_disk(path, output.as_deref(), role).map_err(InventoryError::Disk)?
-        {
+        if let Some(disk) = parse_disk(path, output.as_deref(), role)? {
             disks.push(disk);
         }
     }
 
-    Ok(Inventory {
-        cpu_cores: online_cpus().max(1) as i32,
-        cpu_temp_c: cpu_temp_output.and_then(parse_cpu_temp),
-        ram_total_mb,
-        ram_free_mb,
-        disks,
-    })
+    Ok(disks)
+}
+
+fn cpu_count(cpus: libc::c_long) -> i32 {
+    cpus.max(1) as i32
 }
 
 fn memory_to_mib(units: u128, mem_unit: libc::c_uint) -> Option<i32> {

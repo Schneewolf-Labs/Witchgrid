@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::gpu_command::capture_command;
+use super::gpu_command::{CommandCapture, GpuCaptureError, capture_command};
 use crate::inventory::amd::{AmdGpu, AmdOutput, AmdParseError, parse_amd_json};
 
 const ARGS: [&str; 6] = [
@@ -12,16 +12,25 @@ const ARGS: [&str; 6] = [
     "--json",
 ];
 
-pub struct AmdCommandOutput(Option<(i32, String)>);
+pub struct AmdCommandOutput(CommandCapture);
 
 impl AmdCommandOutput {
     /// Parse the response in card member order, numbering from `start_index`.
     pub fn parse(&self, start_index: i32) -> Result<Vec<AmdGpu>, AmdParseError> {
-        let output = self.0.as_ref().map(|(exit_code, stdout)| AmdOutput {
-            exit_code: *exit_code,
-            stdout,
-        });
+        let output = self
+            .0
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|(exit_code, stdout)| AmdOutput {
+                exit_code: *exit_code,
+                stdout,
+            });
         parse_amd_json(output, start_index)
+    }
+
+    pub(super) fn check_capture(&self) -> Result<(), GpuCaptureError> {
+        self.0.as_ref().map(|_| ()).map_err(|err| *err)
     }
 }
 

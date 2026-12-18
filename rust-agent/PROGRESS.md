@@ -2171,3 +2171,59 @@ test -x "$main_test"
 "${clean[@]}" PATH=/usr/bin:/bin /usr/bin/python3 -I rust-agent/tests/run_inventory_source.py \
   "$hml/hemlockc" --rust-cpu-ram-disk-test-bin "$lib_test" --rust-test-bin "$main_test"
 ```
+
+## Complete standalone Linux hardware sample
+
+**2026-12-17 · Gate 3 prerequisite · starting HEAD `d426fcf`.** [`sample_hardware`](src/inventory/linux/hardware.rs) collects one owned Linux hardware object on a Tokio blocking worker. The caller supplies the canonical and ordered scan paths, trusted absolute command paths and a trusted sysfs root. The differential injects the CPU count and both RAM reads at the worker boundary and runs the existing disk, NVIDIA, AMD and temperature adapters against private inputs. Normal boot and heartbeat continue to use their prior payloads.
+
+### Pinned contract and collection decisions
+
+- At v0.9.7 (`bf54c615694463ba42e10b794ae2649388003ecb`), `agent/hardware.hml::probe` (646–669) reads total and free RAM separately, probes NVIDIA then AMD, probes canonical then scan disks, and samples CPU count and temperature. The hardware object has `role`, `cpu_cores`, `cpu_temp_c`, `ram_total_mb`, `ram_free_mb`, `gpus` and `disks`. NVIDIA keeps CSV row order and its reported indices. AMD keeps JSON member order, starts at the NVIDIA row count, and omits NVIDIA's `used_mb` field. The completed GPU list determines `gpu` or `cpu`. The Linux sampler covers NVIDIA and AMD. Metal remains outside its scope.
+- The source treats GPU exec failures and nonzero exits as unavailable vendors and skips short NVIDIA rows and unparseable AMD JSON. Missing disk paths, exec failures, nonzero exits and incomplete disk rows omit that disk. CPU count falls back to one for a nonpositive syscall result. Missing or implausible temperature readings yield null when no valid reading remains. RAM read and narrowing failures and numeric failures in otherwise usable GPU or disk rows prevent a sample. The collector returns a typed error without a hardware object. A fatal NVIDIA parse stops before the AMD command. Existing parser-format limits and sysfs read and containment safeguards still apply.
+- Boot calls `probe` with the initial `extra_dirs` before `register_with_cp` and before it starts the heartbeat or HTTP listener (`agent/agent.hml` 498, 634–658, 1005). Each heartbeat calls `probe` with current `live:scan_dirs` after watchdog work and outside the HTTP catch (323–375). Both payloads copy `hw.role` to the top level. A thrown probe error escapes its call path. The source fixture also observes process exit 1 on failed `sysinfo`. The transport catch provides retries for CP failures. The standalone Rust sampler exposes failures to its caller without choosing a boot or heartbeat policy.
+- The pinned CP's `/register` upsert replaces both role and hardware (1498, 1542–1553) and defaults omitted values to `worker` and `{}`. Its sample history consumes GPU, RAM, temperature and disk fields (1617–1655), `/nodes` exposes stored role and hardware (1779–1805), and placement and previews use GPU indices and free capacity or free RAM (2333–2345, 4593–4612). A guessed role or CPU/RAM/disk-only payload would overwrite the previous placement inputs.
+- **Pending deviations.** The source has no equivalent two-second or 64 KiB GPU capture cutoff. The complete Rust sampler rejects GPU deadline, output limit, capture I/O and successful non-UTF-8 output errors before assigning a role. The existing bounded `df` adapter still treats cutoff, capture I/O and non-UTF-8 stdout as an unavailable disk. These differences require disposition before activation. The oracle includes a valid oversized AMD response that the source posts and the bounded collector rejects.
+
+### Verification and replay
+
+The checksum-pinned Hemlock 2.16.0 compiler and runtime compiled the unchanged v0.9.7 hardware source and verbatim boot probe, registration and heartbeat slices. The existing source fixture substituted fake POST, private commands and syscall samples without a database. The new differential passed 13 boundary observations. It checked the complete mixed object and both roles with a 63 °C linked sysfs reading and ordered disks, AMD renumbering after NVIDIA's nonzero exit, and typed errors for failed free RAM, malformed NVIDIA and AMD readings, and malformed disk numbers. At each tested fatal heartbeat, the source emitted its first POST and stopped before the failing POST. It also verified the oversized AMD deviation. Rust's injected syscall callback confirmed collection ran away from the async executor.
+
+On Linux x86-64 `7.2.10-sabre+` with Rust and Cargo 1.94.0, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (75 passed, eight opt-in tests ignored) and `git diff --check` passed. The socket-free source runner exited 0, including the CPU/RAM/disk, NVIDIA, AMD, mixed-GPU and complete collector differentials. Logs and local verification script are in `/tmp/witchgrid-complete-inventory.jAUctk8I`.
+
+The combined replay passed all seven existing injected request-body sequences. All seven loopback sequences failed before agent startup at fake CP bind with `EPERM` (`Operation not permitted`). The combined runner exited 1. There was no packaged CP or live hardware verification.
+
+Replay from the repo root on a Linux x86-64 host with the local Cargo registry and pinned Hemlock build. Use the same command on a loopback-capable host for independent review.
+
+```bash
+set -euo pipefail
+umask 077
+scratch=$(mktemp -d /tmp/witchgrid-complete-inventory.XXXXXXXX)
+mkdir "$scratch"/{home,tmp,data,declarations,cargo,rustup}
+cp -a /home/nbeerbower/.cargo/registry "$scratch/cargo/"
+toolchain=/home/nbeerbower/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin
+hml=/tmp/witchgrid-extremes-source.YjovUY/hemlock
+clean=(env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LANG=C
+  WITCHGRID_DATA_DIR="$scratch/data" WITCHGRID_LOCAL_SERVICES="$scratch/declarations")
+rust=("${clean[@]}" PATH="$toolchain:/usr/bin:/bin" CARGO_HOME="$scratch/cargo"
+  RUSTUP_HOME="$scratch/rustup" CARGO_TARGET_DIR="$scratch/target" cargo)
+(
+  cd rust-agent
+  "${rust[@]}" fmt --check
+  "${rust[@]}" clippy --offline -- -D warnings
+  "${rust[@]}" test --offline 2>&1 | tee "$scratch/cargo-test.log"
+)
+lib_test=$(sed -n 's/.*Running unittests src\/lib.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+inventory_test=$(sed -n 's/.*Running tests\/inventory.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+main_test=$(sed -n 's/.*Running unittests src\/main.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+oracle=("${clean[@]}" PATH=/usr/bin:/bin /usr/bin/python3 -I -B rust-agent/tests/run_inventory_source.py
+  "$hml/hemlockc" --rust-cpu-ram-disk-test-bin "$lib_test" --rust-hardware-test-bin "$lib_test")
+"${oracle[@]}" --rust-nvidia-test-bin "$inventory_test" --rust-amd-test-bin "$inventory_test" \
+  --rust-mixed-test-bin "$inventory_test"
+"${oracle[@]}" --rust-test-bin "$main_test"
+```
+
+**Next activation gate.** Resolve trusted command and sysfs paths and the boot and live scan-directory inputs. Decide the behavior for fatal samples and the bounded-command deviations. Then qualify delivery of complete samples at boot and across changing heartbeats with a fake CP and the checksum-pinned packaged CP, including the registry and placement inputs after a failed sample.
+
+### Independent complete-sampler review
+
+Oxana independently reviewed the nine changed files and ran the sanitized `reviews/witchgrid-native-compose-independent.sh` (workspace-relative); log and rc share that prefix, rc 0. `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (75 passed, eight opt-in ignored) and `cargo build --offline --locked` passed. The pinned source runner passed all 13 complete-hardware boundary observations, CPU/RAM/disk and NVIDIA/AMD/mixed adapter differentials, and seven existing request-body plus seven loopback registration sequences. This supersedes sandbox EPERM for those loopback checks only. Scratch: `/tmp/witchgrid-native-compose-review.T1OrbfZQ`. The new complete sampler itself remains standalone; no packaged-CP or native boot/heartbeat activation was tested. Fetched main `bf54c6156` trial-merged the starting HEAD cleanly; merged runtime remains untested.

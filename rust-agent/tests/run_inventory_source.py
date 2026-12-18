@@ -311,7 +311,7 @@ def check_registration(scratch, env, corpus):
     return ordered_posts
 
 
-def check_cpu_ram_disk_samples(test_bin, scratch, env, posts):
+def write_rust_df(scratch):
     df = scratch / "bin/rust-df"
     df.write_text(
         """#!/bin/sh
@@ -322,6 +322,10 @@ exec ./bin/df "$1" "$3"
         encoding="utf-8",
     )
     df.chmod(0o700)
+
+
+def check_cpu_ram_disk_samples(test_bin, scratch, env, posts):
+    write_rust_df(scratch)
     scans = ["missing", "failed", "header-only", "wrapped-short", "scan with space", "models"]
     samples = []
     for phase, cpu, paths in (("boot", 8, scans), ("heartbeat", 7, [])):
@@ -462,8 +466,88 @@ def check_mixed_registration(scratch, env, ordered_disks, nvidia_case):
     ]
 
 
+def check_complete_hardware(test_bin, scratch, env, mixed, corpus, nvidia_cases):
+    write_rust_df(scratch)
+    commands = scratch / "sysfs-bin"
+    for tool in ("nvidia-smi", "rocm-smi"):
+        (commands / tool).symlink_to(scratch / "bin" / tool)
+    initial = scratch / "mixed-initial"
+    nvidia = (initial / "nvidia-smi.stdout").read_text(encoding="utf-8")
+    amd = (initial / "rocm-smi.stdout").read_text(encoding="utf-8")
+    gpus = mixed[0]["expected"]["hardware"]["gpus"]
+    sensor = next(case for case in cpu_temp_cases() if case["name"] == "linked-platform-hwmon")
+    root = scratch / sensor["name"]  # The linked sysfs oracle already built this tree.
+    scans = ["missing", "failed", "header-only", "scan with space", "models"]
+    disks = corpus["ordered"]
+    malformed_nv = next(case for case in nvidia_cases if case["name"] == "malformed-total")
+    malformed_amd = '{"card0":{"VRAM Total Memory (B)":"bad"}}'
+    disk_error = next(case["source_error"] for case in corpus["cases"]
+                      if case["name"] == "malformed-total")
+    source_env = {
+        **env, "PATH": str(commands), "ORACLE_CPU": "8", "ORACLE_CANONICAL": "models",
+        "ORACLE_SYSFS": str(root), "ORACLE_INITIAL_SYSFS": str(root),
+        "ORACLE_NVIDIA_STATUS": "0", "ORACLE_AMD_STATUS": "0",
+        "ORACLE_NVIDIA_INITIAL_STDOUT": nvidia, "ORACLE_AMD_INITIAL_STDOUT": amd,
+    }
+    nominal = post_with_hardware(8, 8, 4, disks, sensor["source"], gpus)
+    first_tick = post_with_hardware(7, 8, 4, disks[:1], sensor["source"], gpus)
+    amd_only = [{**gpu, "index": index} for index, gpu in enumerate(gpus[2:])]
+    recoverable = post_with_hardware(8, 8, 4, disks, sensor["source"], amd_only)
+    cases = [
+        ("mixed", {}, nvidia, amd, scans, nominal, ""),
+        ("nonzero-nvidia", {"ORACLE_NVIDIA_STATUS": "7"}, nvidia, amd, scans, recoverable, ""),
+        ("ram", {"ORACLE_RAM": "unavailable-free"}, nvidia, amd, scans, None,
+         "Error: free_memory() failed: Input/output error\n"),
+        ("nvidia", {}, malformed_nv["stdout"], amd, scans, {"end": malformed_nv["source"]["error"]}, ""),
+        ("amd", {}, nvidia, malformed_amd, scans, {"end": "Cannot parse 'bad' as integer"}, ""),
+        ("disk", {}, nvidia, amd, ["malformed-total"], {"end": disk_error}, ""),
+        # The source accepts this output. The bounded collector must refuse it
+        # even when the other vendor succeeds.
+        ("amd-stdout-limit", {}, nvidia, amd + " " * 65536, scans, nominal, ""),
+    ]
+    samples = []
+    for name, overrides, nv_stdout, amd_stdout, paths, outcome, stderr in cases:
+        vendor_bin = scratch / f"complete-{name}"
+        vendor_bin.mkdir()
+        write_fake_nvidia(vendor_bin)
+        write_fake_amd(vendor_bin)
+        (vendor_bin / "nvidia-smi.stdout").write_text(nv_stdout, encoding="utf-8")
+        (vendor_bin / "rocm-smi.stdout").write_text(amd_stdout, encoding="utf-8")
+        if name == "nonzero-nvidia":
+            fake = vendor_bin / "nvidia-smi"
+            fake.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+        for phase in ("boot", "heartbeat"):
+            if phase == "heartbeat" and name == "nonzero-nvidia":
+                # The source fake applies the exit status to both ticks.
+                continue
+            expected = [first_tick] if phase == "heartbeat" else []
+            posts = outcome is not None and "url" in outcome
+            if outcome is not None:
+                expected.append(outcome)
+            if posts:
+                expected.append({"end": "boot returned" if phase == "boot" else "fixture complete"})
+            observed = observe_registration(
+                scratch, {**source_env, **overrides, "ORACLE_PHASE": phase,
+                          "ORACLE_NVIDIA_STDOUT": nv_stdout, "ORACLE_AMD_STDOUT": amd_stdout,
+                          "ORACLE_SCAN_DIRS": json.dumps(paths)},
+                f"complete hardware: {name}", expected, code=int(bool(stderr)), stderr=stderr,
+            )
+            # Compare against the source's actual POST, or require a typed
+            # collection error for a source failure before POST.
+            observation = (rust_sample(observed[-2])["expected"]
+                           if posts and name != "amd-stdout-limit" else None)
+            samples.append({
+                "case": name, "phase": phase, "scans": paths, "sysfs_root": str(root),
+                "gpu_commands": str(vendor_bin), "expected": observation,
+            })
+    print(f"v0.9.7 source oracle passed: {len(samples)} complete hardware boundary observations", flush=True)
+    check_rust_inventory(test_bin, scratch, env, "complete hardware", samples,
+                         test="inventory::linux::hardware::tests::complete_samples_match_pinned_source")
+
+
 def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin, rust_amd_test_bin,
-               rust_mixed_test_bin, cpu_temp_registration_only, rust_cpu_ram_disk_test_bin):
+               rust_mixed_test_bin, cpu_temp_registration_only, rust_cpu_ram_disk_test_bin,
+               rust_hardware_test_bin):
     with tempfile.TemporaryDirectory(prefix="witchgrid-inventory-", dir="/tmp") as directory:
         scratch = Path(directory)
         for name in ("home", "tmp", "bin", "models", "scan with space", "failed", "header-only"):
@@ -541,6 +625,10 @@ printf '%s' "$ORACLE_CPU_TEMP"
             scratch, fixture_env, corpus["ordered"], next(case for case in cases if case["name"] == "ordered")
         )
         sequences["mixed GPU boot and changing heartbeats"] = mixed
+        if rust_hardware_test_bin is not None:
+            check_complete_hardware(rust_hardware_test_bin, scratch, env, mixed, corpus, cases)
+            # Other tests have their own command-order markers.
+            (scratch / "mixed-queries").unlink(missing_ok=True)
         if rust_mixed_test_bin is not None:
             check_rust_inventory(rust_mixed_test_bin, scratch, env, "mixed", mixed)
             if (scratch / "mixed-queries").read_bytes() != b"nvidia\namd\n" * len(mixed):
@@ -759,19 +847,21 @@ def main():
                         help="absolute path to Cargo's inventory integration test executable for mixed GPUs")
     parser.add_argument("--rust-cpu-ram-disk-test-bin", type=Path,
                         help="absolute path to Cargo's src/lib.rs unit test executable")
+    parser.add_argument("--rust-hardware-test-bin", type=Path,
+                        help="absolute path to Cargo's src/lib.rs executable for full Linux samples")
     args = parser.parse_args()
     compiler = args.hemlockc
     if not compiler.is_absolute() or not compiler.is_file():
         parser.error("hemlockc must be an absolute path to an existing file")
     if args.cpu_temp_registration_only and any((args.cpu_temp_only, args.rust_nvidia_test_bin,
                                                 args.rust_amd_test_bin, args.rust_mixed_test_bin,
-                                                args.rust_cpu_ram_disk_test_bin)):
+                                                args.rust_cpu_ram_disk_test_bin, args.rust_hardware_test_bin)):
         parser.error("--cpu-temp-registration-only cannot be combined with direct inventory tests")
     if args.cpu_temp_only is not None:
         if not args.cpu_temp_only.is_absolute() or not args.cpu_temp_only.is_file():
             parser.error("--cpu-temp-only requires an absolute path to an existing file")
         if any((args.rust_test_bin, args.rust_nvidia_test_bin, args.rust_amd_test_bin,
-                args.rust_mixed_test_bin, args.rust_cpu_ram_disk_test_bin)):
+                args.rust_mixed_test_bin, args.rust_cpu_ram_disk_test_bin, args.rust_hardware_test_bin)):
             parser.error("--cpu-temp-only cannot be combined with other Rust test binaries")
     if args.rust_test_bin is not None and (not args.rust_test_bin.is_absolute()
                                          or not args.rust_test_bin.is_file()):
@@ -789,6 +879,9 @@ def main():
             not args.rust_cpu_ram_disk_test_bin.is_absolute()
             or not args.rust_cpu_ram_disk_test_bin.is_file()):
         parser.error("--rust-cpu-ram-disk-test-bin must be an absolute path to an existing file")
+    if args.rust_hardware_test_bin is not None and (
+            not args.rust_hardware_test_bin.is_absolute() or not args.rust_hardware_test_bin.is_file()):
+        parser.error("--rust-hardware-test-bin must be an absolute path to an existing file")
     if hashlib.sha256(compiler.read_bytes()).hexdigest() != COMPILER_SHA256:
         parser.error("hemlockc checksum differs from the pinned build")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -803,7 +896,7 @@ def main():
     corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
     run_oracle(compiler, corpus, args.rust_test_bin, args.rust_nvidia_test_bin,
                args.rust_amd_test_bin, args.rust_mixed_test_bin, args.cpu_temp_registration_only,
-               args.rust_cpu_ram_disk_test_bin)
+               args.rust_cpu_ram_disk_test_bin, args.rust_hardware_test_bin)
 
 
 if __name__ == "__main__":
