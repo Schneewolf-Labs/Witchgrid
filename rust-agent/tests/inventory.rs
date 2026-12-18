@@ -19,6 +19,9 @@ use witchgrid_rust_agent::inventory::{
 };
 
 #[cfg(target_os = "linux")]
+#[path = "inventory/acquisition.rs"]
+mod acquisition;
+#[cfg(target_os = "linux")]
 #[path = "inventory/amd_command.rs"]
 mod amd_command;
 #[cfg(target_os = "linux")]

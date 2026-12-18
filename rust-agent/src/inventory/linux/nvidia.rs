@@ -100,19 +100,26 @@ pub fn run_nvidia_unmanaged_procs<'a>(
     known_pids: &'a [i32],
     metadata: &'a HashMap<i32, ProcessMetadata>,
 ) -> Result<UnmanagedCommandOutput<'a>, GpuCaptureError> {
-    const UNMANAGED_ARGS: [&str; 2] = [
-        "--query-compute-apps=pid,process_name,used_memory,gpu_uuid",
-        "--format=csv,noheader,nounits",
-    ];
-    let capture = if gpus.is_empty() {
-        None
-    } else {
-        capture_command(executable, &UNMANAGED_ARGS)?
-    };
+    let capture = capture_unmanaged_query(executable, gpus)?;
     Ok(UnmanagedCommandOutput {
         capture,
         gpus,
         known_pids,
         metadata,
     })
+}
+
+pub(super) fn capture_unmanaged_query(
+    executable: &Path,
+    gpus: &[Option<(&str, i32)>],
+) -> CommandCapture {
+    const UNMANAGED_ARGS: [&str; 2] = [
+        "--query-compute-apps=pid,process_name,used_memory,gpu_uuid",
+        "--format=csv,noheader,nounits",
+    ];
+    if gpus.is_empty() {
+        Ok(None)
+    } else {
+        capture_command(executable, &UNMANAGED_ARGS)
+    }
 }

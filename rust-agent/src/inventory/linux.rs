@@ -1,5 +1,6 @@
 //! Standalone Linux inventory collection and bounded command execution.
 
+mod acquisition;
 mod amd;
 mod cmdline;
 mod config;
@@ -14,6 +15,7 @@ mod owner;
 mod ports;
 mod unmanaged_batch;
 
+pub use acquisition::{InventoryAcquisitionError, acquire_unmanaged_inventory};
 pub use amd::{AmdCommandOutput, run_rocm_smi};
 pub use cmdline::{CmdlineReadError, MAX_CMDLINE_BYTES, read_cmdline};
 pub use config::HardwareConfig;

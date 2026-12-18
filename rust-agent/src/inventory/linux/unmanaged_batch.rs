@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Path};
+use std::{borrow::Cow, collections::HashMap, path::Path};
 
 use super::{GpuCaptureError, ProcessMetadataError, read_process_metadata};
 use crate::inventory::{
@@ -23,13 +23,17 @@ pub enum UnmanagedBatchError {
         pid: i32,
         source: ProcessMetadataError,
     },
+    Owner {
+        pid: i32,
+        source: GpuCaptureError,
+    },
 }
 
 /// Own the fixed per-PID snapshot so parsed rows can borrow its text.
 pub struct UnmanagedBatch<'a> {
     gpus: &'a [Option<(&'a str, i32)>],
     known_pids: &'a [i32],
-    output: Option<NvidiaOutput<'a>>,
+    output: Option<(i32, Cow<'a, str>)>,
     metadata: HashMap<i32, ProcessMetadata>,
 }
 
@@ -41,10 +45,12 @@ impl UnmanagedBatch<'_> {
     }
 
     fn output(&self) -> Option<NvidiaOutput<'_>> {
-        self.output.as_ref().map(|output| NvidiaOutput {
-            exit_code: output.exit_code,
-            stdout: output.stdout,
-        })
+        self.output
+            .as_ref()
+            .map(|(exit_code, stdout)| NvidiaOutput {
+                exit_code: *exit_code,
+                stdout,
+            })
     }
 }
 
@@ -59,10 +65,26 @@ pub fn read_unmanaged_batch<'a, 'fixture>(
     output: Result<Option<NvidiaOutput<'a>>, GpuCaptureError>,
     mut metadata_for: impl FnMut(i32) -> Option<ProcessMetadataInput<'fixture>>,
 ) -> Result<UnmanagedBatch<'a>, UnmanagedBatchError> {
+    let output = output
+        .map_err(UnmanagedBatchError::Capture)?
+        .map(|output| (output.exit_code, Cow::Borrowed(output.stdout)));
+    acquire_batch(gpus, known_pids, output, |pid| match metadata_for(pid) {
+        Some(input) => read_process_metadata(input.cmdline_path, input.ports, input.owner)
+            .map_err(|source| UnmanagedBatchError::Metadata { pid, source }),
+        None => Ok(ProcessMetadata::default()),
+    })
+}
+
+pub(super) fn acquire_batch<'a>(
+    gpus: &'a [Option<(&'a str, i32)>],
+    known_pids: &'a [i32],
+    output: Option<(i32, Cow<'a, str>)>,
+    mut metadata_for: impl FnMut(i32) -> Result<ProcessMetadata, UnmanagedBatchError>,
+) -> Result<UnmanagedBatch<'a>, UnmanagedBatchError> {
     let mut batch = UnmanagedBatch {
         gpus,
         known_pids,
-        output: output.map_err(UnmanagedBatchError::Capture)?,
+        output,
         metadata: HashMap::new(),
     };
     let empty = HashMap::new();
@@ -71,15 +93,7 @@ pub fn read_unmanaged_batch<'a, 'fixture>(
     let mut metadata = HashMap::new();
     for row in rows {
         if let std::collections::hash_map::Entry::Vacant(entry) = metadata.entry(row.pid) {
-            let value = match metadata_for(row.pid) {
-                Some(input) => read_process_metadata(input.cmdline_path, input.ports, input.owner)
-                    .map_err(|source| UnmanagedBatchError::Metadata {
-                        pid: row.pid,
-                        source,
-                    })?,
-                None => ProcessMetadata::default(),
-            };
-            entry.insert(value);
+            entry.insert(metadata_for(row.pid)?);
         }
     }
     batch.metadata = metadata;
