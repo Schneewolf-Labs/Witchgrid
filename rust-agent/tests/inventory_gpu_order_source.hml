@@ -1,0 +1,40 @@
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+// PINNED VRAM TOTAL
+
+// Inject supplied claims, preserving the source's per-service arithmetic
+// sequence. Capture map membership and actual keys before calling the total.
+let sample = parse(getenv("ORACLE_SAMPLE"));
+let services = [];
+let service_index = null;
+let app_index = null;
+let gpu_index = null;
+let phase = "accumulation";
+let keys = [];
+let per = {};
+try {
+    for (claim in sample.claims) {
+        service_index = claim.service_index;
+        phase = "accumulation";
+        per = {};
+        for (index in claim.app_indices) {
+            app_index = index;
+            let row = sample.apps[index];
+            let a = { gpu_index: i32(row.gpu_index), used_mb: i32(row.used_mb) };
+            gpu_index = a.gpu_index;
+// PINNED GPU ACCUMULATION
+        }
+        keys = per.keys();
+        phase = "total";
+        let total = vram_total(per);
+        services.push({service_index: service_index, per: per, keys: keys, total: total, type: typeof(total)});
+    }
+    print(stringify({services: services}));
+} catch (e) {
+    if (phase == "accumulation") {
+        print(stringify({error: e, phase: phase, service_index: service_index, app_index: app_index, gpu_index: gpu_index}));
+    } else {
+        print(stringify({error: e, phase: phase, service_index: service_index, per: per, keys: keys}));
+    }
+}

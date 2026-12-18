@@ -33,6 +33,8 @@ mod cmdline_reader;
 mod cmdline_text;
 #[path = "inventory/gpu_accum.rs"]
 mod gpu_accum;
+#[path = "inventory/gpu_order.rs"]
+mod gpu_order;
 #[path = "inventory/gpu_residual.rs"]
 mod gpu_residual;
 #[cfg(target_os = "linux")]

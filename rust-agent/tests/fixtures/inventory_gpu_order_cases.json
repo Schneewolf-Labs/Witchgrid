@@ -1,0 +1,285 @@
+[
+  {
+    "name": "no_services",
+    "apps": [
+      {"pid": 42, "gpu_index": 0, "used_mb": 7}
+    ],
+    "claims": [
+
+    ],
+    "source": {"services": []}
+  },
+  {
+    "name": "empty_service_claims",
+    "apps": [
+
+    ],
+    "claims": [
+      {"service_index": 2, "app_indices": []},
+      {"service_index": 5, "app_indices": []}
+    ],
+    "source": {"services": [{"service_index": 2, "per": {}, "keys": [], "total": 0, "type": "i32"}, {"service_index": 5, "per": {}, "keys": [], "total": 0, "type": "i32"}]}
+  },
+  {
+    "name": "interleaved_gpus_and_services",
+    "apps": [
+      {"pid": 42, "gpu_index": 0, "used_mb": 30},
+      {"pid": 42, "gpu_index": 7, "used_mb": 40},
+      {"pid": 42, "gpu_index": 0, "used_mb": 30},
+      {"pid": 42, "gpu_index": -1, "used_mb": 99},
+      {"pid": 42, "gpu_index": 7, "used_mb": 2},
+      {"pid": 42, "gpu_index": 0, "used_mb": 5},
+      {"pid": 42, "gpu_index": 2147483647, "used_mb": 0},
+      {"pid": 42, "gpu_index": 7, "used_mb": 2147483647}
+    ],
+    "claims": [
+      {"service_index": 1, "app_indices": [0, 1, 2, 4, 6]},
+      {"service_index": 3, "app_indices": []},
+      {"service_index": 4, "app_indices": [5, 7]}
+    ],
+    "overflow_index": 1,
+    "source": {"error": "[line 7] Integer overflow: i32 addition", "phase": "total", "service_index": 4, "per": {"0": 5, "7": 2147483647}, "keys": ["0", "7"]}
+  },
+  {
+    "name": "signed_zero_and_cancellation",
+    "apps": [
+      {"pid": 42, "gpu_index": 0, "used_mb": 0},
+      {"pid": 42, "gpu_index": 1, "used_mb": -12},
+      {"pid": 42, "gpu_index": 1, "used_mb": 12},
+      {"pid": 42, "gpu_index": 0, "used_mb": -1},
+      {"pid": 42, "gpu_index": 0, "used_mb": 1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2, 3, 4]}
+    ],
+    "source": {"services": [{"service_index": 0, "per": {"0": 0, "1": 0}, "keys": ["0", "1"], "total": 0, "type": "i32"}]}
+  },
+  {
+    "name": "signed_limits_and_separate_services",
+    "apps": [
+      {"pid": 42, "gpu_index": 0, "used_mb": 2147483646},
+      {"pid": 42, "gpu_index": 0, "used_mb": 1},
+      {"pid": 42, "gpu_index": 1, "used_mb": -2147483647},
+      {"pid": 42, "gpu_index": 1, "used_mb": -1},
+      {"pid": 42, "gpu_index": 0, "used_mb": 2147483647},
+      {"pid": 42, "gpu_index": 1, "used_mb": -2147483648}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2, 3]},
+      {"service_index": 2, "app_indices": [4, 5]}
+    ],
+    "source": {"services": [{"service_index": 0, "per": {"0": 2147483647, "1": -2147483648}, "keys": ["0", "1"], "total": -1, "type": "i32"}, {"service_index": 2, "per": {"0": 2147483647, "1": -2147483648}, "keys": ["0", "1"], "total": -1, "type": "i32"}]}
+  },
+  {
+    "name": "opposite_signed_limits",
+    "apps": [
+      {"pid": 42, "gpu_index": 10, "used_mb": 2147483647},
+      {"pid": 42, "gpu_index": 10, "used_mb": -2147483648}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1]}
+    ],
+    "source": {"services": [{"service_index": 0, "per": {"10": -1}, "keys": ["10"], "total": -1, "type": "i32"}]}
+  },
+  {
+    "name": "positive_intermediate_overflow",
+    "apps": [
+      {"pid": 42, "gpu_index": 0, "used_mb": 9},
+      {"pid": 42, "gpu_index": 0, "used_mb": 2147483647},
+      {"pid": 42, "gpu_index": 1, "used_mb": 2},
+      {"pid": 42, "gpu_index": 0, "used_mb": 1},
+      {"pid": 42, "gpu_index": 0, "used_mb": -1}
+    ],
+    "claims": [
+      {"service_index": 1, "app_indices": [0]},
+      {"service_index": 7, "app_indices": [1, 2, 3, 4]}
+    ],
+    "source": {"error": "[line 32] Integer overflow: i32 addition", "phase": "accumulation", "service_index": 7, "app_index": 3, "gpu_index": 0}
+  },
+  {
+    "name": "negative_intermediate_overflow",
+    "apps": [
+      {"pid": 42, "gpu_index": 2, "used_mb": -2147483648},
+      {"pid": 42, "gpu_index": 2, "used_mb": -1},
+      {"pid": 42, "gpu_index": 2, "used_mb": 1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2]}
+    ],
+    "source": {"error": "[line 32] Integer overflow: i32 addition", "phase": "accumulation", "service_index": 0, "app_index": 1, "gpu_index": 2}
+  },
+  {
+    "name": "first_overflow_in_claim_order",
+    "apps": [
+      {"pid": 42, "gpu_index": 5, "used_mb": 2147483647},
+      {"pid": 42, "gpu_index": 8, "used_mb": -2147483648},
+      {"pid": 42, "gpu_index": 8, "used_mb": -1},
+      {"pid": 42, "gpu_index": 5, "used_mb": 1}
+    ],
+    "claims": [
+      {"service_index": 3, "app_indices": [0, 1, 2, 3]}
+    ],
+    "source": {"error": "[line 32] Integer overflow: i32 addition", "phase": "accumulation", "service_index": 3, "app_index": 2, "gpu_index": 8}
+  },
+  {
+    "name": "total_decimal_keys_and_update",
+    "apps": [
+      {"pid": 42, "gpu_index": 10, "used_mb": 0},
+      {"pid": 42, "gpu_index": 2, "used_mb": 12},
+      {"pid": 42, "gpu_index": 0, "used_mb": -2},
+      {"pid": 42, "gpu_index": 10, "used_mb": 5}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2, 3]}
+    ],
+    "source": {"services": [{"service_index": 0, "per": {"10": 5, "2": 12, "0": -2}, "keys": ["10", "2", "0"], "total": 15, "type": "i32"}]}
+  },
+  {
+    "name": "total_positive_intermediate_overflow",
+    "apps": [
+      {"pid": 42, "gpu_index": 2, "used_mb": 2147483647},
+      {"pid": 42, "gpu_index": 10, "used_mb": 1},
+      {"pid": 42, "gpu_index": 0, "used_mb": -1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2]}
+    ],
+    "overflow_index": 1,
+    "source": {"error": "[line 7] Integer overflow: i32 addition", "phase": "total", "service_index": 0, "per": {"2": 2147483647, "10": 1, "0": -1}, "keys": ["2", "10", "0"]}
+  },
+  {
+    "name": "total_same_values_positive_cancellation_first",
+    "apps": [
+      {"pid": 42, "gpu_index": 2, "used_mb": 2147483647},
+      {"pid": 42, "gpu_index": 0, "used_mb": -1},
+      {"pid": 42, "gpu_index": 10, "used_mb": 1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2]}
+    ],
+    "source": {"services": [{"service_index": 0, "per": {"2": 2147483647, "0": -1, "10": 1}, "keys": ["2", "0", "10"], "total": 2147483647, "type": "i32"}]}
+  },
+  {
+    "name": "total_negative_intermediate_overflow",
+    "apps": [
+      {"pid": 42, "gpu_index": 2, "used_mb": -2147483648},
+      {"pid": 42, "gpu_index": 10, "used_mb": -1},
+      {"pid": 42, "gpu_index": 0, "used_mb": 1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2]}
+    ],
+    "overflow_index": 1,
+    "source": {"error": "[line 7] Integer overflow: i32 addition", "phase": "total", "service_index": 0, "per": {"2": -2147483648, "10": -1, "0": 1}, "keys": ["2", "10", "0"]}
+  },
+  {
+    "name": "total_same_values_negative_cancellation_first",
+    "apps": [
+      {"pid": 42, "gpu_index": 2, "used_mb": -2147483648},
+      {"pid": 42, "gpu_index": 0, "used_mb": 1},
+      {"pid": 42, "gpu_index": 10, "used_mb": -1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2]}
+    ],
+    "source": {"services": [{"service_index": 0, "per": {"2": -2147483648, "0": 1, "10": -1}, "keys": ["2", "0", "10"], "total": -2147483648, "type": "i32"}]}
+  },
+  {
+    "name": "total_growth_and_zero_update",
+    "apps": [
+      {"pid": 42, "gpu_index": 9, "used_mb": 1},
+      {"pid": 42, "gpu_index": 2, "used_mb": 2},
+      {"pid": 42, "gpu_index": 10, "used_mb": 3},
+      {"pid": 42, "gpu_index": 0, "used_mb": 4},
+      {"pid": 42, "gpu_index": 12, "used_mb": 5},
+      {"pid": 42, "gpu_index": 1, "used_mb": 6},
+      {"pid": 42, "gpu_index": 9, "used_mb": -1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2, 3, 4, 5, 6]}
+    ],
+    "source": {"services": [{"service_index": 0, "per": {"9": 0, "2": 2, "10": 3, "0": 4, "12": 5, "1": 6}, "keys": ["9", "2", "10", "0", "12", "1"], "total": 20, "type": "i32"}]}
+  },
+  {
+    "name": "first_zero_retains_position",
+    "apps": [
+      {"pid": 42, "gpu_index": 10, "used_mb": 0},
+      {"pid": 42, "gpu_index": 2, "used_mb": 1},
+      {"pid": 42, "gpu_index": 10, "used_mb": 2147483647},
+      {"pid": 42, "gpu_index": 0, "used_mb": -1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2, 3]}
+    ],
+    "overflow_index": 1,
+    "source": {"error": "[line 7] Integer overflow: i32 addition", "phase": "total", "service_index": 0, "per": {"10": 2147483647, "2": 1, "0": -1}, "keys": ["10", "2", "0"]}
+  },
+  {
+    "name": "source_success_sorted_order_overflows",
+    "apps": [
+      {"pid": 42, "gpu_index": 10, "used_mb": 2147483647},
+      {"pid": 42, "gpu_index": 2, "used_mb": -1},
+      {"pid": 42, "gpu_index": 0, "used_mb": 1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2]}
+    ],
+    "source": {"services": [{"service_index": 0, "per": {"10": 2147483647, "2": -1, "0": 1}, "keys": ["10", "2", "0"], "total": 2147483647, "type": "i32"}]}
+  },
+  {
+    "name": "source_success_sorted_order_underflows",
+    "apps": [
+      {"pid": 42, "gpu_index": 10, "used_mb": -2147483648},
+      {"pid": 42, "gpu_index": 2, "used_mb": 1},
+      {"pid": 42, "gpu_index": 0, "used_mb": -1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2]}
+    ],
+    "source": {"services": [{"service_index": 0, "per": {"10": -2147483648, "2": 1, "0": -1}, "keys": ["10", "2", "0"], "total": -2147483648, "type": "i32"}]}
+  },
+  {
+    "name": "earlier_total_before_later_accumulation_error",
+    "apps": [
+      {"pid": 42, "gpu_index": 2, "used_mb": 2147483647},
+      {"pid": 42, "gpu_index": 10, "used_mb": 1},
+      {"pid": 42, "gpu_index": 0, "used_mb": -1},
+      {"pid": 42, "gpu_index": 3, "used_mb": -2147483648},
+      {"pid": 42, "gpu_index": 3, "used_mb": -1}
+    ],
+    "claims": [
+      {"service_index": 3, "app_indices": [0, 1, 2]},
+      {"service_index": 7, "app_indices": [3, 4]}
+    ],
+    "overflow_index": 1,
+    "source": {"error": "[line 7] Integer overflow: i32 addition", "phase": "total", "service_index": 3, "per": {"2": 2147483647, "10": 1, "0": -1}, "keys": ["2", "10", "0"]}
+  },
+  {
+    "name": "accumulation_before_same_service_total",
+    "apps": [
+      {"pid": 42, "gpu_index": 2, "used_mb": 2147483647},
+      {"pid": 42, "gpu_index": 10, "used_mb": 1},
+      {"pid": 42, "gpu_index": 3, "used_mb": -2147483648},
+      {"pid": 42, "gpu_index": 3, "used_mb": -1}
+    ],
+    "claims": [
+      {"service_index": 0, "app_indices": [0, 1, 2, 3]}
+    ],
+    "source": {"error": "[line 32] Integer overflow: i32 addition", "phase": "accumulation", "service_index": 0, "app_index": 3, "gpu_index": 3}
+  },
+  {
+    "name": "separate_service_key_orders",
+    "apps": [
+      {"pid": 42, "gpu_index": 10, "used_mb": 5},
+      {"pid": 42, "gpu_index": 2, "used_mb": 3},
+      {"pid": 42, "gpu_index": 2, "used_mb": 7},
+      {"pid": 42, "gpu_index": 10, "used_mb": 8},
+      {"pid": 42, "gpu_index": 10, "used_mb": -5}
+    ],
+    "claims": [
+      {"service_index": 2, "app_indices": [0, 1, 4]},
+      {"service_index": 5, "app_indices": [2, 3]}
+    ],
+    "source": {"services": [{"service_index": 2, "per": {"10": 0, "2": 3}, "keys": ["10", "2"], "total": 3, "type": "i32"}, {"service_index": 5, "per": {"2": 7, "10": 8}, "keys": ["2", "10"], "total": 15, "type": "i32"}]}
+  }
+]
