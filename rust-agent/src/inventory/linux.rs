@@ -15,7 +15,10 @@ mod owner;
 mod ports;
 mod unmanaged_batch;
 
-pub use acquisition::{InventoryAcquisitionError, acquire_unmanaged_inventory};
+pub use acquisition::{
+    InventoryAcquisitionError, acquire_unmanaged_inventory,
+    acquire_unmanaged_inventory_from_proc_root,
+};
 pub use amd::{AmdCommandOutput, run_rocm_smi};
 pub use cmdline::{CmdlineReadError, MAX_CMDLINE_BYTES, read_cmdline};
 pub use config::HardwareConfig;

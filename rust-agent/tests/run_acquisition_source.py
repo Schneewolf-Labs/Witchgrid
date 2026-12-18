@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_inventory_source as inventory
 
 
-def prepare_case(root, case):
+def prepare_case(root, case, proc_root):
     script = (inventory.TESTS / "fixtures/inventory_acquisition_command.sh").read_bytes()
 
     def fake(name):
@@ -31,8 +31,17 @@ def prepare_case(root, case):
             output(name, result)
     if not case.get("missing_stat"):
         fake("stat")
+    if "vanish_after_owner" in case:
+        trigger, target = case["vanish_after_owner"]
+        (root / f"vanish-after-owner-{int(trigger)}").write_text(f"{int(target)}\n")
     for pid, meta in case["metadata"].items():
-        path = root / f"cmdline-{pid}"
+        if proc_root:
+            if str(int(pid)) != pid:
+                raise SystemExit(f"Expected a decimal PID directory, got {pid!r}")
+            path = root / "private proc" / pid / "cmdline"
+            path.parent.mkdir(parents=True)
+        else:
+            path = root / f"cmdline-{pid}"
         if meta.get("directory"):
             path.mkdir()
         elif meta["input"] is not None:
@@ -54,7 +63,7 @@ def expected_commands(case):
     return commands
 
 
-def check_acquisition(compiler, rust_test_bin):
+def check_acquisition(compiler, rust_test_bin, proc_root):
     with tempfile.TemporaryDirectory(prefix="witchgrid-acquisition-source-", dir="/tmp") as directory:
         root = Path(directory)
         for name in ("home", "tmp", "empty", "data", "declarations"):
@@ -78,7 +87,9 @@ def check_acquisition(compiler, rust_test_bin):
         path = b'"/proc/" + pid + "/cmdline"'
         if functions[1].count(path) != 1:
             raise SystemExit("Missing or ambiguous cmdline path expression")
-        functions[1] = functions[1].replace(path, b'"cmdline-" + pid')
+        # Keep Hemlock's PID conversion and suffix intact for the synthetic tree.
+        replacement = path.replace(b'"/proc/"', b'"private proc/"') if proc_root else b'"cmdline-" + pid'
+        functions[1] = functions[1].replace(path, replacement)
         fixture = (inventory.TESTS / "inventory_acquisition_source.hml").read_bytes()
         marker = b"// PINNED FUNCTIONS"
         if fixture.count(marker) != 1:
@@ -88,13 +99,16 @@ def check_acquisition(compiler, rust_test_bin):
                         "-o", "acquisition"], cwd=root, env=env, check=True, timeout=60)
 
         cases = json.loads((inventory.TESTS / "fixtures/inventory_acquisition_cases.json").read_bytes())
+        if proc_root:
+            extra = inventory.TESTS / "fixtures/inventory_proc_root_cases.json"
+            cases.extend(json.loads(extra.read_bytes()))
         observed = {}
         matches = aliases = refusals = exceptions = 0
         for index, case in enumerate(cases):
             name = case["name"]
             case_dir = root / str(index)
             case_dir.mkdir(mode=0o700)
-            prepare_case(case_dir, case)
+            prepare_case(case_dir, case, proc_root)
             sample = {key: case[key] for key in ("gpus", "known_pids")}
             result = subprocess.run(
                 [root / "acquisition"], cwd=case_dir, check=True, capture_output=True,
@@ -108,6 +122,12 @@ def check_acquisition(compiler, rust_test_bin):
             commands = log.read_text().splitlines() if log.exists() else []
             if commands != expected_commands(case):
                 raise SystemExit(f"{name}: unexpected commands {commands!r}")
+            if "vanish_after_owner" in case:
+                _, target = case["vanish_after_owner"]
+                original = case_dir / "private proc" / str(target)
+                moved = case_dir / "vanished" / "cmdline"
+                if original.exists() or moved.read_bytes() != bytes(case["metadata"][str(target)]["input"]):
+                    raise SystemExit(f"{name}: PID directory did not disappear as expected")
             observed[name] = actual
             if "source_error" in case:
                 if actual != {"probe_error": case["source_error"]}:
@@ -144,12 +164,14 @@ def check_acquisition(compiler, rust_test_bin):
                 if individual != case["rows"]:
                     raise SystemExit(f"{name}: unexpected rows {individual!r}")
             print(f"{name}: source commands={commands!r}; observation={actual!r}", flush=True)
-        if len(observed) != len(cases) or (matches, aliases, refusals, exceptions) != (8, 2, 2, 4):
+        expected = (10, 2, 2, 4) if proc_root else (8, 2, 2, 4)
+        if len(observed) != len(cases) or (matches, aliases, refusals, exceptions) != expected:
             raise SystemExit("Unexpected acquisition case counts")
         env["PATH"] = str(root / "empty")
-        inventory.check_rust_inventory(rust_test_bin, root, env, "acquisition", observed,
-                                       test="acquisition::acquisition_matches_pinned_source")
-        print(f"v0.9.7 acquisition oracle passed: {len(cases)} cases "
+        mode = "proc_root" if proc_root else "acquisition"
+        inventory.check_rust_inventory(rust_test_bin, root, env, mode, observed,
+                                       test=f"acquisition::{mode}_matches_pinned_source")
+        print(f"v0.9.7 {mode} oracle passed: {len(cases)} cases "
               f"({matches} full-array matches, {aliases} shared-port circular references, "
               f"{refusals} deliberate Rust refusals, {exceptions} probe exceptions)", flush=True)
 
@@ -158,6 +180,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hemlockc", type=Path)
     parser.add_argument("inventory_test", type=Path)
+    parser.add_argument("--proc-root", action="store_true",
+                        help="Read selected PID directories in a private synthetic procfs tree")
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("the pinned runtime requires Linux x86-64")
@@ -178,7 +202,7 @@ def main():
         path = args.hemlockc.parent / relative
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             parser.error(f"{path} checksum differs from the pinned build")
-    check_acquisition(args.hemlockc, args.inventory_test)
+    check_acquisition(args.hemlockc, args.inventory_test, args.proc_root)
 
 
 if __name__ == "__main__":
