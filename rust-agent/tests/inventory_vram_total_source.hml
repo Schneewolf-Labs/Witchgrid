@@ -1,0 +1,23 @@
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+// PINNED VRAM TOTAL
+
+// Construct an object by ordered assignments to decimal GPU keys, including
+// updates to existing fields. Null represents the source's absent map.
+let sample = parse(getenv("ORACLE_SAMPLE"));
+let per = null;
+let keys = [];
+if (sample != null) {
+    per = {};
+    for (entry in sample) {
+        per["" + i32(entry[0])] = i32(entry[1]);
+    }
+    keys = per.keys();
+}
+try {
+    let total = vram_total(per);
+    print(stringify({keys: keys, total: total, type: typeof(total)}));
+} catch (e) {
+    print(stringify({keys: keys, error: e}));
+}

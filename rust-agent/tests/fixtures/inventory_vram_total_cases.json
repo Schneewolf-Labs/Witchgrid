@@ -1,0 +1,44 @@
+[
+  {
+    "name": "null",
+    "assignments": null,
+    "source": {"keys": [], "total": 0, "type": "i32"}
+  },
+  {
+    "name": "empty",
+    "assignments": [],
+    "source": {"keys": [], "total": 0, "type": "i32"}
+  },
+  {
+    "name": "decimal_keys_and_update",
+    "assignments": [[10, 0], [2, 12], [0, -2], [10, 5]],
+    "source": {"keys": ["10", "2", "0"], "total": 15, "type": "i32"}
+  },
+  {
+    "name": "positive_intermediate_overflow",
+    "assignments": [[2, 2147483647], [10, 1], [0, -1]],
+    "source": {"keys": ["2", "10", "0"], "error": "[line 7] Integer overflow: i32 addition"},
+    "overflow_index": 1
+  },
+  {
+    "name": "same_values_positive_cancellation_first",
+    "assignments": [[2, 2147483647], [0, -1], [10, 1]],
+    "source": {"keys": ["2", "0", "10"], "total": 2147483647, "type": "i32"}
+  },
+  {
+    "name": "negative_intermediate_overflow",
+    "assignments": [[2, -2147483648], [10, -1], [0, 1]],
+    "source": {"keys": ["2", "10", "0"], "error": "[line 7] Integer overflow: i32 addition"},
+    "overflow_index": 1
+  },
+  {
+    "name": "same_values_negative_cancellation_first",
+    "assignments": [[2, -2147483648], [0, 1], [10, -1]],
+    "source": {"keys": ["2", "0", "10"], "total": -2147483648, "type": "i32"}
+  },
+  {
+    "name": "growth_and_zero_update",
+    "assignments": [[9, 1], [2, 2], [10, 3], [0, 4], [12, 5], [1, 6], [9, 0]],
+    "source": {"keys": ["9", "2", "10", "0", "12", "1"], "total": 20, "type": "i32"}
+  }
+]

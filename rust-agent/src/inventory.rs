@@ -11,6 +11,7 @@ pub mod nvidia;
 pub mod ports;
 pub mod service_pids;
 pub mod unmanaged;
+pub mod vram_total;
 
 use std::num::IntErrorKind;
 

@@ -50,6 +50,8 @@ mod service_pids;
 #[cfg(target_os = "linux")]
 #[path = "inventory/unmanaged_batch.rs"]
 mod unmanaged_batch;
+#[path = "inventory/vram_total.rs"]
+mod vram_total;
 
 // Serialize GPU script creation and execution to avoid inherited write
 // descriptors causing ETXTBSY when tests fork concurrently.
