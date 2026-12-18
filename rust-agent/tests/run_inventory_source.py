@@ -160,6 +160,48 @@ exit "$ORACLE_STATUS"
                              "compute_apps", observed)
 
 
+def check_ports(compiler, rust_test_bin):
+    with tempfile.TemporaryDirectory(prefix="witchgrid-ports-", dir="/tmp") as directory:
+        root = Path(directory)
+        for name in ("home", "tmp", "empty"):
+            (root / name).mkdir()
+        env = {"HOME": str(root / "home"), "TMPDIR": str(root / "tmp"),
+               "PATH": "/usr/bin:/bin", "LANG": "C"}
+        hardware = pinned_source("agent/hardware.hml", env)
+        probe = b"".join(hardware.splitlines(keepends=True)[334:397])
+        if hashlib.sha256(probe).hexdigest() != "756854d89c9cf991acf6f36ff3896c2c8b3c59cabd2d0aced9c746aec4204153":
+            raise SystemExit("Unexpected listening_ports_by_pid slice at lines 335–397")
+        fixture = (TESTS / "inventory_ports_source.hml").read_bytes()
+        marker = b"// PINNED FUNCTION"
+        if fixture.count(marker) != 1:
+            raise SystemExit("Missing or ambiguous ports fixture marker")
+        (root / "ports.hml").write_bytes(fixture.replace(marker, probe))
+        subprocess.run([compiler, "ports.hml", "--runtime", compiler.parent, "-o", "ports"],
+                       cwd=root, env=env, check=True, timeout=60)
+
+        env["PATH"] = str(root / "empty")
+        cases = json.loads((TESTS / "fixtures/inventory_ports_cases.json").read_bytes())
+        observed = {}
+        for case in cases:
+            name = case["name"]
+            result = subprocess.run(
+                [root / "ports"], cwd=root, check=True, capture_output=True, timeout=10,
+                env={**env, "ORACLE_QUERY": json.dumps(case["query"], ensure_ascii=False)},
+            )
+            actual = json.loads(result.stdout)
+            expected = {"calls": [["ss", "-Hltnp"]], "result": case["source"]}
+            if result.stderr or json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+                raise SystemExit(f"Ports mismatch for {name}\nExpected {expected!r}\n"
+                                 f"Observed {actual!r}, stderr {result.stderr!r}")
+            observed[name] = actual["result"]
+        if not cases or len(observed) != len(cases):
+            raise SystemExit("Expected a nonempty ports corpus with unique case names")
+        errors = sum("error" in result for result in observed.values())
+        print(f"v0.9.7 extracted/injected ports oracle passed: {len(cases)} cases, "
+              f"{len(cases) - errors} maps, {errors} exceptions", flush=True)
+        check_rust_inventory(rust_test_bin, root, env, "ports", observed)
+
+
 def cpu_temp_cases():
     return json.loads((TESTS / "fixtures/inventory_cpu_temp_cases.json").read_bytes())
 
@@ -963,6 +1005,8 @@ def main():
                         help="compare sampler configuration with Cargo's src/lib.rs test executable")
     parser.add_argument("--compute-apps-only", type=Path, metavar="RUST_TEST_BIN",
                         help="compare compute-app output with Cargo's inventory test executable")
+    parser.add_argument("--ports-only", type=Path, metavar="RUST_TEST_BIN",
+                        help="compare injected listening port results with Cargo's inventory test executable")
     parser.add_argument("--cpu-temp-only", type=Path, metavar="RUST_TEST_BIN",
                         help="run only the synthetic sysfs oracle and inventory_cpu_temp test")
     parser.add_argument("--cpu-temp-registration-only", action="store_true",
@@ -982,6 +1026,11 @@ def main():
     parser.add_argument("--rust-hardware-test-bin", type=Path,
                         help="absolute path to Cargo's src/lib.rs executable for full Linux samples")
     args = parser.parse_args()
+    if args.ports_only is not None:
+        if not args.ports_only.is_absolute() or not args.ports_only.is_file():
+            parser.error("--ports-only requires an absolute path to an existing file")
+        if any(value for key, value in vars(args).items() if key not in ("hemlockc", "ports_only")):
+            parser.error("--ports-only cannot be combined with other tests")
     if args.compute_apps_only is not None:
         if not args.compute_apps_only.is_absolute() or not args.compute_apps_only.is_file():
             parser.error("--compute-apps-only requires an absolute path to an existing file")
@@ -1034,6 +1083,8 @@ def main():
     if not runtime.is_file() or hashlib.sha256(runtime.read_bytes()).hexdigest() != RUNTIME_SHA256:
         parser.error("libhemlock_runtime.a beside hemlockc must match the pinned build")
 
+    if args.ports_only is not None:
+        return check_ports(compiler, args.ports_only)
     if args.compute_apps_only is not None:
         return check_compute_apps(compiler, args.compute_apps_only)
     if args.inputs_only is not None:

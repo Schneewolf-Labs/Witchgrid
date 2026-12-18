@@ -2415,3 +2415,29 @@ git diff --check "$base"
 ```
 
 Evidence remains limited to the corpus, UTF-8 text without embedded NUL, typed identities and static metadata. No live GPU or PID metadata collection, attribution, kill route, registration activation or policy change. PATH selection, failure policy, full-probe and packaged behavior, merged runtime and deployment qualification remain open. Independent maintainer replay passed fmt, strict Clippy (including the inventory test target), 92 Cargo tests (12 opt-in ignored) and all 14 fresh extracted/injected oracle cases (rc0; `reviews/witchgrid-unmanaged-adapter-independent.log` in the maintainer workspace). Fresh private HOME, fixtures and target: `/tmp/witchgrid-unmanaged-adapter.E1ezKw6I`. Reviewed all six changed files; original parser, capture runner, corpus and source oracle were unchanged.
+
+## Standalone listening port parser
+
+**2026-12-18 · Gate 3 partial · starting HEAD `7b05cbbd9`.** [`parse_listening_ports_by_pid`](src/inventory/ports.rs) takes an optional `SsOutput` containing only exit code and stdout. An unavailable command, nonzero exit or empty stdout returns an empty map. The unmanaged parser and command adapter still take caller-supplied metadata.
+
+The source searches for the substring `LISTEN` anywhere on each LF-delimited line. It splits on literal spaces, trims each part and drops empty parts. Tabs inside a part stay there. It takes the suffix after the last colon of the fourth token and skips empty or non-ASCII-digit suffixes. It converts that suffix to i32 **before** looking for PIDs. A leading zero selects octal. Invalid octal and overflow discard the batch, even on a line without a visible PID. Rust returns the error kind and one-based line. There is no TCP port range check.
+
+Every `pid=` substring on the original line counts, including one inside `ppid=`. The immediately following ASCII digit run is the key. Empty runs are ignored, `007` and `7` stay distinct and long keys need no integer conversion. Equal port values appear once per key in first-seen order.
+
+The [focused runner](tests/run_inventory_source.py) verified the [existing v0.9.7 source and Hemlock 2.16.0 pins](#standalone-nvidia-compute-app-parser) and the SHA-256 of [lines 335–397](../agent/hardware.hml#L335-L397) including the final LF (`756854d89c9cf991acf6f36ff3896c2c8b3c59cabd2d0aced9c746aec4204153`). It compiled those bytes verbatim in a [caller](tests/inventory_ports_source.hml) with an in-memory `exec_argv` and empty runtime PATH. Each of the [12 cases](tests/fixtures/inventory_ports_cases.json) recorded one request for `["ss", "-Hltnp"]`. Ten complete maps and two exact exceptions matched the corpus. The [Rust differential](tests/inventory.rs) checked the fresh maps and the corresponding typed errors. Coverage includes IPv4, IPv6, wildcard addresses, shared sockets, duplicates, redaction, malformed lines and failed or absent commands.
+
+On Linux x86-64 with Rust/Cargo 1.94.0 and Python 3.10.12, formatting, both strict Clippy commands below, Cargo tests (93 passed, 13 opt-in ignored), the separately selected ports differential and `git diff --check` passed. The [offline replay](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-ports-parser-result.sh) uses a fresh private HOME, data, crate copy, target, cached registry copy and fixtures.
+
+```bash
+cargo fmt --check
+cargo clippy --offline --locked -- -D warnings
+cargo clippy --offline --locked --test inventory -- -D warnings
+cargo test --offline --locked
+/usr/bin/python3 -I -B -u tests/run_inventory_source.py "$hml/hemlockc" --ports-only "$inventory_test"
+```
+
+A separate `cargo clippy --offline --locked --all-targets -- -D warnings` check exited 101 on `clippy::items_after_test_module` in unchanged `src/process.rs:554`. The same check failed identically on a private archive of the starting commit.
+
+Independent maintainer replay (`reviews/witchgrid-ports-parser-independent.log`, rc0; scratch `/tmp/witchgrid-ports-parser.8oCVr2ny`) passed fmt, both strict Clippy commands, 93 Cargo tests (13 opt-in ignored) and the fresh 12-case extracted-source oracle. Reviewed parser, corpus, oracle harness and additive test changes.
+
+Evidence covers supplied UTF-8 text without embedded NUL. No live `ss`, procfs metadata, attribution, kill route, registration or policy change. Command capture, full-probe and packaged behavior remain unverified. **Next bounded gate** is a standalone Linux command adapter tested only with private fake executables, including exact argv, capture bounds and failure handling.

@@ -10,6 +10,7 @@ use witchgrid_rust_agent::inventory::linux::ComputeAppsError;
 use witchgrid_rust_agent::inventory::nvidia::{
     NvidiaGpu, NvidiaOutput, NvidiaParseError, parse_nvidia_csv,
 };
+use witchgrid_rust_agent::inventory::ports::{SsOutput, parse_listening_ports_by_pid};
 use witchgrid_rust_agent::inventory::unmanaged::parse_unmanaged_procs;
 use witchgrid_rust_agent::inventory::{
     DiskField, DiskInput, DiskParseError, DiskParseErrorKind, Inventory, Memory, parse_cpu_count,
@@ -212,6 +213,47 @@ fn unmanaged_samples_match_shared_fixtures() {
 fn unmanaged_samples_match_pinned_source() {
     let observed = serde_json::from_reader(io::stdin().lock()).unwrap();
     check_unmanaged_samples(Some(&observed));
+}
+
+fn check_ports_samples(source: Option<&Value>) {
+    let corpus: Vec<Value> = from_str(include_str!("fixtures/inventory_ports_cases.json")).unwrap();
+    assert!(!corpus.is_empty());
+    if let Some(source) = source {
+        assert_eq!(source.as_object().unwrap().len(), corpus.len());
+    }
+    for case in &corpus {
+        let name = case["name"].as_str().unwrap();
+        let expected = source.map_or(&case["source"], |source| &source[name]);
+        assert_eq!(expected, &case["source"], "extracted source case {name}");
+        let query = &case["query"];
+        let output = (!query.is_null()).then(|| SsOutput {
+            exit_code: i32::try_from(query["exit_code"].as_i64().unwrap()).unwrap(),
+            stdout: query["output"].as_str().unwrap(),
+        });
+        let result = parse_listening_ports_by_pid(output);
+        if expected["error"].is_string() {
+            let error = result.expect_err(name);
+            assert_eq!(
+                json!([error.line, format!("{:?}", error.kind)]),
+                case["rust_error"],
+                "{name}"
+            );
+        } else {
+            assert_eq!(json!({"ports": result.expect(name)}), *expected, "{name}");
+        }
+    }
+}
+
+#[test]
+fn ports_samples_match_shared_fixtures() {
+    check_ports_samples(None);
+}
+
+#[test]
+#[ignore = "run_inventory_source.py --ports-only supplies extracted Hemlock observations on stdin"]
+fn ports_samples_match_pinned_source() {
+    let observed = serde_json::from_reader(io::stdin().lock()).unwrap();
+    check_ports_samples(Some(&observed));
 }
 
 fn check_amd_samples(source: Option<&Value>) {
