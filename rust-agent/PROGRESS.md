@@ -2307,3 +2307,28 @@ The [sandbox run](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-provi
 **Independent review.** Oxana reviewed the five-file increment and replayed `bash reviews/witchgrid-provider-cp-independent.sh` from her workspace. `reviews/witchgrid-provider-cp-independent.{log,rc}` records exit 0, scratch `/tmp/witchgrid-provider-cp-review.AsxQfdOL`: fmt, strict offline Clippy, all 77 regular Rust tests, locked build, pinned source and fake-loopback comparisons, 12 temperature trees, seven packaged CP sequences (12.164 s) and both stop regressions passed. No repo or replay-scratch processes remained. Starting HEAD trial merge against fetched main `bf54c6156` was clean; merged runtime remains untested. The preview-only executable is never intentionally started; its relative sentinel is not an independent proof of no launch, so this evidence qualifies preview responses, not workload placement.
 
 **Scope.** Normal startup still supplies no hardware provider. Collection failure and retry policy, post-failure registry state, native paths and activation, live hardware, workload placement and merged-tree runtime remain open. No production Rust, Hemlock or legacy Python behavior changed.
+
+## Standalone Linux hardware inputs
+
+**2026-12-17 · Gate 3 partial · starting HEAD `f41cbed24`.** The read-only [`HardwareConfig` adapter](src/inventory/linux/config.rs) returns owned `HardwareInputs` for the existing complete Linux sampler. It takes a caller-trusted absolute Linux root without `..` components. It derives `usr/bin/{df,nvidia-smi,rocm-smi}` and `sys` beneath that root, including paths to missing commands. Hemlock searches `PATH` for the three command names. The fixed layout is a Rust assumption that still needs deployment qualification. The caller owns trust in the tree and links. The adapter does no discovery, directory creation, probing or database writes.
+
+| Step | v0.9.7 source and Rust behavior |
+| --- | --- |
+| Boot | `agent/agent.hml` lines 459–461 and 498. `from_env` snapshots `WITCHGRID_MODEL_DIR` or the home-based default. `boot_inputs` uses colon-split `WITCHGRID_MODEL_DIRS_EXTRA` with spaces, tabs, CR and LF trimmed, empty entries dropped and duplicates preserved. |
+| Initial publication | Lines 616–630. `initial_scan_dirs` reads `scan_dirs_extra` from the supplied SQLite connection, falling back to the boot extras for a missing, empty or malformed setting. It ignores stale live state. Only the test fixture publishes this value. |
+| Later samples | Lines 305–317 and 341. Each `heartbeat_inputs` call reads `live:scan_dirs` anew. A missing, empty or malformed setting yields an empty list. The canonical path stays fixed. |
+
+Rust requires UTF-8 model configuration and JSON arrays of strings. It surfaces SQL errors and valid JSON of an unsupported shape to the caller. Hemlock's generic JSON reader accepts other shapes. Those inputs and diagnostic text remain outside the parity claim.
+
+The [focused runner](tests/run_inventory_source.py) checked the Hemlock 2.16.0 compiler and runtime and both source blobs at `bf54c615694463ba42e10b794ae2649388003ecb` by SHA-256. The [fixture](tests/inventory_inputs_source.hml) compiles verbatim environment, settings, override, publication and probe call slices from `agent/agent.hml` and the SQLite schema and accessors from `agent/services.hml`. It uses in-memory SQLite, stubs catalog scanning and records the arguments at `probe`. Six boot inputs and 54 subsequent inputs matched, including an explicit empty override, literal whitespace, relative paths, an embedded colon, repeated paths and a fresh edit before each clear or fallback. A separate Rust test changed the live row between three successful `sample_hardware_with` calls using private commands, synthetic sysfs and injected CPU/RAM. It checked the canonical disk followed by one, three and zero scan disks in order.
+
+On Linux x86-64 with Rust/Cargo 1.94.0 and Python 3.10.12, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (80 passed, ten opt-in ignored), the focused source comparison and `git diff --check` passed. The focused run exercised the new ignored test. To repeat it from `rust-agent/` using the private Cargo and Python environment in the [provider replay](#linux-hardware-registration-provider), run the following after the logged Cargo test.
+
+```bash
+lib_test=$(sed -n 's/.*Running unittests src\/lib.rs (\(.*\))$/\1/p' "$scratch/cargo-test.log")
+test -x "$lib_test"
+python=("${clean[@]}" PATH=/usr/bin:/bin /usr/bin/python3 -I -B -u)
+"${python[@]}" tests/run_inventory_source.py "$hml/hemlockc" --inputs-only "$lib_test" 2>&1 | tee "$scratch/inputs.log"
+```
+
+Normal boot and heartbeat still supply no hardware provider. The catalog writer, native activation, collection failure and retry policy, bounded-command differences, post-failure registry behavior and full replacement remain open. This run made no loopback, packaged CP, live hardware or merged-tree claim.

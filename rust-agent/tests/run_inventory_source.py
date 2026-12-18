@@ -17,6 +17,7 @@ RUNTIME_SHA256 = "b7797f9e60c88891aface160c3a492007b1f7fda9aa990e55c586ee3e305d9
 SOURCE_SHA256 = {
     "agent/hardware.hml": "0dc021a8c74e4880b54f5410fe066ca7100aa0807567a8738191c5af28092b7e",
     "agent/agent.hml": "9829bfc70762d80028c7058e40f23cec16def12938eb68578b05b8a6de858410",
+    "agent/services.hml": "0fa85c74bdacdcabb5861f55c17d3b31f498673ad8344ad75156781050de4249",
     "agent/fingerprint.hml": "89c8bbda37a05047e185f505670966c9315c93768c20c0320d74c0d0c1f58ef6",
     "version.hml": "d5d129543072a61af59f479860633dc0ce36aa2aba2cc86984eff888f3bfe200",
 }
@@ -37,6 +38,73 @@ def source_slice(source, start, end):
         raise SystemExit(f"Ambiguous or missing source anchor: {start!r}")
     offset = source.index(start)
     return source[offset:source.index(end, offset) + len(end)]
+
+
+def check_inputs(compiler, rust_test_bin):
+    with tempfile.TemporaryDirectory(prefix="witchgrid-inputs-", dir="/tmp") as directory:
+        root = Path(directory)
+        for name in ("home", "tmp", "bin"):
+            (root / name).mkdir()
+        env = {"HOME": str(root / "home"), "TMPDIR": str(root / "tmp"),
+               "PATH": "/usr/bin:/bin", "LANG": "C"}
+        agent = pinned_source("agent/agent.hml", env).decode()
+        services = pinned_source("agent/services.hml", env).decode()
+        functions = [source_slice(agent, f"fn {name}(", "\n}") for name in (
+            "env_or", "default_canonical_dir", "split_paths", "live_put", "live_get")]
+        functions += [source_slice(services, f"export fn {name}(", "\n}") for name in (
+            "init_agent_settings_schema", "agent_setting_get", "agent_setting_set")]
+        slices = {
+            "SETTINGS FUNCTIONS": "\n\n".join(functions),
+            "MODEL CONFIG": source_slice(agent, "let canonical_dir = env_or(",
+                                         'split_paths(env_or("WITCHGRID_MODEL_DIRS_EXTRA", ""));'),
+            "BOOT PROBE": source_slice(agent, "let hw = probe(canonical_dir, extra_dirs);", "\n"),
+            "PUBLISH SCAN DIRS": source_slice(agent, "let scan_dirs_ref = { extra: extra_dirs };",
+                                              'live_put(db, "scan_dirs", scan_dirs_ref.extra);'),
+            "HEARTBEAT PROBE": source_slice(agent, "let hw = probe(canonical_dir, live_get(", "\n"),
+        }
+        fixture = (TESTS / "inventory_inputs_source.hml").read_text(encoding="utf-8")
+        for marker, code in slices.items():
+            if fixture.count("// " + marker) != 1:
+                raise SystemExit(f"Missing or ambiguous input fixture marker: {marker}")
+            fixture = fixture.replace("// " + marker, code)
+        (root / "inputs.hml").write_text(fixture, encoding="utf-8")
+        subprocess.run([compiler, "inputs.hml", "--runtime", compiler.parent, "-o", "inputs"],
+                       cwd=root, env=env, check=True, timeout=60)
+
+        default = str(root / "home/.witchgrid/models")
+        saved = [str(root / "stored:one"), str(root / "stored two")]
+        edited = [saved[1], saved[0], saved[1]]
+        extras = {"WITCHGRID_MODEL_DIR": " models ",
+                  "WITCHGRID_MODEL_DIRS_EXTRA": ":\tfirst :  : second dir\r\n:first::\u00a0edge:"}
+        paths = ["first", "second dir", "first", "\u00a0edge"]
+        cases = [
+            ({}, default, [], []),
+            ({"WITCHGRID_MODEL_DIR": "", "WITCHGRID_MODEL_DIRS_EXTRA": "",
+              "ORACLE_SAVED": ""}, default, [], []),
+            (extras, " models ", paths, paths),
+            ({**extras, "ORACLE_SAVED": json.dumps(saved)}, " models ", paths, saved),
+            ({**extras, "ORACLE_SAVED": "[]"}, " models ", paths, []),
+            ({**extras, "ORACLE_SAVED": "["}, " models ", paths, paths),
+        ]
+        # Repopulate before every clear or fallback to expose a stale last-good list.
+        updates = [raw for value in ("[]", "", "[", None) for raw in (json.dumps(edited), value)]
+        env.update(PATH=str(root / "bin"), ORACLE_UPDATES=json.dumps(updates))
+        for settings, canonical, boot, initial in cases:
+            case_env = {**env, **settings}
+            result = subprocess.run([root / "inputs"], cwd=root, env=case_env, text=True,
+                                    check=True, capture_output=True, timeout=10)
+            observed = [json.loads(line.removeprefix("INPUT ")) for line in result.stdout.splitlines()
+                        if line.startswith("INPUT ")]
+            expected = [{"canonical": canonical, "scan_dirs": dirs}
+                        for dirs in [boot, initial] + [edited, []] * 4]
+            bad_saved = int(settings.get("ORACLE_SAVED") == "[")
+            if (observed != expected or result.stderr.count("bad live:scan_dirs state:") != 1
+                    or result.stderr.count("bad scan_dirs_extra override:") != bad_saved):
+                raise SystemExit(f"Input mismatch for {settings}: {observed!r} != {expected!r}\n"
+                                 f"{result.stderr}")
+            check_rust_inventory(rust_test_bin, root, case_env, "inputs", observed,
+                                 test="inventory::linux::config::tests::inputs_match_pinned_source")
+        print(f"v0.9.7 input oracle passed: {len(cases)} boot and live settings sequences")
 
 
 def cpu_temp_cases():
@@ -838,6 +906,8 @@ def check_disks(actual, corpus):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hemlockc", type=Path, help="absolute path to the pinned compiler")
+    parser.add_argument("--inputs-only", type=Path, metavar="RUST_TEST_BIN",
+                        help="compare sampler configuration with Cargo's src/lib.rs test executable")
     parser.add_argument("--cpu-temp-only", type=Path, metavar="RUST_TEST_BIN",
                         help="run only the synthetic sysfs oracle and inventory_cpu_temp test")
     parser.add_argument("--cpu-temp-registration-only", action="store_true",
@@ -857,6 +927,11 @@ def main():
     parser.add_argument("--rust-hardware-test-bin", type=Path,
                         help="absolute path to Cargo's src/lib.rs executable for full Linux samples")
     args = parser.parse_args()
+    if args.inputs_only is not None:
+        if not args.inputs_only.is_absolute() or not args.inputs_only.is_file():
+            parser.error("--inputs-only requires an absolute path to an existing file")
+        if any(value for key, value in vars(args).items() if key not in ("hemlockc", "inputs_only")):
+            parser.error("--inputs-only cannot be combined with other tests")
     if args.packaged_cp and (not args.rust_test_bin or args.cpu_temp_registration_only or args.cpu_temp_only):
         parser.error("--packaged-cp requires --rust-test-bin and the full source oracle")
     compiler = args.hemlockc
@@ -899,6 +974,8 @@ def main():
     if not runtime.is_file() or hashlib.sha256(runtime.read_bytes()).hexdigest() != RUNTIME_SHA256:
         parser.error("libhemlock_runtime.a beside hemlockc must match the pinned build")
 
+    if args.inputs_only is not None:
+        return check_inputs(compiler, args.inputs_only)
     if args.cpu_temp_only is not None:
         return check_cpu_temp(compiler, args.cpu_temp_only)
 

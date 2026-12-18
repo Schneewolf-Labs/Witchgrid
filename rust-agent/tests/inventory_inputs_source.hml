@@ -1,0 +1,39 @@
+// The runner inserts pinned v0.9.7 settings code and both probe call sites.
+import { open_db, close_db, exec as db_exec, query } from "@stdlib/sqlite";
+import { getenv } from "@stdlib/env";
+import { homedir } from "@stdlib/os";
+import { parse, stringify } from "@stdlib/json";
+
+// SETTINGS FUNCTIONS
+
+// Stop at the input boundary. No hardware access or model discovery.
+fn scan_models(canonical, extras) { return []; }
+fn probe(canonical, extras) {
+	print("INPUT " + stringify({canonical: canonical, scan_dirs: extras}));
+}
+fn heartbeat(db, canonical_dir) {
+	// HEARTBEAT PROBE
+}
+
+fn run() {
+	let db = open_db(":memory:");
+	init_agent_settings_schema(db);
+	live_put(db, "scan_dirs", ["stale"]);
+	let saved = getenv("ORACLE_SAVED");
+	if (saved != null) { agent_setting_set(db, "scan_dirs_extra", saved); }
+	// MODEL CONFIG
+	// BOOT PROBE
+	let models_ref = {entries: []};
+	// PUBLISH SCAN DIRS
+	heartbeat(db, canonical_dir);
+	for (raw in parse(getenv("ORACLE_UPDATES"))) {
+		if (raw == null) {
+			db_exec(db, "delete from agent_settings where key = 'live:scan_dirs'", []);
+		} else {
+			agent_setting_set(db, "live:scan_dirs", raw);
+		}
+		heartbeat(db, canonical_dir);
+	}
+	close_db(db);
+}
+run();

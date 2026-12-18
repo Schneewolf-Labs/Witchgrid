@@ -1,6 +1,7 @@
 //! Standalone Linux inventory collection and bounded command execution.
 
 mod amd;
+mod config;
 mod cpu_temp;
 mod df;
 mod gpu_command;
@@ -9,6 +10,7 @@ mod hardware;
 mod nvidia;
 
 pub use amd::{AmdCommandOutput, run_rocm_smi};
+pub use config::HardwareConfig;
 pub use cpu_temp::read_cpu_temp;
 pub use df::run_df;
 pub use gpu_command::GpuCaptureError;
