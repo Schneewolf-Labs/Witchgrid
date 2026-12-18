@@ -1,7 +1,7 @@
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::MutexGuard,
     thread,
     time::{Duration, Instant},
@@ -9,7 +9,11 @@ use std::{
 
 use serde_json::Value;
 use witchgrid_rust_agent::inventory::{
-    linux::{NvidiaCommandOutput, run_nvidia_smi},
+    compute_apps::ComputeApp,
+    linux::{
+        ComputeAppsError, GpuCaptureError, NvidiaCommandOutput, run_nvidia_compute_apps,
+        run_nvidia_smi,
+    },
     nvidia::NvidiaOutput,
 };
 
@@ -31,6 +35,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, script: Option<&str>) -> Self {
+        Self::with_header(name, HEADER, script)
+    }
+
+    fn with_header(name: &str, header: &str, script: Option<&str>) -> Self {
         let lock = GPU_FIXTURE_LOCK
             .lock()
             .unwrap_or_else(|err| err.into_inner());
@@ -43,7 +51,7 @@ impl Fixture {
             _lock: lock,
         };
         if let Some(script) = script {
-            fs::write(&fixture.executable, format!("{HEADER}{script}")).unwrap();
+            fs::write(&fixture.executable, format!("{header}{script}")).unwrap();
             fs::set_permissions(&fixture.executable, fs::Permissions::from_mode(0o700)).unwrap();
         }
         fixture
@@ -73,11 +81,13 @@ impl Drop for Fixture {
     }
 }
 
+fn output_script(input: &NvidiaOutput<'_>) -> String {
+    let stdout = input.stdout.replace('\'', "'\\''");
+    format!("printf '%s' '{stdout}'\nexit {}\n", input.exit_code)
+}
+
 pub(super) fn check_fixture(case: &Value, expected: &Value, input: Option<&NvidiaOutput<'_>>) {
-    let script = input.map(|input| {
-        let stdout = input.stdout.replace('\'', "'\\''");
-        format!("printf '%s' '{stdout}'\nexit {}\n", input.exit_code)
-    });
+    let script = input.map(output_script);
     let fixture = Fixture::new(case["name"].as_str().unwrap(), script.as_deref());
     super::assert_nvidia_result(case, expected, fixture.run().parse());
     if input.is_some() {
@@ -143,4 +153,115 @@ fn times_out_with_inherited_stdout_and_kills_the_group() {
         }
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+const COMPUTE_HEADER: &str = r#"#!/bin/sh
+dir="${0%/*}"
+printf '%s\n' "$#" "$@" >> "$dir/args"
+[ "$LC_ALL" = C ] && [ /proc/$$/fd/0 -ef /dev/null ] && [ /proc/$$/fd/2 -ef /dev/null ] || exit 64
+printf '%s\n' "$$" >> "$dir/pid"
+"#;
+const GPUS: &[Option<(&str, i32)>] = &[Some(("GPU-a", 7))];
+const APP_ROW: &str = "11,32,GPU-a\n";
+
+impl Fixture {
+    fn compute_apps(name: &str, script: Option<&str>) -> Self {
+        Self::with_header(name, COMPUTE_HEADER, script)
+    }
+
+    fn query_compute_apps(
+        &self,
+        gpus: &[Option<(&str, i32)>],
+    ) -> Result<Vec<ComputeApp>, ComputeAppsError> {
+        let args = self.dir.join("args");
+        let should_run = !gpus.is_empty() && self.executable.exists();
+        let result = run_nvidia_compute_apps(&self.executable, gpus);
+        if should_run {
+            assert_eq!(
+                fs::read_to_string(args).unwrap(),
+                "2\n--query-compute-apps=pid,used_memory,gpu_uuid\n--format=csv,noheader,nounits\n"
+            );
+            self.assert_reaped();
+        } else {
+            assert!(!args.exists(), "unexpected compute-app invocation");
+        }
+        result
+    }
+}
+
+pub(super) fn run_compute_apps_fixture(
+    name: &str,
+    gpus: &[Option<(&str, i32)>],
+    input: Option<&NvidiaOutput<'_>>,
+) -> Result<Vec<ComputeApp>, ComputeAppsError> {
+    let script = input.map(output_script);
+    Fixture::compute_apps(name, script.as_deref()).query_compute_apps(gpus)
+}
+
+#[test]
+fn compute_apps_rejects_relative_executable() {
+    assert_eq!(
+        run_nvidia_compute_apps(Path::new("fake nvidia-smi"), GPUS),
+        Err(ComputeAppsError::Capture(
+            GpuCaptureError::RelativeExecutable
+        ))
+    );
+}
+
+#[test]
+fn compute_apps_accepts_exact_limit_and_rejects_extra_byte() {
+    for extra in [0, 1] {
+        let padding = 65_536 + extra - APP_ROW.len();
+        let script = format!("printf '%s' '{APP_ROW}'\nprintf '%{padding}s' ''\n");
+        let fixture = Fixture::compute_apps("compute-limit", Some(&script));
+        let result = fixture.query_compute_apps(GPUS);
+        if extra == 0 {
+            assert_eq!(
+                result.unwrap(),
+                [ComputeApp {
+                    pid: 11,
+                    gpu_index: 7,
+                    used_mb: 32
+                }]
+            );
+        } else {
+            assert_eq!(
+                result,
+                Err(ComputeAppsError::Capture(GpuCaptureError::StdoutLimit))
+            );
+        }
+    }
+}
+
+#[test]
+fn compute_apps_reaps_active_writer_on_overflow() {
+    let fixture = Fixture::compute_apps("compute-writer", Some("exec /usr/bin/yes\n"));
+    let start = Instant::now();
+    assert_eq!(
+        fixture.query_compute_apps(GPUS),
+        Err(ComputeAppsError::Capture(GpuCaptureError::StdoutLimit))
+    );
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn compute_apps_propagates_invalid_utf8_after_valid_row() {
+    let script = format!("printf '%s' '{APP_ROW}'\nprintf '\\377'\n");
+    let fixture = Fixture::compute_apps("compute-utf8", Some(&script));
+    assert_eq!(
+        fixture.query_compute_apps(GPUS),
+        Err(ComputeAppsError::Capture(GpuCaptureError::InvalidUtf8))
+    );
+}
+
+#[test]
+fn compute_apps_times_out_and_reaps_child_after_valid_row_and_eof() {
+    let script = format!("printf '%s' '{APP_ROW}'\nexec 1>&-\nexec /bin/sleep 8\n");
+    let fixture = Fixture::compute_apps("compute-deadline", Some(&script));
+    let start = Instant::now();
+    assert_eq!(
+        fixture.query_compute_apps(GPUS),
+        Err(ComputeAppsError::Capture(GpuCaptureError::Deadline))
+    );
+    assert!((Duration::from_secs(2)..Duration::from_secs(5)).contains(&start.elapsed()));
 }

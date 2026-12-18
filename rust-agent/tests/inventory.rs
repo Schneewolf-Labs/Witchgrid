@@ -5,6 +5,8 @@ use witchgrid_rust_agent::inventory::amd::{
     AmdField, AmdOutput, AmdParseError, AmdParseErrorKind, parse_amd_json,
 };
 use witchgrid_rust_agent::inventory::compute_apps::parse_compute_apps;
+#[cfg(target_os = "linux")]
+use witchgrid_rust_agent::inventory::linux::ComputeAppsError;
 use witchgrid_rust_agent::inventory::nvidia::{
     NvidiaGpu, NvidiaOutput, NvidiaParseError, parse_nvidia_csv,
 };
@@ -114,17 +116,25 @@ fn check_compute_apps_samples(source: Option<&Value>) {
             exit_code: i32::try_from(exit_code).unwrap(),
             stdout: case["stdout"].as_str().unwrap(),
         });
+        #[cfg(target_os = "linux")]
+        let command = nvidia_command::run_compute_apps_fixture(name, &gpus, output.as_ref());
         let result = parse_compute_apps(&gpus, output);
         if expected["error"].is_string() {
-            let error = result.expect_err(name);
+            let error = result.as_ref().expect_err(name);
             assert_eq!(
                 json!([error.line, format!("{:?}", error.kind)]),
                 case["rust_error"],
                 "{name}"
             );
         } else {
-            assert_eq!(json!({"apps": result.expect(name)}), *expected, "{name}");
+            assert_eq!(
+                json!({"apps": result.as_ref().expect(name)}),
+                *expected,
+                "{name}"
+            );
         }
+        #[cfg(target_os = "linux")]
+        assert_eq!(command, result.map_err(ComputeAppsError::Parse), "{name}");
     }
 }
 

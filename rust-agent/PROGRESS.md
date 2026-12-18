@@ -2353,3 +2353,22 @@ test -x "$inventory_test"
 ```
 
 Evidence covers supplied UTF-8 text without embedded NUL, string UUIDs and i32 indices. Arbitrary dynamic GPU objects, byte capture and packaged or live behavior remain unverified. No compute-app collection, process attribution, unmanaged inventory, kill route or registration change was added. Native activation and collection failure policy remain open, as do engine, storage, platform, CP, CLI and release qualification. No full oracle or merged-tree replay was run for this slice.
+
+## Standalone Linux NVIDIA compute-app command adapter
+
+**2026-12-17 · Gate 3 partial · starting HEAD `d18cf11cb`.** [`run_nvidia_compute_apps`](src/inventory/linux/nvidia.rs) takes a trusted absolute executable path and the [parser’s supplied GPU mapping](src/inventory/compute_apps.rs). An empty slice represents null or empty GPUs and skips execution. A nonempty slice still runs the query when all UUIDs are missing. The only arguments are `--query-compute-apps=pid,used_memory,gpu_uuid` and `--format=csv,noheader,nounits`. The adapter never searches PATH or discovers GPUs. It uses the existing [bounded capture](src/inventory/linux/gpu_command.rs) and passes the result to the existing parser. A spawn failure or unsuccessful exit yields no rows. `ComputeAppsError` distinguishes capture failures from the parser’s typed batch errors.
+
+The [focused oracle](tests/run_inventory_source.py) used the source, compiler and runtime SHA-256 pins in the [parser record](#standalone-nvidia-compute-app-parser). It compiled the unmodified v0.9.7 `agent/hardware.hml` with Hemlock 2.16.0 and invoked `probe_compute_apps` with a private fake `nvidia-smi` or an empty PATH directory. The [Rust comparison](tests/inventory.rs) still checks every source observation and parser result. It now also runs the adapter with a private executable or missing absolute path and requires the same rows or typed parse error. Both sides checked the exact query and call count.
+
+| Input | Cases | Observed result |
+| --- | ---: | --- |
+| Successful command, including empty stdout | 16 | Nine arrays with 25 rows in total and seven parse exceptions |
+| Exit 9 after valid and invalid rows | 1 | Empty array |
+| Missing executable | 1 | Empty array |
+| Null or empty GPU list | 2 | No invocation, empty array |
+
+**Rust-only safeguards.** The [command tests](tests/inventory/nvidia_command.rs) checked relative-path rejection, C locale, null stdin and stderr, exactly 65,536 stdout bytes accepted, one extra byte rejected, an active writer stopped before the deadline, invalid UTF-8 after a valid row and a two-second timeout after a valid row and closed stdout. They verified that each recorded direct child was gone on return. These limits and cleanup checks make no claim about Hemlock behavior. The generic capture I/O error was not fault-injected.
+
+On Linux x86-64 with Rust/Cargo 1.94.0 and Python 3.10.12, `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo clippy --offline --test inventory -- -D warnings`, `cargo test --offline` (86 passed, 11 opt-in ignored), the focused comparison (20 cases, one ignored Rust test run explicitly) and `git diff --check` exited 0. Repeat the [parser replay](#standalone-nvidia-compute-app-parser) with the newly built inventory test executable and the same `--compute-apps-only` option.
+
+Only the private test harness calls the adapter. The parser’s UTF-8, UUID and index limits still apply. No live collection, attribution, unmanaged inventory, kill route, registration activation or policy change. Independent review and replay passed the same fmt, strict Clippy (including the inventory harness), full Rust tests and fresh 20-case pinned-source comparison (rc0; `reviews/witchgrid-compute-adapter-independent.log` in the maintainer workspace). The full and packaged oracles, merged runtime and hardware qualification remain open for this increment.

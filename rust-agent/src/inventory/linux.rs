@@ -18,7 +18,7 @@ pub use gpus::{Gpu, GpuCommandOutput, GpuParseError, run_gpu_commands};
 pub use hardware::{
     HardwareError, HardwareInputs, HardwareSample, sample_hardware, sample_hardware_with,
 };
-pub use nvidia::{NvidiaCommandOutput, run_nvidia_smi};
+pub use nvidia::{ComputeAppsError, NvidiaCommandOutput, run_nvidia_compute_apps, run_nvidia_smi};
 
 use std::{fs, io, mem::MaybeUninit, os::fd::AsRawFd, path::Path};
 
