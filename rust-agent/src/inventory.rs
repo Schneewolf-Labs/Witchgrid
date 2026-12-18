@@ -5,6 +5,7 @@ pub mod app_claims;
 pub mod cmdline;
 pub mod compute_apps;
 pub mod gpu_accum;
+pub mod gpu_residual;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod nvidia;
