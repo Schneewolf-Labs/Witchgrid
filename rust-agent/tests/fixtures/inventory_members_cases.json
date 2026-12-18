@@ -1,0 +1,188 @@
+[
+  {
+    "name": "missing-role",
+    "base": "running-multi-gpu",
+    "row": {
+      "share_key": "fixture-key/missing-role"
+    },
+    "members": [
+      {
+        "profile": "zeta",
+        "fp": "fp-z",
+        "profile_json": "{\"token\": \"z\"}"
+      }
+    ],
+    "expected_members": null
+  },
+  {
+    "name": "null-role",
+    "base": "stopped-lingering",
+    "row": {
+      "share_role": null,
+      "share_key": "fixture-key/null-role"
+    },
+    "members": [
+      {
+        "profile": "zeta",
+        "fp": "fp-z",
+        "profile_json": "{\"token\": \"z\"}"
+      }
+    ],
+    "expected_members": null
+  },
+  {
+    "name": "empty-role",
+    "base": "running-multi-gpu",
+    "row": {
+      "share_role": "",
+      "share_key": "fixture-key/empty-role"
+    },
+    "members": [
+      {
+        "profile": "zeta",
+        "fp": "fp-z",
+        "profile_json": "{\"token\": \"z\"}"
+      }
+    ],
+    "expected_members": null
+  },
+  {
+    "name": "member-role-guard-only",
+    "base": "running-multi-gpu",
+    "row": {
+      "share_role": "member",
+      "share_key": "fixture-key/member-role-guard-only"
+    },
+    "members": [
+      {
+        "profile": "zeta",
+        "fp": "fp-z",
+        "profile_json": "{\"token\": \"z\"}"
+      }
+    ],
+    "expected_members": null
+  },
+  {
+    "name": "case-sensitive-role",
+    "base": "running-multi-gpu",
+    "row": {
+      "share_role": "Server",
+      "share_key": "fixture-key/case-sensitive-role"
+    },
+    "members": [
+      {
+        "profile": "zeta",
+        "fp": "fp-z",
+        "profile_json": "{\"token\": \"z\"}"
+      }
+    ],
+    "expected_members": null
+  },
+  {
+    "name": "other-role",
+    "base": "running-multi-gpu",
+    "row": {
+      "share_role": "other",
+      "share_key": "fixture-key/other-role"
+    },
+    "members": [],
+    "expected_members": null
+  },
+  {
+    "name": "server-empty",
+    "base": "running-multi-gpu",
+    "row": {
+      "share_role": "server",
+      "share_key": "fixture-key/server-empty"
+    },
+    "members": [],
+    "expected_members": []
+  },
+  {
+    "name": "server-single",
+    "base": "running-multi-gpu",
+    "row": {
+      "share_role": "server",
+      "share_key": "fixture-key/server-single"
+    },
+    "members": [
+      {
+        "profile": "zeta",
+        "fp": "fp-z",
+        "profile_json": "{\"token\": \"z\"}"
+      }
+    ],
+    "expected_members": [
+      {
+        "profile": "zeta",
+        "fp": "fp-z"
+      }
+    ]
+  },
+  {
+    "name": "server-order-and-duplicates",
+    "base": "stopped-lingering",
+    "row": {
+      "share_role": "server",
+      "share_key": "fixture-key/server-order-and-duplicates"
+    },
+    "members": [
+      {
+        "profile": "zeta",
+        "fp": "fp-z",
+        "profile_json": "{\"token\": \"z\"}"
+      },
+      {
+        "profile": "alpha",
+        "fp": "",
+        "profile_json": "{\"token\": \"a\"}"
+      },
+      {
+        "profile": "zeta",
+        "fp": "fp-other",
+        "profile_json": "{\"token\": \"z2\"}"
+      },
+      {
+        "profile": "zeta",
+        "fp": "fp-z",
+        "profile_json": "{\"token\": \"z\"}"
+      },
+      {
+        "profile": "雪/🦉",
+        "fp": "印-é",
+        "profile_json": "{\"token\": \"unicode\"}"
+      },
+      {
+        "profile": "",
+        "fp": "",
+        "profile_json": "{\"token\": \"empty\"}"
+      }
+    ],
+    "expected_members": [
+      {
+        "profile": "zeta",
+        "fp": "fp-z"
+      },
+      {
+        "profile": "alpha",
+        "fp": ""
+      },
+      {
+        "profile": "zeta",
+        "fp": "fp-other"
+      },
+      {
+        "profile": "zeta",
+        "fp": "fp-z"
+      },
+      {
+        "profile": "雪/🦉",
+        "fp": "印-é"
+      },
+      {
+        "profile": "",
+        "fp": ""
+      }
+    ]
+  }
+]

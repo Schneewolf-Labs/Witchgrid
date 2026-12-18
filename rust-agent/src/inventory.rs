@@ -9,6 +9,7 @@ pub mod gpu_compose;
 pub mod gpu_residual;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod members;
 pub mod nvidia;
 pub mod ports;
 pub mod row_projection;

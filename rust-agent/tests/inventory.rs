@@ -39,6 +39,8 @@ mod gpu_compose;
 mod gpu_order;
 #[path = "inventory/gpu_residual.rs"]
 mod gpu_residual;
+#[path = "inventory/members.rs"]
+mod members;
 #[cfg(target_os = "linux")]
 #[path = "inventory/nvidia_command.rs"]
 mod nvidia_command;
