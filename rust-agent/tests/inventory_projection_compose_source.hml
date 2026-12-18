@@ -1,0 +1,73 @@
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+// PINNED PARSE OR NULL
+
+let current = null;
+let fingerprint_calls = 0;
+let member_queries = 0;
+let db = "fixture-db";
+
+// Inject successful results at the exact projection call sites.
+fn vram_total(per): i32 {
+    return i32(current.total);
+}
+fn row_profile_fp(profile_json): string {
+    let ordinal = fingerprint_calls;
+    fingerprint_calls = fingerprint_calls + 1;
+    if (ordinal == 0) {
+        if (profile_json != current.row.profile_json) { throw "unexpected service fingerprint input"; }
+        return current.profile_fp;
+    }
+    let member = current.members[ordinal - 1];
+    if (profile_json != member.profile_json) { throw "unexpected member fingerprint input"; }
+    return member.fp;
+}
+fn query(database, sql, args) {
+    if (database != db || args.length != 1 || args[0] != current.row.share_key) {
+        throw "unexpected member query arguments";
+    }
+    member_queries = member_queries + 1;
+    let rows = [];
+    for (member in current.members) {
+        rows.push({profile: member.profile, profile_json: member.profile_json});
+    }
+    return rows;
+}
+
+fn compose(sample): object {
+    let now = sample.measured_at;
+    let svc_out = [];
+    for (service in sample.services) {
+        current = service;
+        fingerprint_calls = 0;
+        member_queries = 0;
+        let row = service.row;
+        let per = service.per;
+        for (key in per.keys()) { per[key] = i32(per[key]); }
+        // PINNED SERVICE PROJECTION
+        if (row?.share_role == "server") {
+            if (member_queries != 1 || fingerprint_calls != 1 + service.members.length) {
+                throw "unexpected server dependency calls";
+            }
+        } else {
+            if (member_queries != 0 || fingerprint_calls != 1) {
+                throw "unexpected ordinary dependency calls";
+            }
+        }
+    }
+    let other = sample.other;
+    let gout = [];
+    for (gpu in (sample.gpus ?? [])) {
+        let g = gpu.gpu;
+        g.index = i32(g.index);
+        g.total_mb = i32(g.total_mb);
+        g.free_mb = i32(g.free_mb);
+        let used = i32(gpu.residual.used_mb);
+        let svc_mb = i32(gpu.residual.services_mb);
+        let oth = i32(gpu.residual.other_mb);
+        // PINNED GPU PROJECTION
+    }
+    // PINNED MEASUREMENT RETURN
+}
+print(stringify(compose(parse(getenv("ORACLE_SAMPLE")))));

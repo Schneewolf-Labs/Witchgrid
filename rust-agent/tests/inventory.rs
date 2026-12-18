@@ -57,6 +57,8 @@ mod ports_command;
 #[cfg(target_os = "linux")]
 #[path = "inventory/process_metadata.rs"]
 mod process_metadata;
+#[path = "inventory/projection_compose.rs"]
+mod projection_compose;
 #[path = "inventory/row_projection.rs"]
 mod row_projection;
 #[path = "inventory/service_pids.rs"]
