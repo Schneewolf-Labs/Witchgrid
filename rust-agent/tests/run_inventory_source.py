@@ -6,6 +6,7 @@ import json
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -547,7 +548,7 @@ def check_complete_hardware(test_bin, scratch, env, mixed, corpus, nvidia_cases)
 
 def run_oracle(compiler, corpus, rust_test_bin, rust_nvidia_test_bin, rust_amd_test_bin,
                rust_mixed_test_bin, cpu_temp_registration_only, rust_cpu_ram_disk_test_bin,
-               rust_hardware_test_bin):
+               rust_hardware_test_bin, packaged_cp):
     with tempfile.TemporaryDirectory(prefix="witchgrid-inventory-", dir="/tmp") as directory:
         scratch = Path(directory)
         for name in ("home", "tmp", "bin", "models", "scan with space", "failed", "header-only"):
@@ -646,6 +647,10 @@ printf '%s' "$ORACLE_CPU_TEMP"
                 ]
             sequences.update(linked)
             check_rust_posts(rust_test_bin, scratch, env, sequences)
+            if packaged_cp:
+                sys.path.insert(0, str(TESTS.parents[1] / "tests/integration"))
+                from check_cp_inventory import check_packaged_cp
+                check_packaged_cp(rust_test_bin, scratch, env, sequences)
 
 
 def write_fake_nvidia(commands):
@@ -839,6 +844,8 @@ def main():
                         help="limit registration to linked sysfs trees (add --rust-test-bin for Rust)")
     parser.add_argument("--rust-test-bin", type=Path,
                         help="absolute path to the Rust agent's Cargo unit test executable")
+    parser.add_argument("--packaged-cp", action="store_true",
+                        help="also check registrations at the pinned WITCHGRID_HEMLOCK_CP_ORACLE")
     parser.add_argument("--rust-nvidia-test-bin", type=Path,
                         help="absolute path to Cargo's inventory integration test executable")
     parser.add_argument("--rust-amd-test-bin", type=Path,
@@ -850,6 +857,8 @@ def main():
     parser.add_argument("--rust-hardware-test-bin", type=Path,
                         help="absolute path to Cargo's src/lib.rs executable for full Linux samples")
     args = parser.parse_args()
+    if args.packaged_cp and (not args.rust_test_bin or args.cpu_temp_registration_only or args.cpu_temp_only):
+        parser.error("--packaged-cp requires --rust-test-bin and the full source oracle")
     compiler = args.hemlockc
     if not compiler.is_absolute() or not compiler.is_file():
         parser.error("hemlockc must be an absolute path to an existing file")
@@ -896,7 +905,7 @@ def main():
     corpus = json.loads((TESTS / "fixtures/inventory_disk_cases.json").read_bytes())
     run_oracle(compiler, corpus, args.rust_test_bin, args.rust_nvidia_test_bin,
                args.rust_amd_test_bin, args.rust_mixed_test_bin, args.cpu_temp_registration_only,
-               args.rust_cpu_ram_disk_test_bin, args.rust_hardware_test_bin)
+               args.rust_cpu_ram_disk_test_bin, args.rust_hardware_test_bin, args.packaged_cp)
 
 
 if __name__ == "__main__":

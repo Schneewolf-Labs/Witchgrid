@@ -2275,3 +2275,35 @@ git diff --check
 ```
 
 **Remaining gates.** Resolve the boot and heartbeat collection policy with Nina, trusted native paths and live scan inputs, and the bounded-command differences before activation. Packaged CP registry and placement behavior, live hardware and merged-tree runtime remain unverified for this milestone.
+
+## Packaged CP hardware registration
+
+**2026-12-17 · Gate 3 partial · starting HEAD `272e89f9e`.** The Linux [test injector](src/registration.rs) supplied successful complete samples to `Registration::from_env_with_hardware` through the existing `run_agent` boot and heartbeat paths. The [source runner](tests/run_inventory_source.py) now accepts `--packaged-cp` after the usual request-body and fake-CP checks. The [packaged test](../tests/integration/check_cp_inventory.py) reuses the same seven source sequences, fake commands, synthetic sysfs trees and injected CPU and RAM reads. It acknowledges each observation before the next probe can run, so a slow reader cannot miss an intermediate update. Heartbeat timing is outside this check.
+
+Each sequence used a new [CP fixture](../tests/integration/test_cp_stop_grace.py) with a private database, HOME, synthetic secret and loopback sockets. The launcher checked the copied Linux x86-64 CP against SHA-256 `3c30cf3e3578749263eae400946a9103e5fed34d2a1f8e9112f595fe681259de` and required `/healthz` version `0.9.7`. An anonymous registration had to return 401 and leave the registry empty.
+
+Seven boot registrations and eleven heartbeats matched the pinned Hemlock source observations. After each update the test required one node, compared the top-level role and complete parsed `hardware_json` in read-only SQLite, and checked the public `GET /nodes` hardware, both roles, Rust version and advertised URL. The raw AMD entries omit `used_mb`. The CP adds it to the public view as `total_mb - free_mb`. Coverage includes reordered NVIDIA rows, mixed NVIDIA/AMD renumbering, changing CPU counts and disk paths, and linked sensor readings of 63, 66 and 52 °C.
+
+One temporary `local` declaration requested 17,408 MB. The same CP profile and node produced these `POST /api/placement_preview` results without a service start.
+
+| Observation | Registered role | Free VRAM in reported order | Preview |
+| --- | --- | --- | --- |
+| Boot | `cpu` | No GPUs | No single GPU fits |
+| First heartbeat | `gpu` | GPU 7 with 18,432 MB, GPU 2 with 512 MB | Selected GPU 7 |
+| Second heartbeat | `gpu` | GPU 2 with 1,024 MB, GPU 7 with 16,384 MB | No single GPU fits |
+
+### Verification and replay
+
+The [sandbox run](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-provider-cp-sandbox.log) exited 1 on seven fake CP socket denials (`EPERM`) before the packaged tests. The [loopback-capable replay](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-provider-cp.log) [exited 0](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-provider-cp.rc) on Linux x86-64 with Rust/Cargo 1.94.0 and Python 3.10.12. The [replay script](/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-provider-cp-independent.sh) uses the cached Cargo registry, temporary target and private test directories.
+
+```bash
+/usr/bin/setsid --wait /bin/bash /home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-provider-cp-independent.sh
+```
+
+- `cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline` (77 passed, nine opt-in tests ignored), `cargo build --offline --locked` and `git diff --check` passed.
+- The pinned v0.9.7 source runner passed the CPU/RAM/disk, NVIDIA, AMD and mixed comparisons, 13 complete hardware observations, seven request-body sequences and seven fake loopback sequences. The separate 12-tree temperature run passed.
+- All seven packaged CP sequences passed in 12.140 seconds. Both existing packaged CP recording-agent stop cases passed with and without auth. This was the implementation run. Separate independent review remains pending.
+
+**Independent review.** Oxana reviewed the five-file increment and replayed `bash reviews/witchgrid-provider-cp-independent.sh` from her workspace. `reviews/witchgrid-provider-cp-independent.{log,rc}` records exit 0, scratch `/tmp/witchgrid-provider-cp-review.AsxQfdOL`: fmt, strict offline Clippy, all 77 regular Rust tests, locked build, pinned source and fake-loopback comparisons, 12 temperature trees, seven packaged CP sequences (12.164 s) and both stop regressions passed. No repo or replay-scratch processes remained. Starting HEAD trial merge against fetched main `bf54c6156` was clean; merged runtime remains untested. The preview-only executable is never intentionally started; its relative sentinel is not an independent proof of no launch, so this evidence qualifies preview responses, not workload placement.
+
+**Scope.** Normal startup still supplies no hardware provider. Collection failure and retry policy, post-failure registry state, native paths and activation, live hardware, workload placement and merged-tree runtime remain open. No production Rust, Hemlock or legacy Python behavior changed.

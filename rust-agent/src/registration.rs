@@ -294,7 +294,7 @@ mod tests {
             }
         }
 
-        fn fixture(cp: SocketAddr) -> (Registration, Vec<Value>) {
+        fn fixture_sampler() -> (HardwareSampler<Infallible>, Vec<Value>) {
             let samples: Vec<Sample> = serde_json::from_reader(std::io::stdin().lock()).unwrap();
             assert!((2..=3).contains(&samples.len()));
             let expected: Vec<_> = samples
@@ -342,6 +342,11 @@ exec ./bin/df "$1" "$3"
                         .expect("successful complete hardware sample"))
                 })
             });
+            (sampler, expected)
+        }
+
+        fn fixture(cp: SocketAddr) -> (Registration, Vec<Value>) {
+            let (sampler, expected) = fixture_sampler();
             (registration(cp, Some(sampler)), expected)
         }
 
@@ -459,6 +464,43 @@ exec ./bin/df "$1" "$3"
                 result = crate::run_agent(|| Ok(Some(registration))) => panic!("agent stopped: {result:?}"),
                 result = axum::serve(listener, cp) => panic!("fake CP stopped: {result:?}"),
                 result = timeout(Duration::from_secs(8), check_posts) => result.expect("boot and heartbeat POSTs"),
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "run_inventory_source.py --packaged-cp checks each snapshot before releasing the next"]
+        async fn injected_hardware_registers_with_packaged_cp() {
+            async fn checked(count: usize) {
+                let marker = crate::absolute_env("WITCHGRID_DATA_DIR")
+                    .unwrap()
+                    .join(format!("checked-{count}"));
+                while !marker.try_exists().unwrap() {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }
+
+            // Keep the real boot and heartbeat drivers. A slow CP reader must
+            // never miss an intermediate registration or exhaust the fixture.
+            let (mut sampler, expected) = fixture_sampler();
+            let count = expected.len();
+            let mut probes = (0..count).map(move |index| (index, sampler()));
+            let gated: HardwareSampler<Infallible> = Box::new(move || {
+                let Some((index, probe)) = probes.next() else {
+                    return Box::pin(std::future::pending());
+                };
+                Box::pin(async move {
+                    if index > 0 {
+                        checked(index).await;
+                    }
+                    probe.await
+                })
+            });
+            let registration = Registration::from_env_with_hardware(Some(gated))
+                .unwrap()
+                .expect("private loopback CP");
+            tokio::select! {
+                result = crate::run_agent(|| Ok(Some(registration))) => panic!("agent stopped: {result:?}"),
+                result = timeout(Duration::from_secs(30), checked(count)) => result.expect("CP registry checks"),
             }
         }
     }
