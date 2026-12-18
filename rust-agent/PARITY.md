@@ -151,6 +151,10 @@ The lifecycle handoff tests compare selected HTTP listing fields, process identi
 
 Missing differentials are the matrix gates above. Use captured status/headers/body, canonical bytes/hash, argv/env, process/listener identity, and DB snapshots as appropriate. Pin binaries and checksums for both ends of each comparison. Use fake executables, private temp HOME/state/declarations and loopback CP/agent/upstreams first. Include process capability failures and one-owner rollback before mixed-fleet or hardware qualification.
 
+## Measured composition increment (2026-12-18)
+
+Fixture-only supplied-claim arithmetic now feeds complete successful measurement projection; 21 pinned-source cases and inherited regressions independently passed. Gate 3 remains partial: claims, selected rows, successful fingerprints, timestamp and unclaimed apps are supplied. No production callers or SQL/DB interleaving qualified. See [independent evidence](PROGRESS.md#fixture-only-measured-inventory-composition).
+
 ## Ordered milestones
 
 One bounded item per run. Record the command, versions, result/exit and next item. Split larger rows into small independently reviewable changes.
