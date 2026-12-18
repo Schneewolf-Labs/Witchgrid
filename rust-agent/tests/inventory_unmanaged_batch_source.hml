@@ -1,0 +1,54 @@
+// Query and owner results and the initial port map are injected. The actual
+// read_cmdline opens PID-specific files in the private case directory.
+import { open } from "@stdlib/fs";
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+let sample = parse(getenv("ORACLE_SAMPLE"));
+
+fn listening_ports_by_pid() {
+	let ports = {};
+	for (key in sample.metadata.keys()) {
+		let values = sample.metadata[key]?.ports;
+		if (values != null) { ports[key] = values; }
+	}
+	return ports;
+}
+
+fn exec_argv(argv) {
+	if (argv[0] == "nvidia-smi") {
+		if (sample.query == null) { throw "missing query"; }
+		return sample.query;
+	}
+	if (argv[0] != "stat") { throw "unexpected command"; }
+	let path = argv[3];
+	let key = path.substr(6, path.length - 6);
+	let owner = sample.metadata?[key]?.owner;
+	if (owner == null) { throw "missing owner"; }
+	return owner;
+}
+
+// PINNED FUNCTIONS
+
+fn observe() {
+	let rows = null;
+	try {
+		rows = probe_unmanaged_procs(sample.gpus, sample.known_pids);
+	} catch (e) {
+		print(stringify({probe_error: e}));
+		return;
+	}
+	// Attempt the actual whole-array serializer before the independent
+	// row observations. Numeric arrays preserve even malformed UTF-8.
+	let full = null;
+	let full_error = null;
+	try {
+		full = stringify(rows).bytes();
+	} catch (e) {
+		full_error = e;
+	}
+	let encoded = [];
+	for (row in rows) { encoded.push(stringify(row).bytes()); }
+	print(stringify({full: full, full_error: full_error, rows: encoded}));
+}
+observe();

@@ -1,0 +1,194 @@
+[
+  {
+    "name": "distinct-pids-ordered",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [8, 42, 42],
+    "query": {"exit_code": 0, "output": "\nshort,row\n321, α ,512,B\n010,known,bad,A\n9,server,0,A,extra\n3.9,worker,1,unknown\n42,known,bad,B\n4,missing,3,A\n"},
+    "metadata": {
+      "321": {"input": [32, 119, 111, 114, 107, 101, 114, 0, 45, 45, 112, 111, 114, 116, 0, 56, 48, 49, 48, 0, 116, 97, 105, 108], "ports": [9001, 8000, 9001], "owner": {"exit_code": 0, "output": " alice 1001\n"}},
+      "9": {"input": [115, 101, 114, 118, 101, 114, 0, 45, 45, 112, 111, 114, 116, 61, 56, 49, 50, 51, 0], "ports": [8123, 9001], "owner": {"exit_code": 0, "output": "root 0"}},
+      "3": {"input": [117, 110, 105, 99, 111, 100, 101, 0, 233, 155, 170, 0, 113, 117, 111, 116, 101, 34, 92, 0], "ports": [], "owner": {"exit_code": 0, "output": "guest bad"}},
+      "42": {"input": [255, 0], "ports": null, "owner": null},
+      "8": {"input": [255, 0], "ports": null, "owner": null},
+      "4": {"input": null, "ports": [22], "owner": {"exit_code": 1, "output": "ignored 3"}}
+    },
+    "selected": [321, 9, 3, 4],
+    "rows": [
+      {"pid": 321, "process_name": "α", "vram_mb": 512, "gpu_index": 5, "owner_name": "alice", "owner_uid": 1001, "ports": [9001, 8000, 9001, 8010], "cmdline": "worker --port 8010"},
+      {"pid": 9, "process_name": "server", "vram_mb": 0, "gpu_index": 7, "owner_name": "root", "owner_uid": 0, "ports": [8123, 9001], "cmdline": "server --port=8123"},
+      {"pid": 3, "process_name": "worker", "vram_mb": 1, "gpu_index": -1, "owner_name": "guest", "owner_uid": -1, "ports": [], "cmdline": "unicode 雪 quote\"\\"},
+      {"pid": 4, "process_name": "missing", "vram_mb": 3, "gpu_index": 7, "owner_name": "", "owner_uid": -1, "ports": [22], "cmdline": ""}
+    ]
+  },
+  {
+    "name": "repeated-pid-fresh-ports",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": "5,first,1,A\n6,second,2,B\n5,again,3,B\n5,again,3,B"},
+    "metadata": {
+      "5": {"input": [115, 114, 118, 0, 45, 45, 112, 111, 114, 116, 61, 57, 48, 48, 48, 0], "ports": null, "owner": {"exit_code": 0, "output": "alice 1"}},
+      "6": {"input": null, "ports": null, "owner": null, "directory": true}
+    },
+    "selected": [5, 6],
+    "rows": [
+      {"pid": 5, "process_name": "first", "vram_mb": 1, "gpu_index": 7, "owner_name": "alice", "owner_uid": 1, "ports": [9000], "cmdline": "srv --port=9000"},
+      {"pid": 6, "process_name": "second", "vram_mb": 2, "gpu_index": 5, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": ""},
+      {"pid": 5, "process_name": "again", "vram_mb": 3, "gpu_index": 5, "owner_name": "alice", "owner_uid": 1, "ports": [9000], "cmdline": "srv --port=9000"},
+      {"pid": 5, "process_name": "again", "vram_mb": 3, "gpu_index": 5, "owner_name": "alice", "owner_uid": 1, "ports": [9000], "cmdline": "srv --port=9000"}
+    ]
+  },
+  {
+    "name": "repeated-pid-shared-ports-appended",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": "12,first,1,A\n13,other,2,B\n12,again,3,B"},
+    "metadata": {
+      "12": {"input": [115, 114, 118, 0, 45, 45, 112, 111, 114, 116, 0, 57, 48, 48, 49, 0], "ports": [42, 42], "owner": {"exit_code": 0, "output": "bob 7"}}
+    },
+    "selected": [12, 13],
+    "rows": [
+      {"pid": 12, "process_name": "first", "vram_mb": 1, "gpu_index": 7, "owner_name": "bob", "owner_uid": 7, "ports": [42, 42, 9001], "cmdline": "srv --port 9001"},
+      {"pid": 13, "process_name": "other", "vram_mb": 2, "gpu_index": 5, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": ""},
+      {"pid": 12, "process_name": "again", "vram_mb": 3, "gpu_index": 5, "owner_name": "bob", "owner_uid": 7, "ports": [42, 42, 9001], "cmdline": "srv --port 9001"}
+    ],
+    "alias": true
+  },
+  {
+    "name": "repeated-pid-shared-empty-ports",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": "12,first,1,A\n12,again,2,B"},
+    "metadata": {
+      "12": {"input": [115, 114, 118, 0], "ports": [], "owner": null}
+    },
+    "selected": [12],
+    "rows": [
+      {"pid": 12, "process_name": "first", "vram_mb": 1, "gpu_index": 7, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": "srv"},
+      {"pid": 12, "process_name": "again", "vram_mb": 2, "gpu_index": 5, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": "srv"}
+    ],
+    "alias": true
+  },
+  {
+    "name": "repeated-pid-shared-port-already-present",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": "12,first,1,A\n12,again,2,B"},
+    "metadata": {
+      "12": {"input": [115, 114, 118, 0, 45, 45, 112, 111, 114, 116, 61, 57, 48, 0], "ports": [90], "owner": null}
+    },
+    "selected": [12],
+    "rows": [
+      {"pid": 12, "process_name": "first", "vram_mb": 1, "gpu_index": 7, "owner_name": "", "owner_uid": -1, "ports": [90], "cmdline": "srv --port=90"},
+      {"pid": 12, "process_name": "again", "vram_mb": 2, "gpu_index": 5, "owner_name": "", "owner_uid": -1, "ports": [90], "cmdline": "srv --port=90"}
+    ],
+    "alias": true
+  },
+  {
+    "name": "known-only",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [42],
+    "query": {"exit_code": 0, "output": "42,known,bad,A"},
+    "metadata": {
+      "42": {"input": [255, 0], "ports": null, "owner": null}
+    },
+    "selected": [],
+    "rows": []
+  },
+  {
+    "name": "empty-gpus",
+    "gpus": [],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": "bad,pid,bad,A"},
+    "metadata": {
+      "42": {"input": [255, 0], "ports": null, "owner": null}
+    },
+    "selected": [],
+    "rows": []
+  },
+  {
+    "name": "missing-query",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": null,
+    "metadata": {
+      "42": {"input": [255, 0], "ports": null, "owner": null}
+    },
+    "selected": [],
+    "rows": []
+  },
+  {
+    "name": "failed-query",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": {"exit_code": 2, "output": "42,known,1,A"},
+    "metadata": {
+      "42": {"input": [255, 0], "ports": null, "owner": null}
+    },
+    "selected": [],
+    "rows": []
+  },
+  {
+    "name": "empty-output",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": ""},
+    "metadata": {
+      "42": {"input": [255, 0], "ports": null, "owner": null}
+    },
+    "selected": [],
+    "rows": []
+  },
+  {
+    "name": "invalid-text-after-valid",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": "1,first,1,A\n2,second,2,B"},
+    "metadata": {
+      "1": {"input": [111, 107, 0], "ports": null, "owner": null},
+      "2": {"input": [98, 97, 100, 0, 255, 0], "ports": null, "owner": null}
+    },
+    "selected": [1, 2],
+    "rows": null,
+    "rust_error": "text",
+    "error_pid": 2,
+    "error_bytes": [98, 97, 100, 32, 255]
+  },
+  {
+    "name": "overflow-after-valid",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": "1,first,1,A\n2,second,2,B"},
+    "metadata": {
+      "1": {"input": [111, 107, 0], "ports": null, "owner": null},
+      "2": {"input": [120, 0], "ports": null, "owner": null, "leading_spaces": 65535}
+    },
+    "selected": [1, 2],
+    "rows": null,
+    "rust_error": "limit",
+    "error_pid": 2
+  },
+  {
+    "name": "parse-error",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": "1,first,1,A\nbad,pid,2,B"},
+    "metadata": {},
+    "selected": [],
+    "rows": null,
+    "rust_error": "parse",
+    "source_error": "Cannot parse 'bad' as integer"
+  },
+  {
+    "name": "invalid-command-port",
+    "gpus": [{"uuid": "A", "index": 2}, {"uuid": "B", "index": 5}, {"uuid": "A", "index": 7}],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": "1,first,1,A\n2,second,2,B"},
+    "metadata": {
+      "2": {"input": [115, 114, 118, 0, 45, 45, 112, 111, 114, 116, 61, 48, 57, 0], "ports": null, "owner": null}
+    },
+    "selected": [1, 2],
+    "rows": null,
+    "rust_error": "port",
+    "source_error": "Cannot parse '09' as integer"
+  }
+]

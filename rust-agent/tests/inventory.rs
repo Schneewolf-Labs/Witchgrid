@@ -35,6 +35,9 @@ mod ports_command;
 #[cfg(target_os = "linux")]
 #[path = "inventory/process_metadata.rs"]
 mod process_metadata;
+#[cfg(target_os = "linux")]
+#[path = "inventory/unmanaged_batch.rs"]
+mod unmanaged_batch;
 
 // Serialize GPU script creation and execution to avoid inherited write
 // descriptors causing ETXTBSY when tests fork concurrently.

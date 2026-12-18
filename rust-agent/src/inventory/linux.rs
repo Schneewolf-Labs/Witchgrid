@@ -11,6 +11,7 @@ mod hardware;
 mod metadata;
 mod nvidia;
 mod ports;
+mod unmanaged_batch;
 
 pub use amd::{AmdCommandOutput, run_rocm_smi};
 pub use cmdline::{CmdlineReadError, MAX_CMDLINE_BYTES, read_cmdline};
@@ -28,6 +29,9 @@ pub use nvidia::{
     run_nvidia_smi, run_nvidia_unmanaged_procs,
 };
 pub use ports::{ListeningPortsError, run_listening_ports};
+pub use unmanaged_batch::{
+    ProcessMetadataInput, UnmanagedBatch, UnmanagedBatchError, read_unmanaged_batch,
+};
 
 use std::{fs, io, mem::MaybeUninit, os::fd::AsRawFd, path::Path};
 
