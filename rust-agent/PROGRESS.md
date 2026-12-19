@@ -3508,3 +3508,42 @@ integrity and whitespace checks passed.
 [Result](target/witchgrid-capacity-compose/result.md).
 Author evidence appended after the replay-time document snapshot; independent
 review and private replay are the immediate next stage. Gate 3 remains partial.
+
+## Independent shared server capacity publication (2026-12-19)
+
+Per the replacement cursor, HEAD `d0c550beb9e3f0b74fce2f35d09b3c117aea3ec4`
+was published and independently replayed rc 0 (157 passed, 56 ignored;
+43 actual-source invocations/151 assertions). Formatting, strict locked
+offline default/inventory Clippy, storage immutability and integrity passed.
+The 243-input pre/post manifests matched
+`51ca802b6f2746acb6e6e4ffe21aa4461d15ad1820eb2828a0ad78162766b65c`.
+Evidence: `reviews/witchgrid-capacity-compose-maintainer-replay.sh` and
+`reviews/witchgrid-capacity-compose-maintainer-artifacts/`. The cursor
+records a clean trial merge with fetched main; merged runtime is unverified.
+
+## Private-fixture typed server listing composition
+
+Starting HEAD `d0c550beb9e3f0b74fce2f35d09b3c117aea3ec4`. Shared listing
+projection now has an additive typed-server entry point retaining supplied
+member/null callbacks, the original listing entry point and its error type.
+Server parse and aggregation errors retain row identity. The combined
+oracle exercises unchanged pinned list_services, shared_view and member
+capacity bodies. Author validation and independent review pending.
+
+Final author replay rc 0. Six pinned source cases matched complete listing
+output, supplied member effects, initial/member/later server parse refusal,
+VRAM overflow precedence and empty selection. Reopened read-only DB hashes
+and row/schema snapshots matched. All 44 invocations/154 assertions
+(43/151 inherited), 158 Cargo tests/57 ignored, formatting and strict
+locked offline default/inventory Clippy passed. The 243-input starting
+manifest verified; final 246-input pre/post manifests matched
+`e87cbbfe8f19a4dc6a6bcf92a8ce7a04237f537138407ede94418b067d365c85`.
+Historical prefixes, replay-time doc hashes, non-Rust integrity and
+whitespace checks passed. `cargo_rc=0 totals_rc=0 validation_failures=0`.
+[Replay](target/witchgrid-list-compose/replay.sh) ·
+[Log](target/witchgrid-list-compose/replay.log) ·
+[Exit status](target/witchgrid-list-compose/replay.rc) ·
+[Result](target/witchgrid-list-compose/result.md).
+Author evidence appended after the replay-time snapshot; independent
+maintainer diff review and private replay are the immediate next stage.
+Gate 3 remains partial.

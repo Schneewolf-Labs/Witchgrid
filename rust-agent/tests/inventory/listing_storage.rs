@@ -265,3 +265,6 @@ fn listing_storage_matches_pinned_source() {
 
 #[path = "listing_shared.rs"]
 mod listing_shared;
+
+#[path = "listing_compose.rs"]
+mod listing_compose;

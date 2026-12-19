@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
+    member_capacity::MemberIntent,
     row_binary::{NonStringBinary, row_binary},
+    shared_server::{ServerAggregationError, ServerProfile, aggregate_shared_server_with_intents},
     vram_storage::{VramReadError, read_vram},
 };
 
@@ -132,6 +134,22 @@ pub enum ListingError {
     Vram { id: String, error: VramReadError },
 }
 
+/// Errors from the additive typed-server listing entry point.
+#[derive(Debug)]
+pub enum ListingCompositionError<E> {
+    Listing(ListingError),
+    Server {
+        id: String,
+        error: ServerAggregationError<E>,
+    },
+}
+
+impl<E> From<ListingError> for ListingCompositionError<E> {
+    fn from(error: ListingError) -> Self {
+        Self::Listing(error)
+    }
+}
+
 fn gpu_pins(raw: Option<&str>) -> Option<Vec<i32>> {
     let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
         return Some(Vec::new());
@@ -148,6 +166,52 @@ pub fn list_services(
     db: &rusqlite::Connection,
     effects: &mut impl ListingEffects,
 ) -> Result<Vec<Value>, ListingError> {
+    list_services_using(db, effects, |db, row, effects| {
+        Ok(effects.shared_view(db, row))
+    })
+}
+
+/// Compose the qualified typed server aggregation at the existing lazy shared
+/// projection point. Non-server rows continue through the supplied view
+/// callback (null-role rows must supply None for source equivalence).
+/// The supplied parse effect is reached only for included server rows and
+/// their running members. The listing and aggregation fixture bounds apply.
+pub fn list_services_with_intents<S: ListingEffects, E>(
+    db: &rusqlite::Connection,
+    effects: &mut S,
+    mut parse: impl FnMut(
+        &mut S,
+        Option<&str>,
+    ) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
+) -> Result<Vec<Value>, ListingCompositionError<E>> {
+    list_services_using(db, effects, |db, row, effects| {
+        if row.share_role.as_deref() == Some("server") {
+            aggregate_shared_server_with_intents(
+                db,
+                row.share_key.as_deref(),
+                row.profile_json.as_deref(),
+                |raw| parse(effects, raw),
+            )
+            .map(Some)
+            .map_err(|error| ListingCompositionError::Server {
+                id: row.id.clone(),
+                error,
+            })
+        } else {
+            Ok(effects.shared_view(db, row))
+        }
+    })
+}
+
+fn list_services_using<S: ListingEffects, E: From<ListingError>>(
+    db: &rusqlite::Connection,
+    effects: &mut S,
+    mut shared_view: impl FnMut(
+        &rusqlite::Connection,
+        &ListingRow,
+        &mut S,
+    ) -> Result<Option<SharedView>, E>,
+) -> Result<Vec<Value>, E> {
     let rows = select_listing_rows(db).map_err(ListingError::Sql)?;
     let me = effects.get_pid();
     let mut out = Vec::new();
@@ -184,7 +248,7 @@ pub fn list_services(
         if stopping {
             entry["stopped_at"] = json!(row.stopped_at);
         }
-        if let Some(shared) = effects.shared_view(db, &row) {
+        if let Some(shared) = shared_view(db, &row, effects)? {
             if let SharedView::Member { server_alive, .. } = &shared {
                 entry["alive"] = json!(row.pid == me && *server_alive);
             }

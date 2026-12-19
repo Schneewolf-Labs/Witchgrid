@@ -678,3 +678,28 @@ order and checked capacity arithmetic matched within the typed boundary.
 All 43 source invocations/151 assertions passed (42/148 inherited).
 [Result](target/witchgrid-capacity-compose/result.md).
 Author evidence pending independent review.
+
+## Independent shared server capacity publication (2026-12-19)
+
+The replacement cursor records independent replay rc 0 and publication of
+`d0c550beb9e3f0b74fce2f35d09b3c117aea3ec4`. All 43 source invocations/151
+assertions, 157 Cargo tests (56 ignored), strict offline Clippy and formatting,
+storage and integrity checks passed. The 243-input manifests matched
+`51ca802b6f2746acb6e6e4ffe21aa4461d15ad1820eb2828a0ad78162766b65c`.
+
+## Private-fixture typed server listing composition
+
+The additive listing entry point uses the qualified typed server aggregation
+at the existing shared projection position, after VRAM validation. Member
+and null-role rows retain the supplied view callback. The existing listing
+entry point remains available. Parse and aggregation query errors terminate
+the listing with row identity. Gate 3 remains partial, within the existing
+typed private-fixture boundaries. Author validation and independent review
+pending.
+
+Author replay rc 0: six combined pinned source cases matched complete
+listing output, lazy effects, error prefixes and storage immutability.
+All 44 source invocations/154 assertions passed (43/151 inherited);
+158 Cargo tests passed/57 ignored, formatting and strict offline locked
+Clippy passed. [Result](target/witchgrid-list-compose/result.md).
+Independent review pending.
