@@ -703,3 +703,35 @@ All 44 source invocations/154 assertions passed (43/151 inherited);
 158 Cargo tests passed/57 ignored, formatting and strict offline locked
 Clippy passed. [Result](target/witchgrid-list-compose/result.md).
 Independent review pending.
+
+## Independent typed server listing publication (2026-12-19)
+
+The replacement cursor records independent replay rc 0 and publication of
+`f587bb2037ce56e513d3a42e8ebc59bc3c442f86`. All 44 actual-source
+invocations/154 assertions, 158 Cargo tests (57 ignored), formatting,
+strict locked offline default/inventory Clippy and storage/integrity
+checks passed. The 246-input pre/post manifests matched
+`e87cbbfe8f19a4dc6a6bcf92a8ce7a04237f537138407ede94418b067d365c85`.
+Merged runtime remains unverified.
+
+## Private-fixture typed server and member listing composition
+
+The additive combined listing entry point dispatches to qualified typed
+server aggregation and member discovery at the existing lazy shared-view
+projection after VRAM validation. Null-role rows bypass discovery.
+Member SQL, liveness and alias errors retain row identity and the original
+supplied error type. Server parse and member effects remain supplied,
+including caught adapter acquisition/path refusals. Existing listing
+interfaces and the qualified typed input bounds apply. Gate 3 partial.
+Author validation and independent review pending.
+
+Author replay rc 0, eight combined cases against the unchanged pinned
+list_services/shared_view/capacity bodies. Complete listing, group/alias/
+adapter projection, null-role and stopped-row laziness, latest failed
+server, absent server, liveness and alias refusal, member VRAM precedence,
+server parse refusal and empty selection matched. Separate reopened
+read-only database hashes and schema/row snapshots matched.
+45 source invocations/157 assertions passed (44/154 inherited);
+159 Cargo tests passed/58 ignored; formatting and both strict locked
+offline Clippy targets passed. [Result](target/witchgrid-list-member/result.md).
+Independent review pending.

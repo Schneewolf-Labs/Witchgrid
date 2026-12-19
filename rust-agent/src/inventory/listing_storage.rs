@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::{
     member_capacity::MemberIntent,
     row_binary::{NonStringBinary, row_binary},
+    shared_member::{MemberDiscoveryEffects, MemberDiscoveryError, discover_shared_member},
     shared_server::{ServerAggregationError, ServerProfile, aggregate_shared_server_with_intents},
     vram_storage::{VramReadError, read_vram},
 };
@@ -150,6 +151,23 @@ impl<E> From<ListingError> for ListingCompositionError<E> {
     }
 }
 
+/// Errors from the combined typed listing entry point. Retain independent
+/// supplied server parse and member discovery error types.
+#[derive(Debug)]
+pub enum ListingDiscoveryError<S, M> {
+    Composition(ListingCompositionError<S>),
+    Member {
+        id: String,
+        error: MemberDiscoveryError<M>,
+    },
+}
+
+impl<S, M> From<ListingError> for ListingDiscoveryError<S, M> {
+    fn from(error: ListingError) -> Self {
+        Self::Composition(error.into())
+    }
+}
+
 fn gpu_pins(raw: Option<&str>) -> Option<Vec<i32>> {
     let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
         return Some(Vec::new());
@@ -186,20 +204,64 @@ pub fn list_services_with_intents<S: ListingEffects, E>(
 ) -> Result<Vec<Value>, ListingCompositionError<E>> {
     list_services_using(db, effects, |db, row, effects| {
         if row.share_role.as_deref() == Some("server") {
-            aggregate_shared_server_with_intents(
-                db,
-                row.share_key.as_deref(),
-                row.profile_json.as_deref(),
-                |raw| parse(effects, raw),
-            )
-            .map(Some)
-            .map_err(|error| ListingCompositionError::Server {
-                id: row.id.clone(),
-                error,
-            })
+            listing_server(db, row, effects, &mut parse).map(Some)
         } else {
             Ok(effects.shared_view(db, row))
         }
+    })
+}
+
+/// Compose both qualified shared branches at the lazy shared projection
+/// point. Null-role rows return no shared view without invoking discovery
+/// effects. Listing, server aggregation and member discovery fixture bounds
+/// all apply. Both existing supplied-view listing interfaces are retained.
+pub fn list_services_with_discovery<S: ListingEffects + MemberDiscoveryEffects, E>(
+    db: &rusqlite::Connection,
+    effects: &mut S,
+    mut parse: impl FnMut(
+        &mut S,
+        Option<&str>,
+    ) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
+) -> Result<Vec<Value>, ListingDiscoveryError<E, S::Error>> {
+    list_services_using(db, effects, |db, row, effects| {
+        if row.share_role.as_deref() == Some("server") {
+            listing_server(db, row, effects, &mut parse)
+                .map(Some)
+                .map_err(ListingDiscoveryError::Composition)
+        } else {
+            discover_shared_member(
+                db,
+                row.share_role.as_deref(),
+                row.share_key.as_deref(),
+                row.profile_json.as_deref(),
+                effects,
+            )
+            .map_err(|error| ListingDiscoveryError::Member {
+                id: row.id.clone(),
+                error,
+            })
+        }
+    })
+}
+
+fn listing_server<S, E>(
+    db: &rusqlite::Connection,
+    row: &ListingRow,
+    effects: &mut S,
+    parse: &mut impl FnMut(
+        &mut S,
+        Option<&str>,
+    ) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
+) -> Result<SharedView, ListingCompositionError<E>> {
+    aggregate_shared_server_with_intents(
+        db,
+        row.share_key.as_deref(),
+        row.profile_json.as_deref(),
+        |raw| parse(effects, raw),
+    )
+    .map_err(|error| ListingCompositionError::Server {
+        id: row.id.clone(),
+        error,
     })
 }
 

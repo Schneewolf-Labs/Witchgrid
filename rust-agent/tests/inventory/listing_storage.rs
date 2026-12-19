@@ -268,3 +268,6 @@ mod listing_shared;
 
 #[path = "listing_compose.rs"]
 mod listing_compose;
+
+#[path = "listing_member.rs"]
+mod listing_member;

@@ -3547,3 +3547,53 @@ whitespace checks passed. `cargo_rc=0 totals_rc=0 validation_failures=0`.
 Author evidence appended after the replay-time snapshot; independent
 maintainer diff review and private replay are the immediate next stage.
 Gate 3 remains partial.
+
+## Independent typed server listing publication (2026-12-19)
+
+Per the replacement cursor, HEAD `f587bb2037ce56e513d3a42e8ebc59bc3c442f86`
+was independently replayed rc 0 and published. Formatting, strict locked
+offline default/inventory Clippy, full Cargo tests (158 passed, 57 ignored)
+and all 44 actual-source invocations/154 assertions passed. Storage and
+integrity checks passed. The 246-input pre/post manifests matched
+`e87cbbfe8f19a4dc6a6bcf92a8ce7a04237f537138407ede94418b067d365c85`.
+Evidence: `reviews/witchgrid-list-compose-maintainer-replay.sh` and
+`reviews/witchgrid-list-compose-maintainer-artifacts/`. Cursor records
+a clean trial merge with fetched main; merged runtime remains unverified.
+
+## Private-fixture typed server and member listing composition
+
+Starting HEAD `f587bb2037ce56e513d3a42e8ebc59bc3c442f86`.
+The additive `list_services_with_discovery` entry point reuses the typed
+server and member implementations at the existing lazy shared projection.
+Both prior listing interfaces remain available. The new error type retains
+row identity and independent supplied server parse and member effect error
+types. Null roles and skipped/invalid rows avoid discovery; caught adapter
+refusals and member liveness/alias ordering follow the qualified helpers.
+Author validation and independent review pending. Gate 3 partial.
+
+Author replay finished 2026-12-19T17:40:51Z, rc 0, private scratch
+`/tmp/witchgrid-list-member.dE15QBuZ`. Formatting, strict locked offline
+default/inventory Clippy and full locked offline Cargo tests passed
+(159 passed, 58 ignored). All 45 actual-source invocations/157 assertions
+passed, retaining all 44/154 inherited. Eight combined cases matched
+complete listings, supplied effects and error prefixes, including partial
+adapter iteration and acquisition refusal, failed/latest and missing
+servers, nullable metadata, alias/liveness refusal, member VRAM overflow
+precedence, server parse refusal and empty selection. Separate reopened
+read-only SQLite bytes and row/schema snapshots matched. The starting
+246-input manifest verified
+`e87cbbfe8f19a4dc6a6bcf92a8ce7a04237f537138407ede94418b067d365c85`;
+249-input replay pre/post manifests matched
+`5ee931c2a9f69841ecfdbcdf628563f76cd02e4848534cf900366a45d64fb555`.
+Historical document prefixes, replay-time document hashes, tracked non-Rust
+integrity and whitespace checks passed. `cargo_rc=0 totals_rc=0
+validation_failures=0`. Initial replay rc 1 was a registration name typo in
+the newly added manifest verifier, corrected before the complete replay;
+evidence retained under `target/witchgrid-list-member/attempt1/`.
+No sandbox denial observed.
+[Replay](target/witchgrid-list-member/replay.sh) ·
+[Log](target/witchgrid-list-member/replay.log) ·
+[Exit status](target/witchgrid-list-member/replay.rc) ·
+[Result](target/witchgrid-list-member/result.md).
+Author evidence appended after replay-time snapshot. Independent maintainer
+diff review and private replay are the immediate next stage. Gate 3 partial.

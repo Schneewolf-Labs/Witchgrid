@@ -1,0 +1,10 @@
+{
+  "success": "",
+  "missing-server": "update services set share_key = null, profile_json = '{\"fixture\":\"malformed\"}' where id = 'member-other'",
+  "failed-newest": "update services set share_key = 'key', started_at = '2025-01-19' where id = 'failed'",
+  "member-alias-refusal": "",
+  "member-liveness-refusal": "",
+  "member-vram-first": "update services set vram_json = '{\"2\":2147483647,\"0\":1,\"1\":-1}' where id = 'linger-member'",
+  "server-parse-refusal": "update services set profile_json = '{\"fixture\":\"parse-refusal\"}' where id = 'server'",
+  "empty": "delete from services where state != 'dead'"
+}
