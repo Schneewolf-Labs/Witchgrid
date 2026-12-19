@@ -3765,3 +3765,4 @@ Differential (2026-12-19, v0.9.7 oracle, fake tools on private PATH): `LlamaInst
 Oracle findings: prebuilt target dirs are 0755 (Rust first created 0775; fixed); `recent_jobs` ties keep insertion order, so the test asserts newest-first then compares by id; non-string tags are coerced and `../x` escapes the root (Rust 400, asserted).
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` clean; `cargo test` 229 passed, 0 failed (60 ignored).
 
+Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::io::Error` (strerror_r) instead of `unsafe` `strerror` on worker threads; same text (unit-asserted). Supervisor rerun: fmt/clippy clean, `cargo test` 229 passed/0 failed; sanitized oracle 14 classes (4 install + 10 regression incl. Unmatched/InboundAuth) → 27 OK, 164 s; hemlock_parity.py diff +472/-0.
