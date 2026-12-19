@@ -3,6 +3,7 @@
 pub mod amd;
 pub mod app_claims;
 pub mod attributed_compose;
+pub mod binary_compose;
 pub mod binary_lingering;
 pub mod cmdline;
 pub mod compute_apps;

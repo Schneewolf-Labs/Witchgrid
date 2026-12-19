@@ -28,6 +28,8 @@ mod amd_command;
 mod app_claims;
 #[path = "inventory/attributed_compose.rs"]
 mod attributed_compose;
+#[path = "inventory/binary_compose.rs"]
+mod binary_compose;
 #[path = "inventory/binary_lingering.rs"]
 mod binary_lingering;
 #[cfg(target_os = "linux")]
