@@ -3,6 +3,8 @@ mod declaration;
 mod engine;
 mod installs;
 mod intent;
+mod lora_proxy;
+mod lora_share;
 mod models;
 mod port_check;
 mod process;
@@ -219,9 +221,23 @@ async fn run_agent(
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
     let addr = listener.local_addr()?;
     let (canonical, extra_dirs) = witchgrid_rust_agent::inventory::linux::model_dirs_from_env()?;
+    let mut agent = Supervisor::open(
+        capabilities,
+        data,
+        declarations,
+        home.clone(),
+        node,
+        addr.port(),
+    )?;
+    agent.set_proxy_host(host);
+    // v0.9.7 re-binds shared-LoRA member ports first thing, before the slow
+    // boot steps: the shared server survived, only the proxies went down.
+    let rebound = agent.ensure_member_proxies()?;
+    if rebound > 0 {
+        eprintln!("[agent] re-bound {rebound} shared-LoRA member port(s)");
+    }
     // v0.9.7 probes engines and scans models before its first /register.
     let engines = witchgrid_rust_agent::capabilities::Capabilities::probe(&home.to_string_lossy());
-    let mut agent = Supervisor::open(capabilities, data, declarations, home, node, addr.port())?;
     agent.boot_catalog(engines, canonical, extra_dirs)?;
     if let Some(registration) = &mut registration {
         registration.send(agent.registration().ok()).await;

@@ -310,6 +310,31 @@ pub(crate) fn storage_float(value: f64) -> String {
     general_float(value, 17)
 }
 
+/// Hemlock `"" + f64`: `%.15g`, with `.0` appended to integral spellings.
+pub(crate) fn concat_float(value: f64) -> String {
+    if !value.is_finite() {
+        return if value.is_nan() {
+            "nan".to_owned()
+        } else if value > 0.0 {
+            "inf".to_owned()
+        } else {
+            "-inf".to_owned()
+        };
+    }
+    let mut text = general_float(value, 15);
+    if !text.contains(['.', 'e']) {
+        text.push_str(".0");
+    }
+    text
+}
+
+/// Hemlock `stringify(parse(json))` of one JSON value, members in order.
+pub(crate) fn hemlock_json(raw: &RawValue) -> serde_json::Result<String> {
+    let mut out = String::new();
+    parse_value(raw, Some(&mut out), 0)?;
+    Ok(out)
+}
+
 fn key_prefix(key: &str) -> &str {
     key.split_once('\0').map_or(key, |(prefix, _)| prefix)
 }

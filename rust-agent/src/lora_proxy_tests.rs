@@ -1,0 +1,415 @@
+//! The member proxy against an in-test upstream and a private SQLite file.
+
+use super::*;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use tokio::sync::mpsc;
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+struct Lab {
+    root: PathBuf,
+    db: PathBuf,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "witchgrid-proxy-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let db = root.join("agent.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "create table services (id text primary key, profile text, model_path text, pid integer,
+             port integer, log_path text, args_json text, started_at text, profile_json text,
+             state text, share_key text, share_role text);",
+        )
+        .unwrap();
+        Self { root, db }
+    }
+
+    fn insert(&self, id: &str, role: &str, port: u16, pid: u32, profile: &str, state: &str) {
+        Connection::open(&self.db)
+            .unwrap()
+            .execute(
+                "insert into services (id, profile, model_path, pid, port, log_path, args_json,
+                 started_at, profile_json, state, share_key, share_role)
+                 values (?, 'p', '/m', ?, ?, '/l', '[]', datetime('now'), ?, ?, 'g#k', ?)",
+                rusqlite::params![id, pid, port, profile, state, role],
+            )
+            .unwrap();
+    }
+
+    fn set_state(&self, id: &str, state: &str) {
+        Connection::open(&self.db)
+            .unwrap()
+            .execute("update services set state = ? where id = ?", [state, id])
+            .unwrap();
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+const SERVER: &str =
+    r#"{"binary":"llama-server","__shared_server":{"adapters":["/a.gguf","/b.gguf"]}}"#;
+const MEMBER: &str =
+    r#"{"share_group":"g","lora":[{"path":"/b.gguf","scale":0.5}],"extra_flags":["-a","bee"]}"#;
+const PLAIN: &str = r#"{"share_group":"g","extra_flags":["--jinja"]}"#;
+
+/// What the upstream saw: the request head and body.
+type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// A one-shot-per-connection upstream: records each request, then answers
+/// with `reply(head)`. `/sse` writes one frame, waits for `gate`, then ends.
+async fn upstream(seen: Seen, mut gate: mpsc::Receiver<()>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0; 4096];
+            let (head, body) = loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(end) = find(&buf, b"\r\n\r\n") {
+                    let head = String::from_utf8(buf[..end].to_vec()).unwrap();
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .map_or(0, |n| n.parse::<usize>().unwrap());
+                    while buf.len() < end + 4 + length {
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    break (head, buf[end + 4..].to_vec());
+                }
+            };
+            seen.lock().unwrap().push((head.clone(), body));
+            if head.starts_with("POST /sse ") {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: one\n\n",
+                    )
+                    .await
+                    .unwrap();
+                gate.recv().await;
+                stream.write_all(b"data: two\n\n").await.unwrap();
+            } else if head.starts_with("GET /v1/models ") {
+                let body = r#"{"object":"list","data":[{"id":"/m","x":1.0}]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    port
+}
+
+async fn send(port: u16, request: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let mut out = Vec::new();
+    // A port that closes on a pending request resets the connection.
+    let _ = stream.read_to_end(&mut out).await;
+    out
+}
+
+fn body_of(response: &[u8]) -> String {
+    let at = find(response, b"\r\n\r\n").unwrap();
+    String::from_utf8(response[at + 4..].to_vec()).unwrap()
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+struct Running {
+    lab: Lab,
+    seen: Seen,
+    gate: mpsc::Sender<()>,
+    port: u16,
+    task: JoinHandle<()>,
+}
+
+async fn running(member_profile: &str) -> Running {
+    let lab = Lab::new();
+    let seen = Seen::default();
+    let (gate, rx) = mpsc::channel(1);
+    let upstream_port = upstream(seen.clone(), rx).await;
+    lab.insert("SERVER0001", "server", upstream_port, 1, SERVER, "running");
+    let port = free_port();
+    lab.insert(
+        "MEMBER0001",
+        "member",
+        port,
+        std::process::id(),
+        member_profile,
+        "running",
+    );
+    let task = start(
+        &Handle::current(),
+        "127.0.0.1".parse().unwrap(),
+        lab.db.clone(),
+        "MEMBER0001",
+        port,
+    )
+    .unwrap();
+    Running {
+        lab,
+        seen,
+        gate,
+        port,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn generation_posts_get_the_member_selection_as_the_last_key() {
+    let r = running(MEMBER).await;
+    let body = br#"{"prompt":"hi","lora":[{"id":1,"scale":9}]}"#;
+    let request = format!(
+        "POST /completion?q=1 HTTP/1.1\r\nHost: client\r\nX-Test: abc\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let response = send(r.port, &[request.as_bytes(), body].concat()).await;
+    assert_eq!(body_of(&response), "ok");
+    let seen = r.seen.lock().unwrap().clone();
+    let (head, forwarded) = &seen[0];
+    let expected = br#"{"prompt":"hi","lora":[{"id":1,"scale":9}],"lora":[{"id":0,"scale":0.0},{"id":1,"scale":0.5}]}"#;
+    assert_eq!(forwarded, expected);
+    assert_eq!(
+        head,
+        &format!(
+            "POST /completion?q=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Test: abc\r\nContent-Length: {}\r\nConnection: close",
+            r.lab_upstream_port(),
+            expected.len()
+        )
+    );
+    r.task.abort();
+}
+
+impl Running {
+    fn lab_upstream_port(&self) -> u16 {
+        Connection::open(&self.lab.db)
+            .unwrap()
+            .query_row(
+                "select port from services where id = 'SERVER0001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn bodyless_generation_and_chunked_expect_bodies_are_pinned() {
+    let r = running(PLAIN).await;
+    send(r.port, b"POST /v1/chat/completions HTTP/1.0\r\n\r\n").await;
+    let chunked =
+        b"POST /completion HTTP/1.1\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n\
+        4;ext=1\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\nTrailer: x\r\n\r\n";
+    let response = send(r.port, chunked).await;
+    assert!(response.starts_with(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK"));
+    let tokenize = "{\"content\":\"héllo\"}  ";
+    let request = format!(
+        "POST /tokenize HTTP/1.1\r\nContent-Length: {}\r\n\r\n{tokenize}",
+        tokenize.len()
+    );
+    send(r.port, request.as_bytes()).await;
+    let seen = r.seen.lock().unwrap().clone();
+    assert!(
+        seen[0]
+            .0
+            .starts_with("POST /v1/chat/completions HTTP/1.0\r\n")
+    );
+    let none = br#"{"lora":[{"id":0,"scale":0.0},{"id":1,"scale":0.0}]}"#;
+    assert_eq!(seen[0].1, none);
+    assert_eq!(
+        seen[1].1,
+        br#"{"a":1,"lora":[{"id":0,"scale":0.0},{"id":1,"scale":0.0}]}"#
+    );
+    // A non-generation body passes through byte-identical.
+    assert_eq!(seen[2].1, tokenize.as_bytes());
+    r.task.abort();
+}
+
+#[tokio::test]
+async fn alias_rewrite_and_raw_passthrough_without_alias() {
+    let r = running(MEMBER).await;
+    let response = send(r.port, b"GET /v1/models HTTP/1.1\r\n\r\n").await;
+    let text = String::from_utf8(response).unwrap();
+    let body = r#"{"object":"list","data":[{"id":"bee","x":1}]}"#;
+    assert_eq!(
+        text,
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    );
+    r.task.abort();
+    let r = running(PLAIN).await;
+    let response = send(r.port, b"GET /v1/models HTTP/1.1\r\n\r\n").await;
+    assert!(
+        String::from_utf8(response)
+            .unwrap()
+            .ends_with(r#"{"id":"/m","x":1.0}]}"#)
+    );
+    r.task.abort();
+}
+
+#[tokio::test]
+async fn sse_relays_each_chunk_before_upstream_finishes() {
+    let r = running(MEMBER).await;
+    let mut client = TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+    client
+        .write_all(b"POST /sse HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    let mut chunk = [0; 1024];
+    // The first frame must arrive while the upstream is still blocked.
+    while find(&got, b"data: one\n\n").is_none() {
+        let n = timeout(Duration::from_secs(5), client.read(&mut chunk))
+            .await
+            .expect("first frame relayed before upstream finished")
+            .unwrap();
+        assert_ne!(n, 0);
+        got.extend_from_slice(&chunk[..n]);
+    }
+    assert!(find(&got, b"data: two").is_none());
+    r.gate.send(()).await.unwrap();
+    client.read_to_end(&mut got).await.unwrap();
+    assert!(got.ends_with(b"data: one\n\ndata: two\n\n"));
+    r.task.abort();
+}
+
+#[tokio::test]
+async fn blocked_probe_stopped_and_loading_answers() {
+    let r = running(MEMBER).await;
+    let response = send(
+        r.port,
+        b"POST /lora-adapters HTTP/1.1\r\nContent-Length: 2\r\n\r\n[]",
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+    assert!(body_of(&response).starts_with(r#"{"error":"POST /lora-adapters is disabled"#));
+    let response = send(r.port, b"POST /slots/0?action=restore HTTP/1.1\r\n\r\n").await;
+    assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+    // Members cannot mutate adapters: nothing reached the upstream.
+    assert!(r.seen.lock().unwrap().is_empty());
+
+    let response = send(
+        r.port,
+        format!("GET {PROBE_PATH} HTTP/1.1\r\n\r\n").as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        body_of(&response),
+        format!(
+            "{{\"member_id\":\"MEMBER0001\",\"agent_pid\":{}}}",
+            std::process::id()
+        )
+    );
+
+    r.lab.set_state("SERVER0001", "stopped");
+    let response = send(r.port, b"GET /health HTTP/1.1\r\n\r\n").await;
+    let loading = r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error","witchgrid":"shared llama-server for this member is not running"}}"#;
+    assert_eq!(
+        String::from_utf8(response).unwrap(),
+        format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{loading}",
+            loading.len()
+        )
+    );
+    let response = send(r.port, b"POST /lora-adapters HTTP/1.1\r\n\r\n").await;
+    assert!(response.starts_with(b"HTTP/1.1 403 "));
+
+    r.lab.set_state("MEMBER0001", "stopped");
+    let response = send(r.port, b"GET /health HTTP/1.1\r\n\r\n").await;
+    // The accept loop sees the member is no longer ours and closes the port.
+    assert!(response.is_empty() || response.starts_with(b"HTTP/1.1 503"));
+    timeout(Duration::from_secs(3), r.task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn malformed_requests() {
+    let r = running(MEMBER).await;
+    let response = send(
+        r.port,
+        b"POST /completion HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+    )
+    .await;
+    assert_eq!(body_of(&response), r#"{"error":"bad chunk size 'zz'"}"#);
+    let response = send(
+        r.port,
+        b"POST /completion HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n",
+    )
+    .await;
+    assert_eq!(body_of(&response), r#"{"error":"body too large"}"#);
+    let response = send(r.port, b"GARBAGE\r\n\r\n").await;
+    assert!(response.is_empty());
+    r.task.abort();
+}
+
+#[tokio::test]
+async fn unreachable_upstream_reports_loading() {
+    let lab = Lab::new();
+    lab.insert("SERVER0001", "server", free_port(), 1, SERVER, "running");
+    let port = free_port();
+    lab.insert(
+        "MEMBER0001",
+        "member",
+        port,
+        std::process::id(),
+        MEMBER,
+        "running",
+    );
+    let task = start(
+        &Handle::current(),
+        "127.0.0.1".parse().unwrap(),
+        lab.db.clone(),
+        "MEMBER0001",
+        port,
+    )
+    .unwrap();
+    let response = send(port, b"GET /health HTTP/1.1\r\n\r\n").await;
+    assert!(
+        body_of(&response)
+            .ends_with(r#""witchgrid":"shared llama-server not accepting connections yet"}}"#)
+    );
+    // A second bind of the same member port fails synchronously.
+    assert!(
+        start(
+            &Handle::current(),
+            "127.0.0.1".parse().unwrap(),
+            lab.db.clone(),
+            "MEMBER0001",
+            port
+        )
+        .is_err()
+    );
+    task.abort();
+}

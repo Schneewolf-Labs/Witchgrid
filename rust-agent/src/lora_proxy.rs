@@ -1,0 +1,689 @@
+//! v0.9.7 `agent/lora_proxy.hml`: the member-port proxy for shared-base
+//! LoRA serving. A sharing profile keeps its own port; the agent listens
+//! there and forwards every request to the shared llama-server on
+//! loopback, byte for byte, except:
+//!   - generation POSTs with a JSON-object body get the member's `lora`
+//!     selection appended (override policy, `lora_share::inject_lora`)
+//!   - GET /v1/models, /models, /props are rewritten to the member's alias
+//!   - POST /lora-adapters and POST /slots/* are refused (403)
+//!   - GET /__witchgrid/lora-proxy is answered here (liveness probe)
+//!
+//! HTTP/1.1 at the byte level: the request head is rebuilt (hop-by-hop
+//! headers dropped, `Connection: close`, a fresh Content-Length) and the
+//! response is relayed as it arrives, so chunked framing and SSE pass
+//! through unbuffered. One request per connection. State is read from
+//! SQLite on every request (member row → server row), so a shared server
+//! restart is picked up by the very next request.
+
+use crate::lora_share::{
+    blocked_reason, concat, inject_lora, is_alias_rewrite, is_injectable, profile_adapters,
+    profile_alias, rewrite_alias_json, selection_for, selection_json, strip_query, to_i32,
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::{Value, json};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+pub const PROBE_PATH: &str = "/__witchgrid/lora-proxy";
+
+const READ_CHUNK: usize = 65536;
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(1800);
+const MAX_HEADER_BYTES: usize = 65536;
+const MAX_BODY_BYTES: usize = 67_108_864;
+const HOP_BY_HOP: [&[u8]; 10] = [
+    b"connection",
+    b"keep-alive",
+    b"proxy-connection",
+    b"transfer-encoding",
+    b"te",
+    b"trailer",
+    b"upgrade",
+    b"content-length",
+    b"host",
+    b"expect",
+];
+
+/// Per-member constants shared by the accept loop and its workers.
+struct Member {
+    db: PathBuf,
+    id: String,
+    agent_pid: u32,
+}
+
+/// Bind the member port and serve it on a task owned by the agent. The
+/// bind happens here, synchronously, so a port that can't be bound is the
+/// caller's error (a spawn error at join time).
+pub fn start(
+    handle: &Handle,
+    bind: IpAddr,
+    db: PathBuf,
+    id: &str,
+    port: u16,
+) -> io::Result<JoinHandle<()>> {
+    let listener = std::net::TcpListener::bind(SocketAddr::new(bind, port))?;
+    listener.set_nonblocking(true)?;
+    let listener = {
+        let _runtime = handle.enter();
+        TcpListener::from_std(listener)?
+    };
+    let member = Arc::new(Member {
+        db,
+        id: id.to_owned(),
+        agent_pid: std::process::id(),
+    });
+    eprintln!("[lora-proxy] member {} listening on :{port}", short(id));
+    Ok(handle.spawn(accept_loop(listener, member, port)))
+}
+
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+async fn accept_loop(listener: TcpListener, member: Arc<Member>, port: u16) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                if !still_ours(&member).await {
+                    break;
+                }
+                let member = member.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = handle_one(stream, &member).await {
+                        eprintln!("[lora-proxy] {}: {error}", short(&member.id));
+                    }
+                });
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if !still_ours(&member).await {
+                    break;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "[lora-proxy] member {} port {port} closed",
+        short(&member.id)
+    );
+}
+
+fn open_db(path: &PathBuf) -> rusqlite::Result<Connection> {
+    // Read-write without create: the agent's database must already exist,
+    // and only selects run here.
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    Ok(db)
+}
+
+async fn blocking<T: Send + 'static>(
+    member: &Arc<Member>,
+    work: impl FnOnce(&Member, &Connection) -> rusqlite::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let member = member.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = open_db(&member.db)?;
+        work(&member, &db)
+    })
+    .await
+    .map_err(io::Error::other)?
+    .map_err(io::Error::other)
+}
+
+/// `member_still_ours`: the member row is running and its pid is ours. A
+/// database error keeps serving (the next request reports it).
+async fn still_ours(member: &Arc<Member>) -> bool {
+    blocking(member, |m, db| {
+        let pid: Option<i64> = db
+            .query_row(
+                "select pid from services where id = ? and state = 'running' and share_role = 'member'",
+                [&m.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(pid == Some(i64::from(m.agent_pid)))
+    })
+    .await
+    .unwrap_or(true)
+}
+
+enum Context {
+    Stopped,
+    NoServer,
+    Ready {
+        port: u16,
+        selection: String,
+        alias: Option<String>,
+    },
+}
+
+fn parse_or_null(text: Option<String>) -> Value {
+    text.and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// `member_context`: where the shared server is and what to inject.
+fn member_context(member: &Member, db: &Connection) -> rusqlite::Result<Result<Context, String>> {
+    let row: Option<(Option<String>, Option<String>)> = db
+        .query_row(
+            "select id, profile, port, profile_json, share_key, pid from services \
+             where id = ? and state = 'running' and share_role = 'member'",
+            [&member.id],
+            |row| Ok((row.get(3)?, row.get(4)?)),
+        )
+        .optional()?;
+    let Some((profile_json, key)) = row else {
+        return Ok(Ok(Context::Stopped));
+    };
+    let profile = parse_or_null(profile_json);
+    let server: Option<(i64, Option<String>)> = db
+        .query_row(
+            "select id, port, pid, profile_json from services \
+             where share_key = ? and share_role = 'server' and state = 'running' \
+             order by started_at desc limit 1",
+            [&key],
+            |row| Ok((row.get(1)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((port, server_json)) = server else {
+        return Ok(Ok(Context::NoServer));
+    };
+    let server_profile = parse_or_null(server_json);
+    let adapters: Vec<String> = server_profile["__shared_server"]["adapters"]
+        .as_array()
+        .map(|items| items.iter().map(concat).collect())
+        .unwrap_or_default();
+    let mine = profile_adapters(&profile).unwrap_or_default();
+    let alias = match profile_alias(&profile) {
+        Ok(alias) => alias,
+        Err(error) => return Ok(Err(error)),
+    };
+    Ok(Ok(Context::Ready {
+        port: u16::try_from(port).unwrap_or(0),
+        selection: selection_json(&selection_for(&adapters, &mine)),
+        alias,
+    }))
+}
+
+// ── request parsing ─────────────────────────────────────────────────
+
+struct Header {
+    name: Vec<u8>,
+    key: Vec<u8>,
+    value: Vec<u8>,
+}
+
+struct Request {
+    method: String,
+    target: String,
+    raw_target: Vec<u8>,
+    version: Vec<u8>,
+    headers: Vec<Header>,
+    body: Vec<u8>,
+    has_body: bool,
+}
+
+struct Reader<'a> {
+    stream: &'a mut TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl Reader<'_> {
+    async fn fill(&mut self) -> bool {
+        if self.eof {
+            return false;
+        }
+        let mut chunk = vec![0; READ_CHUNK];
+        match timeout(CLIENT_TIMEOUT, self.stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => {
+                self.buf.extend_from_slice(&chunk[..n]);
+                true
+            }
+            _ => {
+                self.eof = true;
+                false
+            }
+        }
+    }
+
+    async fn line(&mut self) -> Result<Option<Vec<u8>>, String> {
+        loop {
+            if let Some(at) = find(&self.buf[self.pos..], b"\r\n") {
+                let line = self.buf[self.pos..self.pos + at].to_vec();
+                self.pos += at + 2;
+                return Ok(Some(line));
+            }
+            if self.buf.len() - self.pos > MAX_HEADER_BYTES {
+                return Err("line too long".to_owned());
+            }
+            if !self.fill().await {
+                return Ok(None);
+            }
+        }
+    }
+
+    async fn need(&mut self, n: usize) -> bool {
+        while self.buf.len() - self.pos < n {
+            if !self.fill().await {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn trim(bytes: &[u8]) -> &[u8] {
+    let space = |b: &u8| b.is_ascii_whitespace() || *b == 0x0b;
+    let start = bytes.iter().position(|b| !space(b)).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !space(b))
+        .map_or(start, |i| i + 1);
+    &bytes[start..end.max(start)]
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn header<'a>(headers: &'a [Header], key: &[u8]) -> Option<&'a [u8]> {
+    headers
+        .iter()
+        .find(|h| h.key == key)
+        .map(|h| h.value.as_slice())
+}
+
+fn int(value: &[u8]) -> Result<i64, String> {
+    to_i32(&Value::String(text(value)))
+}
+
+fn parse_hex(digits: &[u8]) -> Result<usize, String> {
+    let mut value: usize = 0;
+    for digit in digits.to_ascii_lowercase() {
+        let d = match digit {
+            b'0'..=b'9' => digit - b'0',
+            b'a'..=b'f' => digit - b'a' + 10,
+            _ => return Err(format!("bad chunk size '{}'", text(digits))),
+        };
+        value = value.saturating_mul(16).saturating_add(usize::from(d));
+    }
+    Ok(value)
+}
+
+/// `read_request`: one request, or None when the client closed or sent a
+/// malformed head. Err carries the text of the release's 400 response.
+async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String> {
+    let mut rd = Reader {
+        stream,
+        buf: Vec::with_capacity(16384),
+        pos: 0,
+        eof: false,
+    };
+    let head_end = loop {
+        if let Some(at) = find(&rd.buf, b"\r\n\r\n") {
+            break at;
+        }
+        if rd.buf.len() > MAX_HEADER_BYTES || !rd.fill().await {
+            return Ok(None);
+        }
+    };
+    let head = rd.buf[..head_end].to_vec();
+    rd.pos = head_end + 4;
+    let mut lines = split_crlf(&head).into_iter();
+    let request_line: Vec<&[u8]> = lines
+        .next()
+        .unwrap_or_default()
+        .split(|&b| b == b' ')
+        .collect();
+    if request_line.len() < 3 {
+        return Ok(None);
+    }
+    let headers: Vec<Header> = lines
+        .filter_map(|line| {
+            let colon = line.iter().position(|&b| b == b':').filter(|&c| c > 0)?;
+            let name = trim(&line[..colon]).to_vec();
+            Some(Header {
+                key: name.to_ascii_lowercase(),
+                name,
+                value: trim(&line[colon + 1..]).to_vec(),
+            })
+        })
+        .collect();
+    let mut request = Request {
+        method: text(request_line[0]),
+        target: text(request_line[1]),
+        raw_target: request_line[1].to_vec(),
+        version: request_line[request_line.len() - 1].to_vec(),
+        body: Vec::new(),
+        has_body: false,
+        headers,
+    };
+    let lower = |key: &[u8]| header(&request.headers, key).map(<[u8]>::to_ascii_lowercase);
+    let chunked = lower(b"transfer-encoding").is_some_and(|te| find(&te, b"chunked").is_some());
+    let length = header(&request.headers, b"content-length").map(<[u8]>::to_vec);
+    let wants_body = chunked
+        || length
+            .as_deref()
+            .map(int)
+            .transpose()?
+            .is_some_and(|n| n > 0);
+    if wants_body && lower(b"expect").as_deref() == Some(b"100-continue") {
+        write_all(rd.stream, b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if chunked {
+        request.has_body = true;
+        loop {
+            let Some(size_line) = rd.line().await? else {
+                return Ok(None);
+            };
+            let digits = size_line.split(|&b| b == b';').next().unwrap_or_default();
+            let size = parse_hex(trim(digits))?;
+            if size == 0 {
+                // Trailers until the blank line.
+                while let Some(trailer) = rd.line().await? {
+                    if trailer.is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            if request.body.len().saturating_add(size) > MAX_BODY_BYTES {
+                return Err("body too large".to_owned());
+            }
+            if !rd.need(size + 2).await {
+                return Ok(None);
+            }
+            request
+                .body
+                .extend_from_slice(&rd.buf[rd.pos..rd.pos + size]);
+            rd.pos += size + 2;
+        }
+    } else if let Some(length) = length {
+        let n = int(&length)?;
+        if n > MAX_BODY_BYTES as i64 {
+            return Err("body too large".to_owned());
+        }
+        request.has_body = true;
+        if n > 0 {
+            let n = n as usize;
+            if !rd.need(n).await {
+                return Ok(None);
+            }
+            request.body.extend_from_slice(&rd.buf[rd.pos..rd.pos + n]);
+        }
+    }
+    Ok(Some(request))
+}
+
+// ── responses generated by the proxy itself ─────────────────────────
+
+async fn write_all(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
+    timeout(CLIENT_TIMEOUT, stream.write_all(data))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))?
+}
+
+async fn simple_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    write_all(stream, head.as_bytes()).await?;
+    write_all(stream, body.as_bytes()).await
+}
+
+/// The shape llama-server answers with while its model loads.
+async fn loading_response(stream: &mut TcpStream, why: &str) -> io::Result<()> {
+    let body = format!(
+        "{{\"error\":{{\"code\":503,\"message\":\"Loading model\",\"type\":\"unavailable_error\",\
+         \"witchgrid\":{}}}}}",
+        Value::String(why.to_owned())
+    );
+    simple_response(stream, 503, "Service Unavailable", &body).await
+}
+
+fn error_body(message: &str) -> String {
+    format!("{{\"error\":{}}}", Value::String(message.to_owned()))
+}
+
+// ── forwarding ──────────────────────────────────────────────────────
+
+fn build_head(request: &Request, port: u16, body_len: usize, send_length: bool) -> Vec<u8> {
+    // Keep an HTTP/1.0 client's version: llama-server frames its response
+    // for the version it's asked with.
+    let version: &[u8] = if request.version == b"HTTP/1.0" {
+        b"HTTP/1.0"
+    } else {
+        b"HTTP/1.1"
+    };
+    let mut head = Vec::new();
+    head.extend_from_slice(request.method.as_bytes());
+    head.push(b' ');
+    head.extend_from_slice(&request.raw_target);
+    head.push(b' ');
+    head.extend_from_slice(version);
+    head.extend_from_slice(format!("\r\nHost: 127.0.0.1:{port}\r\n").as_bytes());
+    for h in &request.headers {
+        if HOP_BY_HOP.contains(&h.key.as_slice()) {
+            continue;
+        }
+        head.extend_from_slice(&h.name);
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(&h.value);
+        head.extend_from_slice(b"\r\n");
+    }
+    if send_length {
+        head.extend_from_slice(format!("Content-Length: {body_len}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"Connection: close\r\n\r\n");
+    head
+}
+
+async fn upstream_read(up: &mut TcpStream, chunk: &mut [u8]) -> io::Result<usize> {
+    timeout(UPSTREAM_TIMEOUT, up.read(chunk))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream timed out"))?
+}
+
+/// `relay_with_alias`: buffer a small JSON response and rename the model.
+/// Anything unexpected (chunked, non-JSON, non-200) passes through raw.
+async fn relay_with_alias(
+    client: &mut TcpStream,
+    up: &mut TcpStream,
+    target: &str,
+    alias: &str,
+) -> io::Result<()> {
+    let mut raw = Vec::new();
+    let mut chunk = vec![0; READ_CHUNK];
+    loop {
+        match upstream_read(up, &mut chunk).await {
+            Ok(n) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+            _ => break,
+        }
+    }
+    let Some(head_end) = find(&raw, b"\r\n\r\n") else {
+        if !raw.is_empty() {
+            write_all(client, &raw).await?;
+        }
+        return Ok(());
+    };
+    let head = &raw[..head_end];
+    let lines: Vec<&[u8]> = split_crlf(head);
+    let ok = find(lines[0], b" 200").is_some()
+        && find(&head.to_ascii_lowercase(), b"transfer-encoding: chunked").is_none();
+    let rewritten = if ok {
+        std::str::from_utf8(&raw[head_end + 4..])
+            .ok()
+            .and_then(|body| rewrite_alias_json(target, body, alias))
+    } else {
+        None
+    };
+    let Some(body) = rewritten else {
+        return write_all(client, &raw).await;
+    };
+    let mut out = lines[0].to_vec();
+    out.extend_from_slice(b"\r\n");
+    for line in &lines[1..] {
+        let lower = line.to_ascii_lowercase();
+        if !lower.starts_with(b"content-length:") && !lower.starts_with(b"connection:") {
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(
+        format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    write_all(client, &out).await?;
+    write_all(client, body.as_bytes()).await
+}
+
+fn split_crlf(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while let Some(at) = find(&bytes[start..], b"\r\n") {
+        out.push(&bytes[start..start + at]);
+        start += at + 2;
+    }
+    out.push(&bytes[start..]);
+    out
+}
+
+async fn handle_one(mut client: TcpStream, member: &Arc<Member>) -> io::Result<()> {
+    let request = match read_request(&mut client).await {
+        Ok(Some(request)) => request,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            let _ = simple_response(&mut client, 400, "Bad Request", &error_body(&error)).await;
+            return Ok(());
+        }
+    };
+    if request.method == "GET" && strip_query(&request.target) == PROBE_PATH {
+        let body = json!({ "member_id": member.id, "agent_pid": member.agent_pid });
+        let body = format!(
+            "{{\"member_id\":{},\"agent_pid\":{}}}",
+            body["member_id"], body["agent_pid"]
+        );
+        return simple_response(&mut client, 200, "OK", &body).await;
+    }
+    let context = blocking(member, member_context)
+        .await?
+        .map_err(io::Error::other)?;
+    let (port, selection, alias) = match context {
+        Context::Stopped => {
+            return simple_response(
+                &mut client,
+                503,
+                "Service Unavailable",
+                &error_body("witchgrid: this shared-LoRA member was stopped"),
+            )
+            .await;
+        }
+        _ if blocked_reason(&request.method, &request.target).is_some() => {
+            let reason = blocked_reason(&request.method, &request.target).unwrap_or_default();
+            return simple_response(&mut client, 403, "Forbidden", &error_body(reason)).await;
+        }
+        Context::NoServer => {
+            return loading_response(
+                &mut client,
+                "shared llama-server for this member is not running",
+            )
+            .await;
+        }
+        Context::Ready {
+            port,
+            selection,
+            alias,
+        } => (port, selection, alias),
+    };
+
+    // Body: inject the selection into generation requests; anything else
+    // goes through as the exact bytes received.
+    let injectable = is_injectable(&request.method, &request.target);
+    let body_out = if request.has_body && !request.body.is_empty() {
+        let injected = injectable
+            .then(|| inject_lora(&request.body, &selection))
+            .flatten();
+        Some(injected.unwrap_or_else(|| request.body.clone()))
+    } else if injectable {
+        // Still pin the adapter so it never falls back to global scales.
+        Some(format!("{{\"lora\":{selection}}}").into_bytes())
+    } else {
+        None
+    };
+    let body_len = body_out.as_ref().map_or(0, Vec::len);
+    let send_length = body_out.is_some() || request.has_body;
+
+    let connect = timeout(
+        Duration::from_secs(10),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await;
+    let Ok(Ok(mut up)) = connect else {
+        return loading_response(
+            &mut client,
+            "shared llama-server not accepting connections yet",
+        )
+        .await;
+    };
+    let relay = async {
+        up.write_all(&build_head(&request, port, body_len, send_length))
+            .await?;
+        if let Some(body) = body_out.as_deref().filter(|b| !b.is_empty()) {
+            up.write_all(body).await?;
+        }
+        match alias.as_deref() {
+            Some(alias) if is_alias_rewrite(&request.method, &request.target) => {
+                relay_with_alias(&mut client, &mut up, &request.target, alias).await
+            }
+            _ => {
+                // Raw relay: bytes go out the moment they arrive (SSE).
+                let mut chunk = vec![0; READ_CHUNK];
+                loop {
+                    let n = upstream_read(&mut up, &mut chunk).await?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    write_all(&mut client, &chunk[..n]).await?;
+                }
+            }
+        }
+    };
+    // A client that went away or an upstream timeout ends the relay;
+    // closing upstream is what cancels the generation in llama-server.
+    let _: io::Result<()> = relay.await;
+    drop(up);
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "lora_proxy_tests.rs"]
+mod tests;

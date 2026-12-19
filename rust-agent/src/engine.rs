@@ -13,16 +13,16 @@ use std::path::Path;
 use std::process::Command;
 use witchgrid_rust_agent::capabilities::{Capabilities, Engine, Flags};
 
-/// Refusal of `share_group` profiles. v0.9.7 answers sharing problems
-/// with 409 and a `share: ` prefix; Rust does not implement shared LoRA.
-pub const SHARE_REFUSAL: &str = "share: shared-LoRA (share_group) profiles are not supported by the Rust agent; \
-     run this profile on a v0.9.7 agent or remove share_group";
+/// A `share_group` (member) profile never launches a process of its own:
+/// `Supervisor::join_shared` serves it through a shared server.
+pub const SHARE_REFUSAL: &str =
+    "share: share_group profiles join a shared server and are never launched directly";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlanError {
     /// 400 in v0.9.7 (any thrown message without a known marker).
     Bad(String),
-    /// 409, for the shared-LoRA refusal.
+    /// 409, for a member profile that reached the planner.
     Share,
 }
 
@@ -34,7 +34,8 @@ pub struct Plan {
     pub library_path: Option<String>,
 }
 
-/// v0.9.7 `is_sharing_profile` / `is_shared_server_profile`.
+/// v0.9.7 `is_sharing_profile || is_shared_server_profile`: a row whose
+/// profile has either is only supported with its `share_role`.
 pub fn is_sharing(profile: &Value) -> bool {
     let binary = &profile["binary"];
     let group = match &profile["share_group"] {
@@ -152,7 +153,7 @@ pub struct Request<'a> {
 /// Everything `spawn_service` decides before `posix_spawn`, in its order.
 pub fn plan(request: &Request<'_>, caps: &Capabilities, home: &str) -> Result<Plan, PlanError> {
     let profile = request.profile;
-    if is_sharing(profile) {
+    if crate::lora_share::is_sharing_profile(profile) {
         return Err(PlanError::Share);
     }
     let empty = Flags::default();
@@ -188,12 +189,17 @@ pub fn plan(request: &Request<'_>, caps: &Capabilities, home: &str) -> Result<Pl
             "0.0.0.0".to_owned(),
         ]);
     } else {
-        argv.extend([
-            "--port".to_owned(),
-            port,
-            "--host".to_owned(),
-            "0.0.0.0".to_owned(),
-        ]);
+        // A shared-LoRA server binds loopback only: members reach it
+        // through their proxies, which pin the adapter per request.
+        let host = if crate::lora_share::is_shared_server_profile(profile) {
+            match &profile["bind_host"] {
+                Value::Null => "127.0.0.1".to_owned(),
+                host => crate::lora_share::concat(host),
+            }
+        } else {
+            "0.0.0.0".to_owned()
+        };
+        argv.extend(["--port".to_owned(), port, "--host".to_owned(), host]);
         if !extra_flags.iter().any(|flag| flag == "--mmproj")
             && let Some(mmproj) = find_mmproj_sibling(request.model)
         {
@@ -609,13 +615,35 @@ mod tests {
             json!({"binary": "llama-server", "share_group": "g"}),
             json!({"share_group": "g"}),
             json!({"binary": "llama-server", "share_group": 1}),
-            json!({"binary": "llama-server", "__shared_server": {"key": "k"}}),
         ] {
             assert_eq!(
                 run(profile, "/m", None, &c, "/x").unwrap_err(),
                 PlanError::Share
             );
         }
+        // The shared server itself plans like any llama-server, bound to
+        // loopback (v0.9.7 `spawn_service` for `__shared_server` profiles).
+        let server = run(
+            json!({"binary": "llama-server", "__shared_server": {"key": "k"}}),
+            "/m",
+            None,
+            &c,
+            "/x",
+        )
+        .unwrap();
+        assert_eq!(
+            server.argv[server.argv.len() - 2..],
+            ["--host", "127.0.0.1"]
+        );
+        let server = run(
+            json!({"binary": "llama-server", "bind_host": "::1", "__shared_server": {}}),
+            "/m",
+            None,
+            &c,
+            "/x",
+        )
+        .unwrap();
+        assert_eq!(server.argv.last().unwrap(), "::1");
         // An empty group is not sharing, nor is a group on another engine.
         assert!(
             run(

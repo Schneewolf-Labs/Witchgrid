@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
@@ -83,7 +84,9 @@ pub struct Stop {
 #[derive(Serialize)]
 pub struct StopReport {
     id: String,
-    pid: i32,
+    /// Absent for a shared-LoRA member that stopped without its server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<i32>,
     found: bool,
     pub gone: bool,
     killed: bool,
@@ -91,6 +94,13 @@ pub struct StopReport {
     waited_s: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// v0.9.7 `stop_service_report` for shared-LoRA rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_stopped: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +143,11 @@ pub struct PendingStop {
     report: StopReport,
     managed: Option<Managed>,
     grace: Duration,
+    /// The row whose process group this stop terminates (None: a member
+    /// that left without stopping its server).
+    target: Option<String>,
+    /// Stopping a shared server stops every member of this share key.
+    members_of: Option<String>,
 }
 
 enum Observed {
@@ -155,6 +170,10 @@ pub struct Supervisor {
     stopping: HashSet<String>,
     rollback: Vec<(u16, Managed)>,
     catalog: Catalog,
+    /// Shared-LoRA member proxies owned by this agent: member id → port, task.
+    proxies: HashMap<String, (u16, tokio::task::JoinHandle<()>)>,
+    runtime: Option<tokio::runtime::Handle>,
+    proxy_host: IpAddr,
 }
 
 const MAX_RAPID_RESTARTS: u32 = 5;
@@ -196,7 +215,15 @@ impl Supervisor {
             stopping: HashSet::new(),
             rollback: Vec::new(),
             catalog: Catalog::default(),
+            proxies: HashMap::new(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            proxy_host: IpAddr::from([127, 0, 0, 1]),
         })
+    }
+
+    /// Member proxies bind the agent's own (loopback) host.
+    pub fn set_proxy_host(&mut self, host: IpAddr) {
+        self.proxy_host = host;
     }
 
     pub fn settings(&self, enabled: Option<bool>) -> Result<Value> {
@@ -336,6 +363,14 @@ impl Supervisor {
             .profile_name
             .unwrap_or_else(|| "<unnamed>".to_owned());
         let gpus = payload.gpus.or(pinned_gpus).unwrap_or_default();
+        if declaration.is_none() && crate::lora_share::is_sharing_profile(&payload.profile.value) {
+            // The release refuses a reserved port first; Rust also refuses an
+            // occupied one before starting or resizing any shared server.
+            self.check_placement(port, None, None)?;
+            let model = payload.model.expect("checked above");
+            let tensor_split = payload.tensor_split.map(|split| split.stored);
+            return self.join_shared(&name, payload.profile, model, port, gpus, tensor_split);
+        }
         let kind = match declaration {
             Some(declaration) => LaunchKind::Local(declaration),
             None => {
@@ -393,6 +428,12 @@ impl Supervisor {
     }
 
     fn observe(&mut self, row: &Row, kind: RowKind, profile: &Value) -> Result<Observed> {
+        if kind == RowKind::Member {
+            // Members are proxies inside the agent; their pid is ours.
+            return Ok(Observed::Unverified(
+                "shared-LoRA members have no process of their own".to_owned(),
+            ));
+        }
         // The stop worker exclusively owns the verified pidfd and child.
         // Keep the port reserved without recapturing a numeric PID.
         if self.stopping.contains(&row.id) {
@@ -445,6 +486,7 @@ impl Supervisor {
                         let port = vec![("PORT", row.port.to_string())];
                         (decl.hides_gpus(), decl.cwd, program, port)
                     }
+                    RowKind::Member => unreachable!("members return early"),
                     RowKind::Engine => {
                         // The release spawns engines in its own working
                         // directory, so a handoff peer shares the agent's.
@@ -510,32 +552,60 @@ impl Supervisor {
                 continue;
             };
             let binary = &profile["binary"];
-            if row.state == "failed" {
-                services.push(row.public("failed", false, binary));
+            let entry = if kind == RowKind::Member {
+                // v0.9.7 `list_services`: a member is never "stopping"; it is
+                // up when its proxy is this agent's and its server is up.
+                if row.state == "stopped" {
+                    continue;
+                }
+                let view = self.shared_view(&row)?;
+                let alive = i64::from(row.pid) == i64::from(std::process::id())
+                    && view["server_alive"] == true;
+                let binary = if binary.is_null() {
+                    json!("llama-server")
+                } else {
+                    binary.clone()
+                };
+                let mut value = row.public(&row.state, alive, &binary);
+                value["shared"] = view;
+                services.push(value);
                 continue;
-            }
-            let observed = self.observe(&row, kind, &profile)?;
-            match (row.state.as_str(), observed) {
-                ("stopped", Observed::Gone) => self.db.forget_identity(&row.id)?,
-                ("stopped", Observed::Unverified(reason)) => {
-                    // Legacy completed stops can leave stale PID numbers
-                    // behind. Leave their rows alone and withhold liveness.
-                    if self.db.identity(&row.id)?.is_some() {
-                        let mut value = row.public("stopping", false, binary);
+            } else if row.state == "failed" {
+                Some(row.public("failed", false, binary))
+            } else {
+                match (row.state.as_str(), self.observe(&row, kind, &profile)?) {
+                    ("stopped", Observed::Gone) => {
+                        self.db.forget_identity(&row.id)?;
+                        None
+                    }
+                    ("stopped", Observed::Unverified(reason)) => {
+                        // Legacy completed stops can leave stale PID numbers
+                        // behind. Leave their rows alone and withhold liveness.
+                        if self.db.identity(&row.id)?.is_some() {
+                            let mut value = row.public("stopping", false, binary);
+                            value["identity_error"] = json!(reason);
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    }
+                    ("stopped", _) => Some(row.public("stopping", false, binary)),
+                    (_, Observed::Unverified(reason)) => {
+                        let mut value = row.public("running", false, binary);
                         value["identity_error"] = json!(reason);
-                        services.push(value);
+                        Some(value)
+                    }
+                    (_, observed) => {
+                        let alive = matches!(observed, Observed::Live);
+                        Some(row.public("running", alive, binary))
                     }
                 }
-                ("stopped", _) => services.push(row.public("stopping", false, binary)),
-                (_, Observed::Unverified(reason)) => {
-                    let mut value = row.public("running", false, binary);
-                    value["identity_error"] = json!(reason);
-                    services.push(value);
+            };
+            if let Some(mut value) = entry {
+                if row.shared.is_some() {
+                    value["shared"] = self.shared_view(&row)?;
                 }
-                (_, observed) => {
-                    let alive = matches!(observed, Observed::Live);
-                    services.push(row.public("running", alive, binary))
-                }
+                services.push(value);
             }
         }
         Ok(json!(services))
@@ -572,6 +642,7 @@ impl Supervisor {
             if row.port == port
                 && row.state == "stopped"
                 && let Some((kind, profile)) = row.supported_profile()
+                && kind != RowKind::Member
                 && matches!(
                     self.observe(&row, kind, &profile)?,
                     Observed::Live | Observed::Lingering
@@ -677,12 +748,20 @@ impl Supervisor {
             let version = launch.profile["__version"].as_i64();
             let gpus = (!launch.gpus.is_empty()).then(|| json!(launch.gpus).to_string());
             let restarts = recovery.as_ref().map_or(0, |r| r.restarts);
+            // v0.9.7 `finish_spawn` marks a shared-LoRA server's row.
+            let (share_key, share_role) =
+                if crate::lora_share::is_shared_server_profile(&launch.profile) {
+                    let key = crate::lora_share::concat(&launch.profile["__shared_server"]["key"]);
+                    (Some(key), Some("server"))
+                } else {
+                    (None, None)
+                };
             let tx = self.db.0.transaction()?;
             tx.execute("insert into services (id, profile, model_path, pid, port, log_path, args_json, started_at,
-                profile_version, profile_json, gpus_json, tensor_split_json, restart_count, state)
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')",
+                profile_version, profile_json, gpus_json, tensor_split_json, restart_count, state, share_key, share_role)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
                 params![id, launch.name, model, pid, launch.port, log, json!(argv).to_string(), started_at,
-                    version, launch.stored_profile, gpus, tensor_split, restarts])?;
+                    version, launch.stored_profile, gpus, tensor_split, restarts, share_key, share_role])?;
             Store::save_identity(&tx, &id, &self.boot.id, pid, managed.group.ticks)?;
             if let Some(recovery) = recovery {
                 let row = recovery.previous;
@@ -730,6 +809,24 @@ impl Supervisor {
             .into_iter()
             .find(|row| row.id == payload.id && row.state != "failed")
             .ok_or_else(missing)?;
+        match row.shared.as_deref() {
+            Some("member") if row.state == "running" => return self.stop_member(row, grace),
+            Some("member") => return Err(missing()),
+            Some("server") if row.state == "running" => {
+                let key = row.share_key.clone();
+                let mut stop = self.begin_stop_row(row, grace)?;
+                stop.report.role = Some("server");
+                stop.members_of = key;
+                return Ok(stop);
+            }
+            _ => {}
+        }
+        self.begin_stop_row(row, grace)
+    }
+
+    /// Record stop intent for one process-backed row and take its group.
+    fn begin_stop_row(&mut self, row: Row, grace: Duration) -> Result<PendingStop> {
+        let missing = || ApiError::new(StatusCode::NOT_FOUND, "local service not found");
         let (kind, profile) = row
             .supported_profile()
             .ok_or_else(|| ApiError::bad("unsupported stored engine or profile"))?;
@@ -746,30 +843,40 @@ impl Supervisor {
         self.stopping.insert(row.id.clone());
         let managed = self.managed.remove(&row.id);
         let report = StopReport {
-            id: row.id,
-            pid: row.pid,
+            id: row.id.clone(),
+            pid: Some(row.pid),
             found: true,
             gone: true,
             killed: false,
             sigterm_unreceivable: false,
             waited_s: 0.0,
             error: None,
+            role: None,
+            server_stopped: None,
+            server_id: None,
         };
         Ok(PendingStop {
             report,
             managed,
             grace,
+            target: Some(row.id),
+            members_of: None,
         })
     }
 
     pub fn finish_stop(&mut self, stop: PendingStop) -> Result<StopReport> {
         let report = stop.report;
-        self.stopping.remove(&report.id);
-        if report.gone {
-            self.db.forget_identity(&report.id)?;
-        } else if let Some(managed) = stop.managed {
-            // Retain the same group for an explicit retry after a 202.
-            self.managed.insert(report.id.clone(), managed);
+        if let Some(target) = stop.target {
+            self.stopping.remove(&target);
+            if report.gone {
+                self.db.forget_identity(&target)?;
+            } else if let Some(managed) = stop.managed {
+                // Retain the same group for an explicit retry after a 202.
+                self.managed.insert(target, managed);
+            }
+        }
+        if let Some(key) = stop.members_of {
+            self.stop_members_of(&key)?;
         }
         Ok(report)
     }
@@ -820,6 +927,9 @@ impl Supervisor {
             let Some((kind, profile)) = row.supported_profile() else {
                 continue;
             };
+            if kind == RowKind::Member {
+                continue;
+            }
             if row.state == "stopped" {
                 // Keep known in-flight groups available for an explicit retry,
                 // and reap any child leader that finished after the HTTP wait.
@@ -876,6 +986,7 @@ impl Supervisor {
                 let port = pin.as_ref().and_then(|p| p.port).unwrap_or(row.port);
                 let pinned_gpus = pin.and_then(|p| p.gpus);
                 let kind = match kind {
+                    RowKind::Member => unreachable!("members are skipped above"),
                     RowKind::Local => LaunchKind::Local(self.declaration(&profile)?),
                     RowKind::Engine => {
                         // v0.9.7 drops the split weights when the pin moves
@@ -909,9 +1020,20 @@ impl Supervisor {
                 self.db.record_failed_attempt(&row.id, next)?;
             }
         }
+        // v0.9.7 `reconcile_services`: with the watchdog on, members are
+        // re-checked each tick; with it off, a plain reap drops members
+        // whose proxy is not this process's.
+        if auto_restart {
+            self.ensure_member_proxies()?;
+        } else {
+            self.reap_foreign_members()?;
+        }
         Ok(())
     }
 }
+
+#[path = "supervisor_shared.rs"]
+mod shared;
 
 #[cfg(test)]
 #[path = "supervisor_tests.rs"]

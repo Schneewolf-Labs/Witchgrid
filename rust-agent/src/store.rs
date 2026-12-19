@@ -6,7 +6,7 @@ use std::path::Path;
 const ROWS: &str = "select id, profile, model_path, pid, port, log_path, args_json, started_at,
     profile_version, profile_json, gpus_json, state, restart_count, stopped_at, share_role,
     cast(strftime('%s', started_at) as integer),
-    cast(strftime('%s','now') - strftime('%s', started_at) as integer), tensor_split_json
+    cast(strftime('%s','now') - strftime('%s', started_at) as integer), tensor_split_json, share_key
     from services where state in ('running', 'failed', 'stopped') order by started_at desc, rowid desc";
 
 #[derive(Debug)]
@@ -29,21 +29,35 @@ pub struct Row {
     pub started_epoch: Option<i64>,
     pub uptime: Option<i64>,
     pub tensor_split: Option<String>,
+    pub share_key: Option<String>,
 }
 
 /// What a supported row runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RowKind {
     Local,
-    /// A non-shared `llama-server` or `sd-server` row.
+    /// A `llama-server` or `sd-server` row, including a shared-LoRA server.
     Engine,
+    /// A shared-LoRA member: a proxy inside the agent (pid = the agent's).
+    Member,
 }
 
 impl Row {
-    /// The stored profile of a row Rust supervises: `local`, or a
-    /// non-shared llama/sd engine row. Shared-LoRA rows are not supported.
+    /// The stored profile of a row Rust supervises: `local`, a llama/sd
+    /// engine row, a shared-LoRA server (a llama-server row whose profile
+    /// the agent synthesized) or a shared-LoRA member.
     pub fn supported_profile(&self) -> Option<(RowKind, Value)> {
         let profile = read_stored_operational(self.profile.as_deref()?).ok()?;
+        match self.shared.as_deref() {
+            None => {}
+            Some("member") => return Some((RowKind::Member, profile)),
+            Some("server") => {
+                let server = profile["binary"] == "llama-server"
+                    && crate::lora_share::is_shared_server_profile(&profile);
+                return server.then_some((RowKind::Engine, profile));
+            }
+            Some(_) => return None,
+        }
         if self.matches_local_profile(&profile) {
             return Some((RowKind::Local, profile));
         }
@@ -158,6 +172,7 @@ impl Store {
                     started_epoch: r.get(15)?,
                     uptime: r.get(16)?,
                     tensor_split: r.get(17)?,
+                    share_key: r.get(18)?,
                 })
             })?
             .collect()
