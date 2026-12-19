@@ -34,6 +34,7 @@ struct Row {
     gpus_json: Option<String>,
     uptime_s: Option<i64>,
     share_role: Option<String>,
+    share_key: Option<String>,
     since_s: Option<i32>,
     profile_json: Option<String>,
 }
@@ -200,48 +201,7 @@ fn compose_with_callbacks(
                 .collect()
         })
         .collect();
-    let mut query_index = 0;
-    let mut services: Vec<_> = case
-        .services
-        .iter()
-        .zip(&members)
-        .map(|(service, members)| {
-            let row = &service.row;
-            let eligible = matches!(row.state.as_str(), "running" | "stopped")
-                && row.share_role.as_deref() != Some("member");
-            let ordinal = if eligible {
-                let ordinal = query_index;
-                query_index += 1;
-                ordinal
-            } else {
-                usize::MAX
-            };
-            BinaryLingeringCandidate {
-                service: SelectedMeasurementService {
-                    row: MeasurementMetadata {
-                        id: &row.id,
-                        profile: &row.profile,
-                        port: row.port,
-                        pid: row.pid,
-                        state: &row.state,
-                        gpus_json: row.gpus_json.as_deref(),
-                        uptime_s: row.uptime_s,
-                        profile_fp: &service.profile_fp,
-                    },
-                    share_role: row.share_role.as_deref(),
-                    members,
-                },
-                since_s: row.since_s,
-                profile_json: row.profile_json.as_deref(),
-                inputs: Supplied {
-                    agent_pid: case.agent_pid,
-                    ordinal,
-                    dependencies: &service.dependencies,
-                    calls,
-                },
-            }
-        })
-        .collect();
+    let mut services = prepare_candidates(case, &members, calls);
     let gpus = case.gpus.as_ref().map(|gpus| {
         gpus.iter()
             .map(|gpu| SelectedMeasurementGpu {
@@ -290,6 +250,54 @@ fn compose_with_callbacks(
         case.agent_pid,
         &case.table,
     )
+}
+
+fn prepare_candidates<'a>(
+    case: &'a Case,
+    members: &'a [Vec<MeasurementMember<'a>>],
+    calls: &'a RefCell<Vec<Value>>,
+) -> Vec<BinaryLingeringCandidate<'a, Supplied<'a>>> {
+    let mut query_index = 0;
+    case.services
+        .iter()
+        .zip(members)
+        .map(|(service, members)| {
+            let row = &service.row;
+            let eligible = matches!(row.state.as_str(), "running" | "stopped")
+                && row.share_role.as_deref() != Some("member");
+            let ordinal = if eligible {
+                let ordinal = query_index;
+                query_index += 1;
+                ordinal
+            } else {
+                usize::MAX
+            };
+            BinaryLingeringCandidate {
+                service: SelectedMeasurementService {
+                    row: MeasurementMetadata {
+                        id: &row.id,
+                        profile: &row.profile,
+                        port: row.port,
+                        pid: row.pid,
+                        state: &row.state,
+                        gpus_json: row.gpus_json.as_deref(),
+                        uptime_s: row.uptime_s,
+                        profile_fp: &service.profile_fp,
+                    },
+                    share_role: row.share_role.as_deref(),
+                    members,
+                },
+                since_s: row.since_s,
+                profile_json: row.profile_json.as_deref(),
+                inputs: Supplied {
+                    agent_pid: case.agent_pid,
+                    ordinal,
+                    dependencies: &service.dependencies,
+                    calls,
+                },
+            }
+        })
+        .collect()
 }
 
 fn check_cases(observed: Option<BTreeMap<String, Value>>) {
@@ -396,3 +404,6 @@ mod write_callback;
 
 #[path = "fingerprint_callback.rs"]
 mod fingerprint_callback;
+
+#[path = "member_effects.rs"]
+mod member_effects;

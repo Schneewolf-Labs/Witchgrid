@@ -14,6 +14,7 @@ use super::{
     measured_compose::{
         SelectedMeasurementGpu, SelectedMeasurementService, finish_measured_inventory,
     },
+    members::MeasurementMember,
     membership_compose::{MembershipQueryRow, compose_membership_inventory},
     row_binary::NonStringBinary,
     row_projection::MeasurementMetadata,
@@ -26,6 +27,18 @@ pub struct BinaryLingeringCandidate<'a, I> {
     pub since_s: Option<i32>,
     pub profile_json: Option<&'a str>,
     pub inputs: I,
+}
+
+/// A candidate with the supplied nullable share key used by the member query.
+pub struct MemberEffectsCandidate<'a, I> {
+    pub candidate: BinaryLingeringCandidate<'a, I>,
+    pub share_key: Option<&'a str>,
+}
+
+/// One already-selected member in the supplied query result order.
+pub struct MemberQueryRow {
+    pub profile: String,
+    pub profile_json: Option<String>,
 }
 
 /// A refusal identifies the original filtered query index, including skipped rows.
@@ -41,6 +54,15 @@ pub enum BinaryCompositionError {
     },
     Fingerprint {
         query_index: usize,
+        error: String,
+    },
+    MemberQuery {
+        query_index: usize,
+        error: String,
+    },
+    MemberFingerprint {
+        query_index: usize,
+        member_index: usize,
         error: String,
     },
     Measurement(GpuCompositionError),
@@ -170,20 +192,115 @@ pub fn compose_ordered_inventory_with_fingerprint<I, W, F>(
     gpus: Option<Vec<SelectedMeasurementGpu<'_>>>,
     agent_pid: i32,
     table: &HashMap<String, ProcessTableEntry>,
-    (mut write, mut fingerprint): (W, F),
+    (write, fingerprint): (W, F),
 ) -> Result<Value, BinaryCompositionError>
 where
     I: BinaryLingeringInputs,
     W: FnMut(usize, &str, &str, &str) -> Result<(), String>,
     F: FnMut(usize, &MeasurementMetadata<'_>, Option<&str>) -> Result<String, String>,
 {
+    compose_ordered_inventory(
+        measured_at,
+        candidates.iter_mut().map(|candidate| (candidate, None)),
+        apps,
+        gpus,
+        agent_pid,
+        table,
+        (
+            write,
+            fingerprint,
+            |_, _, members: &[MeasurementMember<'_>]| {
+                Ok(members
+                    .iter()
+                    .map(|member| (member.profile.to_owned(), member.fp.to_owned()))
+                    .collect())
+            },
+        ),
+    )
+}
+
+/// Fixture-only member effect boundary. After a successful row fingerprint,
+/// query only exact server roles with their supplied nullable share key.
+/// Query results are already filtered and ordered by the caller. The member
+/// callback represents row_profile_fp for each returned row (including null
+/// or malformed profile text). Refusals retain the filtered service index and
+/// original member result index, and stop before any later row work.
+pub fn compose_ordered_inventory_with_members<I, W, F, Q, M>(
+    measured_at: &str,
+    candidates: &mut [MemberEffectsCandidate<'_, I>],
+    apps: &[ComputeApp],
+    gpus: Option<Vec<SelectedMeasurementGpu<'_>>>,
+    agent_pid: i32,
+    table: &HashMap<String, ProcessTableEntry>,
+    (write, fingerprint, mut query, mut member_fingerprint): (W, F, Q, M),
+) -> Result<Value, BinaryCompositionError>
+where
+    I: BinaryLingeringInputs,
+    W: FnMut(usize, &str, &str, &str) -> Result<(), String>,
+    F: FnMut(usize, &MeasurementMetadata<'_>, Option<&str>) -> Result<String, String>,
+    Q: FnMut(usize, Option<&str>) -> Result<Vec<MemberQueryRow>, String>,
+    M: FnMut(usize, usize, &MemberQueryRow) -> Result<String, String>,
+{
+    compose_ordered_inventory(
+        measured_at,
+        candidates
+            .iter_mut()
+            .map(|row| (&mut row.candidate, row.share_key)),
+        apps,
+        gpus,
+        agent_pid,
+        table,
+        (
+            write,
+            fingerprint,
+            |query_index, share_key, _: &[MeasurementMember<'_>]| {
+                let rows = query(query_index, share_key)
+                    .map_err(|error| BinaryCompositionError::MemberQuery { query_index, error })?;
+                rows.into_iter()
+                    .enumerate()
+                    .map(|(member_index, row)| {
+                        let fp = member_fingerprint(query_index, member_index, &row).map_err(
+                            |error| BinaryCompositionError::MemberFingerprint {
+                                query_index,
+                                member_index,
+                                error,
+                            },
+                        )?;
+                        Ok((row.profile, fp))
+                    })
+                    .collect()
+            },
+        ),
+    )
+}
+
+fn compose_ordered_inventory<'a, 'b, I, W, F, M>(
+    measured_at: &str,
+    candidates: impl Iterator<Item = (&'b mut BinaryLingeringCandidate<'a, I>, Option<&'a str>)>,
+    apps: &[ComputeApp],
+    gpus: Option<Vec<SelectedMeasurementGpu<'_>>>,
+    agent_pid: i32,
+    table: &HashMap<String, ProcessTableEntry>,
+    (mut write, mut fingerprint, mut resolve_members): (W, F, M),
+) -> Result<Value, BinaryCompositionError>
+where
+    'a: 'b,
+    I: BinaryLingeringInputs + 'b,
+    W: FnMut(usize, &str, &str, &str) -> Result<(), String>,
+    F: FnMut(usize, &MeasurementMetadata<'_>, Option<&str>) -> Result<String, String>,
+    M: FnMut(
+        usize,
+        Option<&str>,
+        &[MeasurementMember<'_>],
+    ) -> Result<Vec<(String, String)>, BinaryCompositionError>,
+{
     let mut claimed = vec![false; apps.len()];
     let mut fingerprints = Vec::new();
+    let mut member_results = Vec::new();
     let mut services = Vec::new();
     let mut usage = Vec::new();
-    for (query_index, candidate) in candidates
-        .iter_mut()
-        .filter(|candidate| candidate.selected())
+    for (query_index, (candidate, share_key)) in candidates
+        .filter(|(candidate, _)| candidate.selected())
         .enumerate()
     {
         let lingering = candidate.lingering(query_index)?;
@@ -193,8 +310,8 @@ where
             continue;
         }
 
-        let members = service_pid_set(pid, table);
-        let claim = claim_service_apps(query_index, &members, apps, &mut claimed);
+        let pids = service_pid_set(pid, table);
+        let claim = claim_service_apps(query_index, &pids, apps, &mut claimed);
         let service_usage = accumulate_service(&claim, apps)
             .map_err(GpuUsageTotalError::Accumulation)
             .map_err(GpuCompositionError::Services)
@@ -216,6 +333,12 @@ where
             .map_err(BinaryCompositionError::Measurement)?;
         let fp = fingerprint(query_index, &service.row, candidate.profile_json)
             .map_err(|error| BinaryCompositionError::Fingerprint { query_index, error })?;
+        let members = if service.share_role == Some("server") {
+            resolve_members(query_index, share_key, service.members)?
+        } else {
+            Vec::new()
+        };
+        member_results.push(members);
         fingerprints.push(fp);
         usage.push((service_usage, total));
         services.push(SelectedMeasurementService {
@@ -224,8 +347,17 @@ where
             members: service.members,
         });
     }
-    for (service, fp) in services.iter_mut().zip(&fingerprints) {
+    let members: Vec<Vec<_>> = member_results
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .map(|(profile, fp)| MeasurementMember { profile, fp })
+                .collect()
+        })
+        .collect();
+    for ((service, fp), members) in services.iter_mut().zip(&fingerprints).zip(&members) {
         service.row.profile_fp = fp;
+        service.members = members;
     }
     let other: Vec<_> = unclaimed_apps(apps, &claimed)
         .map(|app| json!(app))
