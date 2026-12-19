@@ -155,3 +155,73 @@ the clean trial merge of the earlier committed baseline against fetched main
 independent maintainer review. The smallest subsequent gate after that review
 is private-fixture main measurement SQL row selection and returned-row
 qualification, keeping writes and fingerprints supplied. Gate 3 remains partial.
+
+## Private-fixture main measurement SQL selection
+
+Gate 3 partial · starting HEAD `1997ffe451ecc0e3cc6b2e57eb08d2acf5c7bffc`.
+The additive `inventory::main_sql::select_main_rows` helper uses the v0.9.7
+`services.hml:1208–1213` SELECT with an empty binding list and SQLite's own
+clock. The private fixture retains the selected schema affinities and
+nullability from `services.hml:81–156`; the primary-key TEXT ID can be NULL in
+an ordinary SQLite rowid table. The twelve returned fields preserve raw
+nullable text and i64 INTEGER values, including nullable elapsed seconds.
+No secondary tie ordering is imposed. The actual pinned Hemlock SQLite query
+observes independently bracketed clock values, and Rust evaluates its own
+query on the same private file with a read-only handle.
+
+The new oracle checks running/stopped selection, exact member exclusion,
+other/null roles, descending started_at groups, duplicate rows, malformed
+and nullable JSON text, NULL/malformed stopped/start time effects, coalesce,
+UTC offset and fractional seconds, stored `now`, future and ancient dates.
+Elapsed times are validated against known base epochs and each execution's
+actual SQLite clock bracket; the two elapsed values in one row must infer
+the same instant when both bases are static. Equal-time groups compare as
+multisets. A separate dynamic REAL PID fixture characterizes Hemlock's
+dynamic return and the typed Rust refusal. Full dynamic storage classes,
+embedded-NUL text, other SQLite time formats/boundaries and conversion to
+downstream narrower typed fields remain unqualified. Fingerprint, write,
+process, and all later effects remain supplied; no production wiring or
+actual persistence, migration, concurrency, native acquisition or product
+integration qualification. Independent review pending.
+
+Replay artifacts: `target/witchgrid-main-sql/` (replay.sh, replay.log,
+replay.rc, result.md).
+
+Author replay completed rc 0 at 2026-12-19T08:30:33Z using private HOME,
+data, declarations, compiler, offline registry and target in
+`/tmp/witchgrid-main-sql.li8HBpDD`. `cargo fmt --check`,
+`cargo clippy --offline --locked -- -D warnings`,
+`cargo clippy --offline --locked --test inventory -- -D warnings` and
+`cargo test --offline --locked --no-fail-fast` passed (150 passed, 49 ignored).
+All 35 inherited direct source-runner invocations and 127 inherited grep
+assertions were retained verbatim. All 36 direct source invocations passed,
+including the main SQL oracle (16 selected rows, six exclusions, empty
+result and one deliberate REAL-PID refusal). The source, Rust and fixture
+creator reported SQLite 3.37.2. The three file databases were byte-identical
+before and after both read-only queries. The qualified `started_at` column
+is NOT NULL, and invalid start text can yield NULL elapsed values.
+
+A separate focused replay delayed the Rust test executable by two seconds
+without changing either query. The actual source clock bracket was
+`1797669014..=1797669014` and Rust's was `1797669016..=1797669016`. The
+qualified row comparison and file hashes still passed, demonstrating that
+separately executed queries need not share a second. See
+`target/witchgrid-main-sql/main-sql-cross-second.log`.
+
+Starting 209-input manifest SHA-256
+`d585ec8476bd5528feaf1ec0d771793fc498b92486a0948b6da06085333574bf`
+matched the Oxana reference. 207 inputs are byte-identical, two module
+registrations are exact additions and four files are new. The replay-time
+213-input pre/post manifest SHA-256
+`ff88b3be9e737e776dfd6f5f9bb440699c6f3b97bb4fbcc31150d44e5f17c35f`
+matched. Historical document prefixes, replay-time document hashes, non-Rust
+tracked source integrity and Git whitespace checks passed.
+`cargo_rc=0 totals_rc=0 validation_failures=0`. No sandbox denial was observed.
+[Replay](target/witchgrid-main-sql/replay.log) ·
+[Exit status](target/witchgrid-main-sql/replay.rc) ·
+[Result](target/witchgrid-main-sql/result.md).
+
+Independent maintainer review and replay of this milestone are the immediate
+next gate. After that, private-fixture VRAM write/readback qualification is
+the next bounded technical gap (including persistence before later failure).
+Gate 3 remains partial.

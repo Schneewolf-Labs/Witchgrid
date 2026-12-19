@@ -51,6 +51,8 @@ mod gpu_residual;
 mod lingering;
 #[path = "inventory/lingering_compose.rs"]
 mod lingering_compose;
+#[path = "inventory/main_sql.rs"]
+mod main_sql;
 #[path = "inventory/measured_compose.rs"]
 mod measured_compose;
 #[path = "inventory/measurement.rs"]
