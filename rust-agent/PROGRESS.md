@@ -3766,3 +3766,12 @@ Oracle findings: prebuilt target dirs are 0755 (Rust first created 0775; fixed);
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` clean; `cargo test` 229 passed, 0 failed (60 ignored).
 
 Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::io::Error` (strerror_r) instead of `unsafe` `strerror` on worker threads; same text (unit-asserted). Supervisor rerun: fmt/clippy clean, `cargo test` 229 passed/0 failed; sanitized oracle 14 classes (4 install + 10 regression incl. Unmatched/InboundAuth) → 27 OK, 164 s; hemlock_parity.py diff +472/-0.
+
+## Shared LoRA
+
+- Commits 59da733 (feat: `lora_share.rs`, `supervisor_shared.rs`, `lora_proxy.rs`, supervisor/store/engine wiring) and 41d0040 (fake LORA engine mode, 4 differential classes).
+- `cargo fmt --check` OK, `cargo clippy --all-targets -- -D warnings` OK, `cargo test` 262 passed / 0 failed / 60 ignored (baseline 229).
+- Oracle (pinned packaged v0.9.7, `setsid --wait env -i … python3 -I tests/hemlock_parity.py`): the 4 SharedLora* classes plus 14 regression classes, 30 tests OK in 226 s; `InstallHandoffRelease`, 2 tests OK in 6 s.
+- Covered: join, reuse, restart and loading, conflicts, pinned keys, adapter scales, alias, SSE, isolation (403), leave, last leave, halt, watchdog, proxy rebind, handoff both ways.
+- `EngineLaunchRelease` share assertion now checks v0.9.7's exact `share: sharing profile needs intent.parallel_slots`, which replaces the old Rust refusal.
+- Open: fail-open pin on unparseable bodies (same as v0.9.7), superseded-row pruning, VRAM, GPU qualification.
