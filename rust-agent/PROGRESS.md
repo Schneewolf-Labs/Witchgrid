@@ -3155,3 +3155,78 @@ Next bounded gate: private-fixture listing selection and persisted VRAM
 projection integration against actual `list_services`, without HTTP/native
 wiring or expanding unsupported dynamic JSON behavior. Gate 3 and full
 replacement remain incomplete; no replacement PR, merge or deployment.
+
+## Private-fixture listing storage
+
+Gate 3 partial · starting HEAD `26d5ad25f955466f58233c2e9bd60a035b628712`.
+The additive `inventory::listing_storage` helper selects the eighteen fields
+from the pinned v0.9.7 `services.hml:1274–1349` listing using actual SQLite.
+The supplied effects run in source order: agent PID after selection,
+stopped-row lingering decision before projection, process liveness only for
+non-stopping rows, row fingerprint before the qualified persisted VRAM
+projection, and supplied null shared_view after the completed entry. The
+listing returns an error on a checked-total overflow without returning a
+partial list. The new oracle runs the complete unchanged pinned listing
+with actual SQLite and supplied effects against separate private reopened
+files. The typed boundary is documented in the helper: unique non-null
+NUL-free text IDs, ordinary NUL-free TEXT/NULL columns, i32 PID/port/version,
+distinct starts and nullable INTEGER elapsed seconds, SQL NULL/empty text/
+JSON null/nonnegative i32 GPU arrays, simple profile objects with
+absent/null/string binary, and the inherited typed VRAM map boundary.
+Arbitrary dynamic SQLite storage/JSON, general parser acceptance, tied starts,
+non-null shared views, fingerprint computation, native liveness/lingering,
+HTTP and production integration remain unqualified. Independent review
+pending. Replay artifacts under `target/witchgrid-listing-storage/`.
+
+Author replay completed 2026-12-19T10:58:34Z with rc 0 in private scratch
+`/tmp/witchgrid-listing-storage.19MkCdvN`. Formatting, both strict offline
+locked Clippy commands, full Cargo regression (152 passed, 51 ignored),
+all 38 pinned actual-source invocations and 136 grep assertions passed,
+retaining all 37 inherited invocations and 133 inherited assertions.
+The three listing cases matched on separate reopened files (SQLite 3.37.2):
+five successful projections in order (one stopped row skipped, three
+excluded states), later-row checked-total overflow before cancellation
+with no returned list or subsequent effects, and empty selection.
+SQL NULL, JSON null, empty and nonempty maps, stopping state/stopped_at,
+and supplied effect order matched. Listing read-only file hashes and
+all non-VRAM/skipped/excluded snapshots passed. Starting 217-input
+manifest matched the independent reference
+`d220de1cf33b65ff04f9f3d6d7381c09e870f86fb0f6095a99651ae52030ac0b`.
+Replay 221-input pre/post manifests matched
+`dd532fb014b0544e644c7f1749fef2c68db6fd38a9994820f66937f628f9ccb7`.
+Historical doc prefixes, replay-time doc hashes, non-Rust tracked source
+integrity and Git whitespace checks passed. `cargo_rc=0 totals_rc=0
+validation_failures=0`. No sandbox denial observed. Initial replay rc 1
+had only a module-registration rustfmt ordering failure; preserved in
+`target/witchgrid-listing-storage/attempt1/`, then corrected and rerun.
+[Replay](target/witchgrid-listing-storage/replay.log) ·
+[Exit status](target/witchgrid-listing-storage/replay.rc) ·
+[Result](target/witchgrid-listing-storage/result.md).
+Independent maintainer review and replay of this listing integration are
+the immediate next gate. Gate 3 remains partial.
+
+### Independent listing-storage review — 2026-12-19
+
+Reviewed all four new files, additive module registrations and documentation,
+and compared the replay with the prior storage replay. No inherited source or
+test assertion was weakened. Independent `bash
+/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-listing-storage-replay.sh`
+completed at 11:25:21 UTC, exit 0: `cargo fmt --check`,
+`cargo clippy --offline --locked -- -D warnings`,
+`cargo clippy --offline --locked --test inventory -- -D warnings`, and
+`cargo test --offline --locked --no-fail-fast` (152 passed, 51 ignored), plus
+all 38 pinned source invocations and 136 replay assertions. The ignored
+listing differential test ran explicitly against unchanged v0.9.7 source.
+The 221-input pre/post manifests match
+`dd532fb014b0544e644c7f1749fef2c68db6fd38a9994820f66937f628f9ccb7`.
+Author and independent artifacts are separately preserved under the maintainer
+workspace `reviews/witchgrid-listing-storage-{author,maintainer}-artifacts/`;
+independent log/rc are `reviews/witchgrid-listing-storage-maintainer.{log,rc}`.
+Current-main comparison against `bf54c6156` was merge-clean; merged-tree tests
+were not run. No native/HTTP, hardware, live state or full-product claim.
+
+Next bounded gate: qualify supplied non-null shared-view projection and
+member alive override at the actual listing caller, preserving null behavior,
+stopped-row behavior, failure ordering and all existing regressions. Actual
+shared-view SQL/adapter discovery remains a later gate. Gate 3 and replacement
+remain incomplete; no replacement PR, merge or deployment.

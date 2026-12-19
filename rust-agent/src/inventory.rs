@@ -15,6 +15,7 @@ pub mod lingering;
 pub mod lingering_compose;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod listing_storage;
 pub mod main_sql;
 pub mod measured_compose;
 pub mod measurement;
