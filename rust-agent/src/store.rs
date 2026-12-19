@@ -107,6 +107,9 @@ impl Store {
                 start_ticks integer not null
             );
             commit;")?;
+        // v0.9.7 `init_transfers_schema`, byte for byte.
+        db.execute(crate::transfers::SCHEMA, [])?;
+        db.execute(crate::transfers::INDEX, [])?;
         db.prepare(ROWS)?;
         Ok(Self(db))
     }

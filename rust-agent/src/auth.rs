@@ -15,23 +15,46 @@ use subtle::ConstantTimeEq;
 const TOKEN_BODY_LIMIT: usize = 1_048_576;
 const MAX_BODY_BYTES: usize = 4 * (TOKEN_BODY_LIMIT - 1);
 
+/// The derived download credential v0.9.7 accepts as `?token=` on the
+/// blob route: lowercase hex SHA-256 of the shared secret.
+pub fn peer_token(secret: &[u8]) -> String {
+    Sha256::digest(secret)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[derive(Clone)]
-pub struct Auth(Option<[u8; 32]>);
+pub struct Auth(Option<[u8; 32]>, Option<[u8; 32]>);
 
 impl Auth {
     pub fn new(secret: Option<&OsStr>) -> Self {
+        let secret = secret.filter(|s| !s.is_empty());
         Self(
-            secret
-                .filter(|s| !s.is_empty())
-                .map(|s| Sha256::digest(s.as_encoded_bytes()).into()),
+            secret.map(|s| Sha256::digest(s.as_encoded_bytes()).into()),
+            secret.map(|s| Sha256::digest(peer_token(s.as_encoded_bytes())).into()),
         )
     }
 
-    async fn authorize(&self, req: Request) -> Option<Request> {
+    /// `query`: also accept v0.9.7's `token=<sha256 hex>` query member. Only
+    /// the `/models/` blob prefix route sets it.
+    pub(crate) async fn authorize(&self, req: Request, query: bool) -> Option<Request> {
         let Some(expected) = &self.0 else {
             return Some(req);
         };
         let matches = |token: &[u8]| bool::from(expected.ct_eq(&Sha256::digest(token)));
+        // v0.9.7 splits the raw query on '&' and compares each `token=` value
+        // verbatim (no percent-decoding).
+        if query
+            && let (Some(derived), Some(qs)) = (&self.1, req.uri().query())
+            && qs.split('&').any(|kv| {
+                kv.strip_prefix("token=").is_some_and(|tok| {
+                    !tok.is_empty() && bool::from(derived.ct_eq(&Sha256::digest(tok.as_bytes())))
+                })
+            })
+        {
+            return Some(req);
+        }
 
         // The reference parser trims HTTP whitespace and keeps the last header.
         if req
@@ -57,15 +80,19 @@ impl Auth {
     }
 }
 
+pub fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, r#"Bearer realm="witchgrid""#)],
+        Json(json!({"error": "unauthorized"})),
+    )
+        .into_response()
+}
+
 pub async fn check(State(auth): State<Auth>, req: Request, next: Next) -> Response {
-    match auth.authorize(req).await {
+    match auth.authorize(req, false).await {
         Some(req) => next.run(req).await,
-        None => (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, r#"Bearer realm="witchgrid""#)],
-            Json(json!({"error": "unauthorized"})),
-        )
-            .into_response(),
+        None => unauthorized(),
     }
 }
 
@@ -90,12 +117,59 @@ mod tests {
     #[tokio::test]
     async fn only_unset_and_empty_disable_auth() {
         for disabled in [Auth::new(None), auth("")] {
-            assert!(disabled.authorize(request(None, "{")).await.is_some());
+            assert!(
+                disabled
+                    .authorize(request(None, "{"), false)
+                    .await
+                    .is_some()
+            );
         }
-        assert!(auth(" ").authorize(request(None, "")).await.is_none());
+        assert!(
+            auth(" ")
+                .authorize(request(None, ""), false)
+                .await
+                .is_none()
+        );
         let mut req = request(None, "");
         *req.uri_mut() = "/settings?token=test&_auth_token=test".parse().unwrap();
-        assert!(auth("test").authorize(req).await.is_none());
+        assert!(auth("test").authorize(req, false).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn query_token_is_the_derived_digest_and_only_when_enabled() {
+        let digest = peer_token(b"test");
+        assert_eq!(
+            digest,
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        );
+        let target = |q: &str| {
+            let mut req = request(None, "");
+            *req.uri_mut() = format!("/models/m/blob?{q}").parse().unwrap();
+            req
+        };
+        let auth = auth("test");
+        for ok in [
+            format!("token={digest}"),
+            format!("a=1&token={digest}"),
+            format!("token=x&token={digest}"),
+        ] {
+            assert!(auth.authorize(target(&ok), true).await.is_some(), "{ok}");
+            assert!(auth.authorize(target(&ok), false).await.is_none(), "{ok}");
+        }
+        for bad in [
+            "token=test".to_owned(),
+            "token=".to_owned(),
+            format!("token={}", digest.to_uppercase()),
+            format!("xtoken={digest}"),
+            format!("token={digest}x"),
+            format!("token=%39{}", &digest[1..]),
+        ] {
+            assert!(auth.authorize(target(&bad), true).await.is_none(), "{bad}");
+        }
+        let mut req = target("a=1");
+        *req.uri_mut() = "/models/m/blob".parse().unwrap();
+        assert!(auth.authorize(req, true).await.is_none());
+        assert!(Auth::new(None).authorize(target(""), true).await.is_some());
     }
 
     #[tokio::test]
@@ -112,16 +186,20 @@ mod tests {
             "Bearer testx",
             "Basic test",
         ] {
-            assert!(auth.authorize(request(Some(bad), "")).await.is_none());
+            assert!(
+                auth.authorize(request(Some(bad), ""), false)
+                    .await
+                    .is_none()
+            );
         }
         let mut req = request(Some("Bearer test"), "invalid");
         req.headers_mut()
             .append(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
-        assert!(auth.authorize(req).await.is_none());
+        assert!(auth.authorize(req, false).await.is_none());
         let mut req = request(Some("Bearer wrong"), vec![0xff; MAX_BODY_BYTES + 1]);
         req.headers_mut()
             .append(header::AUTHORIZATION, "Bearer test".parse().unwrap());
-        assert!(auth.authorize(req).await.is_some());
+        assert!(auth.authorize(req, false).await.is_some());
     }
 
     #[tokio::test]
@@ -139,7 +217,7 @@ mod tests {
             r#"{"_auth_token":"test""#,
             r#"{"_auth_token":"test"}x"#,
         ] {
-            assert!(auth.authorize(request(None, denied)).await.is_none());
+            assert!(auth.authorize(request(None, denied), false).await.is_none());
         }
         for accepted in [
             r#"{"_auth_tok\u0065n":"t\u0065st"}"#,
@@ -147,7 +225,7 @@ mod tests {
             r#"{"_auth_token":"test","_auth_token":"wrong"}"#,
         ] {
             assert!(
-                auth.authorize(request(Some("Bearer wrong"), accepted))
+                auth.authorize(request(Some("Bearer wrong"), accepted), false)
                     .await
                     .is_some()
             );
@@ -164,11 +242,16 @@ mod tests {
             (r#"{"a":1}"#, r#"{ "a": 1 }"#),
         ] {
             let json = format!(r#"{{"_auth_token":{value}}}"#);
-            assert!(auth(secret).authorize(request(None, json)).await.is_some());
+            assert!(
+                auth(secret)
+                    .authorize(request(None, json), false)
+                    .await
+                    .is_some()
+            );
         }
         assert!(
             auth("null")
-                .authorize(request(None, r#"{"_auth_token":null}"#))
+                .authorize(request(None, r#"{"_auth_token":null}"#), false)
                 .await
                 .is_none()
         );
@@ -185,13 +268,13 @@ mod tests {
                 let body = format!("{prefix}{padding}{suffix}");
                 assert_eq!(body.chars().count(), length);
                 assert_eq!(
-                    auth.authorize(request(None, body)).await.is_some(),
+                    auth.authorize(request(None, body), false).await.is_some(),
                     length < TOKEN_BODY_LIMIT
                 );
             }
         }
         assert!(
-            auth.authorize(request(None, vec![b' '; MAX_BODY_BYTES + 1]))
+            auth.authorize(request(None, vec![b' '; MAX_BODY_BYTES + 1]), false)
                 .await
                 .is_none()
         );
@@ -201,7 +284,7 @@ mod tests {
     async fn fallback_replays_exact_bytes_for_write_json() {
         let raw = br#"  {"_auth_token":"test","auto_restart":false,"ignored":[-0.0,1e-07,{"x":1,"\u0078":2}]}  "#;
         let req = auth("test")
-            .authorize(request(None, &raw[..]))
+            .authorize(request(None, &raw[..]), false)
             .await
             .unwrap();
         let (parts, body) = req.into_parts();

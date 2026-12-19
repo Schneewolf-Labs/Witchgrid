@@ -7,6 +7,7 @@ mod profile;
 mod registration;
 mod store;
 mod supervisor;
+mod transfers;
 
 use axum::Json;
 use axum::Router;
@@ -147,19 +148,6 @@ async fn set_scan_dirs(
     .map(Json)
 }
 
-async fn delete_model(
-    State(state): State<Shared>,
-    body: Bytes,
-) -> std::result::Result<Json<Box<RawValue>>, ApiError> {
-    let path = models::delete_request(&body)?;
-    run(state, move |agent| {
-        let (catalog, db) = agent.catalog();
-        catalog.delete(db, &path)
-    })
-    .await
-    .map(Json)
-}
-
 #[derive(Deserialize)]
 struct Settings {
     auto_restart: bool,
@@ -239,7 +227,16 @@ async fn run_agent(
     let state = Shared::new(Mutex::new(agent));
     let auth = auth::Auth::new(std::env::var_os("WITCHGRID_SHARED_SECRET").as_deref());
     // Apply after method selection so unmatched requests never trigger auth.
-    let protected = middleware::from_fn_with_state(auth, auth::check);
+    let protected = middleware::from_fn_with_state(auth.clone(), auth::check);
+    let models_family = any(move |State(state): State<Shared>, req: Request| {
+        let auth = auth.clone();
+        async move {
+            (
+                [(header::CONNECTION, "close")],
+                transfers::dispatch(state, auth, req).await,
+            )
+        }
+    });
     // Queries belong to the raw log ID. Override GET's implicit HEAD outside auth.
     let log_routes = any(route_miss)
         .get(service_log)
@@ -317,13 +314,10 @@ async fn run_agent(
                 .route_layer(protected.clone())
                 .layer(middleware::from_fn(exact_dispatch)),
         )
-        .route(
-            "/models/delete",
-            any(route_miss)
-                .post(delete_model)
-                .route_layer(protected.clone())
-                .layer(middleware::from_fn(exact_dispatch)),
-        )
+        // Every `/models/...` target: transfers, pull, delete and the GET
+        // blob prefix route, dispatched in v0.9.7's exact-then-prefix order.
+        .route("/models/", models_family.clone())
+        .route("/models/{*rest}", models_family)
         .route(
             "/port_check",
             any(route_miss)

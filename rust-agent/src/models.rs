@@ -250,6 +250,18 @@ impl Catalog {
         serde_json::to_value(&self.entries).unwrap_or_default()
     }
 
+    pub fn canonical(&self) -> &str {
+        &self.canonical
+    }
+
+    /// The first catalog entry's path for `alias` (v0.9.7 blob lookup).
+    pub fn path_of(&self, alias: &str) -> Option<String> {
+        self.entries
+            .iter()
+            .find(|entry| entry.alias == alias)
+            .map(|entry| entry.path.clone())
+    }
+
     pub fn models_raw(&self) -> Box<RawValue> {
         raw(&self.entries)
     }
