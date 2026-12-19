@@ -338,7 +338,7 @@ class Fixture:
                 owner.wait(timeout=4)
         self.owner = None
 
-    def agent(self, engine, *, heartbeat_seconds=1, workload_ports=()):
+    def agent(self, engine, *, heartbeat_seconds=1, workload_ports=(), extra_env=None):
         assert self.owner is None, "previous agent must be reaped before any handoff"
         if self.server is None and engine != "rust":
             raise ValueError("only the Rust agent can use the external test CP")
@@ -356,6 +356,7 @@ class Fixture:
         }
         if self.secret is not None:
             env["WITCHGRID_SHARED_SECRET"] = self.secret
+        env.update(extra_env or {})
         self.sequence += 1
         path = self.root / f"{self.sequence}-{engine}.log"
         self.logs.append(path)
@@ -3841,19 +3842,18 @@ class TransferHandoffRelease(TransferTestCase):
 # ── llama-server / sd-server launch (differential, fake engines) ─────────────
 
 FAKE_ENGINE_SOURCE = Path(__file__).with_name("fake_engine.c")
-SHARE_REFUSAL_RUST = ("share: shared-LoRA (share_group) profiles are not supported by the Rust agent; "
-                      "run this profile on a v0.9.7 agent or remove share_group")
 EMPTY_CAPS = "agent has no parsed capabilities for {} (introspection may have failed at boot — check agent log)"
 
 
-def build_fake_engine(lab, out, *, fa_enum=True, tensor_split=True, sd=False):
+def build_fake_engine(lab, out, *, fa_enum=True, tensor_split=True, sd=False, lora=False, cram=True):
     """Compile tests/fake_engine.c to `out`: an ELF whose argv[0] is the engine name."""
     out.parent.mkdir(parents=True, exist_ok=True)
     gcc = shutil.which("gcc", path="/usr/bin:/bin")
     subprocess.run(
         [gcc, "-std=c11", "-D_DEFAULT_SOURCE", "-Wall", "-Wextra", "-Werror",
          f'-DRECORD_DIR="{lab.root / "work"}"', f"-DFA_ENUM={int(fa_enum)}",
-         f"-DHAS_TS={int(tensor_split)}", f"-DSD={int(sd)}", str(FAKE_ENGINE_SOURCE), "-o", str(out)],
+         f"-DHAS_TS={int(tensor_split)}", f"-DSD={int(sd)}", f"-DLORA={int(lora)}", f"-DCRAM={int(cram)}",
+         str(FAKE_ENGINE_SOURCE), "-o", str(out)],
         check=True, env={"PATH": "/usr/bin:/bin", "LANG": "C"}, stdin=subprocess.DEVNULL)
     out.chmod(0o700)
 
@@ -4099,10 +4099,11 @@ class EngineLaunchRelease(unittest.TestCase):
                          (400, {"error": EMPTY_CAPS.format("whisper-server")}))
         self.assertEqual(hemlock["errors"]["piper"], (400, {"error": EMPTY_CAPS.format("piper")}))
         self.assertEqual(hemlock["errors"]["died"][0], 502)
-        # Shared LoRA: same status class, explicit Rust refusal text.
+        # Shared LoRA (ported): the release's own refusal, status and text.
         self.assertEqual(hemlock["share"][0], 409)
         self.assertTrue(hemlock["share"][1]["error"].startswith("share: "))
-        self.assertEqual(rust["share"], (409, {"error": SHARE_REFUSAL_RUST}))
+        self.assertEqual(hemlock["share"], (409, {"error": "share: sharing profile needs intent.parallel_slots"}))
+        self.assertEqual(rust["share"], hemlock["share"])
         self.assertEqual(rust["reserved"], hemlock["reserved"])
         self.assertEqual(rust["log"], hemlock["log"])
         self.assertIn("listening on 127.0.0.1", hemlock["log"][1])
@@ -4272,6 +4273,619 @@ class EngineHandoffRelease(unittest.TestCase):
         self.check("hemlock", "rust")
 
     def test_rust_launch_adopted_and_stopped_by_hemlock(self):
+        self.check("rust", "hemlock")
+
+
+# ── shared-base LoRA ────────────────────────────────────────────────────────
+
+SHARE_KEY = re.compile(r"\b([a-z0-9._-]+)#[0-9a-f]{12}\b")
+
+
+class SharedNormalizer(Normalizer):
+    """Normalizer plus: share keys (a key hashes the model path, which holds
+    the per-run temp root, so its digest differs by construction), the
+    member view's server_id (a service ID), the fake upstream's server_pid
+    (a PID), and stop waits (wall-clock)."""
+
+    def __init__(self, lab):
+        super().__init__(lab)
+        self.keys = {}
+
+    def internal(self, base):
+        # Shared servers take loopback ports from WITCHGRID_SHARED_PORT_BASE up.
+        for offset in range(20):
+            self.port(base + offset, f"internal+{offset}")
+
+    def label(self, name, *, id=None, pid=None):
+        # Name IDs and PIDs by role, so the labels do not depend on the order
+        # each agent happens to serialize (and so traverse) its JSON keys.
+        if id is not None:
+            self.ids[id] = f"<id:{name}>"
+        if pid is not None:
+            self.pids[pid] = f"<pid:{name}>"
+
+    def __call__(self, value, key=None):
+        if isinstance(value, tuple):
+            return [self(v) for v in value]
+        if key == "waited_s" and isinstance(value, (int, float)):
+            return "<secs>"
+        if key in ("server_id", "member_id") and isinstance(value, str):
+            return self.ids.setdefault(value, f"<id:{len(self.ids)}>")
+        if key in ("server_pid", "agent_pid") and isinstance(value, int):
+            return self.pids.setdefault(value, f"<pid:{len(self.pids)}>")
+        if isinstance(value, str):
+            value = SHARE_KEY.sub(
+                lambda m: self.keys.setdefault(m.group(0), f"{m.group(1)}#<key:{len(self.keys)}>"), value)
+        return super().__call__(value, key)
+
+
+def stage_shared(lab, *, cram=True):
+    build_fake_engine(lab, lab.root / "bin/llama-server", lora=True, cram=cram)
+    for name in ("base.gguf", "other.gguf"):
+        (lab.root / "models" / name).write_bytes(b"not a real gguf")
+    (lab.root / "loras").mkdir()
+    for name in ("luna.gguf", "riko.gguf"):
+        (lab.root / "loras" / name).write_bytes(b"")
+
+
+def shared_port_base():
+    """A run of 20 free loopback ports for the agents' internal servers."""
+    while True:
+        base = 20000 + secrets.randbelow(35000)
+        try:
+            with contextlib.ExitStack() as held:
+                for port in range(base, base + 20):
+                    sock = held.enter_context(socket.socket())
+                    sock.bind(("127.0.0.1", port))
+            return base
+        except OSError:
+            continue
+
+
+def share_profile(lab, name):
+    loras = lab.root / "loras"
+    intent = {"context": 4096, "parallel_slots": 2, "gpu_layers": 0, "flash_attention": True}
+    common = {"binary": "llama-server", "kv_type": "f16", "share_group": "spark"}
+    return {
+        "luna": common | {"__version": 3, "intent": intent, "extra_flags": ["--jinja", "--lora", str(loras / "luna.gguf")]},
+        "fam": common | {"intent": intent, "extra_flags": ["--jinja"]},
+        "riko": common | {"intent": intent | {"context": 8192, "parallel_slots": 1},
+                          "extra_flags": ["--jinja", "-a", "riko-narrator"],
+                          "lora": [{"path": str(loras / "riko.gguf"), "scale": 0.5}]},
+        "bad": common | {"intent": intent | {"parallel_slots": 1}, "extra_flags": []},
+    }[name]
+
+
+def share_payload(lab, name, port, **extra):
+    return {"profile_name": f"{name}-t", "port": port, "model": str(lab.root / "models/base.gguf"),
+            "profile": share_profile(lab, name)} | extra
+
+
+SHARE_ERRORS = (
+    ("no-slots", lambda L: {"binary": "llama-server", "share_group": "spark", "intent": {"context": 4096}}),
+    ("bad-group", lambda L: {"share_group": "Bad Name", "intent": {"context": 1, "parallel_slots": 1}}),
+    ("colon-path", lambda L: {"share_group": "spark", "intent": {"context": 1, "parallel_slots": 1},
+                              "lora": f"{L}/a:b.gguf"}),
+    ("refused-flag", lambda L: {"share_group": "spark", "intent": {"context": 1, "parallel_slots": 1},
+                                "extra_flags": ["-c", "8192"]}),
+    ("lora-type", lambda L: {"share_group": "spark", "intent": {"context": 1, "parallel_slots": 1}, "lora": 5}),
+    ("duplicate", lambda L: {"share_group": "spark", "intent": {"context": 1, "parallel_slots": 1},
+                             "lora": f"{L}/luna.gguf", "extra_flags": ["--lora", f"{L}/luna.gguf"]}),
+    ("zero-slots", lambda L: {"share_group": "spark", "intent": {"context": 1, "parallel_slots": 0}}),
+    ("no-binary-caps", lambda L: {"binary": None, "share_group": "spark",
+                                  "intent": {"context": 1, "parallel_slots": 1}}),
+)
+
+
+def raw_http(port, data, *, timeout=8):
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.sendall(data)
+        chunks = []
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def fake_requests(lab):
+    records = []
+    for path in (lab.root / "work").glob("request-*.json"):
+        with contextlib.suppress(FileNotFoundError):
+            records.append(json.loads(path.read_text()))
+    return sorted(records, key=lambda r: r["t"])
+
+
+def port_closed(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return False
+    except OSError:
+        return True
+
+
+def process_gone(pid):
+    try:
+        return stat(pid)[0] in ("Z", "X")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+
+
+def shared_servers(lab):
+    status, listing = lab.call("GET", "/services")
+    return [e for e in listing if (e.get("shared") or {}).get("role") == "server" and e["state"] == "running"]
+
+
+FP_FIELDS = ("binary", "context", "default_model", "extra_flags", "intent", "kv_type",
+             "local_service", "lora", "model_alias", "share_group")
+
+
+def profile_fp(profile_json):
+    """The v0.9.7 fingerprint (agent/fingerprint.hml) for the ASCII, integer-
+    only profiles used here; FingerprintCorpus pins the general algorithm."""
+    profile = json.loads(profile_json)
+    fields = {f: profile[f] for f in FP_FIELDS if profile.get(f) is not None
+              and not (f == "intent" and profile[f] == {}) and not (f == "extra_flags" and profile[f] == [])}
+    canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+def shared_listing(lab, norm):
+    status, listing = lab.call("GET", "/services")
+    assert status == 200, listing
+    entries = []
+    for entry in map(listing_view, listing):
+        # profile_fp hashes profile_json, which holds the temp root: check it
+        # against the row's own profile_json, then compare that profile_json.
+        expected = profile_fp(lab.row(entry["id"])["profile_json"])
+        if entry.get("profile_fp") == expected:
+            entry["profile_fp"] = "<fp of profile_json>"
+        entries.append(norm(entry))
+    # Same-second rows tie on started_at; compare as a set in a stable order.
+    return sorted(entries, key=lambda e: json.dumps(e, sort_keys=True))
+
+
+def post(path, body, *, headers=()):
+    data = body if isinstance(body, bytes) else json.dumps(body).encode()
+    head = [f"POST {path} HTTP/1.1", "Host: client", "Content-Type: application/json", *headers,
+            f"Content-Length: {len(data)}", "Connection: close"]
+    return ("\r\n".join(head) + "\r\n\r\n").encode() + data
+
+
+def get(path, *, version="HTTP/1.1"):
+    return f"GET {path} {version}\r\nHost: client\r\nConnection: close\r\n\r\n".encode()
+
+
+class SharedTraffic:
+    """Exchanges through a member port, with what the fake upstream saw."""
+
+    def __init__(self, lab, norm):
+        self.lab, self.norm, self.seen = lab, norm, 0
+
+    def __call__(self, port, data):
+        response = raw_http(port, data)
+        records = fake_requests(self.lab)
+        upstream = [{k: r[k] for k in ("server_pid", "method", "target", "head", "body")}
+                    for r in records[self.seen:]]
+        self.seen = len(records)
+        return self.norm({"response": response.decode("utf-8", "replace"), "upstream": upstream})
+
+
+class SharedLoraJoinRelease(unittest.TestCase):
+    """Membership, rows, listing and errors through the release's lifecycle:
+    first join, restarts with the loading window, conflicting settings,
+    covered rejoin without restart, leaves, last leave and GPU-keyed servers."""
+
+    def join_with_loading(self, lab, payload, watch_port):
+        """Join while polling another member's port. Returns the 503 bodies
+        seen. Which reasons appear is a timing window (the old server's row
+        stays 'running' until its group is gone, then no row exists until the
+        replacement passes its spawn check), so the caller compares the set
+        against the two reasons rather than one sample."""
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(join=lab.call("POST", "/services", payload)))
+        thread.start()
+        loading = []
+        while thread.is_alive():
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                status, body = request(watch_port, "GET", "/health", timeout=2)
+                if status == 503 and body not in loading:
+                    loading.append(body)
+            time.sleep(0.03)
+        thread.join()
+        return result["join"], loading
+
+    def run_engine(self, engine):
+        with fixture() as lab:
+            stage_shared(lab)
+            norm = SharedNormalizer(lab)
+            base = shared_port_base()
+            norm.internal(base)
+            lab.agent(engine, heartbeat_seconds=1, extra_env={"WITCHGRID_SHARED_PORT_BASE": str(base)})
+            loras = lab.root / "loras"
+            ports = {label: norm.port(available_port(), label)
+                     for label in ("luna", "fam", "riko", "bad", "error", "luna-gpu", "fam-gpu")}
+            out = {"errors": {}}
+            for label, build in SHARE_ERRORS:
+                out["errors"][label] = norm(lab.call("POST", "/services", {
+                    "profile_name": label, "port": ports["error"], "model": str(lab.root / "models/base.gguf"),
+                    # Every case names its binary: v0.9.7 dereferences profile.binary
+                # before the share rules, so a missing one is a runtime error.
+                "profile": {"binary": "llama-server"} | build(loras)}))
+            self.assertEqual(launch_records(lab), {})
+
+            status, luna = lab.call("POST", "/services", share_payload(lab, "luna", ports["luna"]))
+            self.assertEqual(status, 201, luna)
+            [first] = shared_servers(lab)
+            norm.label("agent", pid=lab.owner.pid)
+            norm.label("luna", id=luna["id"])
+            norm.label("server-1", id=first["id"], pid=first["pid"])
+            out["first"] = norm({
+                "response": luna, "server_launch": launch_view(wait_launch(lab, first["pid"])),
+                "server_row": row_view(lab.row(first["id"])), "member_row": row_view(lab.row(luna["id"])),
+                "listing": shared_listing(lab, norm)})
+            status, log = request(lab.agent_port, "GET", f"/services/log/{luna['id']}", raw_response=True)
+            out["member_log"] = (status, norm(log.decode()))
+
+            (status, fam), loading = self.join_with_loading(lab, share_payload(lab, "fam", ports["fam"]), ports["luna"])
+            self.assertEqual(status, 201, fam)
+            [second] = shared_servers(lab)
+            self.assertNotEqual(second["pid"], first["pid"])
+            norm.label("fam", id=fam["id"])
+            norm.label("server-2", id=second["id"], pid=second["pid"])
+            deadline(lambda: process_gone(first["pid"]))
+            reasons = {"shared llama-server for this member is not running",
+                       "shared llama-server not accepting connections yet"}
+            self.assertTrue(loading, "no 503 seen on the other member's port during the restart")
+            for body in loading:
+                self.assertEqual(set(body["error"]) - {"witchgrid"}, {"code", "message", "type"}, body)
+                self.assertIn(body["error"]["witchgrid"], reasons, body)
+            out["restart"] = norm({
+                "response": fam,
+                "loading": sorted({json.dumps({**b, "error": {**b["error"], "witchgrid": "<reason>"}})
+                                   for b in loading}), "server_launch": launch_view(wait_launch(lab, second["pid"])),
+                "server_row": row_view(lab.row(second["id"])), "listing": shared_listing(lab, norm)})
+
+            out["conflict"] = norm(lab.call("POST", "/services", share_payload(lab, "bad", ports["bad"])))
+
+            status, riko = lab.call("POST", "/services", share_payload(lab, "riko", ports["riko"]))
+            self.assertEqual(status, 201, riko)
+            [third] = shared_servers(lab)
+            norm.label("riko", id=riko["id"])
+            norm.label("server-3", id=third["id"], pid=third["pid"])
+            out["riko"] = norm({"response": riko, "server_launch": launch_view(wait_launch(lab, third["pid"])),
+                                "listing": shared_listing(lab, norm)})
+
+            status, report = lab.call("POST", "/services/stop", {"id": fam["id"], "report": True})
+            out["leave"] = norm({
+                "status": status, "report": report, "port_closed": port_closed(ports["fam"]),
+                "server_same": [s["pid"] for s in shared_servers(lab)] == [third["pid"]],
+                "member_row": row_view(lab.row(fam["id"])), "listing": shared_listing(lab, norm)})
+
+            launches = len(launch_records(lab))
+            status, again = lab.call("POST", "/services", share_payload(lab, "fam", ports["fam"]))
+            self.assertEqual(status, 201, again)
+            norm.label("fam-again", id=again["id"])
+            out["rejoin"] = norm({
+                "response": again, "relaunched": len(launch_records(lab)) - launches,
+                "server_same": [s["pid"] for s in shared_servers(lab)] == [third["pid"]]})
+
+            reports = []
+            for member in (luna, again, riko):
+                status, report = lab.call("POST", "/services/stop", {"id": member["id"], "report": True})
+                reports.append((status, report))
+            deadline(lambda: process_gone(third["pid"]))
+            with lab.read_db() as db:
+                states = sorted(db.execute("select profile, share_role, state from services").fetchall())
+            out["last"] = norm({
+                "reports": reports, "ports_closed": [port_closed(ports[p]) for p in ("luna", "fam", "riko")],
+                "listing": shared_listing(lab, norm), "server_state": lab.row(third["id"])["state"],
+                # v0.9.7 prunes superseded server rows each tick; compare the live set only.
+                "members": [s for s in states if s[1] == "member" and s[2] == "running"]})
+
+            # GPU-keyed servers last: v0.9.7 unsets the agent's CUDA_VISIBLE_DEVICES
+            # after a pinned spawn (EngineLaunchRelease asserts that divergence).
+            gpu_luna = share_payload(lab, "luna", ports["luna-gpu"], gpus=[1])
+            pinned = share_payload(lab, "fam", ports["fam-gpu"], gpus=[2])
+            pinned["profile"]["pin"] = {"node_id": NODE, "gpus": [2], "port": ports["fam-gpu"]}
+            gpu = {}
+            for label, payload in (("luna", gpu_luna), ("fam", pinned)):
+                status, body = lab.call("POST", "/services", payload)
+                self.assertEqual(status, 201, body)
+                gpu[label] = body
+            servers = sorted(shared_servers(lab), key=lambda s: s["gpus"])
+            self.assertEqual(len(servers), 2)
+            for label, body in gpu.items():
+                norm.label(f"{label}-gpu", id=body["id"])
+            for index, server in enumerate(servers, 1):
+                norm.label(f"gpu-server-{index}", id=server["id"], pid=server["pid"])
+            out["gpus"] = norm({
+                "responses": gpu, "launches": [launch_view(wait_launch(lab, s["pid"])) for s in servers],
+                "listing": shared_listing(lab, norm)})
+            out["gpu_stops"] = norm([lab.call("POST", "/services/stop", {"id": b["id"], "report": True})
+                                     for b in gpu.values()])
+            out["launch_count"] = len(launch_records(lab))
+            return out
+
+    def test_join_restart_conflict_leave_and_gpu_keys(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        for key in hemlock:
+            with self.subTest(step=key):
+                self.assertEqual(rust[key], hemlock[key])
+        # Spot-check the oracle's shapes the comparison relies on.
+        first = hemlock["first"]
+        argv = first["server_launch"]["argv"]
+        self.assertEqual(argv[-6:], ["-m", "<root>/models/base.gguf", "--port", "<port:internal+0>",
+                                     "--host", "127.0.0.1"])
+        self.assertIn("--lora-scaled", argv)
+        self.assertEqual(argv[argv.index("--lora-scaled") + 1], "<root>/loras/luna.gguf:0")
+        self.assertEqual(argv[argv.index("--cache-ram") + 1], "0")
+        self.assertEqual(first["server_launch"]["CUDA_VISIBLE_DEVICES"], "")
+        self.assertEqual(first["server_row"]["share_role"], "server")
+        self.assertEqual(first["member_row"]["share_role"], "member")
+        self.assertEqual(first["member_row"]["args_json"], [])
+        self.assertEqual(first["response"]["shared"]["restarted"], False)
+        self.assertEqual(hemlock["restart"]["response"]["shared"]["restarted"], True)
+        self.assertEqual([json.loads(b)["error"]["message"] for b in hemlock["restart"]["loading"]],
+                         ["Loading model"])
+        self.assertEqual(hemlock["conflict"][0], 409)
+        self.assertIn("already serves", hemlock["conflict"][1]["error"])
+        self.assertEqual(hemlock["rejoin"]["relaunched"], 0)
+        self.assertEqual(hemlock["rejoin"]["response"]["shared"]["restarted"], False)
+        self.assertTrue(hemlock["leave"]["server_same"])
+        self.assertEqual(hemlock["last"]["reports"][-1][1]["server_stopped"], True)
+        self.assertEqual(hemlock["last"]["listing"], [])
+        for label, (status, _) in hemlock["errors"].items():
+            with self.subTest(error=label):
+                self.assertEqual(status, 409)
+        self.assertEqual([l["CUDA_VISIBLE_DEVICES"] for l in hemlock["gpus"]["launches"]], ["1", "2"])
+
+
+class SharedLoraProxyRelease(unittest.TestCase):
+    """Per-request adapter selection, alias rewrite, SSE relay, refused
+    adapter/slot mutation and malformed requests through member ports,
+    compared byte for byte with what the fake upstream received."""
+
+    def run_engine(self, engine):
+        with fixture() as lab:
+            stage_shared(lab)
+            norm = SharedNormalizer(lab)
+            base = shared_port_base()
+            norm.internal(base)
+            lab.agent(engine, heartbeat_seconds=1, extra_env={"WITCHGRID_SHARED_PORT_BASE": str(base)})
+            ports = {label: norm.port(available_port(), label) for label in ("luna", "fam", "riko")}
+            members = {}
+            for name in ("luna", "fam", "riko"):
+                status, body = lab.call("POST", "/services", share_payload(lab, name, ports[name]))
+                self.assertEqual(status, 201, body)
+                members[name] = body
+                norm.label(name, id=body["id"])
+            norm.label("agent", pid=lab.owner.pid)
+            [server] = shared_servers(lab)
+            norm.label("server", id=server["id"], pid=server["pid"])
+            traffic = SharedTraffic(lab, norm)
+            traffic.seen = len(fake_requests(lab))
+            L, F, R = ports["luna"], ports["fam"], ports["riko"]
+            chunked = (b"POST /completion HTTP/1.1\r\nHost: client\r\nTransfer-Encoding: chunked\r\n"
+                       b"Expect: 100-continue\r\nConnection: close\r\n\r\n"
+                       b"6;x=1\r\n{\"p\":1\r\n1\r\n}\r\n0\r\nTrailer: t\r\n\r\n")
+            cases = (
+                ("luna-completion-override", L, post("/completion", {"prompt": "hi", "lora": [{"id": 1, "scale": 1}]})),
+                ("fam-completion", F, post("/completion", {"prompt": "hi"})),
+                ("riko-completion-query-header", R, post("/completion?x=1", {"prompt": "hi"}, headers=("X-Test: abc",))),
+                ("riko-chat", R, post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})),
+                ("fam-empty-generation", F, post("/v1/completions", b"")),
+                ("luna-empty-object", L, post("/infill", b" { } ")),
+                ("luna-array-body", L, post("/completion", b"[1,2]")),
+                ("luna-tokenize-bytes", L, post("/tokenize", "{\"content\":\"héllo — ✓\"}  ".encode())),
+                ("luna-chunked-expect", L, chunked),
+                ("luna-http10", L, get("/health", version="HTTP/1.0")),
+                ("riko-v1-models-alias", R, get("/v1/models")),
+                ("riko-models-alias", R, get("/models?x=1")),
+                ("riko-props-alias", R, get("/props")),
+                ("luna-v1-models-plain", L, get("/v1/models")),
+                ("fam-adapters-get", F, get("/lora-adapters")),
+                ("fam-adapters-post", F, post("/lora-adapters", [{"id": 0, "scale": 1}])),
+                ("luna-slots-restore", L, post("/slots/0?action=restore", {"filename": "x"})),
+                ("riko-unknown", R, get("/nope")),
+                ("bad-chunk", L, b"POST /completion HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"),
+                ("too-large", L, b"POST /completion HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n"),
+                ("garbage", L, b"GARBAGE\r\n\r\n"),
+            )
+            out = {label: traffic(port, data) for label, port, data in cases}
+            probe = raw_http(L, get("/__witchgrid/lora-proxy")).decode()
+            head, _, body = probe.partition("\r\n\r\n")
+            out["probe"] = norm({"head": head, "body": json.loads(body),
+                                 "is_member": json.loads(body)["member_id"] == members["luna"]["id"],
+                                 "is_agent": json.loads(body)["agent_pid"] == lab.owner.pid})
+
+            # SSE: the first frame must reach the client while the upstream
+            # still holds the second (it waits for the gate file).
+            gate = lab.root / "work/sse-gate"
+            with socket.create_connection(("127.0.0.1", L), timeout=8) as sock:
+                sock.sendall(post("/completion", {"prompt": "hi", "stream": True}))
+                got = b""
+                while b'data: {"n":0}\n\n' not in got:
+                    chunk = sock.recv(65536)
+                    self.assertTrue(chunk, got)
+                    got += chunk
+                first_before_gate = b'data: {"n":1}' not in got and not list((lab.root / "work").glob("sse-*.json"))
+                gate.write_text("open")
+                while chunk := sock.recv(65536):
+                    got += chunk
+            gate.unlink()
+            sse = [json.loads(p.read_text()) for p in (lab.root / "work").glob("sse-*.json")]
+            records = fake_requests(lab)
+            traffic.seen = len(records)
+            out["sse"] = norm({"response": got.decode(), "first_before_gate": first_before_gate,
+                               "upstream_gated": sse, "upstream_body": records[-1]["body"]})
+            out["adapters_after"] = traffic(L, get("/lora-adapters"))
+            out["no_adapter_posts_upstream"] = not any(
+                r["method"] == "POST" and r["target"].startswith("/lora-adapters") for r in fake_requests(lab))
+            return out
+
+    def test_selection_alias_sse_and_refusals_through_member_ports(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        for key in hemlock:
+            with self.subTest(case=key):
+                self.assertEqual(rust[key], hemlock[key])
+        upstream = hemlock["luna-completion-override"]["upstream"][0]["body"]
+        self.assertTrue(upstream.endswith(',"lora":[{"id":0,"scale":1.0},{"id":1,"scale":0.0}]}'), upstream)
+        self.assertTrue(hemlock["riko-completion-query-header"]["upstream"][0]["body"].endswith(
+            '"lora":[{"id":0,"scale":0.0},{"id":1,"scale":0.5}]}'))
+        self.assertEqual(hemlock["fam-empty-generation"]["upstream"][0]["body"],
+                         '{"lora":[{"id":0,"scale":0.0},{"id":1,"scale":0.0}]}')
+        self.assertIn("riko-narrator", hemlock["riko-v1-models-alias"]["response"])
+        self.assertEqual(hemlock["fam-adapters-post"]["upstream"], [])
+        self.assertTrue(hemlock["fam-adapters-post"]["response"].startswith("HTTP/1.1 403 Forbidden\r\n"))
+        self.assertTrue(hemlock["sse"]["first_before_gate"])
+        self.assertEqual(hemlock["sse"]["upstream_gated"], [{"gated": True}])
+        self.assertTrue(hemlock["no_adapter_posts_upstream"])
+        self.assertTrue(hemlock["probe"]["is_member"] and hemlock["probe"]["is_agent"])
+
+
+class SharedLoraLifecycleRelease(unittest.TestCase):
+    """Watchdog respawn of a dead shared server, agent restart re-binding
+    member proxies with the server PID unchanged, and stopping the server."""
+
+    def run_engine(self, engine):
+        with fixture() as lab:
+            stage_shared(lab)
+            norm = SharedNormalizer(lab)
+            base = shared_port_base()
+            norm.internal(base)
+            env = {"WITCHGRID_SHARED_PORT_BASE": str(base)}
+            lab.agent(engine, heartbeat_seconds=1, extra_env=env)
+            ports = {label: norm.port(available_port(), label) for label in ("luna", "riko")}
+            members = {}
+            for name in ("luna", "riko"):
+                status, body = lab.call("POST", "/services", share_payload(lab, name, ports[name]))
+                self.assertEqual(status, 201, body)
+                members[name] = body
+            traffic = SharedTraffic(lab, norm)
+            out = {}
+            [server] = shared_servers(lab)
+            before = launch_view(wait_launch(lab, server["pid"]))
+
+            os.kill(server["pid"], signal.SIGKILL)
+
+            def respawned():
+                found = [s for s in shared_servers(lab) if s["pid"] != server["pid"] and s["alive"]]
+                return found[0] if found else None
+            fresh = deadline(respawned, limit=20)
+            completion = deadline(lambda: (r := traffic(ports["luna"], post("/completion", {"prompt": "x"})))
+                                  ["response"].startswith("HTTP/1.1 200") and r)
+            out["watchdog"] = norm({
+                "same_launch": launch_view(wait_launch(lab, fresh["pid"])) == before,
+                "row": row_view(lab.row(fresh["id"])), "listing": shared_listing(lab, norm),
+                "completion": completion})
+
+            launches = len(launch_records(lab))
+            identity = stat(fresh["pid"])
+            first_agent = lab.owner.pid
+            lab.handoff()
+            out["ports_closed_with_agent"] = [port_closed(p) for p in ports.values()]
+            lab.agent(engine, heartbeat_seconds=1, extra_env=env)
+            completion = deadline(lambda: (r := traffic(ports["riko"], post("/completion", {"prompt": "y"})))
+                                  ["response"].startswith("HTTP/1.1 200") and r)
+            with lab.read_db() as db:
+                pids = {pid for (pid,) in db.execute(
+                    "select pid from services where share_role = 'member' and state = 'running'")}
+            out["restart"] = norm({
+                "server_pid_same": stat(fresh["pid"]) == identity, "relaunched": len(launch_records(lab)) - launches,
+                "member_pids": [p == lab.owner.pid != first_agent for p in pids],
+                "listing": shared_listing(lab, norm), "completion": completion})
+
+            status, report = lab.call("POST", "/services/stop", {"id": fresh["id"], "report": True})
+            deadline(lambda: process_gone(fresh["pid"]))
+            out["server_stop"] = norm({
+                "status": status, "report": report,
+                "members": [lab.row(m["id"])["state"] for m in members.values()],
+                "ports_closed": [port_closed(p) for p in ports.values()],
+                "listing": shared_listing(lab, norm)})
+            return out
+
+    def test_watchdog_agent_restart_and_server_stop(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        for key in hemlock:
+            with self.subTest(step=key):
+                self.assertEqual(rust[key], hemlock[key])
+        self.assertTrue(hemlock["watchdog"]["same_launch"])
+        self.assertEqual(hemlock["watchdog"]["row"]["restart_count"], 1)
+        self.assertEqual(hemlock["ports_closed_with_agent"], [True, True])
+        self.assertTrue(hemlock["restart"]["server_pid_same"])
+        self.assertEqual(hemlock["restart"]["relaunched"], 0)
+        self.assertEqual(hemlock["restart"]["member_pids"], [True])
+        self.assertEqual(hemlock["server_stop"]["report"]["role"], "server")
+        self.assertEqual(hemlock["server_stop"]["members"], ["stopped", "stopped"])
+        self.assertEqual(hemlock["server_stop"]["listing"], [])
+
+
+class SharedLoraHandoffRelease(unittest.TestCase):
+    """A shared server and its members started by one agent are adopted by
+    the other: member proxies re-bound, server PID unchanged, no relaunch."""
+
+    def check(self, first, second):
+        with fixture() as lab:
+            stage_shared(lab)
+            norm = SharedNormalizer(lab)
+            base = shared_port_base()
+            norm.internal(base)
+            env = {"WITCHGRID_SHARED_PORT_BASE": str(base)}
+            lab.agent(first, heartbeat_seconds=1, extra_env=env)
+            ports = {label: norm.port(available_port(), label) for label in ("luna", "riko")}
+            members = {}
+            for name in ("luna", "riko"):
+                status, body = lab.call("POST", "/services", share_payload(lab, name, ports[name]))
+                self.assertEqual(status, 201, body)
+                members[name] = body
+            [server] = shared_servers(lab)
+            identity = stat(server["pid"])
+            server_row = row_view(lab.row(server["id"]))
+            traffic = SharedTraffic(lab, norm)
+            traffic.seen = len(fake_requests(lab))
+            cases = [(ports["luna"], post("/completion", {"prompt": "a"})),
+                     (ports["riko"], get("/v1/models"))]
+            before = [traffic(p, d) for p, d in cases]
+            launches = len(launch_records(lab))
+            lab.handoff()
+            lab.agent(second, heartbeat_seconds=1, extra_env=env)
+            deadline(lambda: traffic(ports["luna"], get("/health"))["response"].startswith("HTTP/1.1 200"))
+            time.sleep(2.5)  # several watchdog ticks: nothing may relaunch.
+            after = [traffic(p, d) for p, d in cases]
+
+            def adopted():
+                status, listing = lab.call("GET", "/services")
+                by_id = {e["id"]: e for e in listing}
+                return all(by_id.get(i, {}).get("alive") for i in (server["id"], *(m["id"] for m in members.values()))) and by_id
+            listing = deadline(adopted)
+            label = f"{first}->{second}"
+            self.assertEqual(stat(server["pid"]), identity, label)
+            self.assertEqual(len(launch_records(lab)), launches, label)
+            self.assertEqual(after, before, label)
+            self.assertNotIn("identity_error", listing[server["id"]])
+            self.assertEqual(row_view(lab.row(server["id"])), server_row, label)
+            for member in members.values():
+                self.assertEqual(listing[member["id"]]["pid"], lab.owner.pid, label)
+                self.assertTrue(listing[member["id"]]["shared"]["server_alive"], label)
+            status, report = lab.call("POST", "/services/stop", {"id": members["luna"]["id"], "report": True})
+            self.assertEqual((status, report["server_stopped"]), (200, False), report)
+            status, report = lab.call("POST", "/services/stop", {"id": members["riko"]["id"], "report": True})
+            self.assertEqual((status, report["server_stopped"], report["gone"]), (200, True, True), report)
+            deadline(lambda: process_gone(server["pid"]))
+            self.assertEqual(len(launch_records(lab)), launches, label)
+
+    def test_hemlock_shared_server_adopted_by_rust(self):
+        self.check("hemlock", "rust")
+
+    def test_rust_shared_server_adopted_by_hemlock(self):
         self.check("rust", "hemlock")
 
 

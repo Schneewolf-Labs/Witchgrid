@@ -6,6 +6,15 @@
  *   -DFA_ENUM=0|1       legacy boolean `-fa` vs `--flash-attn [on|off|auto]`
  *   -DHAS_TS=0|1        advertise -ts/--tensor-split
  *   -DSD=0|1            sd-server help text instead of llama-server
+ *   -DLORA=0|1          shared-LoRA build: --help advertises -a/--lora/
+ *                       --lora-scaled/--lora-init-without-apply (and
+ *                       -cram/--cache-ram with -DCRAM=1); the server
+ *                       answers /health, /v1/models, /models, /props,
+ *                       GET+POST /lora-adapters and generation POSTs
+ *                       (`"stream":true` → SSE whose second frame waits for
+ *                       RECORD_DIR/sse-gate), one forked child per
+ *                       connection, recording every request to
+ *                       RECORD_DIR/request-<server pid>-<child pid>.json
  *
  * `--help` / `--version` print and exit. Otherwise it records argv, selected
  * env, cwd and session, then serves GET /health on 127.0.0.1:<port> until
@@ -13,6 +22,8 @@
  * exercise the release's spawn-died path. Loopback only.
  */
 #include <arpa/inet.h>
+#include <signal.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +33,12 @@
 
 #ifndef RECORD_DIR
 #error RECORD_DIR required
+#endif
+#ifndef LORA
+#define LORA 0
+#endif
+#ifndef CRAM
+#define CRAM 1
 #endif
 
 static void put_json(FILE *f, const char *s) {
@@ -70,9 +87,136 @@ static void help(void) {
 	     "--jinja                                 use jinja template for chat\n"
 	     "--chat-template-file JINJA_TEMPLATE_FILE  set custom jinja chat template file\n"
 	     "--host HOST                             ip address to listen (default: 127.0.0.1)\n"
+#if LORA
+	     "-a,    --alias STRING                   set model name aliases, comma-separated\n"
+	     "--lora FNAME                            path to LoRA adapter\n"
+	     "--lora-scaled FNAME:SCALE,...           path to LoRA adapter with user defined scaling\n"
+	     "--lora-init-without-apply               load LoRA adapters without applying them\n"
+#if CRAM
+	     "-cram, --cache-ram N                    set the maximum cache size in MiB\n"
+#endif
+#endif
 	     "--port PORT                             port to listen (default: 8080)");
 #endif
 }
+
+#if LORA
+static const char *g_model = "fake-model.gguf";
+static char g_adapters[8192] = "[]";
+
+static void write_str(int c, const char *s) {
+	size_t left = strlen(s);
+	while (left > 0) {
+		ssize_t w = write(c, s, left);
+		if (w <= 0) { return; }
+		s += w;
+		left -= (size_t)w;
+	}
+}
+
+static void reply(int c, const char *status, const char *body) {
+	char head[256];
+	snprintf(head, sizeof head, "HTTP/1.1 %s\r\nContent-Type: application/json\r\n"
+	         "Content-Length: %zu\r\nConnection: close\r\n\r\n", status, strlen(body));
+	write_str(c, head);
+	write_str(c, body);
+}
+
+/* Serve one connection in a forked child, then exit. */
+static void serve_one(int c, pid_t server) {
+	static char req[1 << 20];
+	size_t got = 0;
+	char *end = NULL;
+	while (got < sizeof req - 1) {
+		ssize_t n = read(c, req + got, sizeof req - 1 - got);
+		if (n <= 0) { break; }
+		got += (size_t)n;
+		req[got] = 0;
+		if (end == NULL && (end = strstr(req, "\r\n\r\n")) != NULL) {
+			size_t head_len = (size_t)(end - req) + 4, length = 0;
+			for (char *p = req; p < end; p++) {
+				if (!strncasecmp(p, "\r\ncontent-length:", 17)) { length = strtoul(p + 17, NULL, 10); }
+			}
+			while (got < head_len + length && got < sizeof req - 1) {
+				n = read(c, req + got, sizeof req - 1 - got);
+				if (n <= 0) { break; }
+				got += (size_t)n;
+			}
+			req[got] = 0;
+			break;
+		}
+	}
+	if (end == NULL) { _exit(0); }
+	*end = 0;
+	char *body = end + 4;
+	char method[16] = "", target[2048] = "";
+	sscanf(req, "%15s %2047s", method, target);
+	char path[2048];
+	snprintf(path, sizeof path, "%s", target);
+	char *q = strchr(path, '?');
+	if (q) { *q = 0; }
+
+	char rec[4096], tmp[4096];
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	snprintf(tmp, sizeof tmp, "%s/request-%d-%d.tmp", RECORD_DIR, server, getpid());
+	snprintf(rec, sizeof rec, "%s/request-%d-%d.json", RECORD_DIR, server, getpid());
+	FILE *f = fopen(tmp, "w");
+	if (f) {
+		fprintf(f, "{\"server_pid\":%d,\"t\":%lld,\"method\":", server,
+		        (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec);
+		put_json(f, method);
+		fputs(",\"target\":", f);
+		put_json(f, target);
+		fputs(",\"head\":", f);
+		put_json(f, req);
+		fputs(",\"body\":", f);
+		put_json(f, body);
+		fputs("}", f);
+		fclose(f);
+		rename(tmp, rec);
+	}
+
+	char out[16384];
+	if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
+		reply(c, "200 OK", "{\"status\":\"ok\"}");
+	} else if (!strcmp(method, "GET") && (!strcmp(path, "/v1/models") || !strcmp(path, "/models"))) {
+		snprintf(out, sizeof out, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
+		         "\"owned_by\":\"llamacpp\",\"meta\":{\"n_ctx_train\":4096.0,\"ratio\":0.25,"
+		         "\"note\":\"caf\\u00e9 \\/ x\"}}],\"models\":[{\"name\":\"%s\",\"model\":\"%s\","
+		         "\"tags\":[]}]}", g_model, g_model, g_model);
+		reply(c, "200 OK", out);
+	} else if (!strcmp(method, "GET") && !strcmp(path, "/props")) {
+		snprintf(out, sizeof out, "{\"model_alias\":\"%s\",\"n_ctx\":4096,\"ratio\":1.5}", g_model);
+		reply(c, "200 OK", out);
+	} else if (!strcmp(path, "/lora-adapters")) {
+		reply(c, "200 OK", strcmp(method, "POST") ? g_adapters : "{\"success\":true}");
+	} else if (!strcmp(method, "POST")) {
+		if (strstr(body, "\"stream\":true") || strstr(body, "\"stream\": true")) {
+			write_str(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+			             "Cache-Control: no-cache\r\nConnection: close\r\n\r\ndata: {\"n\":0}\n\n");
+			char gate[4096];
+			snprintf(gate, sizeof gate, "%s/sse-gate", RECORD_DIR);
+			int gated = 0;
+			for (int i = 0; i < 500 && !gated; i++) {
+				gated = access(gate, F_OK) == 0;
+				if (!gated) { usleep(20000); }
+			}
+			snprintf(tmp, sizeof tmp, "%s/sse-%d.json", RECORD_DIR, getpid());
+			FILE *g = fopen(tmp, "w");
+			if (g) { fprintf(g, "{\"gated\":%s}", gated ? "true" : "false"); fclose(g); }
+			write_str(c, "data: {\"n\":1}\n\ndata: [DONE]\n\n");
+		} else {
+			snprintf(out, sizeof out, "{\"content\":\"ok\",\"body_bytes\":%zu}", strlen(body));
+			reply(c, "200 OK", out);
+		}
+	} else {
+		reply(c, "404 Not Found", "{\"error\":\"not found\"}");
+	}
+	shutdown(c, SHUT_WR);
+	_exit(0);
+}
+#endif
 
 int main(int argc, char **argv) {
 	const char *port_flag = SD ? "--listen-port" : "--port";
@@ -145,6 +289,27 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	if (port_s == NULL) { fprintf(stderr, "no port\n"); return 2; }
+#if LORA
+	if (model) { g_model = model; }
+	size_t used = 0;
+	int ids = 0;
+	g_adapters[used++] = '[';
+	for (int i = 1; i + 1 < argc; i++) {
+		if (strcmp(argv[i], "--lora-scaled")) { continue; }
+		char items[4096];
+		snprintf(items, sizeof items, "%s", argv[i + 1]);
+		for (char *item = strtok(items, ","); item; item = strtok(NULL, ",")) {
+			char *colon = strrchr(item, ':');
+			if (!colon) { continue; }
+			*colon = 0;
+			used += (size_t)snprintf(g_adapters + used, sizeof g_adapters - used,
+			                         "%s{\"id\":%d,\"path\":\"%s\",\"scale\":%s}",
+			                         ids ? "," : "", ids, item, colon + 1);
+			ids++;
+		}
+	}
+	snprintf(g_adapters + used, sizeof g_adapters - used, "]");
+#endif
 
 	int s = socket(AF_INET, SOCK_STREAM, 0);
 	int one = 1;
@@ -158,6 +323,17 @@ int main(int argc, char **argv) {
 		return 3;
 	}
 	fprintf(stderr, "listening on 127.0.0.1:%s\n", port_s);
+#if LORA
+	alarm(900);
+	signal(SIGCHLD, SIG_IGN);
+	pid_t server = getpid();
+	for (;;) {
+		int c = accept(s, NULL, NULL);
+		if (c < 0) { continue; }
+		if (fork() == 0) { close(s); serve_one(c, server); }
+		close(c);
+	}
+#endif
 	alarm(120);
 	for (;;) {
 		int c = accept(s, NULL, NULL);
