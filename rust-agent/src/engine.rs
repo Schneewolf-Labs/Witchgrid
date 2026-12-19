@@ -165,7 +165,12 @@ pub fn plan(request: &Request<'_>, caps: &Capabilities, home: &str) -> Result<Pl
         )));
     }
     // Only llama-server and sd-server can reach here with capabilities.
-    let engine = engine_for(&profile["binary"]).expect("engine with capabilities");
+    let Some(engine) = engine_for(&profile["binary"]) else {
+        return Err(PlanError::Bad(format!(
+            "unsupported engine {} (Rust agent)",
+            text(&profile["binary"])
+        )));
+    };
     let binary = engine.current_binary_path(home);
     let extra_flags = string_list(&profile["extra_flags"], "extra_flags")?;
     let mut argv = vec![binary.clone()];
@@ -265,10 +270,12 @@ pub fn env_overrides(plan: &Plan, gpus: &[u32], cpu_only: bool) -> Vec<(&'static
 }
 
 /// The child command. It inherits the agent's environment (as v0.9.7's
-/// posix_spawn does) with overrides applied to this child only.
+/// posix_spawn does) with overrides applied to this child only, except the
+/// agent's shared secret: an inference server never needs it (v0.9.7 leaks it).
 pub fn command(plan: &Plan, gpus: &[u32], cpu_only: bool) -> Command {
     let mut command = Command::new(&plan.argv[0]);
     command.args(&plan.argv[1..]);
+    command.env_remove("WITCHGRID_SHARED_SECRET");
     command.envs(env_overrides(plan, gpus, cpu_only));
     command
 }
@@ -296,6 +303,21 @@ mod tests {
     use super::*;
     use serde_json::json;
     use witchgrid_rust_agent::capabilities::parse_help;
+
+    #[test]
+    fn engine_child_never_inherits_the_shared_secret() {
+        let plan = Plan {
+            engine: Engine::Llama,
+            argv: vec!["/bin/true".to_owned()],
+            library_path: None,
+        };
+        let command = command(&plan, &[], false);
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| { key == "WITCHGRID_SHARED_SECRET" && value.is_none() })
+        );
+    }
 
     const HELP: &str = "-c, --ctx-size N  ctx\n-fa, --flash-attn [on|off|auto]  fa\n\
         -ngl, --gpu-layers N  layers\n-ts, --tensor-split N0,N1  split\n";
