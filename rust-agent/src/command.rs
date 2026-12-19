@@ -27,6 +27,8 @@ pub struct Limits {
 pub struct Captured {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// v0.9.7 `exit_code`: the exit status, or -1 when a signal ended it.
+    pub exit_code: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,15 @@ pub enum CaptureError {
 
 /// Run `program args...` with stdin on /dev/null in its own process group.
 pub fn capture(program: &OsStr, args: &[&OsStr], limits: Limits) -> Result<Captured, CaptureError> {
+    capture_spawn(program, args, limits).map_err(|(error, _)| error)
+}
+
+/// As [`capture`], but a spawn failure also carries its OS error.
+pub fn capture_spawn(
+    program: &OsStr,
+    args: &[&OsStr],
+    limits: Limits,
+) -> Result<Captured, (CaptureError, Option<io::Error>)> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -49,7 +60,7 @@ pub fn capture(program: &OsStr, args: &[&OsStr], limits: Limits) -> Result<Captu
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
-        .map_err(|_| CaptureError::Spawn)?;
+        .map_err(|error| (CaptureError::Spawn, Some(error)))?;
     let pid = child.id() as libc::pid_t;
     let result = drain(&mut child, pid, limits);
     // The leader is still unreaped (waitid WNOWAIT), so its PID is also the
@@ -58,8 +69,10 @@ pub fn capture(program: &OsStr, args: &[&OsStr], limits: Limits) -> Result<Captu
     if unsafe { libc::kill(-pid, libc::SIGKILL) } == -1 {
         let _ = child.kill();
     }
-    let _ = child.wait();
-    result
+    let status = child.wait();
+    let mut captured = result.map_err(|error| (error, None))?;
+    captured.exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+    Ok(captured)
 }
 
 fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
@@ -139,7 +152,11 @@ fn drain(child: &mut Child, pid: libc::pid_t, limits: Limits) -> Result<Captured
         thread::sleep(Duration::from_millis(5));
     }
     let [stdout, stderr] = output;
-    Ok(Captured { stdout, stderr })
+    Ok(Captured {
+        stdout,
+        stderr,
+        exit_code: -1,
+    })
 }
 
 trait ReadFd: Read {
@@ -206,6 +223,8 @@ mod tests {
             (&out.stdout[..], &out.stderr[..]),
             (&b"out"[..], &b"err"[..])
         );
+        assert_eq!(out.exit_code, 3);
+        assert_eq!(sh("kill -9 $$", LIMITS).unwrap().exit_code, -1);
     }
 
     #[test]
