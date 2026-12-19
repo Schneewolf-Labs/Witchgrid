@@ -776,3 +776,35 @@ concurrently after compiling the inventory test. No sandbox denial observed.
 [Result](target/witchgrid-list-lingering/result.md).
 Author evidence appended after replay-time snapshot. Independent maintainer
 diff review and private replay are the immediate next stage. Gate 3 partial.
+
+## Independent stopped-row listing publication (2026-12-19)
+
+The replacement cursor records independent replay rc 0 and publication of
+`da52f9d31e1ae0a0d762621237f11fda50d79fa5`. All 46 actual-source
+invocations/160 assertions, 160 Cargo tests (59 ignored), formatting,
+strict locked offline default/inventory Clippy, storage and integrity checks
+passed. The 253-input pre/post manifests matched
+`58ae7dd7c3b47c645101748f4a13d3b8abfd4423fe62debacf5276ee8095a688`.
+Evidence is in `reviews/witchgrid-list-lingering-maintainer-artifacts/`.
+Merged runtime remains unverified. Gate 3 partial.
+
+## Private-fixture fallible row fingerprint listing composition
+
+Gate 3 partial. `list_services_with_fingerprint` adds a supplied fallible
+callback at the common listing projection point after stopped-row selection,
+GPU pins, projection binary and liveness, before VRAM and typed shared
+server/member discovery. Callback refusal retains the original typed error
+and row ID, terminates the call and returns no partial listing. Prior public
+interfaces retain their infallible callback. All existing fixture bounds
+apply. The fingerprint algorithm and native integration remain outside this
+slice.
+
+Author replay rc 0 at 2026-12-19T20:01:02Z. Six new pinned-source cases
+(2 full-result matches, 4 supplied callback refusal prefixes) and unrefused
+source controls demonstrate the effect order, VRAM overflow and shared
+projection. Rust-only GPU and projection binary precedence controls passed.
+Separate read-only SQLite byte hashes and row/schema snapshots matched.
+47 source invocations/163 grep assertions (46/160 inherited), 161 Cargo
+tests passed/60 ignored, formatting and strict locked offline default and
+inventory Clippy passed. [Result](target/witchgrid-list-fingerprint/result.md).
+Independent maintainer review and isolated replay passed at 2026-12-19T20:36:39Z: fmt, strict locked offline default/inventory Clippy, 161 Cargo tests (60 ignored), all 47 source invocations/163 assertions, read-only storage and integrity checks. Evidence: `reviews/witchgrid-list-fingerprint-maintainer-replay.sh` and `reviews/witchgrid-list-fingerprint-maintainer-artifacts/`. Native and merged runtime integration remain unverified.

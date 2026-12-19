@@ -1,0 +1,8 @@
+{
+  "success": "",
+  "empty": "delete from services where state != 'dead'",
+  "first-refusal": "update services set gpus_json = '[7]', vram_json = '{\"2\":2147483647,\"0\":1,\"1\":-1}' where id = 'local-ok'",
+  "server-refusal": "update services set gpus_json = '[7]', vram_json = '{\"7\":3}' where id = 'server'",
+  "member-refusal": "update services set gpus_json = '[7]', vram_json = '{\"7\":3}' where id = 'member-a'",
+  "null-refusal": "update services set vram_json = '{\"2\":2147483647,\"0\":1,\"1\":-1}' where id = 'null'"
+}

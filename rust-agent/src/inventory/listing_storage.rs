@@ -190,6 +190,19 @@ impl<S, M> From<ListingError> for ListingLingeringError<S, M> {
     }
 }
 
+/// Errors from listing with the supplied fallible row fingerprint callback.
+#[derive(Debug)]
+pub enum ListingFingerprintError<S, M, F> {
+    Lingering(ListingLingeringError<S, M>),
+    Fingerprint { id: String, error: F },
+}
+
+impl<S, M, F> From<ListingError> for ListingFingerprintError<S, M, F> {
+    fn from(error: ListingError) -> Self {
+        Self::Lingering(error.into())
+    }
+}
+
 fn gpu_pins(raw: Option<&str>) -> Option<Vec<i32>> {
     let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
         return Some(Vec::new());
@@ -206,9 +219,13 @@ pub fn list_services(
     db: &rusqlite::Connection,
     effects: &mut impl ListingEffects,
 ) -> Result<Vec<Value>, ListingError> {
-    list_services_using(db, effects, supplied_lingering, |db, row, effects| {
-        Ok(effects.shared_view(db, row))
-    })
+    list_services_using(
+        db,
+        effects,
+        supplied_lingering,
+        supplied_fingerprint,
+        |db, row, effects| Ok(effects.shared_view(db, row)),
+    )
 }
 
 /// Compose the qualified typed server aggregation at the existing lazy shared
@@ -224,13 +241,19 @@ pub fn list_services_with_intents<S: ListingEffects, E>(
         Option<&str>,
     ) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
 ) -> Result<Vec<Value>, ListingCompositionError<E>> {
-    list_services_using(db, effects, supplied_lingering, |db, row, effects| {
-        if row.share_role.as_deref() == Some("server") {
-            listing_server(db, row, effects, &mut parse).map(Some)
-        } else {
-            Ok(effects.shared_view(db, row))
-        }
-    })
+    list_services_using(
+        db,
+        effects,
+        supplied_lingering,
+        supplied_fingerprint,
+        |db, row, effects| {
+            if row.share_role.as_deref() == Some("server") {
+                listing_server(db, row, effects, &mut parse).map(Some)
+            } else {
+                Ok(effects.shared_view(db, row))
+            }
+        },
+    )
 }
 
 /// Compose both qualified shared branches at the lazy shared projection
@@ -245,9 +268,13 @@ pub fn list_services_with_discovery<S: ListingEffects + MemberDiscoveryEffects, 
         Option<&str>,
     ) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
 ) -> Result<Vec<Value>, ListingDiscoveryError<E, S::Error>> {
-    list_services_using(db, effects, supplied_lingering, |db, row, effects| {
-        listing_discovery(db, row, effects, &mut parse)
-    })
+    list_services_using(
+        db,
+        effects,
+        supplied_lingering,
+        supplied_fingerprint,
+        |db, row, effects| listing_discovery(db, row, effects, &mut parse),
+    )
 }
 
 /// Compose the qualified fallible lookup at stopped-row selection, alongside
@@ -270,30 +297,39 @@ pub fn list_services_with_binary_lingering<
     list_services_using(
         db,
         effects,
+        listing_lingering,
+        supplied_fingerprint,
+        |db, row, effects| {
+            listing_discovery(db, row, effects, &mut parse)
+                .map_err(ListingLingeringError::Discovery)
+        },
+    )
+}
+
+/// Fixture-only fallible row fingerprint composition alongside qualified
+/// stopped-row selection and typed shared discovery. The callback receives
+/// the selected row (including nullable stored profile text) after GPU pins,
+/// projection binary and liveness, before VRAM and shared discovery. A refusal
+/// retains the original error and row ID and returns no partial listing.
+pub fn list_services_with_fingerprint<
+    S: ListingEffects + BinaryLingeringInputs + MemberDiscoveryEffects,
+    E,
+    F,
+>(
+    db: &rusqlite::Connection,
+    effects: &mut S,
+    mut parse: impl FnMut(
+        &mut S,
+        Option<&str>,
+    ) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
+    mut fingerprint: impl FnMut(&mut S, &ListingRow) -> Result<String, F>,
+) -> Result<Vec<Value>, ListingFingerprintError<E, S::Error, F>> {
+    list_services_using(
+        db,
+        effects,
+        |row, effects| listing_lingering(row, effects).map_err(ListingFingerprintError::Lingering),
         |row, effects| {
-            let share_role = row.share_role.as_deref();
-            // The member guard precedes the source age conversion.
-            let since_s = if share_role == Some("member") {
-                None
-            } else {
-                row.since_s
-                    .map(i32::try_from)
-                    .transpose()
-                    .map_err(|error| ListingLingeringError::Age {
-                        id: row.id.clone(),
-                        error,
-                    })?
-            };
-            stopped_row_binary_lingering(
-                &StoppedRow {
-                    share_role,
-                    since_s,
-                    pid: row.pid,
-                    profile_json: row.profile_json.as_deref(),
-                },
-                effects,
-            )
-            .map_err(|error| ListingLingeringError::Binary {
+            fingerprint(effects, row).map_err(|error| ListingFingerprintError::Fingerprint {
                 id: row.id.clone(),
                 error,
             })
@@ -301,8 +337,48 @@ pub fn list_services_with_binary_lingering<
         |db, row, effects| {
             listing_discovery(db, row, effects, &mut parse)
                 .map_err(ListingLingeringError::Discovery)
+                .map_err(ListingFingerprintError::Lingering)
         },
     )
+}
+
+fn listing_lingering<S: BinaryLingeringInputs + MemberDiscoveryEffects, E>(
+    row: &ListingRow,
+    effects: &mut S,
+) -> Result<bool, ListingLingeringError<E, S::Error>> {
+    let share_role = row.share_role.as_deref();
+    // The member guard precedes the source age conversion.
+    let since_s = if share_role == Some("member") {
+        None
+    } else {
+        row.since_s
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|error| ListingLingeringError::Age {
+                id: row.id.clone(),
+                error,
+            })?
+    };
+    stopped_row_binary_lingering(
+        &StoppedRow {
+            share_role,
+            since_s,
+            pid: row.pid,
+            profile_json: row.profile_json.as_deref(),
+        },
+        effects,
+    )
+    .map_err(|error| ListingLingeringError::Binary {
+        id: row.id.clone(),
+        error,
+    })
+}
+
+fn supplied_fingerprint<S: ListingEffects, E>(
+    row: &ListingRow,
+    effects: &mut S,
+) -> Result<String, E> {
+    Ok(effects.row_profile_fp(row.profile_json.as_deref()))
 }
 
 fn supplied_lingering<S: ListingEffects, E>(row: &ListingRow, effects: &mut S) -> Result<bool, E> {
@@ -362,6 +438,7 @@ fn list_services_using<S: ListingEffects, E: From<ListingError>>(
     db: &rusqlite::Connection,
     effects: &mut S,
     mut lingering: impl FnMut(&ListingRow, &mut S) -> Result<bool, E>,
+    mut fingerprint: impl FnMut(&ListingRow, &mut S) -> Result<String, E>,
     mut shared_view: impl FnMut(
         &rusqlite::Connection,
         &ListingRow,
@@ -384,7 +461,7 @@ fn list_services_using<S: ListingEffects, E: From<ListingError>>(
                 error,
             })?;
         let alive = !stopping && effects.process_alive(row.pid);
-        let fp = effects.row_profile_fp(row.profile_json.as_deref());
+        let fp = fingerprint(&row, effects)?;
         let vram = read_vram(row.vram_json.as_deref(), row.vram_measured_at.as_deref()).map_err(
             |error| ListingError::Vram {
                 id: row.id.clone(),

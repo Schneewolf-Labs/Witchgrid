@@ -3672,3 +3672,59 @@ snapshot; source/test inputs are unchanged. Latest fetched main remains
 is untested. This qualifies only the documented supplied-effect fixture
 boundary, including explicit refusal prefixes, not full dynamic/native parity.
 Gate 3 and full-product replacement remain incomplete.
+
+## Independent stopped-row listing publication (2026-12-19)
+
+The replacement cursor records published HEAD
+`da52f9d31e1ae0a0d762621237f11fda50d79fa5` following independent replay
+rc 0 at 2026-12-19T19:21:52Z. Formatting, strict locked offline default
+and inventory Clippy, full Cargo suite (160 passed, 59 ignored), all 46
+actual-source invocations/160 assertions, and storage/integrity checks
+passed. The 253-input pre/post manifests matched
+`58ae7dd7c3b47c645101748f4a13d3b8abfd4423fe62debacf5276ee8095a688`.
+Evidence: `reviews/witchgrid-list-lingering-maintainer-replay.sh` and
+`reviews/witchgrid-list-lingering-maintainer-artifacts/`. The cursor
+records latest main `bf54c6156`; merged runtime remains unverified.
+
+## Private-fixture fallible row fingerprint listing composition
+
+Starting HEAD `da52f9d31e1ae0a0d762621237f11fda50d79fa5`.
+The additive `list_services_with_fingerprint` entry point supplies a fallible
+row fingerprint callback in the common listing core, alongside the qualified
+stopped-row binary lingering helper and typed server/member discovery.
+The callback sees selected row metadata and nullable stored profile text
+after stopped-row, GPU, binary and liveness decisions and before VRAM/shared
+effects. `ListingFingerprintError` retains the original callback error and
+row ID; prior listing errors retain their types within the wrapper. The old
+entry points retain their original infallible effect. No partial list is
+returned on failure. No fingerprint algorithm or native integration changes.
+
+The new actual-source oracle uses unchanged pinned v0.9.7 listing, lingering,
+shared view and capacity bodies with supplied effects. Six cases include two
+complete listing matches and four callback refusal prefixes (first stopping
+row, server, member and null profile). Unrefused controls on the same private
+read-only databases reach VRAM overflow or complete shared projection. The
+source asserts lookup, GPU, liveness and VRAM observations and shared SQL
+prefixes. Rust-only GPU/binary precedence controls passed. Independent
+source/Rust database byte hashes and schema/row snapshots matched.
+
+Author replay rc 0 at 2026-12-19T20:01:02Z. Formatting, strict locked offline
+default/inventory Clippy and full locked offline Cargo suite (161 passed,
+60 ignored) passed. All 47 actual-source invocations and 163 grep assertions
+passed, retaining all 46/160 inherited. The 253-input starting manifest
+verified against `58ae7dd7c3b47c645101748f4a13d3b8abfd4423fe62debacf5276ee8095a688`;
+256-input replay pre/post manifests matched
+`e05afa55e7b4fc745824b6b5730762c1d1ac9c3ac27cefe4eb99d27760a8ac85`.
+Historical documentation prefixes, replay-time document hashes, tracked
+non-Rust integrity and whitespace checks passed. `cargo_rc=0 totals_rc=0
+validation_failures=0`. No sandbox denials observed. Initial replay rc 1
+was confined to the new Rust-only precedence test's expected trace, which
+omitted intervening stopped-row decisions. The corrected test asserts the
+full prefix. Initial evidence retained under
+`target/witchgrid-list-fingerprint/attempt1/`.
+[Replay](target/witchgrid-list-fingerprint/replay.sh) ·
+[Log](target/witchgrid-list-fingerprint/replay.log) ·
+[Exit status](target/witchgrid-list-fingerprint/replay.rc) ·
+[Result](target/witchgrid-list-fingerprint/result.md).
+Author evidence appended after replay-time snapshot. Independent maintainer
+diff review and private replay are the immediate next stage. Gate 3 partial.

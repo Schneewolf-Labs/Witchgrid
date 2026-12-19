@@ -340,3 +340,6 @@ fn listing_lingering_matches_pinned_source() {
         assert_eq!(actual, normalize(case["observation"].clone()), "{name}");
     }
 }
+
+#[path = "listing_fingerprint.rs"]
+mod listing_fingerprint;
