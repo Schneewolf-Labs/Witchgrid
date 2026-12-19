@@ -3739,3 +3739,11 @@ The first run failed Capabilities (3/3 subtests): Rust sorted `local` members by
 Intentional differences (asserted per engine): delete through a symlinked dir escaping the scan roots → Rust 403, v0.9.7 deletes the outside file;
 removal failure → Rust 500 `delete failed: …` and keeps serving, v0.9.7 process exits.
 Non-local engines (llama/sd/whisper/piper) are advertised in `/capabilities` but Rust cannot launch them yet. Pull/transfers/blob remain absent.
+
+## Model pull, transfers and peer blob
+
+Ported `agent/transfers.hml` + the `/models/{alias}/blob` route ([src/transfers.rs](src/transfers.rs)): `model_transfers` schema (same SQL), POST `/models/pull`, GET `/models/transfers`, blob streaming (64 KiB chunks, ≤2 queued), `?token=` credential, `/models/` exact-then-prefix dispatch (delete moved there).
+Differential (2026-12-19, v0.9.7 oracle, `setsid --wait env -i … tests/hemlock_parity.py PullValidationRelease ModelsPrefixDispatchRelease PeerPullRelease PeerDiesRelease HfPullRelease TransferHandoffRelease`) → 8/8 OK; regression `CatalogRelease ScanDirsRelease ModelDeleteRelease OracleValidation ReleaseParity InboundAuthRelease UnmatchedDispatchRelease BootRegistrationRelease HeartbeatRegistrationRelease` → 25/25 OK; `CapabilitiesRelease CatalogRegistrationRelease` → 2/2 OK.
+Oracle findings: `i32()` parses a leading 0 as octal (`010.0.0.1` → 400, `127.0.0.01` → 202); non-object roots/members → 500; truncated peer streams publish as complete; two same-alias pulls can kill v0.9.7 (`Failed to rename … .partial`). Rust keeps the first, errors+cleans the second, serializes the third.
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` clean; `cargo test` 199 passed, 0 failed (60 ignored); 14 new unit tests (validation tables, scrub, containment, row state machine, partial cleanup, 1 GiB sparse blob with bounded read-ahead, fake `hf`).
+
