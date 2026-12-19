@@ -308,3 +308,6 @@ fn binary_compose_samples() {
 fn binary_compose_samples_match_pinned_source() {
     check_cases(Some(serde_json::from_reader(io::stdin().lock()).unwrap()));
 }
+
+#[path = "failure_order.rs"]
+mod failure_order;
