@@ -3,7 +3,7 @@ use witchgrid_rust_agent::inventory::vram_total::VramTotalError;
 
 const NOW: &str = "2026-12-18 00:00:00";
 
-fn effect_case(name: &str) -> Case {
+pub(super) fn effect_case(name: &str) -> Case {
     let row = |id: &str, pid: i32, binary: &str, state: &str, role: Option<&str>| {
         json!({
             "row": {"id": id, "profile": id, "pid": pid, "port": 8000 + pid,

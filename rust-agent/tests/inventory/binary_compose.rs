@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use witchgrid_rust_agent::inventory::{
     binary_compose::{
         BinaryCompositionError, BinaryLingeringCandidate, compose_binary_lingering_inventory,
-        compose_ordered_binary_lingering_inventory, compose_ordered_inventory_with_write,
+        compose_ordered_binary_lingering_inventory, compose_ordered_inventory_with_fingerprint,
+        compose_ordered_inventory_with_write,
     },
     binary_lingering::BinaryLingeringInputs,
     compute_apps::ComputeApp,
@@ -158,6 +159,24 @@ fn compose_with_callback(
     ordered: bool,
     write: Option<impl FnMut(usize, &str, &str, &str) -> Result<(), String>>,
 ) -> Result<Value, BinaryCompositionError> {
+    compose_with_callbacks(
+        case,
+        calls,
+        ordered,
+        write,
+        None::<fn(usize, &MeasurementMetadata<'_>, Option<&str>) -> Result<String, String>>,
+    )
+}
+
+fn compose_with_callbacks(
+    case: &Case,
+    calls: &RefCell<Vec<Value>>,
+    ordered: bool,
+    write: Option<impl FnMut(usize, &str, &str, &str) -> Result<(), String>>,
+    fingerprint: Option<
+        impl FnMut(usize, &MeasurementMetadata<'_>, Option<&str>) -> Result<String, String>,
+    >,
+) -> Result<Value, BinaryCompositionError> {
     let apps: Vec<_> = case
         .apps
         .iter()
@@ -237,6 +256,17 @@ fn compose_with_callback(
             .collect()
     });
     if let Some(write) = write {
+        if let Some(fingerprint) = fingerprint {
+            return compose_ordered_inventory_with_fingerprint(
+                &case.measured_at,
+                &mut services,
+                &apps,
+                gpus,
+                case.agent_pid,
+                &case.table,
+                (write, fingerprint),
+            );
+        }
         return compose_ordered_inventory_with_write(
             &case.measured_at,
             &mut services,
@@ -363,3 +393,6 @@ mod ordered_compose;
 
 #[path = "write_callback.rs"]
 mod write_callback;
+
+#[path = "fingerprint_callback.rs"]
+mod fingerprint_callback;

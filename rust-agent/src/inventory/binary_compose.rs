@@ -39,6 +39,10 @@ pub enum BinaryCompositionError {
         query_index: usize,
         error: String,
     },
+    Fingerprint {
+        query_index: usize,
+        error: String,
+    },
     Measurement(GpuCompositionError),
 }
 
@@ -140,9 +144,41 @@ pub fn compose_ordered_inventory_with_write<I: BinaryLingeringInputs>(
     gpus: Option<Vec<SelectedMeasurementGpu<'_>>>,
     agent_pid: i32,
     table: &HashMap<String, ProcessTableEntry>,
-    mut write: impl FnMut(usize, &str, &str, &str) -> Result<(), String>,
+    write: impl FnMut(usize, &str, &str, &str) -> Result<(), String>,
 ) -> Result<Value, BinaryCompositionError> {
+    compose_ordered_inventory_with_fingerprint(
+        measured_at,
+        candidates,
+        apps,
+        gpus,
+        agent_pid,
+        table,
+        (write, |_, row, _| Ok(row.profile_fp.to_owned())),
+    )
+}
+
+/// Fixture-only row fingerprint boundary. The supplied callback represents
+/// row_profile_fp, including parsing and any fallible fingerprint dependency.
+/// It receives the filtered query index, row metadata and stored profile text.
+/// Successful accumulation, write and total precede invocation. A refusal
+/// stops the loop immediately; completed writes remain observable. Server
+/// member selection and member fingerprints are still supplied separately.
+pub fn compose_ordered_inventory_with_fingerprint<I, W, F>(
+    measured_at: &str,
+    candidates: &mut [BinaryLingeringCandidate<'_, I>],
+    apps: &[ComputeApp],
+    gpus: Option<Vec<SelectedMeasurementGpu<'_>>>,
+    agent_pid: i32,
+    table: &HashMap<String, ProcessTableEntry>,
+    (mut write, mut fingerprint): (W, F),
+) -> Result<Value, BinaryCompositionError>
+where
+    I: BinaryLingeringInputs,
+    W: FnMut(usize, &str, &str, &str) -> Result<(), String>,
+    F: FnMut(usize, &MeasurementMetadata<'_>, Option<&str>) -> Result<String, String>,
+{
     let mut claimed = vec![false; apps.len()];
+    let mut fingerprints = Vec::new();
     let mut services = Vec::new();
     let mut usage = Vec::new();
     for (query_index, candidate) in candidates
@@ -178,12 +214,18 @@ pub fn compose_ordered_inventory_with_write<I: BinaryLingeringInputs>(
             })
             .map_err(GpuCompositionError::Services)
             .map_err(BinaryCompositionError::Measurement)?;
+        let fp = fingerprint(query_index, &service.row, candidate.profile_json)
+            .map_err(|error| BinaryCompositionError::Fingerprint { query_index, error })?;
+        fingerprints.push(fp);
         usage.push((service_usage, total));
         services.push(SelectedMeasurementService {
             row: MeasurementMetadata { ..service.row },
             share_role: service.share_role,
             members: service.members,
         });
+    }
+    for (service, fp) in services.iter_mut().zip(&fingerprints) {
+        service.row.profile_fp = fp;
     }
     let other: Vec<_> = unclaimed_apps(apps, &claimed)
         .map(|app| json!(app))
