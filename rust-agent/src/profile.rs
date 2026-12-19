@@ -384,6 +384,11 @@ pub fn legacy_field_text(json: &str, key: &str) -> Option<String> {
     Some(text)
 }
 
+/// Every member of a JSON object in order, repeated keys included.
+pub(crate) fn object_fields(json: &str) -> serde_json::Result<Vec<(String, &RawValue)>> {
+    object_entries(json)
+}
+
 /// Every member value of a JSON object in order, repeated keys included,
 /// as the release's `for (v in object)` visits them.
 pub(crate) fn object_values(json: &str) -> serde_json::Result<Vec<&RawValue>> {

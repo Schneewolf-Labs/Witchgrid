@@ -1,8 +1,9 @@
 use crate::declaration::{self, Declaration, gpu_csv};
+use crate::engine::{self, PlanError};
 use crate::models::Catalog;
 use crate::process::{self, Boot, Group, ProcessCapabilities};
 use crate::profile::{Profile, recovery_profile};
-use crate::store::{Row, Store};
+use crate::store::{Row, RowKind, Store};
 use axum::http::StatusCode;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,10 @@ pub struct Start {
     profile: Profile,
     port: Option<u16>,
     gpus: Option<Vec<u32>>,
+    /// Engine launches only; `local` ignores the request model.
+    model: Option<String>,
+    /// Kept as Hemlock serializes it for `tensor_split_json`.
+    tensor_split: Option<Profile>,
 }
 
 #[derive(Deserialize)]
@@ -99,9 +104,18 @@ struct Launch {
     name: String,
     profile: Value,
     stored_profile: String,
-    declaration: Declaration,
+    kind: LaunchKind,
     port: u16,
     gpus: Vec<u32>,
+}
+
+enum LaunchKind {
+    Local(Declaration),
+    Engine {
+        plan: engine::Plan,
+        model: String,
+        tensor_split: Option<String>,
+    },
 }
 
 struct Recovery<'a> {
@@ -273,7 +287,18 @@ impl Supervisor {
     }
 
     pub fn start(&mut self, payload: Start) -> Result<Value> {
-        let declaration = self.declaration(&payload.profile.value)?;
+        let local = payload.profile.value["binary"] == "local";
+        let declaration = if local {
+            Some(self.declaration(&payload.profile.value)?)
+        } else {
+            // v0.9.7 `make_handlers.create`, before any placement checks.
+            if payload.model.is_none() {
+                return Err(ApiError::bad(
+                    "profile+model required (CP must inline profile object since v0.7)",
+                ));
+            }
+            None
+        };
         let pin = self.pin(&payload.profile.value)?;
         let pinned_port = pin.as_ref().and_then(|pin| pin.port);
         let pinned_gpus = pin.and_then(|pin| pin.gpus);
@@ -291,26 +316,78 @@ impl Supervisor {
                 "request placement conflicts with the profile pin",
             ));
         }
-        let port = match payload.port.or(pinned_port) {
-            Some(port) => port,
-            None if payload.profile.value["default_port"].is_null() => declaration.port,
-            None => serde_json::from_value(payload.profile.value["default_port"].clone())
-                .map_err(ApiError::bad)?,
+        let port = match (payload.port.or(pinned_port), &declaration) {
+            (Some(port), _) => port,
+            (None, _) if !payload.profile.value["default_port"].is_null() => {
+                serde_json::from_value(payload.profile.value["default_port"].clone())
+                    .map_err(ApiError::bad)?
+            }
+            (None, Some(declaration)) => declaration.port,
+            (None, None) => {
+                return Err(ApiError::bad("port required (profile has no default_port)"));
+            }
+        };
+        let name = payload
+            .profile_name
+            .unwrap_or_else(|| "<unnamed>".to_owned());
+        let gpus = payload.gpus.or(pinned_gpus).unwrap_or_default();
+        let kind = match declaration {
+            Some(declaration) => LaunchKind::Local(declaration),
+            None => {
+                // The release refuses a reserved port before planning.
+                self.check_placement(port, None, None)?;
+                let model = payload.model.expect("checked above");
+                let tensor_split = payload.tensor_split.map(|split| split.stored);
+                self.engine_kind(
+                    &payload.profile.value,
+                    &payload.profile.stored,
+                    model,
+                    port,
+                    tensor_split,
+                )?
+            }
         };
         let launch = Launch {
-            name: payload
-                .profile_name
-                .unwrap_or_else(|| "<unnamed>".to_owned()),
+            name,
             profile: payload.profile.value,
             stored_profile: payload.profile.stored,
-            declaration,
+            kind,
             port,
-            gpus: payload.gpus.or(pinned_gpus).unwrap_or_default(),
+            gpus,
         };
         self.spawn(launch, None)
     }
 
-    fn observe(&mut self, row: &Row, profile: &Value) -> Result<Observed> {
+    /// Plan a llama/sd launch against the boot capability maps.
+    fn engine_kind(
+        &self,
+        profile: &Value,
+        stored_profile: &str,
+        model: String,
+        port: u16,
+        tensor_split: Option<String>,
+    ) -> Result<LaunchKind> {
+        let request = engine::Request {
+            profile,
+            stored_profile,
+            model: &model,
+            port,
+            tensor_split: tensor_split.as_deref(),
+        };
+        let home = self.home.to_string_lossy();
+        let plan =
+            engine::plan(&request, self.catalog.caps(), &home).map_err(|error| match error {
+                PlanError::Bad(message) => ApiError::bad(message),
+                PlanError::Share => ApiError::conflict(engine::SHARE_REFUSAL),
+            })?;
+        Ok(LaunchKind::Engine {
+            plan,
+            model,
+            tensor_split,
+        })
+    }
+
+    fn observe(&mut self, row: &Row, kind: RowKind, profile: &Value) -> Result<Observed> {
         // The stop worker exclusively owns the verified pidfd and child.
         // Keep the port reserved without recapturing a numeric PID.
         if self.stopping.contains(&row.id) {
@@ -356,21 +433,49 @@ impl Supervisor {
             let verified = (|| {
                 let argv: Vec<String> = serde_json::from_str(&row.argv).map_err(ApiError::bad)?;
                 let gpus = row.placement_gpus().map_err(ApiError::bad)?;
-                let decl = self.declaration(profile)?;
-                let cuda = if gpus.is_empty() {
-                    (cpu_only(profile) || decl.hides_gpus()).then(String::new)
-                } else {
-                    Some(gpu_csv(&gpus))
+                let (hides_gpus, cwd, program, mut env) = match kind {
+                    RowKind::Local => {
+                        let decl = self.declaration(profile)?;
+                        let program = PathBuf::from(argv.first().cloned().unwrap_or_default());
+                        let port = vec![("PORT", row.port.to_string())];
+                        (decl.hides_gpus(), decl.cwd, program, port)
+                    }
+                    RowKind::Engine => {
+                        // The release spawns engines in its own working
+                        // directory, so a handoff peer shares the agent's.
+                        let cwd = std::env::current_dir().map_err(ApiError::conflict)?;
+                        let program = argv
+                            .first()
+                            .and_then(|program| engine::resolve_program(program))
+                            .ok_or_else(|| {
+                                ApiError::conflict("legacy engine binary cannot be resolved")
+                            })?;
+                        let mut env = Vec::new();
+                        if profile["binary"] == "sd-server" {
+                            let library = argv[0].rfind('/').map_or_else(
+                                || ".".to_owned(),
+                                |slash| argv[0][..slash].to_owned(),
+                            );
+                            env.push(("LD_LIBRARY_PATH", library));
+                        }
+                        (false, cwd, program, env)
+                    }
                 };
+                if !gpus.is_empty() {
+                    env.push(("CUDA_VISIBLE_DEVICES", gpu_csv(&gpus)));
+                } else if cpu_only(profile) || hides_gpus {
+                    env.push(("CUDA_VISIBLE_DEVICES", String::new()));
+                }
+                let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 let timestamp = row
                     .started_epoch
                     .ok_or_else(|| ApiError::bad("legacy started_at is missing or malformed"))?;
                 capture
-                    .validate_legacy(&self.boot, timestamp, &argv, row.port, cuda.as_deref())
+                    .validate_legacy(&self.boot, timestamp, &program, &argv, row.port, &env)
                     .map_err(ApiError::conflict)?;
-                if !capture.cwd_matches(&decl.cwd).map_err(ApiError::conflict)? {
+                if !capture.cwd_matches(&cwd).map_err(ApiError::conflict)? {
                     return Err(ApiError::conflict(
-                        "legacy leader working directory differs from the declaration",
+                        "legacy leader working directory differs from the launch",
                     ));
                 }
                 capture.signal(0).map_err(ApiError::conflict)?;
@@ -396,47 +501,56 @@ impl Supervisor {
     pub fn list(&mut self) -> Result<Value> {
         let mut services = Vec::new();
         for row in self.db.rows()? {
-            let Some(profile) = row.local_profile() else {
+            let Some((kind, profile)) = row.supported_profile() else {
                 continue;
             };
+            let binary = &profile["binary"];
             if row.state == "failed" {
-                services.push(row.public("failed", false));
+                services.push(row.public("failed", false, binary));
                 continue;
             }
-            let observed = self.observe(&row, &profile)?;
+            let observed = self.observe(&row, kind, &profile)?;
             match (row.state.as_str(), observed) {
                 ("stopped", Observed::Gone) => self.db.forget_identity(&row.id)?,
                 ("stopped", Observed::Unverified(reason)) => {
                     // Legacy completed stops can leave stale PID numbers
                     // behind. Leave their rows alone and withhold liveness.
                     if self.db.identity(&row.id)?.is_some() {
-                        let mut value = row.public("stopping", false);
+                        let mut value = row.public("stopping", false, binary);
                         value["identity_error"] = json!(reason);
                         services.push(value);
                     }
                 }
-                ("stopped", _) => services.push(row.public("stopping", false)),
+                ("stopped", _) => services.push(row.public("stopping", false, binary)),
                 (_, Observed::Unverified(reason)) => {
-                    let mut value = row.public("running", false);
+                    let mut value = row.public("running", false, binary);
                     value["identity_error"] = json!(reason);
                     services.push(value);
                 }
                 (_, observed) => {
-                    services.push(row.public("running", matches!(observed, Observed::Live)))
+                    let alive = matches!(observed, Observed::Live);
+                    services.push(row.public("running", alive, binary))
                 }
             }
         }
         Ok(json!(services))
     }
 
-    fn check_placement(&mut self, launch: &Launch, previous: Option<&Row>) -> Result<()> {
-        if launch.port < 1024 {
+    /// `unique_name`: a `local` profile runs at most once per node. Engine
+    /// profiles may run several instances on distinct ports, as in v0.9.7.
+    fn check_placement(
+        &mut self,
+        port: u16,
+        unique_name: Option<&str>,
+        previous: Option<&Row>,
+    ) -> Result<()> {
+        if port < 1024 {
             return Err(ApiError::bad("service port must be in 1024–65535"));
         }
-        if launch.port == self.port {
+        if port == self.port {
             return Err(ApiError::conflict("port is reserved by the agent"));
         }
-        if self.rollback.iter().any(|(port, _)| *port == launch.port) {
+        if self.rollback.iter().any(|(held, _)| *held == port) {
             return Err(ApiError::conflict(
                 "port belongs to a launch awaiting rollback",
             ));
@@ -445,16 +559,16 @@ impl Supervisor {
             if previous.is_some_and(|old| old.id == row.id) {
                 continue;
             }
-            if row.state == "running" && (row.port == launch.port || row.name == launch.name) {
+            if row.state == "running" && (row.port == port || unique_name == Some(&row.name)) {
                 return Err(ApiError::conflict(
                     "port or profile already has a running row",
                 ));
             }
-            if row.port == launch.port
+            if row.port == port
                 && row.state == "stopped"
-                && let Some(profile) = row.local_profile()
+                && let Some((kind, profile)) = row.supported_profile()
                 && matches!(
-                    self.observe(&row, &profile)?,
+                    self.observe(&row, kind, &profile)?,
                     Observed::Live | Observed::Lingering
                 )
             {
@@ -463,18 +577,37 @@ impl Supervisor {
                 ));
             }
         }
-        if process::port_has_listener(launch.port).map_err(ApiError::internal)? {
+        if process::port_has_listener(port).map_err(ApiError::internal)? {
             return Err(ApiError::conflict("port already has a TCP listener"));
         }
         Ok(())
     }
 
     fn spawn(&mut self, launch: Launch, recovery: Option<Recovery<'_>>) -> Result<Value> {
-        self.check_placement(&launch, recovery.as_ref().map(|r| r.previous))?;
-        let (mut command, argv) =
-            launch
-                .declaration
-                .command(launch.port, &launch.gpus, cpu_only(&launch.profile));
+        let local = matches!(launch.kind, LaunchKind::Local(_));
+        let unique_name = local.then_some(launch.name.as_str());
+        self.check_placement(
+            launch.port,
+            unique_name,
+            recovery.as_ref().map(|r| r.previous),
+        )?;
+        let cpu = cpu_only(&launch.profile);
+        let (mut command, argv, model, tensor_split) = match &launch.kind {
+            LaunchKind::Local(declaration) => {
+                let (command, argv) = declaration.command(launch.port, &launch.gpus, cpu);
+                (command, argv, format!("local:{}", declaration.name), None)
+            }
+            LaunchKind::Engine {
+                plan,
+                model,
+                tensor_split,
+            } => (
+                engine::command(plan, &launch.gpus, cpu),
+                plan.argv.clone(),
+                model.clone(),
+                tensor_split.clone(),
+            ),
+        };
         let (id, started_at): (String, String) =
             self.db
                 .0
@@ -492,9 +625,14 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(ApiError::internal)?)
             .stderr(log);
-        let spawn_failed = |error: io::Error| {
-            ApiError::new(StatusCode::BAD_GATEWAY, format!("spawn failed: {error}"))
+        // v0.9.7 reports an engine posix_spawn failure as a plain 400.
+        let failed_status = if local {
+            StatusCode::BAD_GATEWAY
+        } else {
+            StatusCode::BAD_REQUEST
         };
+        let spawn_failed =
+            |error: io::Error| ApiError::new(failed_status, format!("spawn failed: {error}"));
         let mut child = process::spawn(&mut command).map_err(spawn_failed)?;
         let pid = child.id() as i32;
         let group = match Group::capture(pid) {
@@ -516,17 +654,18 @@ impl Supervisor {
             let until = Instant::now() + SPAWN_CHECK;
             loop {
                 if !managed.group.leader_live().map_err(spawn_failed)? {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "spawn died immediately; see service log",
-                    ));
+                    let message = if local {
+                        "spawn died immediately; see service log".to_owned()
+                    } else {
+                        died_message(pid, &log_path)
+                    };
+                    return Err(ApiError::new(StatusCode::BAD_GATEWAY, message));
                 }
                 if Instant::now() >= until {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let model = format!("local:{}", launch.declaration.name);
             let log = log_path
                 .to_str()
                 .ok_or_else(|| ApiError::bad("log path must be UTF-8"))?;
@@ -535,10 +674,10 @@ impl Supervisor {
             let restarts = recovery.as_ref().map_or(0, |r| r.restarts);
             let tx = self.db.0.transaction()?;
             tx.execute("insert into services (id, profile, model_path, pid, port, log_path, args_json, started_at,
-                profile_version, profile_json, gpus_json, restart_count, state)
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')",
+                profile_version, profile_json, gpus_json, tensor_split_json, restart_count, state)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')",
                 params![id, launch.name, model, pid, launch.port, log, json!(argv).to_string(), started_at,
-                    version, launch.stored_profile, gpus, restarts])?;
+                    version, launch.stored_profile, gpus, tensor_split, restarts])?;
             Store::save_identity(&tx, &id, &self.boot.id, pid, managed.group.ticks)?;
             if let Some(recovery) = recovery {
                 let row = recovery.previous;
@@ -586,10 +725,10 @@ impl Supervisor {
             .into_iter()
             .find(|row| row.id == payload.id && row.state != "failed")
             .ok_or_else(missing)?;
-        let profile = row
-            .local_profile()
+        let (kind, profile) = row
+            .supported_profile()
             .ok_or_else(|| ApiError::bad("unsupported stored engine or profile"))?;
-        let observed = self.observe(&row, &profile)?;
+        let observed = self.observe(&row, kind, &profile)?;
         if let Observed::Unverified(reason) = observed {
             return Err(ApiError::conflict(format!(
                 "refusing to signal an unverified group: {reason}"
@@ -673,14 +812,14 @@ impl Supervisor {
             .retain_mut(|(_, managed)| !force_gone(managed).unwrap_or(false));
         let auto_restart = self.db.auto_restart()?;
         for row in self.db.rows()? {
-            let Some(profile) = row.local_profile() else {
+            let Some((kind, profile)) = row.supported_profile() else {
                 continue;
             };
             if row.state == "stopped" {
                 // Keep known in-flight groups available for an explicit retry,
                 // and reap any child leader that finished after the HTTP wait.
                 if self.managed.contains_key(&row.id)
-                    && matches!(self.observe(&row, &profile)?, Observed::Gone)
+                    && matches!(self.observe(&row, kind, &profile)?, Observed::Gone)
                 {
                     self.db.forget_identity(&row.id)?;
                 }
@@ -689,7 +828,7 @@ impl Supervisor {
             if row.state != "running" {
                 continue;
             }
-            let observed = self.observe(&row, &profile)?;
+            let observed = self.observe(&row, kind, &profile)?;
             if matches!(observed, Observed::Live | Observed::Unverified(_)) {
                 continue;
             }
@@ -724,19 +863,32 @@ impl Supervisor {
                     None
                 };
                 let gpus = row.placement_gpus().map_err(ApiError::bad)?;
-                let declaration = self.declaration(&profile)?;
                 // A respawn writes a new row, so serialize the reloaded profile
                 // again. The existing row's bytes stay visible across handoffs.
-                let stored = row.profile.as_deref().expect("local profile has JSON");
+                let stored = row.profile.as_deref().expect("supported profile has JSON");
                 let (stored_profile, prune_previous) =
                     recovery_profile(stored).map_err(ApiError::bad)?;
+                let port = pin.as_ref().and_then(|p| p.port).unwrap_or(row.port);
+                let pinned_gpus = pin.and_then(|p| p.gpus);
+                let kind = match kind {
+                    RowKind::Local => LaunchKind::Local(self.declaration(&profile)?),
+                    RowKind::Engine => {
+                        // v0.9.7 drops the split weights when the pin moves
+                        // the service to a different GPU set.
+                        let split = match &pinned_gpus {
+                            Some(pinned) if *pinned != gpus => None,
+                            _ => row.tensor_split.clone(),
+                        };
+                        self.engine_kind(&profile, &stored_profile, row.model.clone(), port, split)?
+                    }
+                };
                 let launch = Launch {
                     name: row.name.clone(),
-                    port: pin.as_ref().and_then(|p| p.port).unwrap_or(row.port),
-                    gpus: pin.and_then(|p| p.gpus).unwrap_or(gpus),
+                    port,
+                    gpus: pinned_gpus.unwrap_or(gpus),
                     stored_profile,
                     profile,
-                    declaration,
+                    kind,
                 };
                 self.spawn(
                     launch,
@@ -762,6 +914,23 @@ mod tests;
 
 fn cpu_only(profile: &Value) -> bool {
     profile["intent"]["gpu_layers"].as_f64() == Some(0.0)
+}
+
+/// v0.9.7 `finish_spawn`'s crash-on-launch text, with up to 4096 log bytes.
+fn died_message(pid: i32, log_path: &std::path::Path) -> String {
+    let mut message = format!("spawn died immediately (pid {pid} exited within 2.0s)");
+    let tail = std::fs::read(log_path).unwrap_or_default();
+    let tail = &tail[tail.len().saturating_sub(4096)..];
+    if tail.is_empty() {
+        message.push_str(&format!(
+            " (no log output captured at {})",
+            log_path.display()
+        ));
+    } else {
+        message.push_str("; log tail:\n");
+        message.push_str(&String::from_utf8_lossy(tail));
+    }
+    message
 }
 
 fn read_log_tail(path: &str) -> io::Result<Vec<u8>> {

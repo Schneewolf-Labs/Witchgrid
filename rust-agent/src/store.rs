@@ -6,7 +6,7 @@ use std::path::Path;
 const ROWS: &str = "select id, profile, model_path, pid, port, log_path, args_json, started_at,
     profile_version, profile_json, gpus_json, state, restart_count, stopped_at, share_role,
     cast(strftime('%s', started_at) as integer),
-    cast(strftime('%s','now') - strftime('%s', started_at) as integer)
+    cast(strftime('%s','now') - strftime('%s', started_at) as integer), tensor_split_json
     from services where state in ('running', 'failed', 'stopped') order by started_at desc, rowid desc";
 
 #[derive(Debug)]
@@ -28,12 +28,31 @@ pub struct Row {
     pub shared: Option<String>,
     pub started_epoch: Option<i64>,
     pub uptime: Option<i64>,
+    pub tensor_split: Option<String>,
+}
+
+/// What a supported row runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowKind {
+    Local,
+    /// A non-shared `llama-server` or `sd-server` row.
+    Engine,
 }
 
 impl Row {
-    pub fn local_profile(&self) -> Option<Value> {
+    /// The stored profile of a row Rust supervises: `local`, or a
+    /// non-shared llama/sd engine row. Shared-LoRA rows are not supported.
+    pub fn supported_profile(&self) -> Option<(RowKind, Value)> {
         let profile = read_stored_operational(self.profile.as_deref()?).ok()?;
-        self.matches_local_profile(&profile).then_some(profile)
+        if self.matches_local_profile(&profile) {
+            return Some((RowKind::Local, profile));
+        }
+        let engine = matches!(
+            profile["binary"].as_str(),
+            Some("llama-server" | "sd-server")
+        );
+        (engine && self.shared.is_none() && !crate::engine::is_sharing(&profile))
+            .then_some((RowKind::Engine, profile))
     }
 
     fn matches_local_profile(&self, profile: &Value) -> bool {
@@ -51,13 +70,13 @@ impl Row {
             .map_or_else(|| Ok(Vec::new()), serde_json::from_str)
     }
 
-    pub fn public(&self, state: &str, alive: bool) -> Value {
+    pub fn public(&self, state: &str, alive: bool, binary: &Value) -> Value {
         let gpus = self.placement_gpus().unwrap_or_default();
         let mut value = self.created();
         value["device"] = json!(if gpus.is_empty() { "cpu" } else { "gpu" });
         value["gpus"] = json!(gpus);
         value["state"] = json!(state);
-        value["binary"] = json!("local");
+        value["binary"] = binary.clone();
         value["alive"] = json!(alive);
         value["uptime_s"] = json!(self.uptime);
         let profile_fp = self
@@ -136,6 +155,7 @@ impl Store {
                     shared: r.get(14)?,
                     started_epoch: r.get(15)?,
                     uptime: r.get(16)?,
+                    tensor_split: r.get(17)?,
                 })
             })?
             .collect()

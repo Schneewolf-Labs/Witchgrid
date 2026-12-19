@@ -266,6 +266,11 @@ impl Catalog {
         raw(&self.entries)
     }
 
+    /// The engine capability maps measured at boot.
+    pub fn caps(&self) -> &Capabilities {
+        &self.caps
+    }
+
     pub fn runtime(&self) -> Value {
         serde_json::to_value(self.caps.runtime()).unwrap_or_default()
     }

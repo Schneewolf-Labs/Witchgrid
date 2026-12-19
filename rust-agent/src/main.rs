@@ -1,5 +1,7 @@
 mod auth;
 mod declaration;
+mod engine;
+mod intent;
 mod models;
 mod port_check;
 mod process;

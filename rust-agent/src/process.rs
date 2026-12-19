@@ -268,13 +268,18 @@ impl Group {
             .any(|mask| mask & term != 0))
     }
 
+    /// Evidence that a row launched by another agent is this exact group:
+    /// start time, UID, executable + argv (`program` is argv[0] resolved
+    /// as the launcher's exec did), every `expected_env` pair, and a live
+    /// member owning the row's TCP listener.
     pub fn validate_legacy(
         &self,
         boot: &Boot,
         started_epoch: i64,
+        program: &Path,
         argv: &[String],
         port: u16,
-        expected_cuda: Option<&str>,
+        expected_env: &[(&str, &str)],
     ) -> io::Result<()> {
         let path = proc_path(&self.proc_dir);
         let start = boot.start_epoch(self.ticks)?;
@@ -297,16 +302,15 @@ impl Group {
         if uid.len() != 4 || uid.iter().any(|&uid| uid != boot.uid) {
             return Err(refused("legacy leader UID does not match the agent"));
         }
-        if !command_matches(&path, argv)? {
+        if !command_matches(&path, program, argv)? {
             return Err(refused(
                 "legacy leader executable or argv does not match the persisted launch",
             ));
         }
         let env = read_bounded(&path.join("environ"), 1_048_576)?;
-        if env_value(&env, b"PORT") != Some(port.to_string().as_bytes())
-            || expected_cuda.is_some_and(|cuda| {
-                env_value(&env, b"CUDA_VISIBLE_DEVICES") != Some(cuda.as_bytes())
-            })
+        if expected_env
+            .iter()
+            .any(|(key, value)| env_value(&env, key.as_bytes()) != Some(value.as_bytes()))
         {
             return Err(refused(
                 "legacy leader port or pinned GPU environment does not match",
@@ -340,11 +344,11 @@ fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn command_matches(proc: &Path, argv: &[String]) -> io::Result<bool> {
-    let Some((program, rest)) = argv.split_first() else {
+fn command_matches(proc: &Path, program: &Path, argv: &[String]) -> io::Result<bool> {
+    let Some((_, rest)) = argv.split_first() else {
         return Ok(false);
     };
-    if !Path::new(program).is_absolute() {
+    if !program.is_absolute() {
         return Ok(false);
     }
     let bytes = read_bounded(&proc.join("cmdline"), 1_048_576)?;
@@ -354,7 +358,7 @@ fn command_matches(proc: &Path, argv: &[String]) -> io::Result<bool> {
         .split(|byte| *byte == 0)
         .collect();
     let expected: Vec<_> = argv.iter().map(|arg| arg.as_bytes()).collect();
-    if actual == expected && same_file(&proc.join("exe"), Path::new(program))? {
+    if actual == expected && same_file(&proc.join("exe"), program)? {
         return Ok(true);
     }
     let mut head = Vec::new();
@@ -381,7 +385,7 @@ fn command_matches(proc: &Path, argv: &[String]) -> io::Result<bool> {
     {
         expected.push(arg);
     }
-    expected.push(program.as_bytes());
+    expected.push(program.as_os_str().as_bytes());
     expected.extend(rest.iter().map(|arg| arg.as_bytes()));
     Ok(actual == expected
         && same_file(
