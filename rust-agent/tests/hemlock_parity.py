@@ -403,6 +403,11 @@ class Fixture:
             return body if status == 200 else None
         return deadline(read)
 
+    def inspect_health(self, port):
+        def read():
+            return request(port, "GET", "/health")[0]
+        return deadline(read)
+
     def read_db(self):
         path = self.root / "state/witchgrid-agent.db"
         return contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2))
@@ -2121,10 +2126,8 @@ class ServicesDispatchRelease(EmptyServicesDispatchTestCase):
         # No binary, model, port or declaration. Pin the existing handler errors separately.
         invalid = b'{"profile":{}}'
         fallback = json.dumps({"profile": {}, "_auth_token": token}).encode()
-        rejected = {
-            "hemlock": b'{"error":"profile+model required (CP must inline profile object since v0.7)"}',
-            "rust": b'{"error":"unsupported engine; only binary \'local\' is implemented"}',
-        }[engine]
+        # Rust now runs the release's engine path for a non-local profile.
+        rejected = b'{"error":"profile+model required (CP must inline profile object since v0.7)"}'
         for method, payload, status, expected in (("GET", b"", 200, b"[]"), ("POST", invalid, 400, rejected)):
             for label, cred, body in (
                 ("missing", None, payload),
@@ -3834,6 +3837,443 @@ class TransferHandoffRelease(TransferTestCase):
                 self.assertEqual(self.by_alias(self.transfers(lab)), self.by_alias(handed))
                 self.assertEqual(sorted(aliases(lab.call("GET", "/models")[1])), ["one", "two"])
                 lab.handoff()
+
+# ── llama-server / sd-server launch (differential, fake engines) ─────────────
+
+FAKE_ENGINE_SOURCE = Path(__file__).with_name("fake_engine.c")
+SHARE_REFUSAL_RUST = ("share: shared-LoRA (share_group) profiles are not supported by the Rust agent; "
+                      "run this profile on a v0.9.7 agent or remove share_group")
+EMPTY_CAPS = "agent has no parsed capabilities for {} (introspection may have failed at boot — check agent log)"
+
+
+def build_fake_engine(lab, out, *, fa_enum=True, tensor_split=True, sd=False):
+    """Compile tests/fake_engine.c to `out`: an ELF whose argv[0] is the engine name."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    gcc = shutil.which("gcc", path="/usr/bin:/bin")
+    subprocess.run(
+        [gcc, "-std=c11", "-D_DEFAULT_SOURCE", "-Wall", "-Wextra", "-Werror",
+         f'-DRECORD_DIR="{lab.root / "work"}"', f"-DFA_ENUM={int(fa_enum)}",
+         f"-DHAS_TS={int(tensor_split)}", f"-DSD={int(sd)}", str(FAKE_ENGINE_SOURCE), "-o", str(out)],
+        check=True, env={"PATH": "/usr/bin:/bin", "LANG": "C"}, stdin=subprocess.DEVNULL)
+    out.chmod(0o700)
+
+
+def launch_records(lab):
+    records = {}
+    for path in (lab.root / "work").glob("launch-*.json"):
+        with contextlib.suppress(FileNotFoundError):
+            rec = json.loads(path.read_text())
+            records[rec["pid"]] = rec
+    return records
+
+
+def wait_launch(lab, pid):
+    return deadline(lambda: launch_records(lab).get(pid))
+
+
+def stage_engines(lab, *, fa_enum=True, tensor_split=True, llama=True, sd=True):
+    if llama:
+        build_fake_engine(lab, lab.root / "bin/llama-server", fa_enum=fa_enum, tensor_split=tensor_split)
+    if sd:
+        # A managed install, so argv[0] and LD_LIBRARY_PATH are absolute.
+        install = lab.root / "home/.witchgrid/sd-server"
+        build_fake_engine(lab, install / "v1/bin/sd-server", sd=True)
+        (install / "current").symlink_to(install / "v1")
+    models = lab.root / "models"
+    (models / "vl").mkdir()
+    # Directory order decides "first"; f16 must beat q8 case-insensitively.
+    for name in ("vl/model.gguf", "vl/mmproj-Q8_0.gguf", "vl/MMPROJ-F16.gguf", "vl/mmproj-other.gguf",
+                 "plain.gguf", "die.gguf"):
+        (models / name).write_bytes(b"not a real gguf")
+
+
+class Normalizer:
+    """Replace only values that differ between two runs by construction:
+    the fixture root (temp dir), service IDs, PIDs, ports picked per run,
+    SQLite timestamps / uptimes, and the log path (Rust keeps its existing
+    per-agent data-dir convention; v0.9.7 uses /tmp)."""
+
+    def __init__(self, lab):
+        self.root = str(lab.root)
+        self.ports = {}
+        self.pids = {}
+        self.ids = {}
+
+    def port(self, port, label):
+        self.ports[port] = f"<port:{label}>"
+        self.ports[str(port)] = f"<port:{label}>"
+        return port
+
+    def __call__(self, value, key=None):
+        if isinstance(value, dict):
+            return {k: self(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self(v) for v in value]
+        if key in ("started_at", "stopped_at", "uptime_s") and value is not None:
+            return "<time>"
+        if key == "log_path":
+            return "<log>"
+        if key in ("id", "service_id") and isinstance(value, str):
+            return self.ids.setdefault(value, f"<id:{len(self.ids)}>")
+        if key in ("pid", "pgid", "sid") and isinstance(value, int):
+            return self.pids.setdefault(value, f"<pid:{len(self.pids)}>")
+        if key == "args_json" and isinstance(value, str):
+            return self(json.loads(value))
+        if isinstance(value, (int, str)) and not isinstance(value, bool) and value in self.ports:
+            return self.ports[value]
+        if isinstance(value, str):
+            value = value.replace(self.root, "<root>")
+            # Ports embedded in text (log lines, default_port in profile_json).
+            for port, name in self.ports.items():
+                if isinstance(port, int):
+                    value = re.sub(rf"(?<!\d){port}(?!\d)", name, value)
+            return re.sub(r"pid \d+", "pid <pid>", value)
+        return value
+
+
+def launch_view(rec):
+    # cwd/stdin/session are compared; the session must be the child's own.
+    return {
+        "argv": rec["argv"], "CUDA_VISIBLE_DEVICES": rec["CUDA_VISIBLE_DEVICES"],
+        "LD_LIBRARY_PATH": rec["LD_LIBRARY_PATH"], "stdin": rec["stdin"], "cwd": rec["cwd"],
+        "own_session": rec["sid"] == rec["pid"] == rec["pgid"],
+        "secret_inherited": rec["secret_inherited"],
+    }
+
+
+def row_view(row):
+    # VRAM observations are refreshed by Hemlock's heartbeat; Rust does not
+    # measure VRAM yet (separate PARITY gap), so they are excluded here.
+    return durable_fields(row)
+
+
+def listing_view(entry):
+    # Same exclusion as row_view, for the listing's VRAM fields.
+    return {k: v for k, v in entry.items() if k not in ("vram_measured_at",)}
+
+
+ENGINE_CASES = (
+    # label, payload builder(models, port) — "untouched" runs first, before any
+    # pinned spawn, because v0.9.7 unsets the agent's own CUDA_VISIBLE_DEVICES
+    # after a pinned spawn (see the explicit divergence check below).
+    ("cpu-untouched", lambda m, p: {
+        "profile_name": "cpu", "port": p, "model": str(m / "plain.gguf"),
+        "profile": {"binary": "llama-server", "__version": 1, "intent": {"context": 2048}}}),
+    ("cpu-only", lambda m, p: {
+        "profile_name": "cpu-only", "port": p, "model": str(m / "plain.gguf"),
+        "profile": {"binary": "llama-server", "__version": 2,
+                    "intent": {"gpu_layers": 0, "context": 4096, "flash_attention": False}}}),
+    ("single-gpu-context-kv", lambda m, p: {
+        "profile_name": "single", "port": p, "gpus": [1], "model": str(m / "plain.gguf"),
+        "profile": {"binary": "llama-server", "__version": 3,
+                    "intent": {"context": 131072, "kv_cache_k": "q4_0", "kv_cache_v": "q8_0",
+                               "flash_attention": True, "gpu_layers": 99, "parallel_slots": 1}}}),
+    ("multi-gpu-split", lambda m, p: {
+        "profile_name": "multi", "port": p, "gpus": [1, 0], "tensor_split": [0.6, 0.4],
+        "model": str(m / "plain.gguf"),
+        "profile": {"binary": "llama-server", "intent": {"flash_attention": "auto", "gpu_layers": 99}}}),
+    ("chat-template", lambda m, p: {
+        "profile_name": "chat", "port": p, "model": str(m / "plain.gguf"),
+        "profile": {"binary": "llama-server", "intent": {"context": 8192},
+                    "extra_flags": ["--jinja", "--chat-template-file", "/nonexistent/witchgrid-fixture/t.jinja"]}}),
+    ("embeddings", lambda m, p: {
+        "profile_name": "embed", "port": p, "model": str(m / "plain.gguf"),
+        "profile": {"binary": "llama-server", "extra_flags": ["--embeddings"]}}),
+    ("mmproj-auto", lambda m, p: {
+        "profile_name": "vision", "port": p, "model": str(m / "vl/model.gguf"),
+        "profile": {"binary": "llama-server", "intent": {"context": 1.5}}}),
+    ("mmproj-explicit", lambda m, p: {
+        "profile_name": "vision-explicit", "port": p, "model": str(m / "vl/model.gguf"),
+        "profile": {"binary": "llama-server", "extra_flags": ["--mmproj", "/nonexistent/witchgrid-fixture/mmproj.gguf"]}}),
+    ("sd-pinned", lambda m, p: {
+        "profile_name": "image", "port": p, "gpus": [2], "tensor_split": [1, 2],
+        "model": str(m / "plain.gguf"),
+        "profile": {"binary": "sd-server", "__version": 4, "intent": {}, "extra_flags": ["--diffusion-fa"]}}),
+    ("default-port", lambda m, p: {
+        "profile_name": "defport", "model": str(m / "plain.gguf"),
+        "profile": {"binary": "llama-server", "default_port": p}}),
+)
+
+ENGINE_ERRORS = (
+    ("no-model", lambda m, p: {"profile": {"binary": "llama-server"}, "port": p}),
+    ("no-port", lambda m, p: {"profile": {"binary": "llama-server"}, "model": str(m / "plain.gguf")}),
+    ("unknown-intent", lambda m, p: {"profile": {"binary": "llama-server", "intent": {"bogus": 1}},
+                                      "model": str(m / "plain.gguf"), "port": p}),
+    ("whisper", lambda m, p: {"profile": {"binary": "whisper-server"}, "model": str(m / "plain.gguf"), "port": p}),
+    ("piper", lambda m, p: {"profile": {"binary": "piper"}, "model": str(m / "plain.gguf"), "port": p}),
+    ("died", lambda m, p: {"profile": {"binary": "llama-server", "intent": {"context": 64}},
+                            "model": str(m / "die.gguf"), "port": p}),
+)
+
+
+class EngineLaunchRelease(unittest.TestCase):
+    def run_engine(self, engine):
+        with fixture() as lab:
+            stage_engines(lab)
+            norm = Normalizer(lab)
+            lab.agent(engine, heartbeat_seconds=120)
+            models = lab.root / "models"
+            out = {"created": {}, "errors": {}}
+            created = {}
+            for label, build in ENGINE_CASES:
+                port = norm.port(available_port(), label)
+                status, body = lab.call("POST", "/services", build(models, port))
+                self.assertEqual(status, 201, (engine, label, body))
+                created[label] = body
+                rec = wait_launch(lab, body["pid"])
+                self.assertEqual(lab.inspect_health(port), 200)
+                out["created"][label] = norm({
+                    "response": body, "launch": launch_view(rec), "row": row_view(lab.row(body["id"])),
+                })
+            # Same untouched placement after a pinned spawn (see divergence test).
+            port = norm.port(available_port(), "untouched-after-pin")
+            status, body = lab.call("POST", "/services", ENGINE_CASES[0][1](models, port) | {"profile_name": "late"})
+            self.assertEqual(status, 201, body)
+            out["late_cuda"] = wait_launch(lab, body["pid"])["CUDA_VISIBLE_DEVICES"]
+            for label, build in ENGINE_ERRORS:
+                port = norm.port(available_port(), label)
+                status, body = lab.call("POST", "/services", build(models, port))
+                out["errors"][label] = (status, norm(body))
+            share_port = norm.port(available_port(), "share")
+            out["share"] = lab.call("POST", "/services", {
+                "profile": {"binary": "llama-server", "share_group": "g", "intent": {"context": 4096}},
+                "model": str(models / "plain.gguf"), "port": share_port})
+            out["reserved"] = lab.call("POST", "/services", {
+                "profile": {"binary": "llama-server"}, "model": str(models / "plain.gguf"),
+                "port": lab.agent_port})[0]
+            status, listing = lab.call("GET", "/services")
+            self.assertEqual(status, 200)
+            mine = {entry["id"] for entry in created.values()}
+            out["listing"] = sorted(
+                (norm(listing_view(e)) for e in listing if e["id"] in mine), key=lambda e: e["profile"])
+            # Logs: the release tail of the live service's own output.
+            chat = created["chat-template"]
+            status, log = request(lab.agent_port, "GET", f"/services/log/{chat['id']}", raw_response=True)
+            out["log"] = (status, norm(log.decode()))
+            # Stop: 204, group gone, row stopped; then a report for an absent id.
+            status, _ = lab.call("POST", "/services/stop", {"id": chat["id"]})
+            out["stop"] = (status, lab.row(chat["id"])["state"])
+            deadline(lambda: not Path(f"/proc/{chat['pid']}").exists()
+                     or stat(chat["pid"])[0] in ("Z", "X"))
+            out["stop_again"] = lab.call("POST", "/services/stop", {"id": chat["id"]})[0]
+            out["launch_count"] = len(launch_records(lab))
+            return out
+
+    def test_argv_env_rows_listing_logs_stop_and_errors(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        pinned = False
+        for label, build in ENGINE_CASES:
+            with self.subTest(case=label):
+                ours, theirs = rust["created"][label], hemlock["created"][label]
+                payload = build(Path("/m"), 1)
+                untouched = not payload.get("gpus") and payload["profile"].get("intent", {}).get("gpu_layers") != 0
+                if pinned and untouched:
+                    # v0.9.7's unsetenv after an earlier pinned spawn (asserted below).
+                    self.assertIsNone(theirs["launch"].pop("CUDA_VISIBLE_DEVICES"))
+                    self.assertEqual(ours["launch"].pop("CUDA_VISIBLE_DEVICES"), "99")
+                pinned |= bool(payload.get("gpus"))
+                self.assertEqual(ours, theirs)
+        self.assertEqual(rust["listing"], hemlock["listing"])
+        # Spot-check the oracle's argv shapes that the comparison relies on.
+        multi = hemlock["created"]["multi-gpu-split"]["launch"]
+        self.assertEqual(multi["argv"][-2:], ["-ts", "0.6,0.4"])
+        self.assertEqual(multi["CUDA_VISIBLE_DEVICES"], "1,0")
+        self.assertEqual(hemlock["created"]["cpu-only"]["launch"]["CUDA_VISIBLE_DEVICES"], "")
+        self.assertEqual(hemlock["created"]["cpu-untouched"]["launch"]["CUDA_VISIBLE_DEVICES"], "99")
+        self.assertEqual(hemlock["created"]["mmproj-auto"]["launch"]["argv"][-2:],
+                         ["--mmproj", "<root>/models/vl/MMPROJ-F16.gguf"])
+        sd = hemlock["created"]["sd-pinned"]["launch"]
+        self.assertEqual(sd["LD_LIBRARY_PATH"], "<root>/home/.witchgrid/sd-server/current/bin")
+        self.assertEqual(sd["argv"][-4:], ["--listen-port", "<port:sd-pinned>", "-l", "0.0.0.0"])
+        # Intentional difference: v0.9.7 mutates its own environment around
+        # posix_spawn and unsets CUDA_VISIBLE_DEVICES afterwards, so a later
+        # untouched spawn loses the agent's inherited value. Rust sets env per
+        # child and keeps it.
+        self.assertIsNone(hemlock["late_cuda"])
+        self.assertEqual(rust["late_cuda"], "99")
+        for label, _ in ENGINE_ERRORS:
+            with self.subTest(error=label):
+                self.assertEqual(rust["errors"][label], hemlock["errors"][label])
+        self.assertEqual(hemlock["errors"]["whisper"],
+                         (400, {"error": EMPTY_CAPS.format("whisper-server")}))
+        self.assertEqual(hemlock["errors"]["piper"], (400, {"error": EMPTY_CAPS.format("piper")}))
+        self.assertEqual(hemlock["errors"]["died"][0], 502)
+        # Shared LoRA: same status class, explicit Rust refusal text.
+        self.assertEqual(hemlock["share"][0], 409)
+        self.assertTrue(hemlock["share"][1]["error"].startswith("share: "))
+        self.assertEqual(rust["share"], (409, {"error": SHARE_REFUSAL_RUST}))
+        self.assertEqual(rust["reserved"], hemlock["reserved"])
+        self.assertEqual(rust["log"], hemlock["log"])
+        self.assertIn("listening on 127.0.0.1", hemlock["log"][1])
+        self.assertEqual(rust["stop"], hemlock["stop"])
+        self.assertEqual(hemlock["stop"], (204, "stopped"))
+        self.assertEqual(rust["stop_again"], hemlock["stop_again"])
+        # No refusal launched anything; the died case launched once.
+        self.assertEqual(rust["launch_count"], hemlock["launch_count"])
+        self.assertEqual(hemlock["launch_count"], len(ENGINE_CASES) + 2)
+
+
+class EngineCapabilityVariantsRelease(unittest.TestCase):
+    def run_engine(self, engine):
+        with fixture() as lab:
+            stage_engines(lab, fa_enum=False, tensor_split=False, sd=False)
+            norm = Normalizer(lab)
+            lab.agent(engine, heartbeat_seconds=120)
+            models = lab.root / "models"
+            out = {}
+            port = norm.port(available_port(), "legacy-fa")
+            status, body = lab.call("POST", "/services", {
+                "profile_name": "legacy", "port": port, "model": str(models / "plain.gguf"),
+                "profile": {"binary": "llama-server", "intent": {"flash_attention": True, "context": 512}}})
+            self.assertEqual(status, 201, body)
+            out["legacy_on"] = norm(launch_view(wait_launch(lab, body["pid"])))
+            port = norm.port(available_port(), "legacy-off")
+            status, body = lab.call("POST", "/services", {
+                "profile_name": "legacy-off", "port": port, "model": str(models / "plain.gguf"),
+                "profile": {"binary": "llama-server", "intent": {"flash_attention": False}}})
+            self.assertEqual(status, 201, body)
+            out["legacy_off"] = norm(launch_view(wait_launch(lab, body["pid"])))
+            for label, payload in (
+                ("legacy-auto", {"profile": {"binary": "llama-server", "intent": {"flash_attention": "auto"}}}),
+                ("no-tensor-split", {"profile": {"binary": "llama-server"}, "gpus": [0, 1],
+                                     "tensor_split": [1, 1]}),
+                ("missing-sd-binary", {"profile": {"binary": "sd-server"}}),
+            ):
+                port = norm.port(available_port(), label)
+                status, body = lab.call("POST", "/services", payload | {
+                    "model": str(models / "plain.gguf"), "port": port})
+                out[label] = (status, norm(body))
+            out["launch_count"] = len(launch_records(lab))
+        with fixture() as lab:
+            # No llama-server anywhere: the boot probe yields an empty map.
+            models = lab.root / "models"
+            lab.agent(engine, heartbeat_seconds=120)
+            out["empty-caps"] = lab.call("POST", "/services", {
+                "profile": {"binary": "llama-server"}, "model": str(models / "x.gguf"),
+                "port": available_port()})
+        return out
+
+    def test_legacy_dialect_missing_tensor_split_and_empty_caps(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        self.assertEqual(hemlock["legacy_on"]["argv"][:4], ["llama-server", "-fa", "-c", "512"])
+        self.assertEqual(hemlock["legacy_off"]["argv"][1:3], ["-m", "<root>/models/plain.gguf"])
+        for key in ("legacy_on", "legacy_off", "legacy-auto", "no-tensor-split", "empty-caps", "launch_count"):
+            with self.subTest(case=key):
+                self.assertEqual(rust[key], hemlock[key])
+        self.assertEqual(hemlock["no-tensor-split"][0], 400)
+        self.assertIn("binary does not support --tensor-split", hemlock["no-tensor-split"][1]["error"])
+        self.assertEqual(hemlock["empty-caps"], (400, {"error": EMPTY_CAPS.format("llama-server")}))
+        # A missing sd-server binary fails at spawn: same status; the
+        # spawn error text is runtime-specific (Hemlock vs Rust io::Error).
+        self.assertEqual(rust["missing-sd-binary"][0], hemlock["missing-sd-binary"][0])
+        self.assertEqual(hemlock["missing-sd-binary"][0], 400)
+        self.assertTrue(rust["missing-sd-binary"][1]["error"].startswith("spawn failed: "))
+
+
+class EngineRestartRelease(unittest.TestCase):
+    def run_engine(self, engine):
+        with fixture() as lab:
+            stage_engines(lab)
+            norm = Normalizer(lab)
+            lab.agent(engine, heartbeat_seconds=1)
+            models = lab.root / "models"
+            out = {}
+            for label, payload in (
+                ("llama", {"profile_name": "chat", "gpus": [1, 0], "tensor_split": [3, 1],
+                           "model": str(models / "vl/model.gguf"),
+                           "profile": {"binary": "llama-server", "__version": 5,
+                                       "intent": {"context": 4096, "flash_attention": True}}}),
+                ("sd", {"profile_name": "image", "gpus": [2], "model": str(models / "plain.gguf"),
+                        "profile": {"binary": "sd-server", "extra_flags": ["--offload-to-cpu"]}}),
+            ):
+                port = norm.port(available_port(), label)
+                status, first = lab.call("POST", "/services", payload | {"port": port})
+                self.assertEqual(status, 201, first)
+                before = launch_view(wait_launch(lab, first["pid"]))
+                os.kill(first["pid"], signal.SIGKILL)
+
+                def respawned():
+                    status, listing = lab.call("GET", "/services")
+                    return next((e for e in listing if e["profile"] == payload["profile_name"]
+                                 and e["pid"] != first["pid"] and e["alive"]), None)
+                second = deadline(respawned, limit=20)
+                after = launch_view(wait_launch(lab, second["pid"]))
+                self.assertEqual(after, before)
+                with lab.read_db() as db:
+                    states = db.execute("select state from services where id = ?", (first["id"],)).fetchall()
+                out[label] = norm({"argv_env": after, "row": row_view(lab.row(second["id"])),
+                                   "old": [s for (s,) in states]})
+            return out
+
+    def test_watchdog_respawns_with_the_same_argv_and_env(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        for key in ("llama", "sd"):
+            with self.subTest(service=key):
+                # Known gap (PARITY "Boot, reap and reconcile"): v0.9.7's
+                # prune_service_history deletes the superseded dead row in the
+                # same tick; Rust keeps it as 'dead'.
+                self.assertEqual(hemlock[key].pop("old"), [])
+                self.assertEqual(rust[key].pop("old"), ["dead"])
+                self.assertEqual(rust[key], hemlock[key])
+        self.assertEqual(hemlock["llama"]["row"]["restart_count"], 1)
+        self.assertEqual(hemlock["llama"]["argv_env"]["argv"][-2:], ["-ts", "3,1"])
+
+
+class EngineHandoffRelease(unittest.TestCase):
+    PAYLOADS = (
+        ("llama", lambda m: {"profile_name": "chat", "gpus": [1], "model": str(m / "vl/model.gguf"),
+                             "profile": {"binary": "llama-server", "intent": {"context": 4096}}}),
+        ("sd", lambda m: {"profile_name": "image", "gpus": [0], "model": str(m / "plain.gguf"),
+                          "profile": {"binary": "sd-server"}}),
+        ("cpu", lambda m: {"profile_name": "cpu", "model": str(m / "plain.gguf"),
+                           "profile": {"binary": "llama-server", "intent": {"gpu_layers": 0}}}),
+    )
+
+    def check(self, first, second):
+        with fixture() as lab:
+            stage_engines(lab)
+            models = lab.root / "models"
+            lab.agent(first, heartbeat_seconds=1)
+            created = {}
+            for label, build in self.PAYLOADS:
+                status, body = lab.call("POST", "/services", build(models) | {"port": available_port()})
+                self.assertEqual(status, 201, body)
+                wait_launch(lab, body["pid"])
+                created[label] = (body, stat(body["pid"]), lab.row(body["id"]))
+            launches = len(launch_records(lab))
+            lab.handoff()
+            lab.agent(second, heartbeat_seconds=1)
+            time.sleep(2.5)  # several watchdog ticks: nothing may relaunch.
+
+            def adopted():
+                status, listing = lab.call("GET", "/services")
+                by_id = {e["id"]: e for e in listing}
+                return all(by_id.get(body["id"], {}).get("alive") for body, _, _ in created.values()) and by_id
+            listing = deadline(adopted)
+            for label, (body, leader, row) in created.items():
+                with self.subTest(direction=f"{first}->{second}", service=label):
+                    self.assertEqual(listing[body["id"]]["pid"], body["pid"])
+                    self.assertEqual(stat(body["pid"]), leader)
+                    self.assertNotIn("identity_error", listing[body["id"]])
+                    self.assertEqual(row_view(lab.row(body["id"])), row_view(row))
+            self.assertEqual(len(launch_records(lab)), launches)
+            for label, (body, _, _) in created.items():
+                status, report = lab.call("POST", "/services/stop",
+                                          {"id": body["id"], "grace_s": 2, "report": True})
+                self.assertEqual(status, 200, (label, report))
+                self.assertTrue(report["gone"])
+                self.assertEqual(lab.row(body["id"])["state"], "stopped")
+            self.assertEqual(len(launch_records(lab)), launches)
+
+    def test_hemlock_launch_adopted_and_stopped_by_rust(self):
+        self.check("hemlock", "rust")
+
+    def test_rust_launch_adopted_and_stopped_by_hemlock(self):
+        self.check("rust", "hemlock")
+
 
 def enable_child_reaping():
     libc = ctypes.CDLL(None, use_errno=True)
