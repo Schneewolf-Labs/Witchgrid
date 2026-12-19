@@ -1,0 +1,700 @@
+{
+  "profiles": {
+    "full": {
+      "__shared_server": {
+        "group": "group's",
+        "adapters": [
+          "/b",
+          "/a"
+        ],
+        "slots": 20,
+        "ctx_per_slot": 4096,
+        "context": 81920,
+        "cache_ram_off": false
+      },
+      "intent": {
+        "parallel_slots": 2147483647,
+        "context": 1
+      }
+    },
+    "partial": {
+      "__shared_server": {
+        "group": "partial",
+        "adapters": null,
+        "slots": 0,
+        "cache_ram_off": true
+      }
+    },
+    "absent": {},
+    "malformed": null,
+    "success-a": {
+      "intent": {
+        "parallel_slots": 2,
+        "context": 8191
+      }
+    },
+    "success-b": {
+      "intent": {
+        "parallel_slots": 3,
+        "context": 3073
+      }
+    },
+    "ctx-fail": {
+      "intent": {
+        "parallel_slots": 5
+      }
+    },
+    "slot-fail": {
+      "intent": {
+        "parallel_slots": 0,
+        "context": 2147483647
+      }
+    },
+    "negative": {
+      "intent": {
+        "parallel_slots": 1,
+        "context": -2147483648
+      }
+    },
+    "max": {
+      "intent": {
+        "parallel_slots": 2147483646,
+        "context": 0
+      }
+    },
+    "plus": {
+      "intent": {
+        "parallel_slots": 2,
+        "context": 10000
+      }
+    },
+    "minus": {
+      "intent": {
+        "parallel_slots": 1,
+        "context": 99
+      }
+    },
+    "min": {
+      "intent": {
+        "parallel_slots": -2147483648,
+        "context": 11
+      }
+    },
+    "null-intent": {
+      "intent": null
+    },
+    "empty-intent": {
+      "intent": {}
+    },
+    "null-slots": {
+      "intent": {
+        "parallel_slots": null,
+        "context": 999999
+      }
+    },
+    "null-context": {
+      "intent": {
+        "parallel_slots": 4,
+        "context": null
+      }
+    },
+    "overflow-context": {
+      "intent": {
+        "parallel_slots": 2,
+        "context": 2147483647
+      }
+    },
+    "negative-context": {
+      "intent": {
+        "parallel_slots": 3,
+        "context": -7
+      }
+    },
+    "zero-context": {
+      "intent": {
+        "parallel_slots": 1,
+        "context": 0
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "quoted-mixed",
+      "row": {
+        "share_role": "server",
+        "share_key": "quote'key",
+        "profile_json": "full"
+      },
+      "schema": "normal",
+      "expected": {
+        "view": {
+          "role": "server",
+          "group": "group's",
+          "key": "quote'key",
+          "adapters": [
+            "/b",
+            "/a"
+          ],
+          "slots": 20,
+          "ctx_per_slot": 4096,
+          "context": 81920,
+          "cache_ram_off": false,
+          "members": [
+            {
+              "profile": "first",
+              "port": 8031
+            },
+            {
+              "profile": "second",
+              "port": 8032
+            },
+            {
+              "profile": "third",
+              "port": 8033
+            },
+            {
+              "profile": "fourth",
+              "port": 8034
+            },
+            {
+              "profile": "fifth",
+              "port": 8035
+            },
+            {
+              "profile": "sixth",
+              "port": 8036
+            }
+          ],
+          "slots_in_use": 10,
+          "ctx_per_slot_in_use": 4096
+        },
+        "error": null,
+        "trace": [
+          [
+            "parse",
+            "full"
+          ],
+          [
+            "parse",
+            "ctx-fail"
+          ],
+          [
+            "parse",
+            "success-a"
+          ],
+          [
+            "parse",
+            "slot-fail"
+          ],
+          [
+            "parse",
+            "success-b"
+          ],
+          [
+            "parse",
+            "malformed"
+          ],
+          [
+            "parse",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "name": "empty-key",
+      "row": {
+        "share_role": "server",
+        "share_key": "",
+        "profile_json": "partial"
+      },
+      "schema": "normal",
+      "expected": {
+        "view": {
+          "role": "server",
+          "group": "partial",
+          "key": "",
+          "adapters": [],
+          "slots": 0,
+          "ctx_per_slot": null,
+          "context": null,
+          "cache_ram_off": true,
+          "members": [
+            {
+              "profile": "empty-key",
+              "port": 8062
+            }
+          ],
+          "slots_in_use": 1,
+          "ctx_per_slot_in_use": 0
+        },
+        "error": null,
+        "trace": [
+          [
+            "parse",
+            "partial"
+          ],
+          [
+            "parse",
+            "negative"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "null-key",
+      "row": {
+        "share_role": "server",
+        "share_key": null,
+        "profile_json": "full"
+      },
+      "schema": "normal",
+      "expected": {
+        "view": {
+          "role": "server",
+          "group": "group's",
+          "key": null,
+          "adapters": [
+            "/b",
+            "/a"
+          ],
+          "slots": 20,
+          "ctx_per_slot": 4096,
+          "context": 81920,
+          "cache_ram_off": false,
+          "members": [],
+          "slots_in_use": 0,
+          "ctx_per_slot_in_use": 0
+        },
+        "error": null,
+        "trace": [
+          [
+            "parse",
+            "full"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "mismatched-key",
+      "row": {
+        "share_role": "server",
+        "share_key": "quote'key OR 1=1",
+        "profile_json": "absent"
+      },
+      "schema": "normal",
+      "expected": {
+        "view": {
+          "role": "server",
+          "group": null,
+          "key": "quote'key OR 1=1",
+          "adapters": [],
+          "slots": null,
+          "ctx_per_slot": null,
+          "context": null,
+          "cache_ram_off": null,
+          "members": [],
+          "slots_in_use": 0,
+          "ctx_per_slot_in_use": 0
+        },
+        "error": null,
+        "trace": [
+          [
+            "parse",
+            "absent"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "other-key",
+      "row": {
+        "share_role": "server",
+        "share_key": "other",
+        "profile_json": null
+      },
+      "schema": "normal",
+      "expected": {
+        "view": {
+          "role": "server",
+          "group": null,
+          "key": "other",
+          "adapters": [],
+          "slots": null,
+          "ctx_per_slot": null,
+          "context": null,
+          "cache_ram_off": null,
+          "members": [
+            {
+              "profile": "other-key",
+              "port": 8063
+            }
+          ],
+          "slots_in_use": 3,
+          "ctx_per_slot_in_use": 1025
+        },
+        "error": null,
+        "trace": [
+          [
+            "parse",
+            null
+          ],
+          [
+            "parse",
+            "success-b"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "malformed-server",
+      "row": {
+        "share_role": "server",
+        "share_key": "missing",
+        "profile_json": "malformed"
+      },
+      "schema": "normal",
+      "expected": {
+        "view": {
+          "role": "server",
+          "group": null,
+          "key": "missing",
+          "adapters": [],
+          "slots": null,
+          "ctx_per_slot": null,
+          "context": null,
+          "cache_ram_off": null,
+          "members": [],
+          "slots_in_use": 0,
+          "ctx_per_slot_in_use": 0
+        },
+        "error": null,
+        "trace": [
+          [
+            "parse",
+            "malformed"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "overflow",
+      "row": {
+        "share_role": "server",
+        "share_key": "overflow",
+        "profile_json": "absent"
+      },
+      "schema": "normal",
+      "expected": {
+        "view": {
+          "role": "server",
+          "group": null,
+          "key": "overflow",
+          "adapters": [],
+          "slots": null,
+          "ctx_per_slot": null,
+          "context": null,
+          "cache_ram_off": null,
+          "members": [
+            {
+              "profile": "max",
+              "port": 8071
+            },
+            {
+              "profile": "plus",
+              "port": 8072
+            },
+            {
+              "profile": "minus",
+              "port": 8073
+            }
+          ],
+          "slots_in_use": 2147483647,
+          "ctx_per_slot_in_use": 99
+        },
+        "error": null,
+        "trace": [
+          [
+            "parse",
+            "absent"
+          ],
+          [
+            "parse",
+            "max"
+          ],
+          [
+            "parse",
+            "plus"
+          ],
+          [
+            "parse",
+            "minus"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "underflow",
+      "row": {
+        "share_role": "server",
+        "share_key": "underflow",
+        "profile_json": "absent"
+      },
+      "schema": "normal",
+      "expected": {
+        "view": {
+          "role": "server",
+          "group": null,
+          "key": "underflow",
+          "adapters": [],
+          "slots": null,
+          "ctx_per_slot": null,
+          "context": null,
+          "cache_ram_off": null,
+          "members": [
+            {
+              "profile": "min",
+              "port": 8081
+            },
+            {
+              "profile": "minus",
+              "port": 8082
+            },
+            {
+              "profile": "plus",
+              "port": 8083
+            }
+          ],
+          "slots_in_use": 3,
+          "ctx_per_slot_in_use": 5000
+        },
+        "error": null,
+        "trace": [
+          [
+            "parse",
+            "absent"
+          ],
+          [
+            "parse",
+            "min"
+          ],
+          [
+            "parse",
+            "minus"
+          ],
+          [
+            "parse",
+            "plus"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "missing-table",
+      "row": {
+        "share_role": "server",
+        "share_key": "quote'key",
+        "profile_json": "full"
+      },
+      "schema": "missing-table",
+      "expected": {
+        "view": null,
+        "error": "members query refusal",
+        "trace": [
+          [
+            "parse",
+            "full"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "missing-profile-json",
+      "row": {
+        "share_role": "server",
+        "share_key": "quote'key",
+        "profile_json": "full"
+      },
+      "schema": "missing-profile-json",
+      "expected": {
+        "view": null,
+        "error": "profiles query refusal",
+        "trace": [
+          [
+            "parse",
+            "full"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "server-parse-refusal",
+      "row": {
+        "share_role": "server",
+        "share_key": "quote'key",
+        "profile_json": "parse-refusal"
+      },
+      "schema": "normal",
+      "expected": {
+        "view": null,
+        "error": "parse refusal",
+        "trace": [
+          [
+            "parse",
+            "parse-refusal"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "member-parse-refusal",
+      "row": {
+        "share_role": "server",
+        "share_key": "parse-refusal",
+        "profile_json": "full"
+      },
+      "schema": "normal",
+      "expected": {
+        "view": null,
+        "error": "parse refusal",
+        "trace": [
+          [
+            "parse",
+            "full"
+          ],
+          [
+            "parse",
+            "success-a"
+          ],
+          [
+            "parse",
+            "parse-refusal"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "typed-edges",
+      "row": {
+        "share_role": "server",
+        "share_key": "capacity",
+        "profile_json": "absent"
+      },
+      "schema": "normal",
+      "expected": {
+        "view": {
+          "role": "server",
+          "group": null,
+          "key": "capacity",
+          "adapters": [],
+          "slots": null,
+          "ctx_per_slot": null,
+          "context": null,
+          "cache_ram_off": null,
+          "members": [
+            {
+              "profile": "absent-intent",
+              "port": 8101
+            },
+            {
+              "profile": "null-intent",
+              "port": 8102
+            },
+            {
+              "profile": "empty-intent",
+              "port": 8103
+            },
+            {
+              "profile": "null-slots",
+              "port": 8104
+            },
+            {
+              "profile": "null-context",
+              "port": 8105
+            },
+            {
+              "profile": "overflow-context",
+              "port": 8106
+            },
+            {
+              "profile": "negative-context",
+              "port": 8107
+            },
+            {
+              "profile": "zero-context",
+              "port": 8108
+            },
+            {
+              "profile": "late-success",
+              "port": 8109
+            }
+          ],
+          "slots_in_use": 13,
+          "ctx_per_slot_in_use": 1025
+        },
+        "error": null,
+        "trace": [
+          [
+            "parse",
+            "absent"
+          ],
+          [
+            "parse",
+            "absent"
+          ],
+          [
+            "parse",
+            "null-intent"
+          ],
+          [
+            "parse",
+            "empty-intent"
+          ],
+          [
+            "parse",
+            "null-slots"
+          ],
+          [
+            "parse",
+            "null-context"
+          ],
+          [
+            "parse",
+            "overflow-context"
+          ],
+          [
+            "parse",
+            "negative-context"
+          ],
+          [
+            "parse",
+            "zero-context"
+          ],
+          [
+            "parse",
+            "success-b"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "server-parse-before-sql",
+      "row": {
+        "share_role": "server",
+        "share_key": "capacity",
+        "profile_json": "parse-refusal"
+      },
+      "schema": "missing-table",
+      "expected": {
+        "view": null,
+        "error": "parse refusal",
+        "trace": [
+          [
+            "parse",
+            "parse-refusal"
+          ]
+        ]
+      }
+    }
+  ]
+}

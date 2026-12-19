@@ -657,3 +657,24 @@ errors, 42 actual-source invocations/148 assertions passed (41/145 inherited),
 runs passed. Starting 235-input manifest and matching 239-input replay pre/post
 manifests verified. [Result](target/witchgrid-member-capacity/result.md).
 Independent review pending.
+
+## Private-fixture shared server capacity composition
+
+Gate 3 partial. The typed-intent entry point in
+[shared_server.rs](src/inventory/shared_server.rs) composes the pure
+`member_slots` and `member_ctx_per_slot` helpers with the previously
+qualified server-role SQL selection and checked accumulation. The supplied
+parse effect and existing supplied-capacity interface remain available.
+Qualification is bounded to the existing read-only typed SQLite fixture,
+nullable i32 intent fields and typed metadata. General dynamic conversion,
+native discovery, HTTP and spawn integration remain open.
+[Combined oracle](tests/run_capacity_compose_source.py) executes the
+unchanged pinned capacity and shared_view fragments together. Independent
+review pending.
+
+Author replay rc 0, 14 combined cases passed against both unchanged
+v0.9.7 source fragments. Read-only storage, nullable fields, lazy parse
+order and checked capacity arithmetic matched within the typed boundary.
+All 43 source invocations/151 assertions passed (42/148 inherited).
+[Result](target/witchgrid-capacity-compose/result.md).
+Author evidence pending independent review.

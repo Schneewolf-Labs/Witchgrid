@@ -3,6 +3,7 @@
 use rusqlite::Connection;
 
 use super::listing_storage::{SharedMemberName, SharedView};
+use super::member_capacity::{MemberIntent, member_ctx_per_slot, member_slots};
 
 /// Typed __shared_server metadata supplied by the parse effect.
 /// Missing/null metadata and adapters use the source defaults.
@@ -54,8 +55,47 @@ pub fn aggregate_shared_server<E: ServerAggregationEffects>(
     profile_json: Option<&str>,
     effects: &mut E,
 ) -> Result<SharedView, ServerAggregationError<E::Error>> {
-    let metadata = effects
-        .parse_or_null(profile_json)
+    aggregate_shared_server_using(
+        db,
+        share_key,
+        profile_json,
+        effects,
+        E::parse_or_null,
+        |effects, profile| effects.member_slots(profile).ok(),
+        |effects, profile| effects.member_ctx_per_slot(profile).ok(),
+    )
+}
+
+/// Same private read-only fixture boundary, with a supplied lazy parse effect
+/// returning typed nullable intent. Capacity is computed by the qualified pure
+/// helpers; parse refusals still escape and capacity refusals are swallowed.
+pub fn aggregate_shared_server_with_intents<E>(
+    db: &Connection,
+    share_key: Option<&str>,
+    profile_json: Option<&str>,
+    mut parse: impl FnMut(Option<&str>) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
+) -> Result<SharedView, ServerAggregationError<E>> {
+    aggregate_shared_server_using(
+        db,
+        share_key,
+        profile_json,
+        &mut parse,
+        |parse, raw| parse(raw),
+        |_, profile| member_slots(profile.and_then(Option::as_ref)).ok(),
+        |_, profile| member_ctx_per_slot(profile.and_then(Option::as_ref)).ok(),
+    )
+}
+
+fn aggregate_shared_server_using<S, P, E>(
+    db: &Connection,
+    share_key: Option<&str>,
+    profile_json: Option<&str>,
+    effects: &mut S,
+    mut parse: impl FnMut(&mut S, Option<&str>) -> Result<Option<ServerProfile<P>>, E>,
+    mut slots: impl FnMut(&mut S, Option<&P>) -> Option<i32>,
+    mut context: impl FnMut(&mut S, Option<&P>) -> Option<i32>,
+) -> Result<SharedView, ServerAggregationError<E>> {
+    let metadata = parse(effects, profile_json)
         .map_err(ServerAggregationError::Parse)?
         .and_then(|profile| profile.metadata)
         .unwrap_or_default();
@@ -90,13 +130,11 @@ pub fn aggregate_shared_server<E: ServerAggregationEffects>(
     let mut slots_in_use = 0_i32;
     let mut ctx_per_slot_in_use = 0;
     for raw in profiles {
-        let profile = effects
-            .parse_or_null(raw.as_deref())
-            .map_err(ServerAggregationError::Parse)?;
+        let profile = parse(effects, raw.as_deref()).map_err(ServerAggregationError::Parse)?;
         let parsed = profile.as_ref().map(|profile| &profile.parsed);
 
         // Hemlock throws on i32 overflow, before assignment or context lookup.
-        let Ok(slots) = effects.member_slots(parsed) else {
+        let Some(slots) = slots(effects, parsed) else {
             continue;
         };
         let Some(total) = slots_in_use.checked_add(slots) else {
@@ -104,7 +142,7 @@ pub fn aggregate_shared_server<E: ServerAggregationEffects>(
         };
         slots_in_use = total;
         // The slot assignment survives a subsequent context refusal.
-        if let Ok(context) = effects.member_ctx_per_slot(parsed) {
+        if let Some(context) = context(effects, parsed) {
             ctx_per_slot_in_use = ctx_per_slot_in_use.max(context);
         }
     }

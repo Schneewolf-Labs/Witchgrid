@@ -32,6 +32,8 @@ mod attributed_compose;
 mod binary_compose;
 #[path = "inventory/binary_lingering.rs"]
 mod binary_lingering;
+#[path = "inventory/capacity_compose.rs"]
+mod capacity_compose;
 #[cfg(target_os = "linux")]
 #[path = "inventory/cmdline_reader.rs"]
 mod cmdline_reader;

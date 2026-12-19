@@ -3466,3 +3466,45 @@ snapshot. [Replay script](target/witchgrid-member-capacity/replay.sh) ·
 Independent maintainer diff review and private replay are the immediate next
 stage. Gate 3 remains partial; general coercion, native effect integration,
 product/platform qualification and merged runtime remain open.
+
+## Independent member capacity publication (2026-12-19)
+
+Per the replacement cursor, HEAD `9244bd2d764bdb973184226007872972121382be`
+was published and independently replayed (rc 0): formatting, strict locked
+offline default/inventory Clippy, full Cargo tests and 42 actual-source
+invocations/148 assertions passed. The 239-input pre/post manifest matched
+`aa1e27bbf301baf03495c4777c90c10826c0082f3120e1b6012f469dd323d14d`.
+Evidence: `reviews/witchgrid-member-capacity-maintainer-replay.sh` and
+`reviews/witchgrid-member-capacity-maintainer-artifacts/`. Cursor records
+a clean trial merge with fetched main `bf54c6156`; merged runtime remains
+unverified.
+
+## Private-fixture shared server capacity composition
+
+Starting HEAD `9244bd2d764bdb973184226007872972121382be`. The additive
+typed-intent entry point shares the existing ordered SQL/aggregation core
+and calls the qualified pure capacity helpers. Profile access remains a
+lazy supplied parse effect; the prior supplied capacity interface is intact.
+The accumulated slot assignment is checked and precedes context evaluation;
+context refusal retains assigned slots. Independent review pending.
+
+Author replay finished 2026-12-19T16:13:46Z, rc 0, private scratch
+`/tmp/witchgrid-capacity-compose.uOu5gFPZ`. Formatting, strict locked
+offline default/inventory Clippy and full locked offline Cargo tests passed
+(157 passed, 56 ignored). All 43 actual-source invocations/151 assertions
+passed, retaining 42/148 inherited. The 14 combined cases matched source
+views, parse traces, SQL order/bindings and refusal prefixes, including
+missing/null intent, invalid slots, signed context, retained slots after
+context refusal, checked total overflow before context and later continuation.
+Separate reopened read-only SQLite hashes and row/schema snapshots matched.
+The 239-input starting manifest verified; 243-input pre/post manifests
+matched `51ca802b6f2746acb6e6e4ffe21aa4461d15ad1820eb2828a0ad78162766b65c`.
+Historical document prefixes, replay-time document hashes, tracked non-Rust
+integrity and whitespace checks passed.
+`cargo_rc=0 totals_rc=0 validation_failures=0`.
+[Replay](target/witchgrid-capacity-compose/replay.sh) ·
+[Log](target/witchgrid-capacity-compose/replay.log) ·
+[Exit status](target/witchgrid-capacity-compose/replay.rc) ·
+[Result](target/witchgrid-capacity-compose/result.md).
+Author evidence appended after the replay-time document snapshot; independent
+review and private replay are the immediate next stage. Gate 3 remains partial.
