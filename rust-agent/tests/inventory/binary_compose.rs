@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use witchgrid_rust_agent::inventory::{
     binary_compose::{
         BinaryCompositionError, BinaryLingeringCandidate, compose_binary_lingering_inventory,
+        compose_ordered_binary_lingering_inventory,
     },
     binary_lingering::BinaryLingeringInputs,
     compute_apps::ComputeApp,
@@ -135,6 +136,14 @@ fn cases() -> Vec<Case> {
 }
 
 fn compose(case: &Case, calls: &RefCell<Vec<Value>>) -> Result<Value, BinaryCompositionError> {
+    compose_with_order(case, calls, false)
+}
+
+fn compose_with_order(
+    case: &Case,
+    calls: &RefCell<Vec<Value>>,
+    ordered: bool,
+) -> Result<Value, BinaryCompositionError> {
     let apps: Vec<_> = case
         .apps
         .iter()
@@ -213,7 +222,12 @@ fn compose(case: &Case, calls: &RefCell<Vec<Value>>) -> Result<Value, BinaryComp
             })
             .collect()
     });
-    compose_binary_lingering_inventory(
+    let compose = if ordered {
+        compose_ordered_binary_lingering_inventory
+    } else {
+        compose_binary_lingering_inventory
+    };
+    compose(
         &case.measured_at,
         &mut services,
         &apps,
@@ -224,6 +238,13 @@ fn compose(case: &Case, calls: &RefCell<Vec<Value>>) -> Result<Value, BinaryComp
 }
 
 fn check_cases(observed: Option<BTreeMap<String, Value>>) {
+    check_cases_with_order(observed, compose);
+}
+
+fn check_cases_with_order(
+    observed: Option<BTreeMap<String, Value>>,
+    compose: impl Fn(&Case, &RefCell<Vec<Value>>) -> Result<Value, BinaryCompositionError>,
+) {
     let cases = cases();
     assert!(!cases.is_empty());
     if let Some(source) = &observed {
@@ -311,3 +332,6 @@ fn binary_compose_samples_match_pinned_source() {
 
 #[path = "failure_order.rs"]
 mod failure_order;
+
+#[path = "ordered_compose.rs"]
+mod ordered_compose;

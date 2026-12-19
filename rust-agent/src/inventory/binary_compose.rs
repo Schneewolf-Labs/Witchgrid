@@ -2,18 +2,22 @@
 
 use std::collections::HashMap;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
+    app_claims::{claim_service_apps, unclaimed_apps},
     binary_lingering::{BinaryLingeringInputs, stopped_row_binary_lingering},
     compute_apps::ComputeApp,
+    gpu_accum::accumulate_service_with_total,
     gpu_compose::GpuCompositionError,
     lingering::StoppedRow,
-    measured_compose::{SelectedMeasurementGpu, SelectedMeasurementService},
+    measured_compose::{
+        SelectedMeasurementGpu, SelectedMeasurementService, finish_measured_inventory,
+    },
     membership_compose::{MembershipQueryRow, compose_membership_inventory},
     row_binary::NonStringBinary,
     row_projection::MeasurementMetadata,
-    service_pids::ProcessTableEntry,
+    service_pids::{ProcessTableEntry, service_pid_set},
 };
 
 /// One typed candidate row with successful supplied lingering dependencies.
@@ -53,24 +57,11 @@ pub fn compose_binary_lingering_inventory<I: BinaryLingeringInputs>(
     let mut rows = Vec::new();
     for (query_index, candidate) in candidates
         .iter_mut()
-        .filter(|candidate| {
-            matches!(candidate.service.row.state, "running" | "stopped")
-                && candidate.service.share_role != Some("member")
-        })
+        .filter(|candidate| candidate.selected())
         .enumerate()
     {
+        let lingering = candidate.lingering(query_index)?;
         let service = &candidate.service;
-        let lingering = service.row.state == "stopped"
-            && stopped_row_binary_lingering(
-                &StoppedRow {
-                    share_role: service.share_role,
-                    since_s: candidate.since_s,
-                    pid: service.row.pid,
-                    profile_json: candidate.profile_json,
-                },
-                &mut candidate.inputs,
-            )
-            .map_err(|error| BinaryCompositionError::Binary { query_index, error })?;
         rows.push(MembershipQueryRow {
             service: SelectedMeasurementService {
                 row: MeasurementMetadata { ..service.row },
@@ -81,5 +72,77 @@ pub fn compose_binary_lingering_inventory<I: BinaryLingeringInputs>(
         });
     }
     compose_membership_inventory(measured_at, &rows, apps, gpus, agent_pid, table)
+        .map_err(BinaryCompositionError::Measurement)
+}
+
+impl<I: BinaryLingeringInputs> BinaryLingeringCandidate<'_, I> {
+    fn selected(&self) -> bool {
+        matches!(self.service.row.state, "running" | "stopped")
+            && self.service.share_role != Some("member")
+    }
+
+    fn lingering(&mut self, query_index: usize) -> Result<bool, BinaryCompositionError> {
+        if self.service.row.state != "stopped" {
+            return Ok(false);
+        }
+        stopped_row_binary_lingering(
+            &StoppedRow {
+                share_role: self.service.share_role,
+                since_s: self.since_s,
+                pid: self.service.row.pid,
+                profile_json: self.profile_json,
+            },
+            &mut self.inputs,
+        )
+        .map_err(|error| BinaryCompositionError::Binary { query_index, error })
+    }
+}
+
+/// Complete each selected row's decision, membership, claim and checked
+/// arithmetic before evaluating the next row. Claim state belongs to the
+/// original app slice, and errors keep their original filtered query index.
+/// The first reached error returns no measurement. Only after successful
+/// rows do we collect other apps and finish GPU residuals and projection.
+/// Inputs and limitations are those of compose_binary_lingering_inventory.
+pub fn compose_ordered_binary_lingering_inventory<I: BinaryLingeringInputs>(
+    measured_at: &str,
+    candidates: &mut [BinaryLingeringCandidate<'_, I>],
+    apps: &[ComputeApp],
+    gpus: Option<Vec<SelectedMeasurementGpu<'_>>>,
+    agent_pid: i32,
+    table: &HashMap<String, ProcessTableEntry>,
+) -> Result<Value, BinaryCompositionError> {
+    let mut claimed = vec![false; apps.len()];
+    let mut services = Vec::new();
+    let mut usage = Vec::new();
+    for (query_index, candidate) in candidates
+        .iter_mut()
+        .filter(|candidate| candidate.selected())
+        .enumerate()
+    {
+        let lingering = candidate.lingering(query_index)?;
+        let service = &candidate.service;
+        let pid = service.row.pid;
+        if (service.row.state == "stopped" && !lingering) || pid <= 1 || pid == agent_pid {
+            continue;
+        }
+
+        let members = service_pid_set(pid, table);
+        let claim = claim_service_apps(query_index, &members, apps, &mut claimed);
+        usage.push(
+            accumulate_service_with_total(&claim, apps)
+                .map_err(GpuCompositionError::Services)
+                .map_err(BinaryCompositionError::Measurement)?,
+        );
+        services.push(SelectedMeasurementService {
+            row: MeasurementMetadata { ..service.row },
+            share_role: service.share_role,
+            members: service.members,
+        });
+    }
+    let other: Vec<_> = unclaimed_apps(apps, &claimed)
+        .map(|app| json!(app))
+        .collect();
+    finish_measured_inventory(measured_at, services, usage, gpus, &other)
         .map_err(BinaryCompositionError::Measurement)
 }

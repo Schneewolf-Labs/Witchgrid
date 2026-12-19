@@ -102,6 +102,9 @@ def check_binary_compose(compiler, rust_test_bin):
             raise SystemExit("Expected a nonempty corpus with unique case names")
         inventory.check_rust_inventory(rust_test_bin, root, env, "binary lingering inventory composition", observed,
                                        test="binary_compose::binary_compose_samples_match_pinned_source")
+        inventory.check_rust_inventory(
+            rust_test_bin, root, env, "ordered inherited composition", observed,
+            test="binary_compose::ordered_compose::ordered_inherited_matches_pinned_source")
         refusals = sum(case["rust_refusal"] is not None for case in cases)
         arithmetic_errors = sum(case["rust_refusal"] is None and
                                 case["source"]["measurement"].get("phase") == "accumulation"

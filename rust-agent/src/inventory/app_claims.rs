@@ -56,28 +56,45 @@ pub fn attribute_compute_apps<'a>(
         {
             continue;
         }
-        let mut app_indices = Vec::new();
-        for (app_index, app) in apps.iter().enumerate() {
-            if !claimed[app_index]
-                && service.members.contains(&app.pid.to_string())
-                && app.gpu_index >= 0
-            {
-                claimed[app_index] = true;
-                app_indices.push(app_index);
-            }
-        }
-        service_claims.push(ServiceClaims {
+        service_claims.push(claim_service_apps(
             service_index,
-            app_indices,
-        });
+            service.members,
+            apps,
+            &mut claimed,
+        ));
     }
-    let other = apps
-        .iter()
-        .zip(claimed)
-        .filter_map(|(app, claimed)| (!claimed).then_some(app))
-        .collect();
+    let other = unclaimed_apps(apps, &claimed).collect();
     AppAttribution {
         services: service_claims,
         other,
     }
+}
+
+/// Claim one eligible service using the shared original-app-index state.
+pub(super) fn claim_service_apps(
+    service_index: usize,
+    members: &HashSet<String>,
+    apps: &[ComputeApp],
+    claimed: &mut [bool],
+) -> ServiceClaims {
+    let mut app_indices = Vec::new();
+    for (app_index, app) in apps.iter().enumerate() {
+        if !claimed[app_index] && members.contains(&app.pid.to_string()) && app.gpu_index >= 0 {
+            claimed[app_index] = true;
+            app_indices.push(app_index);
+        }
+    }
+    ServiceClaims {
+        service_index,
+        app_indices,
+    }
+}
+
+pub(super) fn unclaimed_apps<'a>(
+    apps: &'a [ComputeApp],
+    claimed: &[bool],
+) -> impl Iterator<Item = &'a ComputeApp> {
+    apps.iter()
+        .zip(claimed)
+        .filter_map(|(app, claimed)| (!claimed).then_some(app))
 }

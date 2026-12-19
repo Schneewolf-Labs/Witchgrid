@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::{
     app_claims::ServiceClaims,
     compute_apps::ComputeApp,
-    gpu_accum::accumulate_gpu_usage_with_totals,
+    gpu_accum::{ServiceGpuUsage, accumulate_gpu_usage_with_totals},
     gpu_compose::{GpuCompositionError, compose_gpu_usage},
     gpu_projection::GpuMeasurementMetadata,
     gpu_residual::GpuMemory,
@@ -44,15 +44,25 @@ pub fn compose_measured_inventory(
     other: &[Value],
 ) -> Result<Value, GpuCompositionError> {
     let (services, claims): (Vec<_>, Vec<_>) = services.into_iter().unzip();
+    let usage =
+        accumulate_gpu_usage_with_totals(&claims, apps).map_err(GpuCompositionError::Services)?;
+    finish_measured_inventory(measured_at, services, usage, gpus, other)
+}
+
+/// Finish GPU residuals and projection using already successful row arithmetic.
+pub(super) fn finish_measured_inventory(
+    measured_at: &str,
+    services: Vec<SelectedMeasurementService<'_>>,
+    usage: Vec<(ServiceGpuUsage, i32)>,
+    gpus: Option<Vec<SelectedMeasurementGpu<'_>>>,
+    other: &[Value],
+) -> Result<Value, GpuCompositionError> {
     let (memory, names): (Vec<_>, Vec<_>) = gpus
         .unwrap_or_default()
         .into_iter()
         .map(|gpu| (gpu.memory, gpu.name))
         .unzip();
-    let arithmetic = compose_gpu_usage(
-        accumulate_gpu_usage_with_totals(&claims, apps),
-        Some(&memory),
-    )?;
+    let arithmetic = compose_gpu_usage(Ok(usage), Some(&memory))?;
     let services: Vec<_> = services
         .into_iter()
         .zip(&arithmetic.services)

@@ -109,6 +109,11 @@ def check_failure_order(compiler, rust_test_bin):
         inventory.check_rust_inventory(
             rust_test_bin, root, env, "failure order characterization", observed,
             test="binary_compose::failure_order::failure_order_matches_pinned_source")
+        inventory.check_rust_inventory(
+            rust_test_bin, root, env, "ordered failure composition", observed,
+            test="binary_compose::ordered_compose::ordered_failure_matches_pinned_source")
+        print("v0.9.7 ordered composition passed: 6 cases (3 overflow precedence, "
+              "2 explicit Rust refusals, 1 complete measurement)", flush=True)
         print("v0.9.7 failure order characterization passed: 6 cases "
               "(2 ordering differences, 2 reached-refusal controls, "
               "1 guarded overflow control, 1 complete measurement control)", flush=True)

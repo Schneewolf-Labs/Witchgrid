@@ -81,16 +81,20 @@ pub fn accumulate_gpu_usage_with_totals(
 ) -> Result<Vec<(ServiceGpuUsage, i32)>, GpuUsageTotalError> {
     claims
         .iter()
-        .map(|claim| {
-            let usage =
-                accumulate_service(claim, apps).map_err(GpuUsageTotalError::Accumulation)?;
-            let total = usage.total().map_err(|kind| GpuUsageTotalError::Total {
-                service_index: claim.service_index,
-                kind,
-            })?;
-            Ok((usage, total))
-        })
+        .map(|claim| accumulate_service_with_total(claim, apps))
         .collect()
+}
+
+pub(super) fn accumulate_service_with_total(
+    claim: &ServiceClaims,
+    apps: &[ComputeApp],
+) -> Result<(ServiceGpuUsage, i32), GpuUsageTotalError> {
+    let usage = accumulate_service(claim, apps).map_err(GpuUsageTotalError::Accumulation)?;
+    let total = usage.total().map_err(|kind| GpuUsageTotalError::Total {
+        service_index: claim.service_index,
+        kind,
+    })?;
+    Ok((usage, total))
 }
 
 fn accumulate_service(
