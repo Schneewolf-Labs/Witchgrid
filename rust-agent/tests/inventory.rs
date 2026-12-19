@@ -84,6 +84,8 @@ mod service_pids;
 #[cfg(target_os = "linux")]
 #[path = "inventory/unmanaged_batch.rs"]
 mod unmanaged_batch;
+#[path = "inventory/vram_storage.rs"]
+mod vram_storage;
 #[path = "inventory/vram_total.rs"]
 mod vram_total;
 

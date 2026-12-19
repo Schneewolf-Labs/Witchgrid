@@ -225,3 +225,51 @@ Independent maintainer review and replay of this milestone are the immediate
 next gate. After that, private-fixture VRAM write/readback qualification is
 the next bounded technical gap (including persistence before later failure).
 Gate 3 remains partial.
+
+## Private-fixture VRAM storage
+
+Gate 3 partial · starting HEAD `4c0b979321620d86b02cb5272cd8a69cf18f239b`.
+The additive `inventory::vram_storage` helper executes the unchanged
+`services.hml:1232–1233` UPDATE, binding compact encounter-order JSON, SQLite
+datetime text and service ID in that order. The existing ordered composition
+callback is preserved. The source oracle executes the pinned complete
+`measure_services` with actual Hemlock SQLite imports and supplied process,
+GPU and fingerprint effects. Reopened private files exercise the exact
+`services.hml:1330–1332` persisted VRAM expressions, including a per-row
+checked-total failure, using separate oracle and Rust databases. The gate
+covers successful multiple writes (including `{}`), excluded and skipped
+rows, earlier/current writes before a later total overflow, a trigger-aborted
+UPDATE, and accumulation overflow before an attempted write.
+
+The typed boundary is non-null unique NUL-free TEXT IDs, signed i32 app
+inputs, distinct start times, SQL TEXT/NULL VRAM columns, SQL NULL or JSON
+null and unique canonical nonnegative decimal i32 GPU keys with i32 values.
+Readback preserves JSON encounter order for checked totals. Other dynamic
+SQLite classes, malformed or arbitrary JSON, duplicate keys, embedded NUL,
+coercions, full `list_services` selection/projection/failure propagation,
+transaction modes, concurrency, crash/power-loss durability and migrations
+remain unqualified. Only ordinary autocommit file close/reopen is tested.
+No production wiring or native acquisition is added. Independent review
+pending. Replay evidence under `target/witchgrid-vram-storage/`.
+
+Author replay completed 2026-12-19T09:43:51Z with rc 0 in private scratch
+`/tmp/witchgrid-vram-storage.SFp6NUB1`. Formatting, both strict offline
+locked Clippy commands, full Cargo regression (151 passed, 50 ignored)
+and all 37 pinned source invocations passed, retaining the 36 inherited
+invocations and 130 inherited grep assertions. SQLite 3.37.2 reported by
+all three implementations. The four storage cases matched after reopening
+separate files: three successful updates, including `{}`; earlier and
+current updates persisted on total overflow (readback also overflowed);
+only the earlier update persisted on SQL trigger ABORT and accumulation
+overflow. All excluded/skipped rows and non-VRAM columns matched their
+initial snapshots. Starting manifest (213 inputs) matched the independent
+reference `ff88b3be9e737e776dfd6f5f9bb440699c6f3b97bb4fbcc31150d44e5f17c35f`.
+Replay pre/post 217-input manifest matched
+`d220de1cf33b65ff04f9f3d6d7381c09e870f86fb0f6095a99651ae52030ac0b`.
+Historical document prefixes, replay-time document hashes, tracked non-Rust
+source integrity and Git whitespace checks passed. `cargo_rc=0 totals_rc=0
+validation_failures=0`. No sandbox denial observed. [Replay](target/witchgrid-vram-storage/replay.log) ·
+[Exit status](target/witchgrid-vram-storage/replay.rc) ·
+[Result](target/witchgrid-vram-storage/result.md).
+Independent maintainer review and replay of this storage qualification are
+the immediate next gate. Gate 3 remains partial.
