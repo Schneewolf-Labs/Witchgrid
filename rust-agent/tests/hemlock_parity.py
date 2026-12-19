@@ -4275,6 +4275,478 @@ class EngineHandoffRelease(unittest.TestCase):
         self.check("rust", "hemlock")
 
 
+# ── engine install and activate ─────────────────────────────────────────────
+
+FAKE_TOOL = r'''#!/usr/bin/python3 -I
+"""Fake install tool. Records argv+cwd, fails when <lab>/fail-<step> exists."""
+import json, os, shutil, sys
+from pathlib import Path
+LAB = Path(__LAB__)
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with open(LAB / "tools.jsonl", "a") as log:
+    log.write(json.dumps({"tool": tool, "argv": args, "cwd": os.getcwd()}) + "\n")
+
+
+def fail(step, code=7):
+    if (LAB / f"fail-{step}").exists():
+        sys.stderr.write(f"fake {step} failure\n" + "x" * 700 + "\nTAIL-OF-" + step + "\n")
+        sys.exit(code)
+
+
+def materialize(manifest, dest):
+    for rel, content in json.loads(Path(manifest).read_text()).items():
+        path = Path(dest) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if content == "@engine":
+            shutil.copy(LAB / "engine-b", path)
+        elif content == "@engine-legacy":
+            shutil.copy(LAB / "engine-a", path)
+        else:
+            path.write_text(content)
+
+
+if tool == "curl":
+    url = args[-1]
+    name = url.rsplit("/", 1)[-1]
+    fixture = LAB / "fixtures" / name
+    if not fixture.exists():
+        sys.stderr.write("curl: (22) The requested URL returned error: 404\n")
+        sys.exit(22)
+    if "-o" in args:
+        shutil.copyfile(fixture, args[args.index("-o") + 1])
+    else:
+        sys.stdout.write(fixture.read_text())
+elif tool in ("tar", "unzip"):
+    fail(tool, 2)
+    archive, dest = (args[1], args[3]) if tool == "tar" else (args[1], args[3])
+    materialize(archive, dest)
+elif tool == "git":
+    if args[0] == "clone":
+        fail("clone", 128)
+        target = Path(args[-1])
+        target.mkdir(parents=True)
+        (target / "CMakeLists.txt").write_text(args[-2])
+    elif args[2] == "checkout":
+        fail("checkout", 1)
+    else:
+        fail("submodule", 1)
+elif tool == "cmake":
+    if args[0] == "-S":
+        fail("configure", 1)
+        Path(args[3]).mkdir(parents=True, exist_ok=True)
+    else:
+        fail("build", 2)
+        if not (LAB / "nobin-build").exists():
+            build, target = Path(args[1]), args[-1]
+            out = build / ("piper" if target == "piper" else "bin/" + target)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(LAB / "engine-b", out)
+elif tool == "nproc":
+    print(4)
+elif tool == "nvidia-smi":
+    if "--query-gpu=compute_cap" in args:
+        print("8.9")
+    elif (LAB / "gpu-present").exists():
+        print("0, Fake GPU, 24576, 20000, GPU-fake, 100.0, 300.0, 40")
+    else:
+        sys.exit(9)
+elif tool == "which":
+    sys.exit(1)
+elif tool == "chmod":
+    path = Path(args[-1])
+    path.chmod(path.stat().st_mode | 0o111)
+'''
+
+INSTALL_TOOLS = ("curl", "tar", "unzip", "git", "cmake", "nproc", "nvidia-smi", "which", "chmod")
+INSTALL_ENGINES = {"llama_cpp": "llama-server", "sd_cpp": "sd-server",
+                   "whisper_cpp": "whisper-server", "piper_cpp": "piper"}
+INSTALL_ACTIVE = ("queued", "downloading", "extracting", "cloning", "building")
+# Rust-only refusal for tags that are not one directory name (see PARITY.md).
+TAG_SHAPE = "tag must be a string naming one install directory (not empty, '.', '..' or 'current'; no '/')"
+
+
+def stage_install_tools(lab):
+    """Fakes for every install tool, plus real ln (v0.9.7 flips `current` with
+    `ln -sfn`; Rust renames a symlink in-process) and two fake engine builds."""
+    script = FAKE_TOOL.replace("__LAB__", repr(str(lab.root)))
+    for name in INSTALL_TOOLS:
+        path = lab.root / "bin" / name
+        path.write_text(script)
+        path.chmod(0o700)
+    (lab.root / "bin/ln").symlink_to(shutil.which("ln", path="/usr/bin:/bin"))
+    (lab.root / "fixtures").mkdir()
+    # engine-a: legacy boolean -fa; engine-b: enum -fa. Both record launches.
+    build_fake_engine(lab, lab.root / "engine-a", fa_enum=False)
+    build_fake_engine(lab, lab.root / "engine-b", fa_enum=True)
+    (lab.root / "models/plain.gguf").write_bytes(b"not a real gguf")
+
+
+def tool_records(lab):
+    """Records since the last call. Hemlock's hardware probe runs nvidia-smi
+    at boot, heartbeat and /flavor (Rust's prototype registration does not),
+    so only the compute_cap query that install jobs issue is compared."""
+    path = lab.root / "tools.jsonl"
+    if not path.exists():
+        return []
+    lines = path.read_text().splitlines()
+    path.write_text("")
+    out = []
+    for line in lines:
+        rec = json.loads(line)
+        if rec["tool"] == "nvidia-smi" and "--query-gpu=compute_cap" not in rec["argv"]:
+            continue
+        out.append(rec)
+    return out
+
+
+class InstallNormalizer:
+    """Install IDs (random per run) by first appearance, SQLite times, and the
+    fixture root (temp dir). Nothing else is rewritten."""
+
+    def __init__(self, lab):
+        self.root = str(lab.root)
+        self.ids = {}
+
+    def __call__(self, value, key=None):
+        if isinstance(value, dict):
+            return {k: self(v, k) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self(v) for v in value]
+        if key in ("started_at", "completed_at") and value is not None:
+            return "<time>"
+        if key in ("id", "install_id") and isinstance(value, str):
+            return self.ids.setdefault(value, f"<id:{len(self.ids)}>")
+        if isinstance(value, str):
+            return value.replace(self.root, "<root>")
+        return value
+
+
+def install_tree(lab, engine):
+    root = lab.root / "home/.witchgrid" / engine
+    if not root.exists():
+        return None
+    out = []
+    for path in sorted(root.rglob("*")):
+        rel = str(path.relative_to(root))
+        if path.is_symlink():
+            out.append((rel, "->", os.readlink(path).replace(str(lab.root), "<root>")))
+        elif path.is_dir():
+            out.append((rel, "dir", oct(path.stat().st_mode & 0o777)))
+        else:
+            out.append((rel, "file", oct(path.stat().st_mode & 0o111)))
+    return out
+
+
+class InstallTestCase(unittest.TestCase):
+    maxDiff = None
+
+    @staticmethod
+    def flags(lab, *names):
+        for flag in ("fail-tar", "fail-unzip", "fail-clone", "fail-checkout", "fail-submodule",
+                     "fail-configure", "fail-build", "nobin-build", "gpu-present"):
+            (lab.root / flag).unlink(missing_ok=True)
+        for name in names:
+            (lab.root / name).write_text("")
+
+    @staticmethod
+    def job_row(lab, prefix, install_id):
+        with lab.read_db() as db:
+            db.row_factory = sqlite3.Row
+            return dict(db.execute(f"select * from {prefix}_installs where id = ?",
+                                   (install_id,)).fetchone())
+
+    def installed(self, lab, norm, prefix):
+        """GET /installed. recent_jobs must be newest first; rows from the
+        same second keep insertion order, and where second boundaries fall
+        differs per run, so jobs are then compared keyed by normalized id."""
+        status, body = lab.call("GET", f"/{prefix}/installed")
+        times = [job["started_at"] for job in body["recent_jobs"]]
+        self.assertEqual(times, sorted(times, reverse=True))
+        body = norm(body)
+        body["recent_jobs"] = sorted(body["recent_jobs"], key=lambda job: int(job["id"][4:-1]))
+        return status, body
+
+    def settle(self, lab, prefix, install_id):
+        return deadline(lambda: (row := self.job_row(lab, prefix, install_id))["status"]
+                        not in INSTALL_ACTIVE and row, limit=30)
+
+    def scenario(self, lab, norm, prefix, body, flags=()):
+        self.flags(lab, *flags)
+        tool_records(lab)
+        status, reply = lab.call("POST", f"/{prefix}/install", body)
+        out = {"status": status, "reply": reply}
+        if status == 202:
+            out["row"] = self.settle(lab, prefix, reply["install_id"])
+        out["tools"] = tool_records(lab)
+        out["tree"] = install_tree(lab, INSTALL_ENGINES[prefix])
+        return norm(out)
+
+    def both(self, run):
+        seen = {}
+        for engine in ("hemlock", "rust"):
+            with fixture() as lab:
+                stage_install_tools(lab)
+                lab.agent(engine, heartbeat_seconds=120)
+                tool_records(lab)
+                seen[engine] = run(lab, InstallNormalizer(lab), engine)
+        return seen
+
+    def compare(self, run):
+        seen = self.both(run)
+        for key in seen["hemlock"]:
+            with self.subTest(case=key):
+                self.assertEqual(seen["rust"][key], seen["hemlock"][key])
+        self.assertEqual(seen["rust"].keys(), seen["hemlock"].keys())
+        return seen["rust"]
+
+
+def manifest(lab, name, files):
+    (lab.root / "fixtures" / name).write_text(json.dumps(files))
+
+
+class LlamaInstallRelease(InstallTestCase):
+    def run_llama(self, lab, norm, engine):
+        p, out = "llama_cpp", {}
+        for label, body in (("no-body", None), ("bad-json", b"{"), ("array", [1]), ("null", "null"),
+                            ("empty", {}), ("no-flavor", {"tag": "b1"}), ("null-tag", {"tag": None, "flavor": "x"})):
+            out[f"validate:{label}"] = lab.call("POST", "/llama_cpp/install",
+                                                b"null" if body == "null" else body)
+        manifest(lab, "llama-b100-bin-ubuntu-x64.tar.gz", {"llama-b100/llama-server": "@engine-legacy",
+                                                           "llama-b100/LICENSE": "mit"})
+        manifest(lab, "llama-b102-bin-ubuntu-x64.tar.gz", {"llama-b102/llama-server": "x"})
+        manifest(lab, "llama-b103-bin-ubuntu-vulkan-x64.tar.gz", {"README": "no binary"})
+        out["prebuilt-ok"] = self.scenario(lab, norm, p, {"tag": "b100", "flavor": "ubuntu-x64"})
+        out["prebuilt-curl-fail"] = self.scenario(lab, norm, p, {"tag": "b101", "flavor": "ubuntu-x64"})
+        out["prebuilt-tar-fail"] = self.scenario(lab, norm, p, {"tag": "b102", "flavor": "ubuntu-x64"},
+                                                 ["fail-tar"])
+        out["prebuilt-no-binary"] = self.scenario(lab, norm, p, {"tag": "b103", "flavor": "ubuntu-vulkan-x64"})
+        # Prebuilt has no target-dir conflict check: re-extracts over b100.
+        out["prebuilt-again"] = self.scenario(lab, norm, p, {"tag": "b100", "flavor": "ubuntu-x64"})
+        out["source-ok"] = self.scenario(lab, norm, p, {"tag": "b200", "flavor": "source"})
+        out["source-conflict"] = self.scenario(lab, norm, p, {"tag": "b200", "flavor": "source"})
+        out["source-head"] = self.scenario(lab, norm, p, {"tag": "Master", "flavor": "source"})
+        for tag, flag in (("b201", "fail-clone"), ("b202", "fail-checkout"), ("b203", "fail-configure"),
+                          ("b204", "fail-build"), ("b205", "nobin-build")):
+            out[f"source-{flag}"] = self.scenario(lab, norm, p, {"tag": tag, "flavor": "source"}, [flag])
+        self.flags(lab)
+        out["installed"] = self.installed(lab, norm, "llama_cpp")
+        for label, body in (("bad-json", b"{"), ("no-tag", {}), ("unknown", {"tag": "b999"}),
+                            ("no-binary", {"tag": "b103"}), ("failed-clone", {"tag": "b201"})):
+            out[f"activate:{label}"] = norm(lab.call("POST", "/llama_cpp/activate", body))
+        out["activate:b100"] = norm(lab.call("POST", "/llama_cpp/activate", {"tag": "b100"}))
+        out["installed-b100"] = self.installed(lab, norm, "llama_cpp")
+        out["caps-b100"] = norm(lab.call("GET", "/capabilities")[1]["llama-server"])
+        # A service launched from b100 survives activation of b200 untouched.
+        port = available_port()
+        status, first = lab.call("POST", "/services", {
+            "profile_name": "chat", "port": port, "model": str(lab.root / "models/plain.gguf"),
+            "profile": {"binary": "llama-server", "intent": {"flash_attention": True}}})
+        self.assertEqual(status, 201, first)
+        first_launch = wait_launch(lab, first["pid"])
+        before = (stat(first["pid"]), row_view(lab.row(first["id"])))
+        out["activate:b200"] = norm(lab.call("POST", "/llama_cpp/activate", {"tag": "b200"}))
+        time.sleep(1.5)  # watchdog ticks: nothing restarts.
+        self.assertEqual((stat(first["pid"]), row_view(lab.row(first["id"]))), before)
+        out["caps-b200"] = norm(lab.call("GET", "/capabilities")[1]["llama-server"])
+        out["live"] = norm(CatalogTestCase.live(lab, "live:caps", "live:runtime"))
+        out["installed-b200"] = self.installed(lab, norm, "llama_cpp")
+        status, second = lab.call("POST", "/services", {
+            "profile_name": "chat2", "port": available_port(), "model": str(lab.root / "models/plain.gguf"),
+            "profile": {"binary": "llama-server", "intent": {"flash_attention": True}}})
+        self.assertEqual(status, 201, second)
+        second_launch = wait_launch(lab, second["pid"])
+        # Ports are picked per run; only the value after --port is replaced.
+        out["launches"] = norm([[("<port>" if argv[i - 1] == "--port" else arg) for i, arg in enumerate(argv)]
+                                for argv in (first_launch["argv"], second_launch["argv"])])
+        out["services-alive"] = sorted(e["alive"] for e in lab.call("GET", "/services")[1])
+        self.flags(lab)
+        out["flavor-cpu"] = lab.call("GET", "/llama_cpp/flavor")
+        self.flags(lab, "gpu-present")
+        out["flavor-gpu"] = lab.call("GET", "/llama_cpp/flavor")
+        self.flags(lab)
+        for label, body in (("number-tag", {"tag": 5, "flavor": "ubuntu-x64"}),
+                            ("escape-tag", {"tag": "../escape", "flavor": "ubuntu-x64"})):
+            out[f"divergent:{label}"] = lab.call("POST", "/llama_cpp/install", body)
+        tool_records(lab)
+        return out
+
+    def test_validation_jobs_tools_tree_activate_and_launch(self):
+        seen = self.both(self.run_llama)
+        hemlock, rust = seen["hemlock"], seen["rust"]
+        # Intentional: Rust refuses tags that are not one directory name; the
+        # release coerces 5 to "5" and joins "../escape" outside the root.
+        for label in ("number-tag", "escape-tag"):
+            self.assertEqual(rust.pop(f"divergent:{label}"), (400, {"error": TAG_SHAPE}))
+            self.assertEqual(hemlock.pop(f"divergent:{label}")[0], 202)
+        for key in hemlock:
+            with self.subTest(case=key):
+                self.assertEqual(rust[key], hemlock[key])
+        self.assertEqual(rust.keys(), hemlock.keys())
+        # Spot-check the shared answers, so parity is not parity of nonsense.
+        self.assertEqual(rust["prebuilt-ok"]["row"]["status"], "complete")
+        self.assertEqual(rust["source-ok"]["reply"]["mode"], "source-build")
+        self.assertEqual(rust["source-conflict"]["status"], 409)
+        self.assertEqual(rust["source-fail-build"]["row"]["error"][-14:], "TAIL-OF-build\n")
+        self.assertEqual(len(rust["source-fail-build"]["row"]["error"]), 600)
+        first, second = rust["launches"]
+        self.assertTrue(first[0].endswith("/current/llama-b100/llama-server"), first)
+        self.assertTrue(second[0].endswith("/current/build/bin/llama-server"), second)
+        self.assertNotEqual(rust["caps-b100"]["flash-attn"], rust["caps-b200"]["flash-attn"])
+        self.assertEqual(rust["services-alive"], [True, True])
+        self.assertEqual(rust["flavor-cpu"], (200, {"flavor": "ubuntu-x64"}))
+        self.assertEqual(rust["flavor-gpu"], (200, {"flavor": "ubuntu-vulkan-x64"}))
+
+
+
+SD_RELEASE = {"assets": [
+    {"name": "sd-master-602-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+     "browser_download_url": "https://example.invalid/dl/sd-vulkan.zip"},
+    {"name": "sd-master-602-bin-Linux-Ubuntu-24.04-x86_64-cuda12.zip",
+     "browser_download_url": "https://example.invalid/dl/sd-cuda.zip"},
+    {"name": "sd-master-602-bin-Linux-Ubuntu-24.04-x86_64.zip",
+     "browser_download_url": "https://example.invalid/dl/sd-cpu.zip"},
+    {"name": "sd-master-602-bin-Darwin-macOS-15-arm64.zip",
+     "browser_download_url": "https://example.invalid/dl/sd-mac.zip"},
+    {"name": "sd-master-602-bin-Linux-Ubuntu-24.04-x86_64-cpu.txt",
+     "browser_download_url": "https://example.invalid/dl/not-a-zip"},
+]}
+
+
+class SdInstallRelease(InstallTestCase):
+    def run_sd(self, lab, norm, engine):
+        p, out = "sd_cpp", {}
+        for label, body in (("bad-json", b"{"), ("null", b"null"), ("no-flavor", {"tag": "t"})):
+            out[f"validate:{label}"] = lab.call("POST", "/sd_cpp/install", body)
+        (lab.root / "fixtures/m602").write_text(json.dumps(SD_RELEASE))
+        (lab.root / "fixtures/broken").write_text("<html>not json")
+        manifest(lab, "sd-cpu.zip", {"sd-master/bin/sd-server": "@engine"})
+        manifest(lab, "sd-vulkan.zip", {"README": "no binary"})
+        manifest(lab, "sd-mac.zip", {"sd-server": "x"})
+        out["cpu-ok"] = self.scenario(lab, norm, p, {"tag": "m602", "flavor": "cpu"})
+        out["api-404"] = self.scenario(lab, norm, p, {"tag": "missing", "flavor": "cpu"})
+        out["api-garbage"] = self.scenario(lab, norm, p, {"tag": "broken", "flavor": "cpu"})
+        out["no-asset"] = self.scenario(lab, norm, p, {"tag": "m602", "flavor": "rocm"})
+        out["unknown-flavor"] = self.scenario(lab, norm, p, {"tag": "m602", "flavor": "cuda"})
+        # Prebuilts re-extract into an existing dir: m602 already has a binary.
+        out["vulkan-over-existing"] = self.scenario(lab, norm, p, {"tag": "m602", "flavor": "vulkan"})
+        (lab.root / "fixtures/m604").write_text(json.dumps(SD_RELEASE))
+        out["no-binary"] = self.scenario(lab, norm, p, {"tag": "m604", "flavor": "vulkan"})
+        (lab.root / "fixtures/m603").write_text(json.dumps(SD_RELEASE))
+        out["unzip-fail"] = self.scenario(lab, norm, p, {"tag": "m603", "flavor": "macos-arm64"}, ["fail-unzip"])
+        out["source-ok"] = self.scenario(lab, norm, p, {"tag": "s1", "flavor": "source"})
+        out["source-conflict"] = self.scenario(lab, norm, p, {"tag": "s1", "flavor": "source"})
+        out["source-head"] = self.scenario(lab, norm, p, {"tag": "head", "flavor": "source"})
+        out["source-submodule-fail"] = self.scenario(lab, norm, p, {"tag": "s2", "flavor": "source"},
+                                                     ["fail-submodule"])
+        out["source-checkout-fail"] = self.scenario(lab, norm, p, {"tag": "s3", "flavor": "source"},
+                                                    ["fail-checkout"])
+        out["source-configure-fail"] = self.scenario(lab, norm, p, {"tag": "s4", "flavor": "source"},
+                                                     ["fail-configure"])
+        self.flags(lab)
+        out["installed"] = self.installed(lab, norm, "sd_cpp")
+        out["activate:unknown"] = norm(lab.call("POST", "/sd_cpp/activate", {"tag": "nope"}))
+        out["activate:m602"] = norm(lab.call("POST", "/sd_cpp/activate", {"tag": "m602"}))
+        out["caps-m602"] = norm(lab.call("GET", "/capabilities")[1]["sd-server"])
+        out["activate:s1"] = norm(lab.call("POST", "/sd_cpp/activate", {"tag": "s1"}))
+        out["caps-s1"] = norm(lab.call("GET", "/capabilities")[1]["sd-server"])
+        out["live"] = norm(CatalogTestCase.live(lab, "live:caps", "live:runtime"))
+        out["installed-after"] = self.installed(lab, norm, "sd_cpp")
+        out["flavor"] = lab.call("GET", "/sd_cpp/flavor")
+        tool_records(lab)
+        return out
+
+    def test_asset_resolution_jobs_tools_tree_and_activate(self):
+        rust = self.compare(self.run_sd)
+        self.assertEqual(rust["cpu-ok"]["row"]["source_url"], "https://example.invalid/dl/sd-cpu.zip")
+        self.assertEqual(rust["cpu-ok"]["row"]["status"], "complete")
+        self.assertEqual(rust["api-404"]["status"], 400)
+        self.assertEqual(rust["vulkan-over-existing"]["row"]["status"], "complete")
+        self.assertEqual(rust["no-binary"]["row"]["status"], "error")
+        self.assertEqual(rust["activate:s1"][0], 200)
+        self.assertEqual(rust["flavor"], (200, {"flavor": "cpu"}))
+
+
+class AudioInstallRelease(InstallTestCase):
+    """whisper_cpp and piper_cpp: source builds for every flavor. The CUDA
+    path reads /usr/local/cuda/bin/nvcc on the host (else `which nvcc`, faked
+    to fail): host-dependent, but identical for both agents on one host."""
+
+    def run_audio(self, lab, norm, engine):
+        out = {}
+        for p in ("whisper_cpp", "piper_cpp"):
+            for label, body in (("bad-json", b"{"), ("empty", {}), ("no-flavor", {"tag": "v1"})):
+                out[f"{p}:validate:{label}"] = lab.call("POST", f"/{p}/install", body)
+            for flavor in ("cpu", "cuda", "vulkan", "macos-arm64", "source", "rocm"):
+                out[f"{p}:{flavor}"] = self.scenario(lab, norm, p, {"tag": f"v-{flavor}", "flavor": flavor})
+            out[f"{p}:conflict"] = self.scenario(lab, norm, p, {"tag": "v-cpu", "flavor": "cpu"})
+            out[f"{p}:head"] = self.scenario(lab, norm, p, {"tag": "LATEST", "flavor": "cpu"})
+            for tag, flag in (("f1", "fail-clone"), ("f2", "fail-checkout"), ("f3", "fail-configure"),
+                              ("f4", "fail-build"), ("f5", "nobin-build")):
+                out[f"{p}:{flag}"] = self.scenario(lab, norm, p, {"tag": tag, "flavor": "cpu"}, [flag])
+            self.flags(lab)
+            out[f"{p}:installed"] = self.installed(lab, norm, p)
+            out[f"{p}:activate:none"] = norm(lab.call("POST", f"/{p}/activate", {"tag": "f5"}))
+            out[f"{p}:activate"] = norm(lab.call("POST", f"/{p}/activate", {"tag": "v-cpu"}))
+            out[f"{p}:installed-after"] = self.installed(lab, norm, p)
+            out[f"{p}:flavor"] = lab.call("GET", f"/{p}/flavor")
+        out["caps"] = norm(lab.call("GET", "/capabilities")[1])
+        out["live"] = norm(CatalogTestCase.live(lab, "live:caps"))
+        tool_records(lab)
+        return out
+
+    def test_backends_jobs_tools_tree_and_activate(self):
+        rust = self.compare(self.run_audio)
+        self.assertIn("-DGGML_VULKAN=1", rust["whisper_cpp:vulkan"]["tools"][3]["argv"])
+        self.assertIn("-DWHISPER_COREML=1", rust["whisper_cpp:macos-arm64"]["tools"][3]["argv"])
+        self.assertTrue(rust["piper_cpp:fail-configure"]["row"]["error"].endswith("a working network)"))
+        self.assertEqual(rust["caps"]["whisper-server"], {"installed": True})
+        self.assertEqual(rust["caps"]["piper"], {"installed": True})
+
+
+class InstallHandoffRelease(InstallTestCase):
+    """Rows and the install tree written by one agent are read by the other
+    (sequential takeover on the same DB file and HOME)."""
+
+    def check(self, first, second):
+        with fixture() as lab:
+            stage_install_tools(lab)
+            manifest(lab, "llama-b100-bin-ubuntu-x64.tar.gz", {"llama-b100/llama-server": "@engine"})
+            lab.agent(first, heartbeat_seconds=120)
+            for p, body in (("llama_cpp", {"tag": "b100", "flavor": "ubuntu-x64"}),
+                            ("llama_cpp", {"tag": "b200", "flavor": "source"}),
+                            ("whisper_cpp", {"tag": "v1", "flavor": "cpu"}),
+                            ("piper_cpp", {"tag": "p1", "flavor": "cpu"})):
+                status, reply = lab.call("POST", f"/{p}/install", body)
+                self.assertEqual(status, 202, reply)
+                self.assertEqual(self.settle(lab, p, reply["install_id"])["status"], "complete")
+            self.assertEqual(lab.call("POST", "/llama_cpp/activate", {"tag": "b200"})[0], 200)
+            self.assertEqual(lab.call("POST", "/whisper_cpp/activate", {"tag": "v1"})[0], 200)
+            views = {}
+            for owner in (first, second):
+                if owner == second:
+                    lab.handoff()
+                    lab.agent(second, heartbeat_seconds=120)
+                views[owner] = {p: lab.call("GET", f"/{p}/installed") for p in INSTALL_ENGINES}
+                views[owner]["caps"] = lab.call("GET", "/capabilities")[1]
+            self.assertEqual(views[second], views[first])
+            self.assertTrue(views[second]["llama_cpp"][1]["current_path"].endswith(
+                "/llama-server/current/build/bin/llama-server"))
+            # The new owner can flip back and launch the other build.
+            self.assertEqual(lab.call("POST", "/llama_cpp/activate", {"tag": "b100"})[0], 200)
+            status, svc = lab.call("POST", "/services", {
+                "profile_name": "chat", "port": available_port(), "model": str(lab.root / "models/plain.gguf"),
+                "profile": {"binary": "llama-server", "intent": {"context": 512}}})
+            self.assertEqual(status, 201, svc)
+            self.assertTrue(wait_launch(lab, svc["pid"])["argv"][0].endswith("/current/llama-b100/llama-server"))
+
+    def test_hemlock_installs_rust_takes_over(self):
+        self.check("hemlock", "rust")
+
+    def test_rust_installs_hemlock_takes_over(self):
+        self.check("rust", "hemlock")
+
+
 def enable_child_reaping():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
