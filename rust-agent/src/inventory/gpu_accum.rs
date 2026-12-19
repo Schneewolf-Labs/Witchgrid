@@ -25,6 +25,16 @@ impl ServiceGpuUsage {
         &self.key_order
     }
 
+    /// Compact persistence text for the canonical decimal GPU keys and i32 values.
+    pub(super) fn measurement_json(&self) -> String {
+        let entries: Vec<_> = self
+            .key_order
+            .iter()
+            .map(|key| format!("\"{key}\":{}", self.per[key]))
+            .collect();
+        format!("{{{}}}", entries.join(","))
+    }
+
     /// Compute the checked i32 total in the retained source key order.
     pub fn total(&self) -> Result<i32, VramTotalError> {
         vram_total(Some((&self.per, &self.key_order)))
@@ -97,7 +107,7 @@ pub(super) fn accumulate_service_with_total(
     Ok((usage, total))
 }
 
-fn accumulate_service(
+pub(super) fn accumulate_service(
     claim: &ServiceClaims,
     apps: &[ComputeApp],
 ) -> Result<ServiceGpuUsage, GpuAccumError> {

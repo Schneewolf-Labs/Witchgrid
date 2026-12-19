@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use witchgrid_rust_agent::inventory::{
     binary_compose::{
         BinaryCompositionError, BinaryLingeringCandidate, compose_binary_lingering_inventory,
-        compose_ordered_binary_lingering_inventory,
+        compose_ordered_binary_lingering_inventory, compose_ordered_inventory_with_write,
     },
     binary_lingering::BinaryLingeringInputs,
     compute_apps::ComputeApp,
@@ -144,6 +144,20 @@ fn compose_with_order(
     calls: &RefCell<Vec<Value>>,
     ordered: bool,
 ) -> Result<Value, BinaryCompositionError> {
+    compose_with_callback(
+        case,
+        calls,
+        ordered,
+        None::<fn(usize, &str, &str, &str) -> Result<(), String>>,
+    )
+}
+
+fn compose_with_callback(
+    case: &Case,
+    calls: &RefCell<Vec<Value>>,
+    ordered: bool,
+    write: Option<impl FnMut(usize, &str, &str, &str) -> Result<(), String>>,
+) -> Result<Value, BinaryCompositionError> {
     let apps: Vec<_> = case
         .apps
         .iter()
@@ -222,6 +236,17 @@ fn compose_with_order(
             })
             .collect()
     });
+    if let Some(write) = write {
+        return compose_ordered_inventory_with_write(
+            &case.measured_at,
+            &mut services,
+            &apps,
+            gpus,
+            case.agent_pid,
+            &case.table,
+            write,
+        );
+    }
     let compose = if ordered {
         compose_ordered_binary_lingering_inventory
     } else {
@@ -335,3 +360,6 @@ mod failure_order;
 
 #[path = "ordered_compose.rs"]
 mod ordered_compose;
+
+#[path = "write_callback.rs"]
+mod write_callback;

@@ -8,7 +8,7 @@ use super::{
     app_claims::{claim_service_apps, unclaimed_apps},
     binary_lingering::{BinaryLingeringInputs, stopped_row_binary_lingering},
     compute_apps::ComputeApp,
-    gpu_accum::accumulate_service_with_total,
+    gpu_accum::{GpuUsageTotalError, accumulate_service},
     gpu_compose::GpuCompositionError,
     lingering::StoppedRow,
     measured_compose::{
@@ -34,6 +34,10 @@ pub enum BinaryCompositionError {
     Binary {
         query_index: usize,
         error: NonStringBinary,
+    },
+    Write {
+        query_index: usize,
+        error: String,
     },
     Measurement(GpuCompositionError),
 }
@@ -112,6 +116,32 @@ pub fn compose_ordered_binary_lingering_inventory<I: BinaryLingeringInputs>(
     agent_pid: i32,
     table: &HashMap<String, ProcessTableEntry>,
 ) -> Result<Value, BinaryCompositionError> {
+    compose_ordered_inventory_with_write(
+        measured_at,
+        candidates,
+        apps,
+        gpus,
+        agent_pid,
+        table,
+        |_, _, _, _| Ok(()),
+    )
+}
+
+/// Fixture-only measurement write boundary. The callback receives the original
+/// filtered query index, compact encounter-order VRAM JSON, timestamp and row ID.
+/// An accumulation error prevents the write; a successful write precedes the
+/// checked total. Callback errors stop immediately, with no rollback of earlier
+/// callback completions. Fingerprints and selected members remain supplied
+/// successful values; lazy fingerprint and member-query effects are unqualified.
+pub fn compose_ordered_inventory_with_write<I: BinaryLingeringInputs>(
+    measured_at: &str,
+    candidates: &mut [BinaryLingeringCandidate<'_, I>],
+    apps: &[ComputeApp],
+    gpus: Option<Vec<SelectedMeasurementGpu<'_>>>,
+    agent_pid: i32,
+    table: &HashMap<String, ProcessTableEntry>,
+    mut write: impl FnMut(usize, &str, &str, &str) -> Result<(), String>,
+) -> Result<Value, BinaryCompositionError> {
     let mut claimed = vec![false; apps.len()];
     let mut services = Vec::new();
     let mut usage = Vec::new();
@@ -129,11 +159,26 @@ pub fn compose_ordered_binary_lingering_inventory<I: BinaryLingeringInputs>(
 
         let members = service_pid_set(pid, table);
         let claim = claim_service_apps(query_index, &members, apps, &mut claimed);
-        usage.push(
-            accumulate_service_with_total(&claim, apps)
-                .map_err(GpuCompositionError::Services)
-                .map_err(BinaryCompositionError::Measurement)?,
-        );
+        let service_usage = accumulate_service(&claim, apps)
+            .map_err(GpuUsageTotalError::Accumulation)
+            .map_err(GpuCompositionError::Services)
+            .map_err(BinaryCompositionError::Measurement)?;
+        write(
+            query_index,
+            &service_usage.measurement_json(),
+            measured_at,
+            service.row.id,
+        )
+        .map_err(|error| BinaryCompositionError::Write { query_index, error })?;
+        let total = service_usage
+            .total()
+            .map_err(|kind| GpuUsageTotalError::Total {
+                service_index: query_index,
+                kind,
+            })
+            .map_err(GpuCompositionError::Services)
+            .map_err(BinaryCompositionError::Measurement)?;
+        usage.push((service_usage, total));
         services.push(SelectedMeasurementService {
             row: MeasurementMetadata { ..service.row },
             share_role: service.share_role,
