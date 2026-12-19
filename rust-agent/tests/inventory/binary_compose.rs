@@ -407,3 +407,6 @@ mod fingerprint_callback;
 
 #[path = "member_effects.rs"]
 mod member_effects;
+
+#[path = "member_sql.rs"]
+mod member_sql;

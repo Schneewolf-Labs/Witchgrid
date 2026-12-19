@@ -67,3 +67,91 @@ The [nine new fixture cases](tests/inventory/member_effects.rs) exercise full su
 Replay artifacts are under `target/witchgrid-member-effects/` (replay.sh, replay.log, replay.rc, result.md). Independent maintainer review and execution remain pending. After review, the smallest next integration stage is isolated SQL row/member selection and write/readback qualification against private fixture databases, with downstream failures and concurrency still separately qualified. Gate 3 remains partial.
 
 Author replay completed rc0 at 2026-12-19T06:15:57Z via `bash rust-agent/target/witchgrid-member-effects/replay.sh` in `/tmp/witchgrid-member-effects.pdNuSFJo`. Formatting, both strict offline locked Clippy targets, 148 Cargo tests (47 ignored), all 33 inherited direct runner invocations and nine new actual-source cases passed (two full successful measurements and seven refusal prefixes). The success corpus retains duplicate member profile values in supplied query order; the later refusal stops before the trailing member. The 206-input pre/post manifest `0a51537c63baa0dcb2eaf2a3a515651cbb95c6510a75dcb95f2b49a7a20cd7fb` matched byte-for-byte, with 202 of the 204 baseline inputs preserved and two reviewed edits plus two additions. All three historical document prefixes, replay-time documentation hashes and tracked non-Rust source inputs verified. Private HOME/data/declarations/compiler/offline registry/target and fakes only. No sandbox denial occurred. [Replay](target/witchgrid-member-effects/replay.log) · [Exit status](target/witchgrid-member-effects/replay.rc) · [Result](target/witchgrid-member-effects/result.md). Independent maintainer review remains pending. The smallest next integration stage is private fixture SQL member selection, share-key binding and result-order qualification with supplied fingerprints; actual persistence/readback and concurrency remain subsequent gates.
+
+Independent maintainer replay of the fixture-only lazy server member effects at
+`fbf7f869a161bff3505d44591873bbee10517163` completed rc 0 on
+2026-12-19T06:41:04Z (cursor: witchgrid-rust-replacement-cursor.md).
+Private HOME/data/declarations/compiler/offline registry/target replay passed
+format, both locked offline Clippy checks, 148 tests (47 ignored), and all
+34 direct actual-source runner invocations, including nine member-effects cases.
+cargo_rc=0, totals_rc=0, validation_failures=0. The 206-path input manifest
+SHA-256 `0a51537c63baa0dcb2eaf2a3a515651cbb95c6510a75dcb95f2b49a7a20cd7fb`
+matched before/after. Of 204 inherited inputs, 202 were preserved, two reviewed
+edits and two additions were checked; all three documentation prefixes and
+tracked non-Rust source integrity were verified. The independent review checked
+lazy query ordering, filtered indices, nullable key, empty results, null/malformed
+profiles, duplicate members, earlier failures and completed fake-write prefixes.
+Evidence is in the maintainer replay/summary logs and rc file under the cursor's
+reviews directory. This supersedes the historical author-pending status of that
+slice. Actual member SQL, fingerprint equivalence and persistence remained open
+at that review; Gate 3 remains partial.
+
+## Private-fixture SQL member selection
+
+Gate 3 partial · starting HEAD `fbf7f869a161bff3505d44591873bbee10517163`.
+The fixture/helper boundary `select_member_rows` in
+[binary composition](src/inventory/binary_compose.rs) uses the existing
+`rusqlite 0.37.0` dependency and the exact v0.9.7 SQL in
+`agent/services.hml:1244–1252`. It binds a nullable share key, selects exact
+running member roles, preserves ascending profile result order and returns
+nullable profile JSON unchanged. Source schema declarations in lines 81–156
+specify TEXT affinity, nonnull profile/state, nullable key/role/profile JSON
+and default BINARY collation. Equal profiles have no specified relative order.
+
+The [fixture cases](tests/fixtures/inventory_member_sql_cases.json),
+[Rust checks](tests/inventory/member_sql.rs) and
+[actual-source runner](tests/run_member_sql_source.py) exercise selection and
+composition with supplied sentinel fingerprints. The test schema models only
+the five relevant columns; Rust uses an in-memory connection, and Python
+creates a private file which the compiled unchanged measurement loop queries
+through actual Hemlock SQLite in read-only mode. The clock, main row query,
+process dependencies and measurement writes remain supplied effects. The
+Hemlock v2.16.0 SQLite module (commit
+`c139c6c186002dbcd40616a5e24e729c6679e30c`, SHA-256
+`9754803c414a73df381461d10d65b1eac739fc5a4c4300ce00804de102cdb36f`)
+matches the installed module byte-for-byte. A private compiled capability
+probe returned SQLite 3.37.2, nullable profile text for a quoted key and no
+rows for a NULL binding. The module's `bind_value` binds strings with
+`sqlite3_bind_text` and nulls with `sqlite3_bind_null`; `get_column_value`
+returns SQL NULL and TEXT via the SQLite column API. The replay pins the
+module, compiler, runtime and extracted source.
+
+The corpus covers quoted and nonmatching keys, SQL NULL and empty keys,
+case/prefix distinctions, excluded status/role values, malformed, empty,
+JSON-null and SQL-null profile text, exact whitespace, binary profile order,
+and duplicate names and rows. Equal-profile comparisons first check ascending
+ordering and then compare the rows within ties as multisets. The Rust callback
+observes its own exact result order. General parser/fingerprint equivalence,
+arbitrary SQLite storage classes or embedded-NUL text, SQL main selection,
+actual writes/readback and migrations/concurrency remain unqualified. There
+is no production DB or HTTP wiring; native acquisition and other replacement
+gates remain open. Independent maintainer review is pending.
+
+Replay artifacts: `target/witchgrid-member-sql/` (replay.sh, replay.log,
+replay.rc, result.md).
+
+Author replay completed rc 0 at 2026-12-19T07:18:39Z in
+`/tmp/witchgrid-member-sql.KWnCbhSI`. Formatting, default and inventory
+strict offline locked Clippy, all 149 Cargo tests (48 ignored), all 34 inherited
+direct source-runner invocations and eight new actual Hemlock SQL oracle cases
+passed (35 direct invocations). Hemlock, Rust and Python report SQLite 3.37.2.
+The source file fixture was opened read-only and its database hash matched
+before/after. `cargo_rc=0 totals_rc=0 validation_failures=0`; no sandbox denial
+was observed. The 209-input pre/post manifest SHA-256
+`d585ec8476bd5528feaf1ec0d771793fc498b92486a0948b6da06085333574bf`
+matched exactly. The 206-input starting manifest from the independent replay
+was verified, with 204 byte-identical files, two additive edits and three
+additions. Three historical document prefixes and replay-time hashes,
+tracked non-Rust source integrity and Git diff whitespace checks passed.
+[Replay](target/witchgrid-member-sql/replay.log) ·
+[Exit status](target/witchgrid-member-sql/replay.rc) ·
+[Result](target/witchgrid-member-sql/result.md).
+
+Prior independent member-effects evidence is recorded in
+`/home/nbeerbower/.egirl/personas/oxana/reviews/witchgrid-member-effects-maintainer-{summary.log,replay.log,rc}`
+(the exit file is `witchgrid-member-effects-maintainer.rc`). The cursor records
+the clean trial merge of the earlier committed baseline against fetched main
+`bf54c6156`; merged runtime remains untested. This SQL milestone still awaits
+independent maintainer review. The smallest subsequent gate after that review
+is private-fixture main measurement SQL row selection and returned-row
+qualification, keeping writes and fingerprints supplied. Gate 3 remains partial.

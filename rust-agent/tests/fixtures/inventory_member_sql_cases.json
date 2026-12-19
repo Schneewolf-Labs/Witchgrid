@@ -1,0 +1,45 @@
+{
+  "rows": [
+    ["shared", "member", "running", "zeta", "{\"binary\":\"last\"}"],
+    ["shared", "member", "running", "alpha", null],
+    ["shared", "member", "running", "Beta", "malformed"],
+    ["shared", "member", "running", "beta", "null"],
+    ["shared", "member", "running", "delta", " { \"binary\" : \"spaced\" } "],
+    ["shared", "member", "running", "empty", ""],
+    ["shared", "member", "running", "omega", "{\"binary\":\"tie-b\"}"],
+    ["shared", "member", "running", "omega", "{\"binary\":\"tie-a\"}"],
+    ["shared", "member", "running", "omega", "{\"binary\":\"tie-a\"}"],
+    ["shared", "member", "running", "éclair", "{\"binary\":\"accent\"}"],
+    ["shared", "member", "stopped", "excluded-stopped", "{}"],
+    ["shared", "member", "dead", "excluded-dead", "{}"],
+    ["shared", "member", "failed", "excluded-failed", "{}"],
+    ["shared", "member", "Running", "excluded-case-state", "{}"],
+    ["shared", "server", "running", "excluded-server", "{}"],
+    ["shared", null, "running", "excluded-null-role", "{}"],
+    ["shared", "Member", "running", "excluded-case-role", "{}"],
+    ["shared", "ordinary", "running", "excluded-ordinary", "{}"],
+    ["Shared", "member", "running", "case-key", "{\"binary\":\"case\"}"],
+    ["shared-more", "member", "running", "prefix-key", "{\"binary\":\"prefix\"}"],
+    [null, "member", "running", "null-key", "{\"binary\":\"null-key\"}"],
+    ["", "member", "running", "empty-key", "{\"binary\":\"empty-key\"}"],
+    ["x' OR 1=1 --", "member", "running", "literal-quote-key", "{\"binary\":\"quoted\"}"],
+    ["x' OR 1=1 --", "member", "stopped", "excluded-quoted-stopped", "{}"],
+    ["x' OR 1=1 --", "server", "running", "excluded-quoted-role", "{}"]
+  ],
+  "cases": [
+    {"name": "shared", "key": "shared", "expected": [
+      ["Beta", "malformed"], ["alpha", null], ["beta", "null"],
+      ["delta", " { \"binary\" : \"spaced\" } "], ["empty", ""],
+      ["omega", "{\"binary\":\"tie-a\"}"], ["omega", "{\"binary\":\"tie-a\"}"],
+      ["omega", "{\"binary\":\"tie-b\"}"], ["zeta", "{\"binary\":\"last\"}"],
+      ["éclair", "{\"binary\":\"accent\"}"]
+    ]},
+    {"name": "case-key", "key": "Shared", "expected": [["case-key", "{\"binary\":\"case\"}"]]},
+    {"name": "prefix-key", "key": "shared-more", "expected": [["prefix-key", "{\"binary\":\"prefix\"}"]]},
+    {"name": "null-key", "key": null, "expected": []},
+    {"name": "absent-key", "key": "missing", "expected": []},
+    {"name": "empty-key", "key": "", "expected": [["empty-key", "{\"binary\":\"empty-key\"}"]]},
+    {"name": "quote-key", "key": "x' OR 1=1 --", "expected": [["literal-quote-key", "{\"binary\":\"quoted\"}"]]},
+    {"name": "nonmatching-quote-key", "key": "' OR 1=1 --", "expected": []}
+  ]
+}

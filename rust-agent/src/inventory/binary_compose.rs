@@ -41,6 +41,28 @@ pub struct MemberQueryRow {
     pub profile_json: Option<String>,
 }
 
+/// Select member profiles from a caller-supplied connection at the fixture
+/// query boundary. The v0.9.7 predicate binds SQL NULL for a missing key
+/// (which matches no rows); profile ties have no specified relative order.
+/// Leave nullable profile text untouched for the supplied fingerprint effect.
+pub fn select_member_rows(
+    db: &rusqlite::Connection,
+    share_key: Option<&str>,
+) -> rusqlite::Result<Vec<MemberQueryRow>> {
+    let mut statement = db.prepare(
+        "select profile, profile_json from services where share_key = ? \
+         and share_role = 'member' and state = 'running' order by profile asc",
+    )?;
+    statement
+        .query_map([share_key], |row| {
+            Ok(MemberQueryRow {
+                profile: row.get(0)?,
+                profile_json: row.get(1)?,
+            })
+        })?
+        .collect()
+}
+
 /// A refusal identifies the original filtered query index, including skipped rows.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BinaryCompositionError {
