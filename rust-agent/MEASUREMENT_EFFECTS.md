@@ -362,3 +362,43 @@ preserved under `target/witchgrid-listing-shared/attempt1/`.
 Independent review and replay pending. Gate 3 remains partial. The next
 integration gate is private-fixture actual shared_view SQL/discovery using
 supplied adapter and liveness effects.
+
+## Private-fixture shared member discovery
+
+Gate 3 partial · starting HEAD `2b2aa98b51a1c72e43f71ee357ce95daed342f9b`.
+The additive [member helper](src/inventory/shared_member.rs) implements the
+null guard and v0.9.7 `shared_view` member branch (2118, 2154–2169), using its
+exact nullable-key SQL selection of the newest eligible running/failed
+server. Supplied typed parse, adapter-path, alias and liveness effects follow
+source order. Adapter acquisition/path failure is swallowed with earlier
+paths retained, liveness runs only for a selected running server, and alias
+and liveness refusals escape through the new helper's error type. The existing
+listing callback contract is intact. Exact server role is outside the helper.
+The [oracle](tests/run_shared_member_source.py) extracts the entire unchanged
+2117–2170 function and executes the null/member branches with actual read-only
+Hemlock SQLite. Fourteen fixtures cover nullable/quoted/mismatched keys,
+newest failed versus older running, excluded states/roles, ordered and partial
+adapter paths, alias/liveness/SQL refusals and both liveness outcomes. Distinct
+TEXT starts, typed nullable profile metadata and supplied effects bound this
+qualification. Tied timestamps, dynamic fields and native discovery remain
+unqualified. [Replay](target/witchgrid-shared-member-discovery/replay.log) ·
+[Exit status](target/witchgrid-shared-member-discovery/replay.rc) ·
+[Result](target/witchgrid-shared-member-discovery/result.md). Independent
+review and replay pending. The next bounded stage after review is separate
+private-fixture server-role aggregation.
+
+Author replay completed 2026-12-19T13:15:07Z, rc 0, private scratch
+`/tmp/witchgrid-shared-member-discovery.EjWk9MMX`. Formatting, both strict
+locked offline Clippy targets and Cargo tests passed (154 passed, 53 ignored).
+All 40 actual-source invocations and 142 assertions passed, including all
+39 inherited invocations/139 assertions and explicit execution of the new
+14-case oracle. Exact SQL and bound arguments, callback traces, views and
+refusal prefixes matched; separate reopened read-only SQLite hashes and row/
+schema snapshots matched. The verified 225-input starting manifest is
+`da1a7e9db08300c42ca9378059e62783ed35064c3c8e288deba4909e0c7f89db`.
+The 230-input replay pre/post manifests match
+`eeceb400344d94749ea5b635453c758510cca1b0509f6d9eb0ddedb27bb41367`.
+Historical document prefixes, replay-time document hashes and tracked non-Rust
+integrity passed. This evidence is appended after the replay-time document
+snapshot. `cargo_rc=0 totals_rc=0 validation_failures=0`. Independent review
+pending. Gate 3 remains partial.

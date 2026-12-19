@@ -83,6 +83,8 @@ mod row_binary;
 mod row_projection;
 #[path = "inventory/service_pids.rs"]
 mod service_pids;
+#[path = "inventory/shared_member.rs"]
+mod shared_member;
 #[cfg(target_os = "linux")]
 #[path = "inventory/unmanaged_batch.rs"]
 mod unmanaged_batch;
