@@ -271,6 +271,22 @@ impl Catalog {
         &self.caps
     }
 
+    /// After an engine activation: replace the probed capabilities and
+    /// mirror them (and the runtime, for llama) like `do_rescan_caps*`.
+    pub fn update_caps(
+        &mut self,
+        db: &Store,
+        runtime: bool,
+        update: impl FnOnce(&mut Capabilities),
+    ) -> rusqlite::Result<()> {
+        update(&mut self.caps);
+        live_put(db, "caps", self.caps.engines(None))?;
+        if runtime {
+            live_put(db, "runtime", self.caps.runtime())?;
+        }
+        Ok(())
+    }
+
     pub fn runtime(&self) -> Value {
         serde_json::to_value(self.caps.runtime()).unwrap_or_default()
     }

@@ -8,7 +8,7 @@
 use crate::command::{self, Limits};
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
-use std::{ffi::OsStr, fs, path::Path, time::Duration};
+use std::{ffi::OsStr, time::Duration};
 
 /// Rust-only bounds on each `--help`/`--version` probe.
 pub const PROBE_LIMITS: Limits = Limits {
@@ -238,7 +238,8 @@ impl Engine {
         }
     }
 
-    fn candidates(self) -> &'static [&'static str] {
+    /// Binary candidates inside an install dir (engine `BIN_CANDIDATES`).
+    pub fn candidates(self) -> &'static [&'static str] {
         match self {
             Self::Llama => &["llama-server", "build/bin/llama-server"],
             Self::Sd => &["sd-server", "bin/sd-server", "build/bin/sd-server"],
@@ -263,30 +264,16 @@ impl Engine {
     /// `<home>/.witchgrid/<engine>/current/...` when an install is active,
     /// else the bare name for a PATH lookup (engine_common `resolve_current`).
     pub fn current_binary_path(self, home: &str) -> String {
-        let current = format!("{home}/.witchgrid/{}/current", self.name());
-        if !Path::new(&current).exists() {
-            return self.name().to_owned();
-        }
-        let mut paths: Vec<String> = self
-            .candidates()
-            .iter()
-            .map(|rel| format!("{current}/{rel}"))
-            .collect();
-        if let Ok(entries) = fs::read_dir(&current) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                paths.extend(
-                    self.candidates()
-                        .iter()
-                        .map(|rel| format!("{current}/{name}/{rel}")),
-                );
-            }
-        }
-        paths
-            .into_iter()
-            .find(|path| Path::new(path).exists())
-            .unwrap_or_else(|| self.name().to_owned())
+        crate::engine_install::resolve_current(
+            &self.install_root(home),
+            self.candidates(),
+            self.name(),
+        )
+    }
+
+    /// engine_common `install_root_for(<engine>)`.
+    pub fn install_root(self, home: &str) -> String {
+        crate::engine_install::install_root_for(home, self.name())
     }
 }
 
@@ -375,6 +362,7 @@ impl Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn flag(short: Option<&str>, longs: &[&str], value: Option<&str>, desc: &str) -> Flag {
         Flag {

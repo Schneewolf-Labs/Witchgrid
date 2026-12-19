@@ -129,6 +129,8 @@ impl Store {
         // v0.9.7 `init_transfers_schema`, byte for byte.
         db.execute(crate::transfers::SCHEMA, [])?;
         db.execute(crate::transfers::INDEX, [])?;
+        // v0.9.7 `init_{llama,sd,whisper,piper}_cpp_schema`.
+        witchgrid_rust_agent::engine_install::ensure_schemas(&db)?;
         db.prepare(ROWS)?;
         Ok(Self(db))
     }

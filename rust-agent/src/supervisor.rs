@@ -247,6 +247,11 @@ impl Supervisor {
         Ok(())
     }
 
+    /// The agent's HOME (engine install roots live under it).
+    pub fn home(&self) -> &std::path::Path {
+        &self.home
+    }
+
     pub fn catalog(&mut self) -> (&mut Catalog, &Store) {
         (&mut self.catalog, &self.db)
     }

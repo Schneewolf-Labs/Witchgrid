@@ -1,6 +1,7 @@
 mod auth;
 mod declaration;
 mod engine;
+mod installs;
 mod intent;
 mod models;
 mod port_check;
@@ -247,8 +248,45 @@ async fn run_agent(
         .layer(middleware::map_response(async |response: Response| {
             ([(header::CONNECTION, "close")], response)
         }));
-    let routes = Router::new()
-        .route("/healthz", any(healthz))
+    let mut routes = Router::new().route("/healthz", any(healthz));
+    // v0.9.7 engine install lifecycle: install, installed, activate, flavor.
+    for kind in witchgrid_rust_agent::engine_install::Kind::ALL {
+        let prefix = kind.prefix();
+        routes = routes
+            .route(
+                &format!("/{prefix}/install"),
+                any(route_miss)
+                    .post(move |State(state): State<Shared>, body: Bytes| {
+                        installs::install(state, kind, body)
+                    })
+                    .route_layer(protected.clone())
+                    .layer(middleware::from_fn(exact_dispatch)),
+            )
+            .route(
+                &format!("/{prefix}/activate"),
+                any(route_miss)
+                    .post(move |State(state): State<Shared>, body: Bytes| {
+                        installs::activate(state, kind, body)
+                    })
+                    .route_layer(protected.clone())
+                    .layer(middleware::from_fn(exact_dispatch)),
+            )
+            .route(
+                &format!("/{prefix}/installed"),
+                any(route_miss)
+                    .get(move |State(state): State<Shared>| installs::installed(state, kind))
+                    .route_layer(protected.clone())
+                    .layer(middleware::from_fn(exact_dispatch)),
+            )
+            .route(
+                &format!("/{prefix}/flavor"),
+                any(route_miss)
+                    .get(move || installs::flavor(kind))
+                    .route_layer(protected.clone())
+                    .layer(middleware::from_fn(exact_dispatch)),
+            );
+    }
+    let routes = routes
         .route(
             "/local-services",
             any(route_miss)
