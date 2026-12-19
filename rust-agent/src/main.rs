@@ -1,5 +1,6 @@
 mod auth;
 mod declaration;
+mod models;
 mod port_check;
 mod process;
 mod profile;
@@ -9,13 +10,14 @@ mod supervisor;
 
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{FromRequest, Request, State};
 use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{json, value::RawValue};
+use serde_json::{Value, json, value::RawValue};
 use std::error::Error;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -122,6 +124,42 @@ async fn service_log(
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], tail))
 }
 
+async fn rescan(State(state): State<Shared>) -> std::result::Result<Json<Value>, ApiError> {
+    eprintln!("[agent] rescan triggered");
+    run(state, |agent| {
+        let (catalog, db) = agent.catalog();
+        Ok(json!({ "count": catalog.rescan(db)? }))
+    })
+    .await
+    .map(Json)
+}
+
+async fn set_scan_dirs(
+    State(state): State<Shared>,
+    body: Bytes,
+) -> std::result::Result<Json<Box<RawValue>>, ApiError> {
+    let clean = models::scan_dirs_request(&body)?;
+    run(state, move |agent| {
+        let (catalog, db) = agent.catalog();
+        catalog.set_scan_dirs(db, clean)
+    })
+    .await
+    .map(Json)
+}
+
+async fn delete_model(
+    State(state): State<Shared>,
+    body: Bytes,
+) -> std::result::Result<Json<Box<RawValue>>, ApiError> {
+    let path = models::delete_request(&body)?;
+    run(state, move |agent| {
+        let (catalog, db) = agent.catalog();
+        catalog.delete(db, &path)
+    })
+    .await
+    .map(Json)
+}
+
 #[derive(Deserialize)]
 struct Settings {
     auto_restart: bool,
@@ -189,7 +227,11 @@ async fn run_agent(
     let capabilities = process::ProcessCapabilities::preflight()?;
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
     let addr = listener.local_addr()?;
+    let (canonical, extra_dirs) = witchgrid_rust_agent::inventory::linux::model_dirs_from_env()?;
+    // v0.9.7 probes engines and scans models before its first /register.
+    let engines = witchgrid_rust_agent::capabilities::Capabilities::probe(&home.to_string_lossy());
     let mut agent = Supervisor::open(capabilities, data, declarations, home, node, addr.port())?;
+    agent.boot_catalog(engines, canonical, extra_dirs)?;
     if let Some(registration) = &mut registration {
         registration.send(agent.registration().ok()).await;
     }
@@ -236,6 +278,52 @@ async fn run_agent(
         )
         .route(SERVICE_LOG_PREFIX, log_routes.clone())
         .route("/services/log/{*id}", log_routes)
+        .route(
+            "/models",
+            any(route_miss)
+                .get(async |State(state): State<Shared>| {
+                    run(state, |agent| Ok(agent.catalog().0.models_raw()))
+                        .await
+                        .map(Json)
+                })
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
+        )
+        .route(
+            "/rescan",
+            any(route_miss)
+                .post(rescan)
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
+        )
+        .route(
+            "/capabilities",
+            any(route_miss)
+                .get(async |State(state): State<Shared>| {
+                    run(state, |agent| Ok(agent.capabilities())).await.map(Json)
+                })
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
+        )
+        .route(
+            "/scan-dirs",
+            any(route_miss)
+                .get(async |State(state): State<Shared>| {
+                    run(state, |agent| Ok(agent.catalog().0.scan_dirs()))
+                        .await
+                        .map(Json)
+                })
+                .post(set_scan_dirs)
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
+        )
+        .route(
+            "/models/delete",
+            any(route_miss)
+                .post(delete_model)
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
+        )
         .route(
             "/port_check",
             any(route_miss)

@@ -60,7 +60,7 @@ fn parse_port(body: &[u8]) -> Result<(u16, String), PortError> {
     Ok((port as u16, echo))
 }
 
-fn json_body(body: &[u8]) -> Cow<'_, [u8]> {
+pub(crate) fn json_body(body: &[u8]) -> Cow<'_, [u8]> {
     // Hemlock parses a C string and permits literal non-NUL controls inside strings.
     let body = body.split(|&byte| byte == 0).next().unwrap_or_default();
     if !body.iter().any(|&byte| byte < b' ') {

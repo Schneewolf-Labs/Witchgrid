@@ -1,4 +1,5 @@
 use crate::declaration::{self, Declaration, gpu_csv};
+use crate::models::Catalog;
 use crate::process::{self, Boot, Group, ProcessCapabilities};
 use crate::profile::{Profile, recovery_profile};
 use crate::store::{Row, Store};
@@ -139,6 +140,7 @@ pub struct Supervisor {
     managed: HashMap<String, Managed>,
     stopping: HashSet<String>,
     rollback: Vec<(u16, Managed)>,
+    catalog: Catalog,
 }
 
 const MAX_RAPID_RESTARTS: u32 = 5;
@@ -179,6 +181,7 @@ impl Supervisor {
             managed: HashMap::new(),
             stopping: HashSet::new(),
             rollback: Vec::new(),
+            catalog: Catalog::default(),
         })
     }
 
@@ -206,14 +209,46 @@ impl Supervisor {
     }
 
     pub fn registration(&self) -> Result<Value> {
-        // Missing measurements must stay absent. In particular, sending an
-        // empty catalog would tell the CP to delete the node's known models.
+        // Missing measurements must stay absent. The catalog and runtime are
+        // measured at boot (and on rescans), so they are always sent, as in
+        // v0.9.7; an empty catalog is a real observation of no models.
         Ok(json!({
             "node_id": self.node,
             "agent_version": concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             "auto_restart": self.db.auto_restart()?,
             "local_services": self.declarations()["services"].take(),
+            "models": self.catalog.models(),
+            "runtime": self.catalog.runtime(),
         }))
+    }
+
+    /// Install the boot catalog: engine probes plus the first model scan.
+    pub fn boot_catalog(
+        &mut self,
+        caps: witchgrid_rust_agent::capabilities::Capabilities,
+        canonical: String,
+        env_extra: Vec<String>,
+    ) -> Result<()> {
+        self.catalog = Catalog::boot(&self.db, caps, canonical, env_extra)?;
+        Ok(())
+    }
+
+    pub fn catalog(&mut self) -> (&mut Catalog, &Store) {
+        (&mut self.catalog, &self.db)
+    }
+
+    /// `GET /capabilities`: engines by wire name, plus declared local
+    /// services keyed by name with their public views.
+    pub fn capabilities(&self) -> Box<serde_json::value::RawValue> {
+        let mut local = serde_json::Map::new();
+        if let Value::Array(services) = self.declarations()["services"].take() {
+            for service in services {
+                if let Some(name) = service["name"].as_str() {
+                    local.insert(name.to_owned(), service.clone());
+                }
+            }
+        }
+        self.catalog.capabilities(&Value::Object(local))
     }
 
     fn declaration(&self, profile: &Value) -> Result<Declaration> {

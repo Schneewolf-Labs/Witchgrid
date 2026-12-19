@@ -25,20 +25,7 @@ impl HardwareConfig {
                 "expected an absolute Linux root without '..'",
             ));
         }
-        let canonical = match env_string("WITCHGRID_MODEL_DIR")? {
-            path if !path.is_empty() => path,
-            _ => {
-                // Hemlock's homedir() consults HOME, then passwd, then /home.
-                let home = env::home_dir().unwrap_or_else(|| "/home".into());
-                default_canonical(&home)?
-            }
-        };
-        let extra_dirs = env_string("WITCHGRID_MODEL_DIRS_EXTRA")?
-            .split(':')
-            .map(|path| path.trim_matches([' ', '\t', '\n', '\r']))
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let (canonical, extra_dirs) = model_dirs_from_env()?;
         Ok(Self {
             root: root.to_owned(),
             canonical,
@@ -73,6 +60,26 @@ impl HardwareConfig {
             sysfs_root: self.root.join("sys"),
         }
     }
+}
+
+/// The canonical model directory and the environment's extra scan dirs, as
+/// v0.9.7 `agent.hml` derives them. Shared by hardware probing and the catalog.
+pub fn model_dirs_from_env() -> io::Result<(String, Vec<String>)> {
+    let canonical = match env_string("WITCHGRID_MODEL_DIR")? {
+        path if !path.is_empty() => path,
+        _ => {
+            // Hemlock's homedir() consults HOME, then passwd, then /home.
+            let home = env::home_dir().unwrap_or_else(|| "/home".into());
+            default_canonical(&home)?
+        }
+    };
+    let extra_dirs = env_string("WITCHGRID_MODEL_DIRS_EXTRA")?
+        .split(':')
+        .map(|path| path.trim_matches([' ', '\t', '\n', '\r']))
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok((canonical, extra_dirs))
 }
 
 fn env_string(key: &str) -> io::Result<String> {

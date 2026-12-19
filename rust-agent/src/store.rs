@@ -169,6 +169,26 @@ impl Store {
         Ok(())
     }
 
+    pub fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "select value from agent_settings where key = ?",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// v0.9.7 `agent_setting_set`.
+    pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.0.execute(
+            "insert into agent_settings (key, value) values (?, ?)
+           on conflict(key) do update set value = excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn identity(&self, id: &str) -> rusqlite::Result<Option<(String, i32, u64)>> {
         self.0
             .query_row(

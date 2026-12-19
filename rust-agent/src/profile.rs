@@ -384,6 +384,36 @@ pub fn legacy_field_text(json: &str, key: &str) -> Option<String> {
     Some(text)
 }
 
+/// Every member value of a JSON object in order, repeated keys included,
+/// as the release's `for (v in object)` visits them.
+pub(crate) fn object_values(json: &str) -> serde_json::Result<Vec<&RawValue>> {
+    Ok(object_entries(json)?
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect())
+}
+
+/// Hemlock `"" + value`: strings as-is, null as "null", and the same scalar
+/// and container spellings the credential fallback uses. Text that cannot
+/// be reproduced keeps its wire spelling.
+pub(crate) fn concat_text(raw: &RawValue) -> String {
+    let json = raw.get();
+    let mut text = String::new();
+    let converted = match json.as_bytes()[0] {
+        b'n' => return "null".to_owned(),
+        b'"' => return serde_json::from_str(json).unwrap_or_else(|_| json.to_owned()),
+        b'{' | b'[' => validate_json(raw)
+            .and_then(|()| parse_value(raw, Some(&mut text), 1))
+            .map(drop),
+        _ => canonical_value(raw, &mut text, 1),
+    };
+    if converted.is_ok() {
+        text
+    } else {
+        json.to_owned()
+    }
+}
+
 fn canonical_value(raw: &RawValue, out: &mut String, depth: usize) -> serde_json::Result<()> {
     let json = raw.get();
     check_depth(json, depth)?;
