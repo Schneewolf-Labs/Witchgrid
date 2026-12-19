@@ -28,6 +28,7 @@ pub mod row_binary;
 pub mod row_projection;
 pub mod service_pids;
 pub mod shared_member;
+pub mod shared_server;
 pub mod unmanaged;
 pub mod vram_storage;
 pub mod vram_total;

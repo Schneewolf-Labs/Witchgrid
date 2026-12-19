@@ -402,3 +402,51 @@ Historical document prefixes, replay-time document hashes and tracked non-Rust
 integrity passed. This evidence is appended after the replay-time document
 snapshot. `cargo_rc=0 totals_rc=0 validation_failures=0`. Independent review
 pending. Gate 3 remains partial.
+
+## Private-fixture shared server aggregation
+
+Gate 3 partial · starting HEAD `96cf57cb8146775693371187cdab88fd7c433a46`.
+The additive [server helper](src/inventory/shared_server.rs) implements
+v0.9.7 `shared_view` server-role aggregation (2119–2152). It executes the
+two exact member SELECTs with nullable key binding, preserving distinct
+start-ordered member names and the second query's SQLite result order for
+supplied member effects. Both queries materialize before the member parse
+loop. Slot failure or checked i32 addition overflow skips the context
+effect and preserves the earlier total; context refusal retains the new
+slot total. Later members continue, and context is the maximum starting
+at zero. Supplied parse refusal and SQL errors escape. Typed absent/null
+metadata and adapters use source defaults. Synthetic negative and extreme
+integer returns and null parse outcomes exercise aggregation of supplied
+effects; native parse/slot/context implementations remain unqualified.
+Qualification covers the private read-only SQLite schema, TEXT/NULL keys
+and profile data, non-null TEXT member names, i32 ports/metadata/effects
+and distinct TEXT starts. Equal starts, arbitrary dynamic values, alternate
+unordered SQLite query plans, concurrent mutation, native discovery and
+listing/HTTP integration remain outside the measured boundary.
+
+Author replay completed 2026-12-19T14:30:25Z, rc 0, private scratch
+`/tmp/witchgrid-shared-server.PmO9m6M5`. Formatting, both strict locked
+offline Clippy targets and Cargo tests passed (155 passed, 54 ignored).
+All 41 pinned actual-source invocations and 145 assertions passed; all 40
+inherited invocations/142 assertions and source pins retained. The full
+unchanged `shared_view` 2117–2170 oracle matched 12 cases, including exact
+query/binding/effect traces, null/empty/quoted/mismatched keys, excluded
+roles/states, ordered projections, partial accumulation, overflow and
+underflow continuation, both SQL failure stages and supplied parse refusal.
+Separate reopened read-only SQLite hashes and schema/row snapshots matched.
+The 230-input starting manifest matched
+`eeceb400344d94749ea5b635453c758510cca1b0509f6d9eb0ddedb27bb41367`;
+235-input replay pre/post manifests matched
+`3ad7e21c500aa59f3491eba235d477424e218bbaf476f777d66763fcc62dafd4`.
+Historical document prefixes, replay-time doc hashes, tracked non-Rust
+integrity and Git whitespace checks passed.
+`cargo_rc=0 totals_rc=0 validation_failures=0`. The first replay rc 1
+was isolated to the supplied Hemlock effect wrapper and its dependent
+assertions; saved under `target/witchgrid-shared-server/attempt1/`. The
+corrected wrapper uses optional field access, i32 returns and trace value
+snapshots to avoid repeated object references. No sandbox denial observed.
+[Replay](target/witchgrid-shared-server/replay.log) ·
+[Exit status](target/witchgrid-shared-server/replay.rc) ·
+[Result](target/witchgrid-shared-server/result.md).
+Independent maintainer diff review and replay are pending. Gate 3 remains
+partial; this is the immediate next bounded gate.
