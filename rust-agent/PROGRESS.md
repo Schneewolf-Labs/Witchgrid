@@ -3756,3 +3756,12 @@ Tests: 11 new unit tests (intent tables, both FA dialects, short/long, mmproj f1
 Oracle divergences asserted: v0.9.7 `unsetenv`s inherited `CUDA_VISIBLE_DEVICES` after a pinned spawn (later unpinned children lose it; Rust keeps it); v0.9.7 deletes the superseded row after respawn (Rust keeps `dead`); share refusal text; spawn-failure text for a missing sd binary (400 both).
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` clean; `cargo test` 210 passed, 0 failed (60 ignored).
 Review follow-up (Oxana): engine children no longer inherit `WITCHGRID_SHARED_SECRET` (v0.9.7 leaks it; unit-asserted) and `engine.rs::plan` returns an error instead of `expect` on an unmapped engine. Supervisor rerun: fmt/clippy clean, `cargo test` 211 passed/0 failed; sanitized oracle `Engine{Launch,CapabilityVariants,Restart,Handoff}Release LocalServicesDispatch/ServicesDispatch/StopDispatch/Capabilities/BootRegistration/HeartbeatRegistration/InboundAuth/PullValidation/PeerPull Release OracleValidation ReleaseParity` → 30 tests OK, 182 s.
+
+## Engine install and activate
+
+Ported engine_common + `llama_cpp`/`sd_cpp`/`whisper_cpp`/`piper_cpp` `make_handlers` ([src/engine_install.rs](src/engine_install.rs), [src/installs.rs](src/installs.rs)): four `*_installs` tables (same DDL), install/installed/activate/flavor routes, off-request jobs, activate → capability + `live:caps`/`live:runtime` rescan. Tools run by bare name via PATH with v0.9.7 argv.
+Unit: 18 new (layout, probe order, resolve fallback, listing, flip errors/links, DDL, rows + 1 h window, tail truncation, injected backend probes, URL/asset/cmake/flavor tables, job argv + failure points, body/tag validation).
+Differential (2026-12-19, v0.9.7 oracle, fake tools on private PATH): `LlamaInstallRelease SdInstallRelease AudioInstallRelease InstallHandoffRelease` → 5/5 OK; regression `EngineLaunchRelease EngineCapabilityVariantsRelease EngineRestartRelease EngineHandoffRelease CapabilitiesRelease BootRegistrationRelease OracleValidation ReleaseParity` → 15/15 OK; `UnmatchedDispatchRelease InboundAuthRelease` → 7/7 OK.
+Oracle findings: prebuilt target dirs are 0755 (Rust first created 0775; fixed); `recent_jobs` ties keep insertion order, so the test asserts newest-first then compares by id; non-string tags are coerced and `../x` escapes the root (Rust 400, asserted).
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` clean; `cargo test` 229 passed, 0 failed (60 ignored).
+
