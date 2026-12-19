@@ -3230,3 +3230,70 @@ member alive override at the actual listing caller, preserving null behavior,
 stopped-row behavior, failure ordering and all existing regressions. Actual
 shared-view SQL/adapter discovery remains a later gate. Gate 3 and replacement
 remain incomplete; no replacement PR, merge or deployment.
+
+## Private-fixture supplied listing shared views
+
+Gate 3 partial. Starting HEAD `38f6e2f2aeaceaa5cc11eaee98386713188b0e2c`.
+Extend the existing listing helper with supplied typed null/server/member views.
+The pinned actual `services.hml:1274–1349` caller projects the full supplied
+view, overriding member alive with agent PID equality and a true supplied
+server_alive, even if the supplied lingering decision marked a row stopping.
+Skipped stopped rows have no projection or later effects. Server views retain
+ordinary liveness, and null views omit the shared field. The supplied callback
+runs after fingerprint and successful VRAM total projection. Actual
+shared_view SQL/discovery, fingerprint computation and native/HTTP integration
+remain outside this fixture-only slice. Independent review pending.
+Replay evidence under `target/witchgrid-listing-shared/`.
+
+Author replay finished 2026-12-19T12:02:45Z, rc 0, from private scratch
+`/tmp/witchgrid-listing-shared.5rr8wI5h`. `cargo fmt --check`, both strict
+locked offline Clippy commands, and `cargo test --offline --locked
+--no-fail-fast` (153 passed, 52 ignored) passed. All 39 actual-source
+invocations and 139 replay assertions passed, including the inherited 38/136.
+The new explicitly executed ignored test matches 13 ordered projections in
+both agent-process-alive cases and a later VRAM-total overflow without a
+returned list, without its shared callback or any trailing row effects.
+Full callback traces, view values, null omission, stopped/failed handling,
+and separate reopened read-only SQLite file hashes and row snapshots match.
+The 221-input starting manifest matched
+`dd532fb014b0544e644c7f1749fef2c68db6fd38a9994820f66937f628f9ccb7`;
+225-input replay pre/post manifests matched
+`da1a7e9db08300c42ca9378059e62783ed35064c3c8e288deba4909e0c7f89db`.
+Historical document prefixes, replay-time document hashes, tracked non-Rust
+integrity and Git whitespace checks passed. `cargo_rc=0 totals_rc=0
+validation_failures=0`. No sandbox denial observed. The initial replay
+precheck failed on historical input enumeration and was corrected; log/rc
+preserved under `target/witchgrid-listing-shared/attempt1/`.
+[Replay](target/witchgrid-listing-shared/replay.log) ·
+[Exit status](target/witchgrid-listing-shared/replay.rc) ·
+[Result](target/witchgrid-listing-shared/result.md).
+Independent review and replay pending. Gate 3 remains partial. The next
+integration gate is private-fixture actual shared_view SQL/discovery using
+supplied adapter and liveness effects.
+
+### Independent supplied-shared listing review — 2026-12-19
+
+Reviewed all nine changed/new files and the replay delta. No inherited source
+runner or grep assertion was removed (38/136 retained; now 39/139).
+Historical 217-input comparison now uses pinned commit trees, followed by a
+separate current 221-input baseline check; this does not waive current-file
+integrity. The unchanged pinned list_services caller supports the member
+alive override even for lingering stopped rows; that source behavior is
+preserved, not endorsed as a new routing policy. Typed supplied views are a
+restricted fixture boundary, not actual shared_view discovery parity.
+
+Independent `bash reviews/witchgrid-listing-shared-replay.sh` (persona workspace)
+finished 2026-12-19T12:37:04Z, rc 0. Private scratch
+`/tmp/witchgrid-listing-shared.PwFA5MpZ`; separate maintainer artifacts in
+`reviews/witchgrid-listing-shared-maintainer-artifacts/`. Ran
+`cargo fmt --check`, `cargo clippy --offline --locked -- -D warnings`,
+`cargo clippy --offline --locked --test inventory -- -D warnings`, and
+`cargo test --offline --locked --no-fail-fast`: 153 passed, 52 ignored.
+All 39 actual-source runners and 139 assertions passed, including explicit
+execution of the new ignored differential test. No failed checks;
+`cargo_rc=0 totals_rc=0 validation_failures=0`. The 225-input manifest hash
+is `da1a7e9db08300c42ca9378059e62783ed35064c3c8e288deba4909e0c7f89db`.
+Fresh git_pr_state: clean trial merge against main bf54c6156; merged-tree
+execution remains unqualified. No live state, deployment or replacement PR.
+Next bounded gate: private-fixture actual shared_view SQL selection with
+supplied adapter/liveness effects. Gate 3 and full replacement remain partial.

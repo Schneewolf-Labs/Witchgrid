@@ -1,6 +1,6 @@
 //! Private-fixture list_services selection and projection from v0.9.7.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
@@ -70,15 +70,58 @@ pub fn select_listing_rows(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Li
         .collect()
 }
 
-/// Supplied successful effects, invoked in source order. The shared-view
-/// callback represents only a supplied null result (unit); non-null shared
-/// views and their member liveness override are outside this boundary.
+/// Supplied listing shared values: the server/member object shapes from
+/// shared_view, with NUL-free strings, i32 numeric fields, boolean flags,
+/// nullable optional scalars and ordered arrays of typed names/ports/paths.
+/// Missing scalar metadata is represented as JSON null. Arbitrary dynamic
+/// objects, nonboolean server_alive and discovery of these values are outside
+/// this boundary.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "lowercase", deny_unknown_fields)]
+pub enum SharedView {
+    Server {
+        group: Option<String>,
+        key: Option<String>,
+        adapters: Vec<String>,
+        slots: Option<i32>,
+        ctx_per_slot: Option<i32>,
+        context: Option<i32>,
+        cache_ram_off: Option<bool>,
+        members: Vec<SharedMemberName>,
+        slots_in_use: i32,
+        ctx_per_slot_in_use: i32,
+    },
+    Member {
+        group: Option<String>,
+        key: Option<String>,
+        server_id: Option<String>,
+        server_port: Option<i32>,
+        server_alive: bool,
+        adapters: Vec<String>,
+        alias: Option<String>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedMemberName {
+    pub profile: String,
+    pub port: i32,
+}
+
+/// Supplied successful effects, invoked in source order.
 pub trait ListingEffects {
     fn get_pid(&mut self) -> i32;
     fn stopped_row_lingering(&mut self, row: &ListingRow) -> bool;
     fn process_alive(&mut self, pid: i32) -> bool;
     fn row_profile_fp(&mut self, profile_json: Option<&str>) -> String;
-    fn shared_view_null(&mut self, db: &rusqlite::Connection, row: &ListingRow);
+    /// Existing null-only callers can retain their callback unchanged.
+    fn shared_view_null(&mut self, _db: &rusqlite::Connection, _row: &ListingRow) {}
+
+    fn shared_view(&mut self, db: &rusqlite::Connection, row: &ListingRow) -> Option<SharedView> {
+        self.shared_view_null(db, row);
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -106,7 +149,7 @@ pub fn list_services(
     effects: &mut impl ListingEffects,
 ) -> Result<Vec<Value>, ListingError> {
     let rows = select_listing_rows(db).map_err(ListingError::Sql)?;
-    effects.get_pid();
+    let me = effects.get_pid();
     let mut out = Vec::new();
     for row in rows {
         let stopping = row.state == "stopped";
@@ -141,8 +184,13 @@ pub fn list_services(
         if stopping {
             entry["stopped_at"] = json!(row.stopped_at);
         }
+        if let Some(shared) = effects.shared_view(db, &row) {
+            if let SharedView::Member { server_alive, .. } = &shared {
+                entry["alive"] = json!(row.pid == me && *server_alive);
+            }
+            entry["shared"] = json!(shared);
+        }
         out.push(entry);
-        effects.shared_view_null(db, &row);
     }
     Ok(out)
 }

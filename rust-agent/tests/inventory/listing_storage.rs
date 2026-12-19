@@ -262,3 +262,6 @@ fn listing_storage_matches_pinned_source() {
         assert_eq!(actual, source, "{name}");
     }
 }
+
+#[path = "listing_shared.rs"]
+mod listing_shared;
