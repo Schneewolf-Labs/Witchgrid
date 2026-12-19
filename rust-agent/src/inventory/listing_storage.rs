@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
+    binary_lingering::{BinaryLingeringInputs, stopped_row_binary_lingering},
+    lingering::StoppedRow,
     member_capacity::MemberIntent,
     row_binary::{NonStringBinary, row_binary},
     shared_member::{MemberDiscoveryEffects, MemberDiscoveryError, discover_shared_member},
@@ -168,6 +170,26 @@ impl<S, M> From<ListingError> for ListingDiscoveryError<S, M> {
     }
 }
 
+/// Errors from the fixture-only listing with fallible stopped-row selection.
+#[derive(Debug)]
+pub enum ListingLingeringError<S, M> {
+    Discovery(ListingDiscoveryError<S, M>),
+    Age {
+        id: String,
+        error: std::num::TryFromIntError,
+    },
+    Binary {
+        id: String,
+        error: NonStringBinary,
+    },
+}
+
+impl<S, M> From<ListingError> for ListingLingeringError<S, M> {
+    fn from(error: ListingError) -> Self {
+        Self::Discovery(error.into())
+    }
+}
+
 fn gpu_pins(raw: Option<&str>) -> Option<Vec<i32>> {
     let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
         return Some(Vec::new());
@@ -184,7 +206,7 @@ pub fn list_services(
     db: &rusqlite::Connection,
     effects: &mut impl ListingEffects,
 ) -> Result<Vec<Value>, ListingError> {
-    list_services_using(db, effects, |db, row, effects| {
+    list_services_using(db, effects, supplied_lingering, |db, row, effects| {
         Ok(effects.shared_view(db, row))
     })
 }
@@ -202,7 +224,7 @@ pub fn list_services_with_intents<S: ListingEffects, E>(
         Option<&str>,
     ) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
 ) -> Result<Vec<Value>, ListingCompositionError<E>> {
-    list_services_using(db, effects, |db, row, effects| {
+    list_services_using(db, effects, supplied_lingering, |db, row, effects| {
         if row.share_role.as_deref() == Some("server") {
             listing_server(db, row, effects, &mut parse).map(Some)
         } else {
@@ -223,25 +245,96 @@ pub fn list_services_with_discovery<S: ListingEffects + MemberDiscoveryEffects, 
         Option<&str>,
     ) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
 ) -> Result<Vec<Value>, ListingDiscoveryError<E, S::Error>> {
-    list_services_using(db, effects, |db, row, effects| {
-        if row.share_role.as_deref() == Some("server") {
-            listing_server(db, row, effects, &mut parse)
-                .map(Some)
-                .map_err(ListingDiscoveryError::Composition)
-        } else {
-            discover_shared_member(
-                db,
-                row.share_role.as_deref(),
-                row.share_key.as_deref(),
-                row.profile_json.as_deref(),
+    list_services_using(db, effects, supplied_lingering, |db, row, effects| {
+        listing_discovery(db, row, effects, &mut parse)
+    })
+}
+
+/// Compose the qualified fallible lookup at stopped-row selection, alongside
+/// typed shared discovery. Elapsed seconds for non-member stopped rows must
+/// be null or fit i32. Outside that boundary the conversion is refused.
+/// Liveness, health, fingerprints and profile parsing remain supplied.
+/// Implementations supply consistent get_pid and process_alive dependencies
+/// across the listing, lingering and discovery traits.
+pub fn list_services_with_binary_lingering<
+    S: ListingEffects + BinaryLingeringInputs + MemberDiscoveryEffects,
+    E,
+>(
+    db: &rusqlite::Connection,
+    effects: &mut S,
+    mut parse: impl FnMut(
+        &mut S,
+        Option<&str>,
+    ) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
+) -> Result<Vec<Value>, ListingLingeringError<E, S::Error>> {
+    list_services_using(
+        db,
+        effects,
+        |row, effects| {
+            let share_role = row.share_role.as_deref();
+            // The member guard precedes the source age conversion.
+            let since_s = if share_role == Some("member") {
+                None
+            } else {
+                row.since_s
+                    .map(i32::try_from)
+                    .transpose()
+                    .map_err(|error| ListingLingeringError::Age {
+                        id: row.id.clone(),
+                        error,
+                    })?
+            };
+            stopped_row_binary_lingering(
+                &StoppedRow {
+                    share_role,
+                    since_s,
+                    pid: row.pid,
+                    profile_json: row.profile_json.as_deref(),
+                },
                 effects,
             )
-            .map_err(|error| ListingDiscoveryError::Member {
+            .map_err(|error| ListingLingeringError::Binary {
                 id: row.id.clone(),
                 error,
             })
-        }
-    })
+        },
+        |db, row, effects| {
+            listing_discovery(db, row, effects, &mut parse)
+                .map_err(ListingLingeringError::Discovery)
+        },
+    )
+}
+
+fn supplied_lingering<S: ListingEffects, E>(row: &ListingRow, effects: &mut S) -> Result<bool, E> {
+    Ok(effects.stopped_row_lingering(row))
+}
+
+fn listing_discovery<S: ListingEffects + MemberDiscoveryEffects, E>(
+    db: &rusqlite::Connection,
+    row: &ListingRow,
+    effects: &mut S,
+    parse: &mut impl FnMut(
+        &mut S,
+        Option<&str>,
+    ) -> Result<Option<ServerProfile<Option<MemberIntent>>>, E>,
+) -> Result<Option<SharedView>, ListingDiscoveryError<E, S::Error>> {
+    if row.share_role.as_deref() == Some("server") {
+        listing_server(db, row, effects, parse)
+            .map(Some)
+            .map_err(ListingDiscoveryError::Composition)
+    } else {
+        discover_shared_member(
+            db,
+            row.share_role.as_deref(),
+            row.share_key.as_deref(),
+            row.profile_json.as_deref(),
+            effects,
+        )
+        .map_err(|error| ListingDiscoveryError::Member {
+            id: row.id.clone(),
+            error,
+        })
+    }
 }
 
 fn listing_server<S, E>(
@@ -268,6 +361,7 @@ fn listing_server<S, E>(
 fn list_services_using<S: ListingEffects, E: From<ListingError>>(
     db: &rusqlite::Connection,
     effects: &mut S,
+    mut lingering: impl FnMut(&ListingRow, &mut S) -> Result<bool, E>,
     mut shared_view: impl FnMut(
         &rusqlite::Connection,
         &ListingRow,
@@ -279,7 +373,7 @@ fn list_services_using<S: ListingEffects, E: From<ListingError>>(
     let mut out = Vec::new();
     for row in rows {
         let stopping = row.state == "stopped";
-        if stopping && !effects.stopped_row_lingering(&row) {
+        if stopping && !lingering(&row, effects)? {
             continue;
         }
         let gpus = gpu_pins(row.gpus_json.as_deref())

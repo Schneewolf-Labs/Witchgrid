@@ -3597,3 +3597,78 @@ No sandbox denial observed.
 [Result](target/witchgrid-list-member/result.md).
 Author evidence appended after replay-time snapshot. Independent maintainer
 diff review and private replay are the immediate next stage. Gate 3 partial.
+
+## Independent typed server and member listing publication (2026-12-19)
+
+Per the replacement cursor, HEAD `8b52cfddadcf5fdf74de1565b5a5d5a3750611e2`
+was independently replayed rc 0 at 2026-12-19T17:45:33Z and published.
+Formatting, strict locked offline default/inventory Clippy, full Cargo
+suite (159 passed, 58 ignored), and 45 actual-source invocations/157
+assertions passed. Storage and integrity checks passed. The 249-input
+pre/post manifests matched
+`5ee931c2a9f69841ecfdbcdf628563f76cd02e4848534cf900366a45d64fb555`.
+Evidence: `reviews/witchgrid-list-member-maintainer-replay.sh` and
+`reviews/witchgrid-list-member-maintainer-artifacts/`. The cursor records a
+clean trial merge with main `bf54c6156`; merged runtime remains unverified.
+
+## Private-fixture fallible stopped-row listing composition
+
+Starting HEAD `8b52cfddadcf5fdf74de1565b5a5d5a3750611e2`.
+The additive `list_services_with_binary_lingering` entry point shares the
+existing listing core and typed server/member discovery helper. It invokes
+`stopped_row_binary_lingering` only for selected stopped rows. The original
+`NonStringBinary` and row ID survive the refusal; existing listing and
+shared-discovery results/errors retain their types inside the new wrapper.
+Checked nullable i32 age conversion is confined to non-member stopped rows.
+No native probing, HTTP, general coercion or fingerprint changes.
+
+The new actual-source oracle runs unchanged checksum-pinned list_services,
+lingering, shared_view and capacity bodies. It observes the actual binary
+lookup type and also runs the unrefused dynamic source to show the exact
+prefix where Rust refuses. Two complete-result matches and three typed
+refusal-prefix cases cover member/age/PID guards, local group and nonlocal
+process/health paths, no partial list, first and later lookups before GPU,
+fingerprint, VRAM and shared effects. Rust-only controls exercise invalid
+GPU precedence and age conversion refusal. The read-only source and Rust
+DB images have separate byte hashes and schema/row snapshots.
+
+Author replay rc 0 at 2026-12-19T18:53:43Z. Formatting, strict locked
+offline default/inventory Clippy and full locked offline Cargo suite
+(160 passed, 59 ignored) passed. All 46 actual-source invocations/160
+assertions passed, retaining 45/157 inherited. The 249-input starting
+manifest verified; 253-input pre/post manifests matched
+`58ae7dd7c3b47c645101748f4a13d3b8abfd4423fe62debacf5276ee8095a688`.
+Historical document prefixes, replay-time doc hashes, tracked non-Rust
+integrity and whitespace checks passed. `cargo_rc=0 totals_rc=0
+validation_failures=0`. Initial replay rc 1 was confined to strict Clippy
+unused imports; retained under `target/witchgrid-list-lingering/attempt1/`.
+The final replay runs the full Cargo suite and separate source fixtures
+concurrently after compiling the inventory test. No sandbox denial observed.
+[Replay](target/witchgrid-list-lingering/replay.sh) ·
+[Log](target/witchgrid-list-lingering/replay.log) ·
+[Exit status](target/witchgrid-list-lingering/replay.rc) ·
+[Result](target/witchgrid-list-lingering/result.md).
+Author evidence appended after replay-time snapshot. Independent maintainer
+diff review and private replay are the immediate next stage. Gate 3 partial.
+
+### Independent stopped-row listing review (2026-12-19)
+
+Maintainer inspected the implementation, fixtures, source instrumentation and
+replay changes, then independently ran
+`bash reviews/witchgrid-list-lingering-maintainer-replay.sh` from the Oxana
+workspace with private HOME/data/declarations and output. Replay exited 0 at
+2026-12-19T19:21:52Z: `cargo fmt --check`, default and inventory-target
+`cargo clippy --offline --locked -- -D warnings`, and
+`cargo test --offline --locked --no-fail-fast` passed (160 passed, 59 ignored).
+All 46 pinned-source runner invocations and 160 log assertions passed, with
+all inherited invocations/assertions retained. The 253-input pre/post manifests
+matched `58ae7dd7c3b47c645101748f4a13d3b8abfd4423fe62debacf5276ee8095a688`.
+Read-only SQLite snapshots/hashes, document prefixes and non-Rust integrity
+checks passed. Evidence resides in workspace
+`reviews/witchgrid-list-lingering-maintainer-artifacts/` (replay.log/replay.rc,
+input manifests and individual oracle logs). This note follows the checked
+snapshot; source/test inputs are unchanged. Latest fetched main remains
+`bf54c6156`; committed starting HEAD trial-merged cleanly, but merged runtime
+is untested. This qualifies only the documented supplied-effect fixture
+boundary, including explicit refusal prefixes, not full dynamic/native parity.
+Gate 3 and full-product replacement remain incomplete.

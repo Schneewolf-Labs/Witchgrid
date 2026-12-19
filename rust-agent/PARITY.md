@@ -735,3 +735,44 @@ read-only database hashes and schema/row snapshots matched.
 159 Cargo tests passed/58 ignored; formatting and both strict locked
 offline Clippy targets passed. [Result](target/witchgrid-list-member/result.md).
 Independent review pending.
+
+## Independent typed server and member listing publication (2026-12-19)
+
+The replacement cursor records independent replay rc 0 and publication of
+`8b52cfddadcf5fdf74de1565b5a5d5a3750611e2`. All 45 actual-source
+invocations/157 assertions, 159 Cargo tests (58 ignored), formatting,
+strict locked offline default/inventory Clippy, storage and integrity checks
+passed. The 249-input pre/post manifests matched
+`5ee931c2a9f69841ecfdbcdf628563f76cd02e4848534cf900366a45d64fb555`.
+Merged runtime remains unverified.
+
+## Private-fixture fallible stopped-row listing composition
+
+Gate 3 partial. The additive `list_services_with_binary_lingering` entry
+point invokes the qualified stopped-row binary decision at lazy listing
+selection, before GPU pins, projection binary, liveness, fingerprint,
+VRAM and shared discovery. All prior listing interfaces remain available.
+The typed refusal retains row identity and the original `NonStringBinary`;
+non-member stopped-row ages must fit i32 or be null, with a checked
+conversion refusal outside this boundary. Member guards precede age
+conversion. Liveness, health, fingerprints and profile parsing remain
+supplied. General dynamic values and native integration remain open.
+
+Author replay rc 0 at 2026-12-19T18:53:43Z. Formatting, strict locked
+offline default/inventory Clippy and full locked offline Cargo suite
+(160 passed, 59 ignored) passed. All 46 actual-source invocations/160
+assertions passed, retaining 45/157 inherited. The 249-input starting
+manifest verified; 253-input pre/post manifests matched
+`58ae7dd7c3b47c645101748f4a13d3b8abfd4423fe62debacf5276ee8095a688`.
+Historical document prefixes, replay-time doc hashes, tracked non-Rust
+integrity and whitespace checks passed. `cargo_rc=0 totals_rc=0
+validation_failures=0`. Initial replay rc 1 was confined to strict Clippy
+unused imports; retained under `target/witchgrid-list-lingering/attempt1/`.
+The final replay runs the full Cargo suite and separate source fixtures
+concurrently after compiling the inventory test. No sandbox denial observed.
+[Replay](target/witchgrid-list-lingering/replay.sh) ·
+[Log](target/witchgrid-list-lingering/replay.log) ·
+[Exit status](target/witchgrid-list-lingering/replay.rc) ·
+[Result](target/witchgrid-list-lingering/result.md).
+Author evidence appended after replay-time snapshot. Independent maintainer
+diff review and private replay are the immediate next stage. Gate 3 partial.
