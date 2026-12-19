@@ -487,16 +487,16 @@ impl Tools for SystemTools {
             Err((CaptureError::Spawn, error)) => {
                 // v0.9.7's forked child reports the execvp failure and exits 127.
                 let errno = error.and_then(|e| e.raw_os_error()).unwrap_or(libc::ENOENT);
-                // SAFETY: strerror returns a valid NUL-terminated static string.
-                let text = unsafe { std::ffi::CStr::from_ptr(libc::strerror(errno)) };
+                // std formats via strerror_r (thread-safe) and appends
+                // " (os error N)"; strip that to keep strerror's text.
+                let full = std::io::Error::from_raw_os_error(errno).to_string();
+                let text = full
+                    .rsplit_once(" (os error ")
+                    .map_or(full.as_str(), |(message, _)| message);
                 Ran {
                     exit_code: 127,
                     stdout: String::new(),
-                    stderr: format!(
-                        "exec_argv() failed to execute '{}': {}\n",
-                        argv[0],
-                        text.to_string_lossy()
-                    ),
+                    stderr: format!("exec_argv() failed to execute '{}': {text}\n", argv[0]),
                 }
             }
             Err((error, _)) => Ran {
