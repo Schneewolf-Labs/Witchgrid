@@ -19,6 +19,7 @@ pub mod listing_storage;
 pub mod main_sql;
 pub mod measured_compose;
 pub mod measurement;
+pub mod member_capacity;
 pub mod members;
 pub mod membership_compose;
 pub mod nvidia;

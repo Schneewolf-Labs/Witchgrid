@@ -3408,3 +3408,61 @@ snapshots to avoid repeated object references. No sandbox denial observed.
 [Result](target/witchgrid-shared-server/result.md).
 Independent maintainer diff review and replay are pending. Gate 3 remains
 partial; this is the immediate next bounded gate.
+
+## Independent shared-server publication (2026-12-19)
+
+Per the replacement cursor, independently reviewed/published HEAD
+`145778530d36becf31cd13613ff5ac3ac9285edf`. Maintainer replay rc 0,
+2026-12-19T14:55:31Z, confirmed formatting, strict default/inventory locked
+offline Clippy and full locked offline Cargo tests (155 passed, 54 ignored),
+41 actual-source invocations/145 assertions and all 12 shared-server cases.
+Separate read-only SQLite hashes and row/schema snapshots stayed unchanged.
+The 235-input pre/post manifests matched
+`3ad7e21c500aa59f3491eba235d477424e218bbaf476f777d66763fcc62dafd4`.
+Historical document prefixes/hashes and tracked non-Rust integrity passed.
+Evidence: `reviews/witchgrid-shared-server-maintainer-review.md` and
+`reviews/witchgrid-shared-server-maintainer-artifacts/` (replay.log, replay.rc,
+inputs.sha256, inputs-after.sha256, shared-server.log). Cursor records a
+clean trial merge with fetched origin/main `bf54c6156`; merged runtime
+remains unverified. Gate 3 partial; native integration remains unqualified.
+
+## Private-fixture member capacity interpretation
+
+Starting HEAD `145778530d36becf31cd13613ff5ac3ac9285edf`. Pure helpers
+in [member_capacity.rs](src/inventory/member_capacity.rs) accept a typed
+nullable intent object with optional signed i32 context and parallel_slots.
+Missing/null profile or intent and missing/null individual fields collapse
+at this typed boundary. Context access and identity i32 conversion precede
+slot validation, then checked addition and subtraction/division. The pinned
+source probe confirmed intermediate i32 addition overflow (even MAX + 1)
+and truncation toward zero for negative context; no positivity requirement
+for context. Unsupported dynamic types/coercions and acquisition/SQL/HTTP/
+spawn integration remain unqualified. Independent review pending; Gate 3
+partial.
+
+Author replay finished 2026-12-19T15:32:37Z, rc 0, private scratch
+`/tmp/witchgrid-member-capacity.oQpds1z4`. `cargo fmt --check`, both strict
+locked offline Clippy targets and full locked offline Cargo tests passed
+(156 passed, 55 ignored). All 42 actual-source invocations/148 assertions
+passed, including the unchanged 41 inherited invocations/145 assertions and
+the 34-case member capacity differential oracle for both helper results and
+errors. Full source SHA256
+`8eb27bbc4425a73d45fd49ea4bf092baea3e80acce5bbffd20cab54c0ef48921`;
+unchanged 195–211 fragment SHA256
+`038e4f91c32d9ce98352adf68f1b4d5a31b347847288a4efca73a819c86da13b`.
+The exact generated-source overflow location and operation text were
+verified before normalizing the location for Rust's typed error. Valid
+positive slots guarantee subtraction/division cannot overflow after a
+successful checked addition. The starting 235-input manifest verified;
+239-input replay pre/post manifests matched
+`aa1e27bbf301baf03495c4777c90c10826c0082f3120e1b6012f469dd323d14d`.
+Historical document prefixes, replay-time document hashes, tracked non-Rust
+integrity and whitespace checks passed. `cargo_rc=0 totals_rc=0
+validation_failures=0`. This evidence is appended after the replay-time
+snapshot. [Replay script](target/witchgrid-member-capacity/replay.sh) ·
+[Replay log](target/witchgrid-member-capacity/replay.log) ·
+[Exit status](target/witchgrid-member-capacity/replay.rc) ·
+[Result](target/witchgrid-member-capacity/result.md).
+Independent maintainer diff review and private replay are the immediate next
+stage. Gate 3 remains partial; general coercion, native effect integration,
+product/platform qualification and merged runtime remain open.

@@ -59,6 +59,8 @@ mod main_sql;
 mod measured_compose;
 #[path = "inventory/measurement.rs"]
 mod measurement;
+#[path = "inventory/member_capacity.rs"]
+mod member_capacity;
 #[path = "inventory/members.rs"]
 mod members;
 #[path = "inventory/membership_compose.rs"]

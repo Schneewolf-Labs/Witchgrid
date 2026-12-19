@@ -639,3 +639,21 @@ snapshots to avoid repeated object references. No sandbox denial observed.
 [Result](target/witchgrid-shared-server/result.md).
 Independent maintainer diff review and replay are pending. Gate 3 remains
 partial; this is the immediate next bounded gate.
+
+## Private-fixture member capacity interpretation
+
+Gate 3 partial. v0.9.7 `agent/lora_share.hml:195–211`, `member_slots` and
+`member_ctx_per_slot`, have pure typed Rust implementations for nullable or
+absent intent and missing/null or signed-i32 fields. Slots must be >= 1;
+context may be signed, including zero. Context is required before slot
+validation. Checked i32 addition occurs before subtraction and truncating
+integer division. No general dynamic conversion, native aggregation wiring,
+SQL, discovery, HTTP or spawn integration is qualified. Independent review
+pending.
+
+Author replay rc 0: 34 pinned source cases matched both helper results and
+errors, 42 actual-source invocations/148 assertions passed (41/145 inherited),
+156 Cargo tests passed/55 ignored, fmt and both strict offline locked Clippy
+runs passed. Starting 235-input manifest and matching 239-input replay pre/post
+manifests verified. [Result](target/witchgrid-member-capacity/result.md).
+Independent review pending.

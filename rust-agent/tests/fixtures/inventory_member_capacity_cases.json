@@ -1,0 +1,493 @@
+[
+  {
+    "name": "null-profile",
+    "profile": null,
+    "expected": {
+      "slots": null,
+      "slots_error": "sharing profile needs intent.parallel_slots",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.context"
+    }
+  },
+  {
+    "name": "absent-intent",
+    "profile": {},
+    "expected": {
+      "slots": null,
+      "slots_error": "sharing profile needs intent.parallel_slots",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.context"
+    }
+  },
+  {
+    "name": "null-intent",
+    "profile": {
+      "intent": null
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "sharing profile needs intent.parallel_slots",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.context"
+    }
+  },
+  {
+    "name": "empty-intent",
+    "profile": {
+      "intent": {}
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "sharing profile needs intent.parallel_slots",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.context"
+    }
+  },
+  {
+    "name": "null-fields",
+    "profile": {
+      "intent": {
+        "context": null,
+        "parallel_slots": null
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "sharing profile needs intent.parallel_slots",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.context"
+    }
+  },
+  {
+    "name": "context-missing-slots-zero",
+    "profile": {
+      "intent": {
+        "parallel_slots": 0
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "intent.parallel_slots must be >= 1",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.context"
+    }
+  },
+  {
+    "name": "context-null-slots-zero",
+    "profile": {
+      "intent": {
+        "context": null,
+        "parallel_slots": 0
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "intent.parallel_slots must be >= 1",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.context"
+    }
+  },
+  {
+    "name": "context-missing-slots-valid",
+    "profile": {
+      "intent": {
+        "parallel_slots": 2
+      }
+    },
+    "expected": {
+      "slots": 2,
+      "slots_error": null,
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.context"
+    }
+  },
+  {
+    "name": "slots-missing-context-positive",
+    "profile": {
+      "intent": {
+        "context": 5
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "sharing profile needs intent.parallel_slots",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.parallel_slots"
+    }
+  },
+  {
+    "name": "slots-null-context-positive",
+    "profile": {
+      "intent": {
+        "context": 5,
+        "parallel_slots": null
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "sharing profile needs intent.parallel_slots",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.parallel_slots"
+    }
+  },
+  {
+    "name": "positive-rounded",
+    "profile": {
+      "intent": {
+        "context": 5,
+        "parallel_slots": 2
+      }
+    },
+    "expected": {
+      "slots": 2,
+      "slots_error": null,
+      "ctx": 3,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "positive-exact",
+    "profile": {
+      "intent": {
+        "context": 4,
+        "parallel_slots": 2
+      }
+    },
+    "expected": {
+      "slots": 2,
+      "slots_error": null,
+      "ctx": 2,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "one-slot",
+    "profile": {
+      "intent": {
+        "context": 5,
+        "parallel_slots": 1
+      }
+    },
+    "expected": {
+      "slots": 1,
+      "slots_error": null,
+      "ctx": 5,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "zero-context",
+    "profile": {
+      "intent": {
+        "context": 0,
+        "parallel_slots": 2
+      }
+    },
+    "expected": {
+      "slots": 2,
+      "slots_error": null,
+      "ctx": 0,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "negative-zero",
+    "profile": {
+      "intent": {
+        "context": -1,
+        "parallel_slots": 2
+      }
+    },
+    "expected": {
+      "slots": 2,
+      "slots_error": null,
+      "ctx": 0,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "negative-exact-numerator",
+    "profile": {
+      "intent": {
+        "context": -3,
+        "parallel_slots": 2
+      }
+    },
+    "expected": {
+      "slots": 2,
+      "slots_error": null,
+      "ctx": -1,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "negative-fraction",
+    "profile": {
+      "intent": {
+        "context": -4,
+        "parallel_slots": 2
+      }
+    },
+    "expected": {
+      "slots": 2,
+      "slots_error": null,
+      "ctx": -1,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "negative-three-slots",
+    "profile": {
+      "intent": {
+        "context": -8,
+        "parallel_slots": 3
+      }
+    },
+    "expected": {
+      "slots": 3,
+      "slots_error": null,
+      "ctx": -2,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "max-plus-one-overflow",
+    "profile": {
+      "intent": {
+        "context": 2147483647,
+        "parallel_slots": 1
+      }
+    },
+    "expected": {
+      "slots": 1,
+      "slots_error": null,
+      "ctx": null,
+      "ctx_error": "Integer overflow: i32 addition"
+    }
+  },
+  {
+    "name": "max-minus-one-one-slot",
+    "profile": {
+      "intent": {
+        "context": 2147483646,
+        "parallel_slots": 1
+      }
+    },
+    "expected": {
+      "slots": 1,
+      "slots_error": null,
+      "ctx": 2147483646,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "max-minus-two-two-slots",
+    "profile": {
+      "intent": {
+        "context": 2147483645,
+        "parallel_slots": 2
+      }
+    },
+    "expected": {
+      "slots": 2,
+      "slots_error": null,
+      "ctx": 1073741823,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "max-minus-one-two-slots-overflow",
+    "profile": {
+      "intent": {
+        "context": 2147483646,
+        "parallel_slots": 2
+      }
+    },
+    "expected": {
+      "slots": 2,
+      "slots_error": null,
+      "ctx": null,
+      "ctx_error": "Integer overflow: i32 addition"
+    }
+  },
+  {
+    "name": "min-one-slot",
+    "profile": {
+      "intent": {
+        "context": -2147483648,
+        "parallel_slots": 1
+      }
+    },
+    "expected": {
+      "slots": 1,
+      "slots_error": null,
+      "ctx": -2147483648,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "min-two-slots",
+    "profile": {
+      "intent": {
+        "context": -2147483648,
+        "parallel_slots": 2
+      }
+    },
+    "expected": {
+      "slots": 2,
+      "slots_error": null,
+      "ctx": -1073741823,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "min-max-slots",
+    "profile": {
+      "intent": {
+        "context": -2147483648,
+        "parallel_slots": 2147483647
+      }
+    },
+    "expected": {
+      "slots": 2147483647,
+      "slots_error": null,
+      "ctx": 0,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "zero-max-slots",
+    "profile": {
+      "intent": {
+        "context": 0,
+        "parallel_slots": 2147483647
+      }
+    },
+    "expected": {
+      "slots": 2147483647,
+      "slots_error": null,
+      "ctx": 0,
+      "ctx_error": null
+    }
+  },
+  {
+    "name": "positive-max-slots-overflow",
+    "profile": {
+      "intent": {
+        "context": 1,
+        "parallel_slots": 2147483647
+      }
+    },
+    "expected": {
+      "slots": 2147483647,
+      "slots_error": null,
+      "ctx": null,
+      "ctx_error": "Integer overflow: i32 addition"
+    }
+  },
+  {
+    "name": "max-zero-slots",
+    "profile": {
+      "intent": {
+        "context": 2147483647,
+        "parallel_slots": 0
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "intent.parallel_slots must be >= 1",
+      "ctx": null,
+      "ctx_error": "intent.parallel_slots must be >= 1"
+    }
+  },
+  {
+    "name": "max-negative-slots",
+    "profile": {
+      "intent": {
+        "context": 2147483647,
+        "parallel_slots": -1
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "intent.parallel_slots must be >= 1",
+      "ctx": null,
+      "ctx_error": "intent.parallel_slots must be >= 1"
+    }
+  },
+  {
+    "name": "max-min-slots",
+    "profile": {
+      "intent": {
+        "context": 2147483647,
+        "parallel_slots": -2147483648
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "intent.parallel_slots must be >= 1",
+      "ctx": null,
+      "ctx_error": "intent.parallel_slots must be >= 1"
+    }
+  },
+  {
+    "name": "negative-zero-slots",
+    "profile": {
+      "intent": {
+        "context": -1,
+        "parallel_slots": 0
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "intent.parallel_slots must be >= 1",
+      "ctx": null,
+      "ctx_error": "intent.parallel_slots must be >= 1"
+    }
+  },
+  {
+    "name": "negative-negative-slots",
+    "profile": {
+      "intent": {
+        "context": -1,
+        "parallel_slots": -2
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "intent.parallel_slots must be >= 1",
+      "ctx": null,
+      "ctx_error": "intent.parallel_slots must be >= 1"
+    }
+  },
+  {
+    "name": "min-null-slots",
+    "profile": {
+      "intent": {
+        "context": -2147483648,
+        "parallel_slots": null
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "sharing profile needs intent.parallel_slots",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.parallel_slots"
+    }
+  },
+  {
+    "name": "max-null-slots",
+    "profile": {
+      "intent": {
+        "context": 2147483647,
+        "parallel_slots": null
+      }
+    },
+    "expected": {
+      "slots": null,
+      "slots_error": "sharing profile needs intent.parallel_slots",
+      "ctx": null,
+      "ctx_error": "sharing profile needs intent.parallel_slots"
+    }
+  }
+]

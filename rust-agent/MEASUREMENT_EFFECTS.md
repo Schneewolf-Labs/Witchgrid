@@ -450,3 +450,16 @@ snapshots to avoid repeated object references. No sandbox denial observed.
 [Result](target/witchgrid-shared-server/result.md).
 Independent maintainer diff review and replay are pending. Gate 3 remains
 partial; this is the immediate next bounded gate.
+
+## Private-fixture member capacity interpretation
+
+The pure member capacity helpers qualify a typed input boundary independently
+of the shared-server supplied effects. No effect wiring is included. Missing
+context precedes missing/invalid slots; checked addition precedes division.
+The unchanged pinned lora_share.hml source oracle checks both helper returns
+and refusals. Dynamic JSON conversion, SQL/discovery, HTTP and spawn remain
+unqualified. Gate 3 partial; independent review pending.
+
+Author replay rc 0 on 34 capacity cases; both helper results and refusals
+matched the unchanged pinned source. All 41 inherited source invocations and
+145 assertions passed alongside the new oracle. Independent review pending.
