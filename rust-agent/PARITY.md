@@ -189,3 +189,10 @@ Independent maintainer replay subsequently completed rc0 at 2026-12-18T23:12:47Z
 ### Lingering and membership composition
 
 Gate 3 partial. The [fixture-only composition](PROGRESS.md#fixture-only-lingering-and-membership-composition) applies the typed running/stopped non-member predicate, derives stopped-row lingering flags in query order, retains the original query indices and composes existing membership and attribution. It compares complete successful measurements and the ordered lingering dependency trace against pinned v0.9.7 source, with an isolated arithmetic overflow index case. Supplied typed rows, dependency results and process tables bound qualification; SQL selection/acquisition/effects, native process and health acquisition, profile parsing, general effect interleaving and production integration remain open. Independent maintainer replay pending.
+
+
+Independent maintainer replay subsequently completed rc0 at 2026-12-18T23:52:48Z (published `4945cbbd58c25fb1199ef5e27d4c2582efafb966`), with 136 Cargo tests passed, 38 ignored, six actual-source cases and 26 inherited runner invocations passed. The 180-path manifest `063c7614bb2e97d10c16fe188e556a26404626089a4f0fe5829e157d4aa15232` verified before/after. [Independent evidence](PROGRESS.md#fixture-only-lingering-and-membership-composition).
+
+### Supplied profile-text binary lookup
+
+Gate 3 partial. The [fixture-only lookup](PROGRESS.md#fixture-only-supplied-profile-text-binary-lookup) covers the v0.9.7 `row_binary` source (1099–1103) for optional supplied text, common string/default cases and tested malformed inputs. Source dynamic non-string returns are explicitly refused by the typed Rust helper, with fixture assertions for both outcomes. General parser acceptance, dynamic types, SQL/native acquisition, downstream integration and production callers remain open. Independent maintainer replay pending.

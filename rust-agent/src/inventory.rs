@@ -20,6 +20,7 @@ pub mod membership_compose;
 pub mod nvidia;
 pub mod ports;
 pub mod projection_compose;
+pub mod row_binary;
 pub mod row_projection;
 pub mod service_pids;
 pub mod unmanaged;

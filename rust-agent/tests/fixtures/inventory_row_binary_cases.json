@@ -1,0 +1,190 @@
+[
+  {
+    "name": "missing_text",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "null_text",
+    "profile_json": null,
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "local",
+    "profile_json": "{\"binary\":\"local\"}",
+    "expected": {
+      "binary": "local",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "explicit_default",
+    "profile_json": "{\"binary\":\"llama-server\"}",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "empty_binary",
+    "profile_json": "{\"binary\":\"\"}",
+    "expected": {
+      "binary": "",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "literal_binary",
+    "profile_json": "{\"binary\":\" other / path \"}",
+    "expected": {
+      "binary": " other / path ",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "missing_binary",
+    "profile_json": "{}",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "nested_binary",
+    "profile_json": "{\"nested\":{\"binary\":\"local\"}}",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "null_binary",
+    "profile_json": "{\"binary\":null}",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "parsed_null",
+    "profile_json": "null",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "array_profile",
+    "profile_json": "[]",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "string_profile",
+    "profile_json": "\"local\"",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "number_profile",
+    "profile_json": "0",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "boolean_profile",
+    "profile_json": "false",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "empty_text",
+    "profile_json": "",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "malformed_object",
+    "profile_json": "{",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "truncated_binary",
+    "profile_json": "{\"binary\":",
+    "expected": {
+      "binary": "llama-server",
+      "type": "string"
+    },
+    "rust_unsupported": false
+  },
+  {
+    "name": "numeric_binary",
+    "profile_json": "{\"binary\":42}",
+    "expected": {
+      "binary": 42,
+      "type": "i32"
+    },
+    "rust_unsupported": true
+  },
+  {
+    "name": "boolean_binary",
+    "profile_json": "{\"binary\":false}",
+    "expected": {
+      "binary": false,
+      "type": "bool"
+    },
+    "rust_unsupported": true
+  },
+  {
+    "name": "array_binary",
+    "profile_json": "{\"binary\":[]}",
+    "expected": {
+      "binary": [],
+      "type": "array"
+    },
+    "rust_unsupported": true
+  },
+  {
+    "name": "object_binary",
+    "profile_json": "{\"binary\":{}}",
+    "expected": {
+      "binary": {},
+      "type": "object"
+    },
+    "rust_unsupported": true
+  }
+]

@@ -69,6 +69,8 @@ mod ports_command;
 mod process_metadata;
 #[path = "inventory/projection_compose.rs"]
 mod projection_compose;
+#[path = "inventory/row_binary.rs"]
+mod row_binary;
 #[path = "inventory/row_projection.rs"]
 mod row_projection;
 #[path = "inventory/service_pids.rs"]
