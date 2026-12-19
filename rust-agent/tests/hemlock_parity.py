@@ -17,6 +17,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -145,6 +146,9 @@ class FakeCP(BaseHTTPRequestHandler):
             bearer == (["Bearer " + secret] if secret else []),
             token == secret if secret else not has_token,
         ))
+        # Catalog tests opt in to the measured catalog and runtime values.
+        if self.server.raw_capture is not None:
+            self.server.raw_capture.append({key: record.get(key) for key in ("models", "runtime")})
         # Only the shape of Hemlock's dynamic inventory is relevant here.
         for key in ("role", "hardware", "models", "runtime", "unmanaged_processes", "service_vram", "gpu_usage"):
             if key in record:
@@ -196,6 +200,7 @@ class Fixture:
             self.server.expected_secret = secret
             self.server.envelopes = []
             self.server.registrations = []
+            self.server.raw_capture = None
             self.server.reply = None
             self.cp_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
             self.cp_thread.start()
@@ -1798,7 +1803,8 @@ class InboundAuthRelease(unittest.TestCase):
             with self.subTest(engine=engine), self.agent(engine) as lab:
                 for auth in (None, "Bearer " + self.wrong):
                     self.assertEqual(self.call(lab, "GET", "/healthz", auth=auth), b'{"status":"ok"}')
-                for path in ("/settings", "/local-services", "/services"):
+                for path in ("/settings", "/local-services", "/services",
+                             "/models", "/capabilities", "/scan-dirs"):
                     self.call(lab, "GET", path, status=401)
                     self.call(lab, "GET", path, auth=self.bearer)
                 for header in (self.secret, "bearer " + self.secret, "Bearer  " + self.secret,
@@ -2666,8 +2672,10 @@ class BootRegistrationRelease(unittest.TestCase):
             "agent_version": "0.9.7" if engine == "hemlock" else "witchgrid-rust-agent/0.1.0",
             "auto_restart": restart, "local_services": [public],
         }
+        # Both engines measure the catalog and engine runtime before registering.
+        expected.update(models=list, runtime=dict)
         if engine == "hemlock":
-            expected.update(role=str, hardware=dict, models=list, runtime=dict,
+            expected.update(role=str, hardware=dict,
                             unmanaged_processes=list, service_vram=list, gpu_usage=list)
         self.assertIs(record["auto_restart"], restart)
         self.assertEqual(record, expected)
@@ -2805,8 +2813,10 @@ class HeartbeatRegistrationRelease(unittest.TestCase):
                     "agent_version": "0.9.7" if engine == "hemlock" else "witchgrid-rust-agent/0.1.0",
                     "auto_restart": True, "local_services": [public],
                 }
+                # Both engines measure the catalog and engine runtime before registering.
+                expected.update(models=list, runtime=dict)
                 if engine == "hemlock":
-                    expected.update(role=str, hardware=dict, models=list, runtime=dict,
+                    expected.update(role=str, hardware=dict,
                                     unmanaged_processes=list, service_vram=list, gpu_usage=list)
                 self.assertEqual(boot, expected)
                 self.assertEqual(updated, expected | {
@@ -2891,6 +2901,470 @@ class HeartbeatRegistrationRelease(unittest.TestCase):
             finally:
                 release.set()
             self.assertTrue(recovered.wait(8), "CP did not receive the next heartbeat")
+
+
+# ---- Catalog, capabilities, scan dirs and model delete ----
+
+(GGUF_U8, GGUF_I8, GGUF_U16, GGUF_I16, GGUF_U32, GGUF_I32, GGUF_F32, GGUF_BOOL,
+ GGUF_STR, GGUF_ARR, GGUF_U64, GGUF_I64, GGUF_F64) = range(13)
+
+
+def gguf_string(value):
+    value = value.encode() if isinstance(value, str) else value
+    return struct.pack("<Q", len(value)) + value
+
+
+def gguf_kv(key, kind, payload):
+    return gguf_string(key) + struct.pack("<I", kind) + payload
+
+
+def gguf_u32(key, value):
+    return gguf_kv(key, GGUF_U32, struct.pack("<I", value & 0xFFFFFFFF))
+
+
+def gguf_str(key, value):
+    return gguf_kv(key, GGUF_STR, gguf_string(value))
+
+
+def gguf_file(kvs, *, version=3, count=None, tensors=0):
+    return b"GGUF" + struct.pack("<IQQ", version, tensors, len(kvs) if count is None else count) + b"".join(kvs)
+
+
+def llama_kvs(name="Model", arch="llama", extra=()):
+    return [
+        gguf_str("general.architecture", arch), gguf_u32(arch + ".block_count", 32),
+        gguf_u32(arch + ".attention.head_count", 32), gguf_u32(arch + ".attention.head_count_kv", 8),
+        gguf_u32(arch + ".embedding_length", 4096), gguf_u32(arch + ".context_length", 8192),
+        gguf_str("general.name", name), *extra,
+    ]
+
+
+def ordered(data):
+    # Keep each object's member order. String escape spellings are not compared.
+    return json.loads(data, object_pairs_hook=lambda pairs: ("object", pairs)) if data else None
+
+
+def aliases(models):
+    return [entry["alias"] for entry in models]
+
+
+def tree(root):
+    return sorted(str(path.relative_to(root)) for path in root.rglob("*")
+                  if path.is_file() or path.is_symlink())
+
+
+FAKE_HELP = """----- common params -----
+
+-h,    --help, --usage                  print usage and exit
+-fa,   --flash-attn [on|off|auto]       set Flash Attention use ('on', 'off', 'auto', default: 'auto')
+-t,    --threads N                      number of threads
+--cpu-strict <0|1>                      use strict CPU placement
+-ctk,  --cache-type-k TYPE              KV cache data type for K
+--lo-hi lo-hi                           range
+-x                                      short only
+-1, --numeric  value                    numeric short
+\t--tabbed\tTAB\tdesc\twith tabs
+--trailing-space   \r
+   continuation line text
+-- 
+---
+-ab,-cd, --multi, --multi-alias VAL   multi longs
+--mixed Lo-hi desc
+--weird -5 desc
+--x, -y, --z desc
+--comma-val N, desc
+--Ünï <ä> ünïcode
+--threads M replaced in place
+"""
+
+
+def fake_engine(path, *, help_out=b"", help_err=b"", version_out=b"", version_err=b""):
+    """A shell script printing fixed --help/--version text from sidecar files."""
+    cat = shutil.which("cat", path="/usr/bin:/bin")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for suffix, data in (("help-out", help_out), ("help-err", help_err),
+                         ("version-out", version_out), ("version-err", version_err)):
+        Path(f"{path}.{suffix}").write_bytes(data.encode() if isinstance(data, str) else data)
+    path.write_text(
+        "#!/bin/sh\n"
+        f'case "$1" in\n'
+        f'--help) {cat} -- "$0.help-out"; {cat} -- "$0.help-err" >&2; exit 3;;\n'
+        f'--version) {cat} -- "$0.version-out"; {cat} -- "$0.version-err" >&2;;\n'
+        "esac\n")
+    path.chmod(0o700)
+
+
+class CatalogTestCase(unittest.TestCase):
+    @staticmethod
+    def stage_catalog(lab):
+        """Synthetic GGUFs in the canonical dir and one extra dir, plus find on PATH."""
+        (lab.root / "bin/find").symlink_to(shutil.which("find", path="/usr/bin:/bin"))
+        canonical, extra = lab.root / "models", lab.root / "extra"
+        extra.mkdir(mode=0o700)
+        valid = gguf_file(llama_kvs())
+        files = {
+            "models/Mahou-1.5.Q5_K_M.gguf": gguf_file(llama_kvs("Mahou", extra=[
+                gguf_str("general.source.url", "https://example.invalid/mahou")])),
+            # Alias collisions: canonical before extra, first find result within a root.
+            "models/shared.gguf": gguf_file(llama_kvs("canonical copy")),
+            "extra/shared.gguf": gguf_file(llama_kvs("extra copy")),
+            "extra/sub/SHARED.gguf": gguf_file(llama_kvs("nested copy")),
+            "extra/only-extra.gguf": gguf_file(llama_kvs("extra", arch="qwen2")),
+            # Corrupt, unsupported and hostile files are skipped.
+            "models/corrupt.gguf": valid[:37],
+            "models/v2.gguf": gguf_file(llama_kvs(), version=2),
+            "models/no-arch.gguf": gguf_file([gguf_u32("llama.block_count", 1)]),
+            "models/hostile-kv-count.gguf": gguf_file(llama_kvs(), count=(1 << 20) + 1),
+            "models/hostile-string.gguf": gguf_file([], count=1) + struct.pack("<Q", 1 << 40) + b"x" * 16,
+            "models/hostile-array.gguf": gguf_file(llama_kvs(extra=[gguf_kv(
+                "tokenizer.ggml.tokens", GGUF_ARR, struct.pack("<IQ", GGUF_U8, 1 << 30))])),
+            # Value shapes: zero-extended ints, wrapping u64, f32 as null, bool as 1.
+            "models/scalars.gguf": gguf_file([
+                gguf_str("general.architecture", "t"), gguf_kv("t.block_count", GGUF_U8, b"\x20"),
+                gguf_kv("t.attention.head_count", GGUF_I8, b"\xff"),
+                gguf_kv("t.embedding_length", GGUF_STR, gguf_string("4096")),
+                gguf_kv("t.context_length", GGUF_F32, b"\0\0\x80\x3f"),
+                gguf_kv("general.name", GGUF_BOOL, b"\x01"),
+                gguf_kv("general.source.url", GGUF_U64, b"\xff" * 8),
+                gguf_kv("tokenizer.ggml.tokens", GGUF_ARR,
+                        struct.pack("<IQ", GGUF_STR, 2) + gguf_string("a") + gguf_string("bb")),
+            ]),
+            # Latin-1 decoding, dropped NULs, and the 256-character rule.
+            "models/latin1.gguf": gguf_file(llama_kvs(b"Caf\xc3\xa9\0 \xff", extra=[
+                gguf_str("general.source.url", "u" * 257), gguf_str("general.source_url", "fallback")])),
+            # Non-GGUF names, hidden paths and directories are never parsed.
+            "models/notes.txt": valid,
+            "models/upper.GGUF": valid,
+            "models/.cache/hidden.gguf": valid,
+            "models/.dot.gguf": valid,
+        }
+        for name, data in files.items():
+            path = lab.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        (canonical / "directory.gguf").mkdir()
+        with (canonical / "sparse.gguf").open("wb") as sparse:
+            sparse.write(valid)
+            sparse.truncate(3 * 1048576 + 524288)
+        (canonical / "linked.gguf").symlink_to(canonical / "Mahou-1.5.Q5_K_M.gguf")
+        (canonical / "dangling.gguf").symlink_to(canonical / "missing")
+        return canonical, extra
+
+    def boot(self, lab, engine, *, heartbeat_seconds=120, **env):
+        with mock.patch.object(lab, "env", return_value=lab.env() | env):
+            lab.agent(engine, heartbeat_seconds=heartbeat_seconds)
+
+    def raw(self, lab, method, path, body=None, *, auth=None):
+        response, data = exchange(lab.agent_port, method, path, body, authorization=auth)
+        self.assertEqual(response.getheader("Content-Type"), "application/json")
+        return response.status, ordered(data)
+
+    @staticmethod
+    def live(lab, *keys):
+        with lab.read_db() as db:
+            rows = dict(db.execute("select key, value from agent_settings").fetchall())
+        return {key: ordered(rows[key]) if key in rows else None for key in keys}
+
+
+class CatalogRelease(CatalogTestCase):
+    def test_models_and_rescan_over_canonical_and_extra(self):
+        with fixture() as lab:
+            canonical, extra = self.stage_catalog(lab)
+            seen = {}
+            for engine in ("hemlock", "rust"):
+                self.boot(lab, engine, WITCHGRID_MODEL_DIRS_EXTRA=f" {extra} :")
+                plain = lab.call("GET", "/models")
+                steps = [self.raw(lab, "GET", "/models")]
+                late = extra / "late.gguf"
+                late.write_bytes(gguf_file(llama_kvs("late")))
+                steps.append(self.raw(lab, "POST", "/rescan", b"{"))  # The body is ignored.
+                steps.append(self.raw(lab, "GET", "/models"))
+                steps.append(self.live(lab, "live:models", "live:scan_dirs"))
+                late.unlink()
+                steps.append(self.raw(lab, "POST", "/rescan"))
+                lab.handoff()
+                seen[engine] = steps
+
+                self.assertEqual(plain[0], 200)
+                models = {entry["alias"]: entry for entry in plain[1]}
+                self.assertEqual(models["shared"]["path"], str(canonical / "shared.gguf"))
+                self.assertEqual(models["sparse"]["size_mb"], 3)
+                self.assertEqual(models["linked"]["general_name"], "Mahou")
+                self.assertEqual(models["mahou-1.5.q5_k_m"]["source_url"], "https://example.invalid/mahou")
+                self.assertEqual(models["latin1"]["general_name"], "CafÃ© ÿ")
+                self.assertEqual(models["latin1"]["source_url"], "fallback")
+                self.assertEqual(
+                    {key: models["scalars"][key] for key in
+                     ("n_layers", "n_heads", "n_kv_heads", "embedding_length", "claimed_context",
+                      "general_name", "source_url")},
+                    {"n_layers": 32, "n_heads": 255, "n_kv_heads": 255, "embedding_length": "4096",
+                     "claimed_context": 0, "general_name": 1, "source_url": -1})
+                self.assertEqual(sorted(models), sorted([
+                    "mahou-1.5.q5_k_m", "shared", "only-extra", "scalars", "latin1", "sparse", "linked"]))
+                self.assertEqual(steps[1], (200, ("object", [("count", 8)])))
+            self.assertEqual(seen["rust"], seen["hemlock"])
+
+
+class ScanDirsRelease(CatalogTestCase):
+    def test_get_and_post_valid_and_invalid_inputs(self):
+        with fixture() as lab:
+            canonical, extra = self.stage_catalog(lab)
+            missing = f"{lab.root}/missing"
+            bodies = [
+                b"", b"{", b"null", b"[]", b"5", b'"x"', {}, {"extra": None}, {"extra": []},
+                {"extra": ["rel"]}, {"extra": [f"{missing}/../b"]}, {"extra": [f"{missing}/.."]},
+                {"extra": ["../a"]}, {"extra": [".."]}, {"extra": [42]}, {"extra": [None]},
+                {"extra": [1.5]}, {"extra": [True]}, {"extra": [1e300]}, {"extra": [{"a": 1}]},
+                {"extra": [[1, "x"]]}, {"extra": "/abc"}, {"extra": {"x": 1}}, {"extra": 5},
+                {"extra": True}, {"extra": [f"{missing}-1", "rel"]},
+                ('{"extra":{"a":"%s-a","a":"%s-b"}}' % (missing, missing)).encode(),
+                ('{"extra":["%s-first"],"extra":["%s-second"]}' % (missing, missing)).encode(),
+                ('{"extra\\u0000x":["%s-nul"]}' % missing).encode(),
+                {"extra": {}}, {"extra": ""},
+                {"extra": [f"{missing}/..a/b..", "", "  ", f"\t{missing}-tab\n"]},
+                {"extra": [f"{extra}/", str(extra)]},
+                {"extra": [str(extra)], "ignored": 1},
+            ]
+            seen = {}
+            for engine in ("hemlock", "rust"):
+                self.boot(lab, engine)
+                results = [self.raw(lab, "GET", "/scan-dirs")]
+                for body in bodies:
+                    results.append(self.raw(lab, "POST", "/scan-dirs", body))
+                    results.append(self.raw(lab, "GET", "/scan-dirs"))
+                results.append(self.live(lab, "scan_dirs_extra", "live:scan_dirs"))
+                lab.handoff()
+                # Start the next engine from the same empty override.
+                with contextlib.closing(sqlite3.connect(lab.root / "state/witchgrid-agent.db")) as db, db:
+                    db.execute("delete from agent_settings where key = 'scan_dirs_extra'")
+                seen[engine] = results
+            self.assertEqual(seen["rust"], seen["hemlock"])
+            expected = ("object", [("canonical", str(canonical)), ("extra", [str(extra)]), ("count", 7)])
+            self.assertEqual(seen["rust"][-3], (200, expected))
+
+    def test_scan_dirs_extra_survives_sequential_handoffs(self):
+        with fixture() as lab:
+            canonical, extra = self.stage_catalog(lab)
+            second = lab.root / "second"
+            second.mkdir()
+            (second / "second-only.gguf").write_bytes(gguf_file(llama_kvs("second")))
+            self.boot(lab, "hemlock")
+            self.assertNotIn("only-extra", aliases(lab.call("GET", "/models")[1]))
+            self.assertEqual(lab.call("POST", "/scan-dirs", {"extra": [str(extra)]})[0], 200)
+            hemlock_models = lab.call("GET", "/models")
+            self.assertIn("only-extra", aliases(hemlock_models[1]))
+            lab.handoff()
+
+            self.boot(lab, "rust")
+            self.assertEqual(lab.call("GET", "/scan-dirs"),
+                             (200, {"canonical": str(canonical), "extra": [str(extra)]}))
+            self.assertEqual(lab.call("GET", "/models"), hemlock_models)
+            self.assertEqual(lab.call("POST", "/scan-dirs", {"extra": [str(second), str(extra)]})[0], 200)
+            rust_models = lab.call("GET", "/models")
+            self.assertIn("second-only", aliases(rust_models[1]))
+            saved = self.live(lab, "scan_dirs_extra")
+            lab.handoff()
+
+            self.boot(lab, "hemlock")
+            self.assertEqual(lab.call("GET", "/scan-dirs"),
+                             (200, {"canonical": str(canonical), "extra": [str(second), str(extra)]}))
+            self.assertEqual(lab.call("GET", "/models"), rust_models)
+            self.assertEqual(self.live(lab, "scan_dirs_extra"), saved)
+            lab.handoff()
+
+            # A persisted override replaces the environment's list on both engines.
+            for engine in ("rust", "hemlock"):
+                self.boot(lab, engine, WITCHGRID_MODEL_DIRS_EXTRA=f"{lab.root}/ignored")
+                self.assertEqual(lab.call("GET", "/scan-dirs")[1]["extra"], [str(second), str(extra)])
+                lab.handoff()
+
+
+class ModelDeleteRelease(CatalogTestCase):
+    def stage_delete(self, lab):
+        canonical, extra = self.stage_catalog(lab)
+        outside = lab.root / "outside"
+        outside.mkdir()
+        (outside / "target.gguf").write_bytes(gguf_file(llama_kvs("outside target")))
+        (canonical / "target-link.gguf").symlink_to(outside / "target.gguf")
+        (canonical / "delete-me.gguf").write_bytes(gguf_file(llama_kvs("delete me")))
+        (extra / "delete-extra.gguf").write_bytes(gguf_file(llama_kvs("delete extra")))
+        return canonical, extra, outside
+
+    def test_outcome_classes(self):
+        seen = {}
+        for engine in ("hemlock", "rust"):
+            with fixture() as lab:
+                canonical, extra, outside = self.stage_delete(lab)
+                self.boot(lab, engine, WITCHGRID_MODEL_DIRS_EXTRA=str(extra))
+                cases = [
+                    b"", b"{", b"null", {}, {"path": None}, {"path": ""}, {"path": 5}, {"path": True},
+                    {"path": ["x.gguf"]}, {"path": {"a": 1}},
+                    {"path": f"{canonical}/notes.txt"},                   # not a .gguf
+                    {"path": f"{canonical}/../outside/target.gguf"},      # traversal
+                    {"path": "../x.gguf"},
+                    {"path": f"{outside}/target.gguf"},                   # outside every root
+                    {"path": f"{canonical}-evil/x.gguf"},                 # prefix without boundary
+                    {"path": "rel/x.gguf"}, {"path": ".gguf"},
+                    {"path": f"{canonical}/missing.gguf"},                # missing
+                    {"path": f"{canonical}/dangling.gguf"},               # dangling link is missing
+                    ('{"path":"%s/missing.gguf","path":5}' % canonical).encode(),
+                    {"path": f"{canonical}/target-link.gguf"},            # unlinks the link only
+                    {"path": f"{canonical}//delete-me.gguf"},             # canonical
+                    {"path": f"{extra}/delete-extra.gguf"},               # extra
+                ]
+                results = [self.raw(lab, "POST", "/models/delete", body) for body in cases]
+                results.append(self.raw(lab, "GET", "/models"))
+                lab.handoff()
+                results.append(tree(lab.root / "models") + tree(lab.root / "extra") + tree(lab.root / "outside"))
+                self.assertTrue((outside / "target.gguf").is_file())
+                self.assertFalse(os.path.lexists(canonical / "target-link.gguf"))
+                self.assertFalse((canonical / "delete-me.gguf").exists())
+                self.assertFalse((extra / "delete-extra.gguf").exists())
+                # Paths in the GET /models listing differ only by the private lab root.
+                seen[engine] = json.loads(json.dumps(results).replace(str(lab.root), "LAB"))
+        self.assertEqual(seen["rust"], seen["hemlock"])
+        statuses = [status for status, _ in seen["rust"][:-2]]
+        self.assertEqual(statuses, [500, 500, 400, 400, 400, 400, 500, 500, 500, 500, 400, 400, 400,
+                                    403, 403, 403, 403, 404, 404, 404, 200, 200, 200])
+
+    def test_rust_refuses_directory_escapes_and_reports_removal_failures(self):
+        # Intentional differences from v0.9.7, asserted on both engines.
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                canonical, extra, outside = self.stage_delete(lab)
+                (canonical / "escape").symlink_to(outside)
+                self.boot(lab, engine)
+                status, _ = self.raw(lab, "POST", "/models/delete", {"path": f"{canonical}/escape/target.gguf"})
+                if engine == "hemlock":
+                    # The release checks only the path string and deletes through the link.
+                    self.assertEqual(status, 200)
+                    self.assertFalse((outside / "target.gguf").exists())
+                else:
+                    self.assertEqual(status, 403)
+                    self.assertEqual(lab.call("POST", "/models/delete",
+                                              {"path": f"{canonical}/escape/target.gguf"})[1],
+                                     {"error": "path is not under a scan dir"})
+                    self.assertTrue((outside / "target.gguf").is_file())
+                body = {"path": f"{canonical}/directory.gguf"}
+                if engine == "hemlock":
+                    # Any removal failure ends the release process.
+                    with self.assertRaises((http.client.HTTPException, ConnectionError)):
+                        exchange(lab.agent_port, "POST", "/models/delete", body)
+                    self.assertNotEqual(lab.owner.wait(timeout=4), 0)
+                else:
+                    status, reply = lab.call("POST", "/models/delete", body)
+                    self.assertEqual((status, reply), (500, {"error": "delete failed: Is a directory (os error 21)"}))
+                    self.assertEqual(lab.call("GET", "/healthz"), (200, {"status": "ok"}))
+                self.assertTrue((canonical / "directory.gguf").is_dir())
+
+    def test_writes_and_reads_require_authentication(self):
+        secret = secrets.token_hex(24)
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture(secret=secret) as lab:
+                canonical, extra, outside = self.stage_delete(lab)
+                self.boot(lab, engine)
+                target = canonical / "delete-me.gguf"
+                for method, path, body in (
+                    ("POST", "/models/delete", {"path": str(target)}),
+                    ("POST", "/scan-dirs", {"extra": [str(extra)]}),
+                    ("POST", "/rescan", None),
+                    ("GET", "/models", None), ("GET", "/capabilities", None), ("GET", "/scan-dirs", None),
+                ):
+                    for auth in (None, "Bearer wrong"):
+                        self.assertEqual(self.raw(lab, method, path, body, auth=auth),
+                                         (401, ordered(b'{"error":"unauthorized"}')))
+                self.assertTrue(target.is_file())
+                status, reply = self.raw(lab, "GET", "/scan-dirs", auth="Bearer " + secret)
+                self.assertEqual((status, reply[1][1]), (200, ("extra", [])))
+                status, reply = self.raw(lab, "POST", "/models/delete",
+                                         {"path": str(target), "_auth_token": secret})
+                self.assertEqual(status, 200)
+                self.assertFalse(target.exists())
+
+
+class CapabilitiesRelease(CatalogTestCase):
+    maxDiff = None
+    def stage_engines(self, lab, variant):
+        home = lab.root / "home"
+        if variant == "path":
+            fake_engine(lab.root / "bin/llama-server", help_out=FAKE_HELP,
+                        help_err="ggml_cuda_init: noise\n--from-stderr N  stderr flag\n",
+                        version_err="noise\nversion: 8635 (e15efe007)\nbuilt with GNU 11.4.0 for Linux x86_64\n")
+            fake_engine(lab.root / "bin/sd-server",
+                        help_out="--steps N  number of steps\n-p, --prompt [PROMPT] the prompt\n")
+            whisper = home / ".witchgrid/whisper-server/v1/build/bin/whisper-server"
+            whisper.parent.mkdir(parents=True)
+            whisper.write_text("")
+            (home / ".witchgrid/whisper-server/current").symlink_to(home / ".witchgrid/whisper-server/v1")
+        elif variant == "installed":
+            # A managed install wins over PATH; output stops at NUL; CRLF is stripped.
+            fake_engine(home / ".witchgrid/llama-server/current/llama-b1/llama-server",
+                        help_out=b"--a A\n\0--hidden-after-nul x\n", help_err="--err-flag desc\r\n",
+                        version_out="  version:   b1   \nbuilt with\nversion: 2 (x\nversion: 3 x) (h)\n")
+            fake_engine(lab.root / "bin/llama-server", help_out="--never-used N\n")
+            (home / ".witchgrid/piper/current/sub/bin/piper").mkdir(parents=True)
+            (home / ".witchgrid/sd-server/current").mkdir(parents=True)
+        # "missing": no engine binary anywhere.
+
+    def test_fake_engines_on_path_installed_and_missing(self):
+        for variant in ("path", "installed", "missing"):
+            with self.subTest(variant=variant), fixture() as lab:
+                self.stage_engines(lab, variant)
+                lab.declare(available_port(), "capabilities")
+                lab.server.raw_capture = []
+                seen = {}
+                for engine in ("hemlock", "rust"):
+                    del lab.server.raw_capture[:]
+                    self.boot(lab, engine)
+                    seen[engine] = [
+                        self.raw(lab, "GET", "/capabilities"),
+                        self.live(lab, "live:caps", "live:runtime"),
+                        lab.server.raw_capture[0]["runtime"],
+                    ]
+                    lab.handoff()
+                self.assertEqual(seen["rust"], seen["hemlock"])
+                self.assertEqual(seen["rust"][0][0], 200)
+                names = [name for name, _ in seen["rust"][0][1][1]]
+                self.assertEqual(names, ["llama-server", "sd-server", "whisper-server", "piper", "local"])
+                runtime = seen["rust"][2]
+                if variant == "path":
+                    self.assertEqual(runtime, {"llama_server": {
+                        "binary": "llama-server", "version": "8635", "build_hash": "e15efe007",
+                        "built": "GNU 11.4.0 for Linux x86_64"}})
+                elif variant == "installed":
+                    self.assertEqual(runtime["llama_server"]["version"], "3 x)")
+                    self.assertTrue(runtime["llama_server"]["binary"].endswith("/current/llama-b1/llama-server"))
+                else:
+                    self.assertEqual(runtime, {})
+
+
+class CatalogRegistrationRelease(CatalogTestCase):
+    def test_boot_and_heartbeat_payloads_carry_catalog_and_runtime(self):
+        with fixture() as lab:
+            canonical, extra = self.stage_catalog(lab)
+            CapabilitiesRelease.stage_engines(self, lab, "path")
+            lab.server.raw_capture = []
+            seen = {}
+            for engine in ("hemlock", "rust"):
+                captured = lab.server.raw_capture
+                del captured[:]
+                self.boot(lab, engine, heartbeat_seconds=1, WITCHGRID_MODEL_DIRS_EXTRA=str(extra))
+                deadline(lambda: len(captured) >= 2)
+                boot, heartbeat = captured[0], captured[1]
+                self.assertEqual(boot["models"], lab.call("GET", "/models")[1])
+                late = extra / "late.gguf"
+                late.write_bytes(gguf_file(llama_kvs("late")))
+                self.assertEqual(lab.call("POST", "/rescan")[0], 200)
+                after = len(captured)
+                refreshed = deadline(lambda: next((c for c in captured[after:] if "late" in aliases(c["models"])), None))
+                late.unlink()
+                lab.handoff()
+                seen[engine] = [boot, heartbeat, refreshed]
+                self.assertEqual(heartbeat, boot)
+                self.assertEqual(boot["runtime"]["llama_server"]["version"], "8635")
+            # Registration bodies compare as parsed JSON: Rust builds the payload
+            # as a sorted map, and the CP reads members by name.
+            self.assertEqual(seen["rust"], seen["hemlock"])
 
 
 def enable_child_reaping():

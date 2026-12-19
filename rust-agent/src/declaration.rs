@@ -198,6 +198,26 @@ pub fn load(dir: &Path, home: &Path, name: &str) -> io::Result<Declaration> {
 }
 
 pub fn list(dir: &Path, home: &Path) -> Value {
+    let (declarations, errors) = load_all(dir, home);
+    let services: Vec<_> = declarations
+        .iter()
+        .map(|decl| serde_json::json!(decl.public()))
+        .collect();
+    serde_json::json!({ "dir": dir, "services": services, "errors": errors })
+}
+
+/// `GET /capabilities` `local`: public views keyed by name, members in
+/// v0.9.7 declaration order (a `Value` map would sort them).
+pub fn capabilities(dir: &Path, home: &Path) -> Box<serde_json::value::RawValue> {
+    let (declarations, _) = load_all(dir, home);
+    let local: BTreeMap<&str, Public<'_>> = declarations
+        .iter()
+        .map(|decl| (decl.name.as_str(), decl.public()))
+        .collect();
+    serde_json::value::to_raw_value(&local).expect("declarations serialize")
+}
+
+fn load_all(dir: &Path, home: &Path) -> (Vec<Declaration>, Vec<Value>) {
     let mut services = Vec::new();
     let mut errors = Vec::new();
     match trusted_dir(dir).and_then(|()| fs::read_dir(dir)) {
@@ -222,7 +242,7 @@ pub fn list(dir: &Path, home: &Path) -> Value {
             names.sort_unstable();
             for name in names {
                 match load_file(dir, home, &name) {
-                    Ok(decl) => services.push(serde_json::json!(decl.public())),
+                    Ok(decl) => services.push(decl),
                     Err(error) => errors.push(serde_json::json!({ "file": format!("{name}.json"), "error": error.to_string() })),
                 }
             }
@@ -230,7 +250,7 @@ pub fn list(dir: &Path, home: &Path) -> Value {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => errors.push(serde_json::json!({ "file": dir, "error": error.to_string() })),
     }
-    serde_json::json!({ "dir": dir, "services": services, "errors": errors })
+    (services, errors)
 }
 
 impl Declaration {

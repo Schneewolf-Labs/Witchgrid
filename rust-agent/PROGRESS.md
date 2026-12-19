@@ -3728,3 +3728,14 @@ full prefix. Initial evidence retained under
 [Result](target/witchgrid-list-fingerprint/result.md).
 Author evidence appended after replay-time snapshot. Independent maintainer
 diff review and private replay are the immediate next stage. Gate 3 partial.
+
+## Model catalog, capabilities, scan dirs and delete
+
+Differential against the v0.9.7 oracle (2026-12-19), from `rust-agent/` after `cargo build`:
+`env -i HOME=$(mktemp -d) PATH=/usr/bin:/bin LANG=C WITCHGRID_HEMLOCK_ORACLE=…/witchgrid-v0.9.7/witchgrid-agent-linux-x86_64 /usr/bin/python3 -I tests/hemlock_parity.py CatalogRelease ScanDirsRelease ModelDeleteRelease CapabilitiesRelease CatalogRegistrationRelease InboundAuthRelease BootRegistrationRelease HeartbeatRegistrationRelease`
+→ 21/21 OK (Catalog 1, ScanDirs 2, ModelDelete 3, Capabilities 1 with 3 subtests, CatalogRegistration 1, InboundAuth 6, BootRegistration 4, HeartbeatRegistration 3).
+The first run failed Capabilities (3/3 subtests): Rust sorted `local` members by key; fixed by serializing declarations' public views in v0.9.7 order.
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` clean; `cargo test` 185 passed, 0 failed (60 ignored).
+Intentional differences (asserted per engine): delete through a symlinked dir escaping the scan roots → Rust 403, v0.9.7 deletes the outside file;
+removal failure → Rust 500 `delete failed: …` and keeps serving, v0.9.7 process exits.
+Non-local engines (llama/sd/whisper/piper) are advertised in `/capabilities` but Rust cannot launch them yet. Pull/transfers/blob remain absent.

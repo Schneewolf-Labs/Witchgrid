@@ -240,15 +240,8 @@ impl Supervisor {
     /// `GET /capabilities`: engines by wire name, plus declared local
     /// services keyed by name with their public views.
     pub fn capabilities(&self) -> Box<serde_json::value::RawValue> {
-        let mut local = serde_json::Map::new();
-        if let Value::Array(services) = self.declarations()["services"].take() {
-            for service in services {
-                if let Some(name) = service["name"].as_str() {
-                    local.insert(name.to_owned(), service.clone());
-                }
-            }
-        }
-        self.catalog.capabilities(&Value::Object(local))
+        let local = declaration::capabilities(&self.declarations_dir, &self.home);
+        self.catalog.capabilities(&local)
     }
 
     fn declaration(&self, profile: &Value) -> Result<Declaration> {

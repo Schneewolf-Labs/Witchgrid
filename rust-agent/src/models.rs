@@ -258,7 +258,7 @@ impl Catalog {
         serde_json::to_value(self.caps.runtime()).unwrap_or_default()
     }
 
-    pub fn capabilities(&self, local: &Value) -> Box<RawValue> {
+    pub fn capabilities(&self, local: &RawValue) -> Box<RawValue> {
         raw(self.caps.engines(Some(local)))
     }
 

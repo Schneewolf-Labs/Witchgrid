@@ -292,7 +292,7 @@ impl Engine {
 
 struct Engines<'a> {
     caps: &'a Capabilities,
-    local: Option<&'a Value>,
+    local: Option<&'a serde_json::value::RawValue>,
 }
 
 impl Serialize for Engines<'_> {
@@ -353,7 +353,10 @@ impl Capabilities {
     /// Engine maps in release order, keyed by wire name (`GET /capabilities`,
     /// followed by `local`) or by the release's `caps_ref` field names
     /// (`live:caps`, when `local` is None).
-    pub fn engines<'a>(&'a self, local: Option<&'a Value>) -> impl Serialize + 'a {
+    pub fn engines<'a>(
+        &'a self,
+        local: Option<&'a serde_json::value::RawValue>,
+    ) -> impl Serialize + 'a {
         Engines { caps: self, local }
     }
     /// The registration `runtime` field, in release member order.
@@ -541,7 +544,7 @@ mod tests {
             whisper_installed: true,
             ..Default::default()
         };
-        let local = json!({"svc": {"port": 1}});
+        let local = serde_json::value::to_raw_value(&json!({"svc": {"port": 1}})).unwrap();
         assert_eq!(
             serde_json::to_string(&caps.engines(Some(&local))).unwrap(),
             r#"{"llama-server":{},"sd-server":{},"whisper-server":{"installed":true},"piper":{},"local":{"svc":{"port":1}}}"#
