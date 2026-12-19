@@ -550,6 +550,20 @@ pub fn reap(child: &mut Option<Child>) -> io::Result<()> {
     Ok(())
 }
 
+pub fn abort_owned_launch(child: &mut Child) {
+    let group = child.id() as i32;
+    if group > 1 {
+        // SAFETY: spawn successfully ran setsid before exec, and the caller
+        // still owns this unreaped child. The kernel cannot recycle its PID
+        // before we wait below. This fallback is only for unpublished launches.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    let until = Instant::now() + Duration::from_secs(2);
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,19 +581,5 @@ mod tests {
             })
         );
         assert_eq!(parse_stat(b"45 (missing fields) S 1"), None);
-    }
-}
-
-pub fn abort_owned_launch(child: &mut Child) {
-    let group = child.id() as i32;
-    if group > 1 {
-        // SAFETY: spawn successfully ran setsid before exec, and the caller
-        // still owns this unreaped child. The kernel cannot recycle its PID
-        // before we wait below. This fallback is only for unpublished launches.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-    }
-    let until = Instant::now() + Duration::from_secs(2);
-    while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
