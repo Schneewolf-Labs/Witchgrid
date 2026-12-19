@@ -3367,6 +3367,474 @@ class CatalogRegistrationRelease(CatalogTestCase):
             self.assertEqual(seen["rust"], seen["hemlock"])
 
 
+class TransferTestCase(CatalogTestCase):
+    maxDiff = None
+
+    @staticmethod
+    def stage_find(lab):
+        (lab.root / "bin/find").symlink_to(shutil.which("find", path="/usr/bin:/bin"))
+
+    @staticmethod
+    def stage_model(lab, name="m.gguf", pad=3 * 1048576 + 17):
+        data = gguf_file(llama_kvs("served")) + bytes(range(256)) * (pad // 256) + b"\x07" * (pad % 256)
+        (lab.root / "models" / name).write_bytes(data)
+        return data
+
+    @staticmethod
+    def stage_hf(lab):
+        """A fake `hf` on the agent's private PATH. Never a real client."""
+        (lab.root / "seed.gguf").write_bytes(gguf_file(llama_kvs("from hf")))
+        hf = lab.root / "bin/hf"
+        hf.write_text(FAKE_HF)
+        hf.chmod(0o700)
+
+    @staticmethod
+    def auth(lab):
+        return "Bearer " + lab.secret if lab.secret else None
+
+    def transfers(self, lab):
+        response, data = exchange(lab.agent_port, "GET", "/models/transfers", authorization=self.auth(lab))
+        self.assertEqual((response.status, response.getheader("Content-Type")), (200, "application/json"))
+        rows = json.loads(data)
+        # Same SQL order on both engines; ties within one second are unordered.
+        self.assertEqual([r["started_at"] for r in rows], sorted((r["started_at"] for r in rows), reverse=True))
+        return rows
+
+    def pull(self, lab, body):
+        response, data = exchange(lab.agent_port, "POST", "/models/pull", body, authorization=self.auth(lab))
+        return response.status, json.loads(data)
+
+    def settle(self, lab, transfer_id):
+        def done():
+            row = next((r for r in self.transfers(lab) if r["id"] == transfer_id), None)
+            return row if row and row["status"] in ("complete", "error") else None
+        return deadline(done)
+
+    @staticmethod
+    def normal(value, *labs):
+        """Normalize only nondeterministic fields: transfer IDs (random), SQLite
+        timestamps (wall clock), loopback ports and private lab roots."""
+        def walk(item):
+            if isinstance(item, dict):
+                out = {}
+                for key, child in item.items():
+                    if key in ("id", "transfer_id") and isinstance(child, str):
+                        out[key] = "ID" if re.fullmatch(r"[0-9A-F]{16}", child) else child
+                    elif key in ("started_at", "completed_at") and child is not None:
+                        out[key] = "TS" if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", child) else child
+                    else:
+                        out[key] = walk(child)
+                return out
+            if isinstance(item, (list, tuple)):
+                return [walk(child) for child in item]
+            if isinstance(item, str):
+                for index, lab in enumerate(labs):
+                    item = item.replace(str(lab.root), f"LAB{index}")
+                return re.sub(r"127\.0\.0\.1:\d+", "127.0.0.1:PORT", item)
+            return item
+        return walk(value)
+
+    @staticmethod
+    def by_alias(rows):
+        return sorted(rows, key=lambda r: (r["alias"], r.get("source_url") or "", r.get("hf_file") or ""))
+
+
+class PullValidationRelease(TransferTestCase):
+    BODIES = [
+        b"", b"{", b"null", b"[]", b"5", b'"x"', b"[1]", {}, {"alias": "a"}, {"source": {}},
+        {"alias": None, "source": {"kind": "peer"}}, {"alias": 5, "source": {}}, {"alias": True, "source": {}},
+        {"alias": ["a"], "source": {}}, {"alias": [], "source": {}}, {"alias": ["/"], "source": {}},
+        {"alias": "a", "source": "str"}, {"alias": "a", "source": 5}, {"alias": "a", "source": []},
+        {"alias": "../x", "source": "str"},
+        {"alias": "a", "source": {}}, {"alias": "a", "source": {"kind": None}}, {"alias": "a", "source": {"kind": 5}},
+        {"alias": "a", "source": {"kind": {"x": 1}}}, {"alias": "a", "source": {"kind": "Peer"}},
+        {"alias": "a", "source": {"kind": ["peer"]}},
+        {"alias": "../x", "source": {"kind": "peer"}}, {"alias": "-x", "source": {}}, {"alias": "a/b", "source": {}},
+        {"alias": "", "source": {}}, {"alias": "a" * 129, "source": {}}, {"alias": "é", "source": {}},
+        {"alias": "a.b", "source": {"kind": "peer"}},
+        {"alias": "a", "source": {"kind": "peer", "url": 5}}, {"alias": "a", "source": {"kind": "peer", "url": True}},
+        {"alias": "a", "source": {"kind": "peer", "url": {}}}, {"alias": "a", "source": {"kind": "peer", "url": []}},
+        {"alias": "a", "source": {"kind": "peer", "url": ["http://127.0.0.1/"]}},
+        {"alias": "a", "source": {"kind": "peer", "url": ["http://"]}},
+        {"alias": "a", "source": {"kind": "peer", "url": ["http://", " "]}},
+        *({"alias": "a", "source": {"kind": "peer", "url": url}} for url in (
+            "ftp://127.0.0.1/", "HTTP://127.0.0.1/", "file:///etc/passwd", "http://8.8.8.8/",
+            "http://169.254.169.254/", "http://127.0.0.1 /", "http://127.0.0.1/\r\n", "http://1.2.3/",
+            "http://127.0.0.256/", "http:///x", "http://", "http://..../", "http://10..1.1/", "http://010.0.0.1/",
+            "http://10.0.0.08/", "http://10.0.0.0400/", "http://172.32.0.1/", "http://0.0.0.0/",
+            "http://127.4294967297.0.1/", "http://" + "1" * 2041)),
+        {"alias": "a", "source": {"kind": "huggingface"}}, {"alias": "a", "source": {"kind": "huggingface", "repo": "o/r"}},
+        {"alias": "a", "source": {"kind": "huggingface", "file": "f"}},
+        {"alias": "a", "source": {"kind": "huggingface", "repo": 5, "file": "f"}},
+        {"alias": "a", "source": {"kind": "huggingface", "repo": ["o"], "file": "f"}},
+        {"alias": "a", "source": {"kind": "huggingface", "repo": "-o", "file": {}}},
+        {"alias": "a", "source": {"kind": "huggingface", "repo": "o", "file": {}}},
+        {"alias": "a", "source": {"kind": "huggingface", "repo": "o", "file": []}},
+        {"alias": "a", "source": {"kind": "huggingface", "repo": "o/r", "file": "../f"}},
+        {"alias": "a", "source": {"kind": "huggingface", "repo": "o r", "file": "f"}},
+        {"alias": "a", "source": {"kind": "huggingface", "repo": "o", "file": "--local-dir"}},
+        b'{"alias":"a","alias":"../b","source":{"kind":"x"}}',
+        b'{"alias\\u0000z":"a","source":{"kind":"x"}}',
+    ]
+    # Accepted on both engines; each fails fast against a closed loopback port.
+    ACCEPTED = [
+        ("closed", "http://127.0.0.1:{closed}/models/m/blob"),
+        ("octal", "http://127.0.0.01:{closed}/models/m/blob"),
+        ("octal2", "http://127.0.0.00000000000000000000001:{closed}/"),
+        ("query", "http://127.0.0.1:{closed}?x"),
+    ]
+    # Intentional difference: the authority actually contacted must be LAN
+    # with no userinfo. v0.9.7 accepts these (202) and then fetches.
+    RUST_REFUSED = ["http://user@8.8.8.8/", "http://10.0.0.1@8.8.8.8/", "http://8.8.8.8?x=/",
+                    "http://user:pw@127.0.0.1:{closed}/"]
+
+    def test_validation_error_classes_and_rows(self):
+        closed = available_port()
+        seen = {}
+        for engine in ("hemlock", "rust"):
+            with fixture() as lab:
+                self.boot(lab, engine)
+                results = [self.pull(lab, body) for body in self.BODIES]
+                for alias, url in self.ACCEPTED:
+                    status, reply = self.pull(lab, {"alias": alias, "source": {"kind": "peer", "url": url.format(closed=closed)}})
+                    self.assertEqual(status, 202)
+                    self.settle(lab, reply["transfer_id"])
+                    results.append((status, reply))
+                refused = [self.pull(lab, {"alias": "r", "source": {"kind": "peer", "url": url.format(closed=closed)}})[0]
+                           for url in self.RUST_REFUSED]
+                self.assertEqual(refused, [202] * 4 if engine == "hemlock" else [400] * 4)
+                # Intentional difference: Rust has no TLS client. Both accept https.
+                status, reply = self.pull(lab, {"alias": "tls", "source": {
+                    "kind": "peer", "url": f"https://127.0.0.1:{closed}/x"}})
+                self.assertEqual(status, 202)
+                self.assertEqual(self.settle(lab, reply["transfer_id"])["error"],
+                                 "Streaming HTTP connection failed or timed out" if engine == "hemlock"
+                                 else "https peers are not supported by the Rust agent")
+                rows = [r for r in self.transfers(lab) if r["alias"] not in ("r", "tls")]
+                lab.handoff()
+                results.append(self.by_alias(rows))
+                self.assertFalse(list((lab.root / "models").glob("*.partial")))
+                seen[engine] = self.normal(results, lab)
+        for index, (hemlock, rust) in enumerate(zip(seen["hemlock"], seen["rust"])):
+            body = self.BODIES[index] if index < len(self.BODIES) else index
+            self.assertEqual(rust, hemlock, f"case {body!r}")
+        statuses = [status for status, _ in seen["rust"][:len(self.BODIES)]]
+        self.assertEqual((statuses.count(500), statuses.count(202)), (17, 0))
+        self.assertEqual({r["alias"]: r["error"] for r in seen["rust"][-1]},
+                         dict.fromkeys(("closed", "octal", "octal2", "query"),
+                                       "Streaming HTTP connection failed or timed out"))
+
+
+class ModelsPrefixDispatchRelease(TransferTestCase):
+    def test_exact_then_prefix_targets_and_query_credential(self):
+        secret = secrets.token_hex(24)
+        digest = hashlib.sha256(secret.encode()).hexdigest()
+        seen = {}
+        for engine in ("hemlock", "rust"):
+            with fixture(secret=secret) as lab:
+                self.stage_find(lab)
+                data = self.stage_model(lab, pad=200000)
+                self.boot(lab, engine)
+                results = []
+                for method, target in (
+                    ("GET", "/models/m/blob"), ("GET", "/models/m/blob?token=" + digest),
+                    ("GET", "/models/m/blob?a=1&token=" + digest), ("GET", "/models/m/blob?token=" + secret),
+                    ("GET", "/models/m/blob?token=" + digest.upper()), ("GET", "/models/m/blob?token="),
+                    ("GET", "/models/nope/blob?token=" + digest), ("GET", "/models//blob?token=" + digest),
+                    ("GET", "/models/m?token=" + digest), ("GET", "/models/m/blobs?token=" + digest),
+                    ("GET", "/models/m/blob/?token=" + digest), ("GET", "/models/?token=" + digest),
+                    ("GET", "/models/transfers?token=" + digest), ("GET", "/models/transfers?x"),
+                    ("GET", "/models/delete"), ("GET", "/models/pull?token=" + digest),
+                    ("GET", "/models/transfers"), ("GET", "/models?token=" + digest),
+                    ("GET", "/services?token=" + digest), ("HEAD", "/models/m/blob"),
+                    ("POST", "/models/m/blob"), ("POST", "/models/pull?x"), ("POST", "/models/transfers"),
+                    ("PUT", "/models/pull"), ("POST", "/models/delete?x"),
+                ):
+                    for auth in (None, "Bearer " + secret):
+                        response, body = exchange(lab.agent_port, method, target, b"{}" if method != "GET" else None,
+                                                  authorization=auth)
+                        headers = {k.lower(): v for k, v in response.getheaders() if k.lower() != "date"}
+                        if response.status == 200 and target.startswith("/models/m/blob"):
+                            self.assertEqual(body, data)
+                            body = b"BLOB"
+                        results.append((method, target.replace(digest, "DIGEST").replace(secret, "SECRET"),
+                                        auth is not None, response.status, headers, body))
+                lab.handoff()
+                seen[engine] = results
+        for hemlock, rust in zip(seen["hemlock"], seen["rust"]):
+            self.assertEqual(rust, hemlock)
+        blob = next(r for r in seen["rust"] if r[3] == 200 and r[5] == b"BLOB")
+        self.assertEqual(blob[4], {"content-type": "application/octet-stream", "x-witchgrid-alias": "m",
+                                   "content-length": str(len(data)), "connection": "close"})
+
+
+class PeerPullRelease(TransferTestCase):
+    def run_pair(self, source_engine, puller_engine, secret):
+        with fixture(secret=secret) as source, fixture(secret=secret) as puller:
+            self.stage_find(source)
+            self.stage_find(puller)
+            data = self.stage_model(source)
+            self.boot(source, source_engine)
+            puller.server.raw_capture = []
+            self.boot(puller, puller_engine, heartbeat_seconds=1)
+            url = f"http://127.0.0.1:{source.agent_port}/models/m/blob"
+            status, reply = self.pull(puller, {"alias": "pulled", "source": {"kind": "peer", "url": url}})
+            self.assertEqual(status, 202)
+            self.assertEqual(reply["target_path"], str(puller.root / "models/pulled.gguf"))
+            row = self.settle(puller, reply["transfer_id"])
+            missing = self.settle(puller, self.pull(puller, {"alias": "missing", "source": {
+                "kind": "peer", "url": f"http://127.0.0.1:{source.agent_port}/models/zz/blob"}})[1]["transfer_id"])
+            self.assertEqual((puller.root / "models/pulled.gguf").read_bytes(), data)
+            models = aliases(puller.call("GET", "/models")[1]) if not secret else aliases(json.loads(
+                exchange(puller.agent_port, "GET", "/models", authorization=self.auth(puller))[1]))
+            captured = puller.server.raw_capture
+            beat = deadline(lambda: next((c for c in captured if "pulled" in aliases(c["models"])), None))
+            rows = self.by_alias(self.transfers(puller))
+            puller.handoff()
+            source.handoff()
+            for lab in (source, puller):
+                for log in lab.logs:
+                    if secret:
+                        self.assertNotIn(secret.encode(), log.read_bytes())
+                        self.assertNotIn(hashlib.sha256(secret.encode()).hexdigest().encode(), log.read_bytes())
+                with lab.read_db() as db:
+                    dump = "\n".join(db.iterdump()).encode()
+                    if secret:
+                        self.assertNotIn(hashlib.sha256(secret.encode()).hexdigest().encode(), dump)
+            self.assertEqual(tree(puller.root / "models"), ["pulled.gguf"])
+            return self.normal([row, missing, sorted(models), sorted(aliases(beat["models"])), rows], source, puller)
+
+    def test_rust_and_hemlock_pull_from_each_other(self):
+        for secret in (None, secrets.token_hex(24)):
+            for source_engine in ("hemlock", "rust"):
+                with self.subTest(source=source_engine, secret=bool(secret)):
+                    seen = {puller: self.run_pair(source_engine, puller, secret) for puller in ("hemlock", "rust")}
+                    self.assertEqual(seen["rust"], seen["hemlock"])
+                    row, missing = seen["rust"][0], seen["rust"][1]
+                    self.assertEqual((row["status"], row["bytes_total"]), ("complete", row["bytes_downloaded"]))
+                    self.assertEqual(missing["error"], "download_streaming() failed with status 404")
+                    self.assertEqual(seen["rust"][2], ["pulled"])
+
+    def test_same_alias_concurrent_pulls(self):
+        outcomes = {}
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as source, fixture() as puller:
+                self.stage_find(source)
+                self.stage_find(puller)
+                data = self.stage_model(source, pad=8 * 1048576)
+                self.boot(source, "hemlock")
+                self.boot(puller, engine)
+                url = f"http://127.0.0.1:{source.agent_port}/models/m/blob"
+                replies = [self.pull(puller, {"alias": "same", "source": {"kind": "peer", "url": url}}) for _ in range(2)]
+                self.assertEqual([status for status, _ in replies], [202, 202])
+                self.assertNotEqual(replies[0][1]["transfer_id"], replies[1][1]["transfer_id"])
+
+                def settled():
+                    if puller.owner.poll() is not None:
+                        return "exited"
+                    rows = {r["id"]: r["status"] for r in self.transfers(puller)}
+                    states = [rows.get(reply["transfer_id"]) for _, reply in replies]
+                    return states if all(state in ("complete", "error") for state in states) else None
+                outcomes[engine] = deadline(settled)
+                if engine == "rust":
+                    # Rust serializes same-target pulls; both publish intact bytes.
+                    self.assertEqual(outcomes[engine], ["complete", "complete"])
+                    self.assertEqual((puller.root / "models/same.gguf").read_bytes(), data)
+                    self.assertEqual(tree(puller.root / "models"), ["same.gguf"])
+                elif outcomes[engine] == "exited":
+                    # Intentional difference (v0.9.7 bug): both tasks write one .partial
+                    # and the loser's uncaught rename failure ends the agent process.
+                    self.assertIn(b"Failed to rename", puller.logs[-1].read_bytes())
+                puller.handoff()
+                source.handoff()
+
+class DyingPeer:
+    def __init__(self, head, body, *, linger=0.2):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.head, self.body, self.linger = head, body, linger
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                conn.recv(65536)
+                conn.sendall(self.head + self.body)
+                time.sleep(self.linger)
+
+    def close(self):
+        self.sock.close()
+
+
+class PeerDiesRelease(TransferTestCase):
+    def test_truncated_and_failed_streams(self):
+        peers = {
+            "short": DyingPeer(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n", b"x" * 70000),
+            "chunked": DyingPeer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"5\r\nhello\r\n"),
+            "nolen": DyingPeer(b"HTTP/1.1 200 OK\r\n\r\n", b"y" * 5000),
+            "status500": DyingPeer(b"HTTP/1.1 500 Oops\r\nContent-Length: 2\r\n\r\n", b"no"),
+            "redirect": DyingPeer(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n", b""),
+            "garbage": DyingPeer(b"NOT HTTP\r\n\r\n", b""),
+        }
+        try:
+            seen = {}
+            for engine in ("hemlock", "rust"):
+                with fixture() as lab:
+                    self.stage_find(lab)
+                    self.boot(lab, engine)
+                    for alias, peer in peers.items():
+                        status, reply = self.pull(lab, {"alias": alias, "source": {
+                            "kind": "peer", "url": f"http://127.0.0.1:{peer.port}/models/m/blob"}})
+                        self.assertEqual(status, 202)
+                        self.settle(lab, reply["transfer_id"])
+                    rows = {r["alias"]: r for r in self.normal(self.transfers(lab), lab)}
+                    files = tree(lab.root / "models")
+                    models = aliases(lab.call("GET", "/models")[1])
+                    lab.handoff()
+                    seen[engine] = (rows, files, models)
+            hemlock, rust = seen["hemlock"], seen["rust"]
+            for alias in ("nolen", "status500", "redirect", "garbage"):
+                self.assertEqual(rust[0][alias], hemlock[0][alias], alias)
+            self.assertEqual(rust[0]["nolen"]["status"], "complete")
+            self.assertEqual(rust[0]["status500"]["error"], "download_streaming() failed with status 500")
+            self.assertEqual(rust[0]["redirect"]["error"], "download_streaming() failed with status 302")
+            # Intentional difference: v0.9.7 publishes a stream that ends early as complete.
+            for alias, size in (("short", 70000), ("chunked", 5)):
+                self.assertEqual((hemlock[0][alias]["status"], hemlock[0][alias]["bytes_total"]), ("complete", size))
+                self.assertEqual(rust[0][alias]["status"], "error")
+                self.assertTrue(rust[0][alias]["error"].startswith("download_streaming() error mid-transfer: "))
+                self.assertIn(f"{alias}.gguf", hemlock[1])
+                self.assertNotIn(f"{alias}.gguf", rust[1])
+            self.assertEqual(rust[1], ["nolen.gguf"])
+            self.assertFalse(any(name.endswith(".partial") for name in hemlock[1] + rust[1]))
+            # The published bytes are not a GGUF, so neither catalog lists them.
+            self.assertEqual((rust[2], hemlock[2]), ([], []))
+        finally:
+            for peer in peers.values():
+                peer.close()
+
+
+FAKE_HF = """#!/bin/sh
+PATH=/usr/bin:/bin
+dir="$3"; repo="$5"; file="$6"
+printf '%s|' "$@" >> "$dir/../hf-argv"
+echo >> "$dir/../hf-argv"
+case "$file" in
+  fail.gguf) printf 'Traceback\\n%s\\n' "$(printf 'e%.0s' $(seq 1 1500))" >&2; printf 'stdout ignored'; exit 4;;
+  missing.gguf) exit 0;;
+  *) mkdir -p "$(dirname "$dir/$file")"; cat "$dir/../seed.gguf" > "$dir/$file"; printf '%s' "$repo" >> "$dir/$file";;
+esac
+"""
+
+
+class HfPullRelease(TransferTestCase):
+    CASES = [
+        ("ok", "org/repo", "model.Q4.gguf"),
+        ("nested", "org/repo", "sub/dir/x.gguf"),
+        ("same", "org/repo", "same.gguf"),
+        ("fail", "org/repo", "fail.gguf"),
+        ("missing", "org/repo", "missing.gguf"),
+    ]
+
+    def run_engine(self, engine, *, install_hf):
+        with fixture() as lab:
+            self.stage_find(lab)
+            if install_hf:
+                self.stage_hf(lab)
+            lab.server.raw_capture = []
+            self.boot(lab, engine, heartbeat_seconds=1)
+            replies = []
+            for alias, repo, file in self.CASES:
+                status, reply = self.pull(lab, {"alias": alias, "source": {"kind": "huggingface", "repo": repo, "file": file}})
+                self.assertEqual(status, 202)
+                replies.append(reply)
+                self.settle(lab, reply["transfer_id"])
+            rows = self.by_alias(self.transfers(lab))
+            models = sorted(aliases(lab.call("GET", "/models")[1]))
+            beat = None
+            if install_hf:
+                captured = lab.server.raw_capture
+                beat = deadline(lambda: next((sorted(aliases(c["models"])) for c in captured
+                                              if "nested" in aliases(c["models"])), None))
+            lab.handoff()
+            argv = (lab.root / "hf-argv").read_text() if install_hf else None
+            files = {name: (lab.root / "models" / name).read_bytes() for name in tree(lab.root / "models")}
+            return self.normal([replies, rows, models, beat, argv, files], lab)
+
+    def test_fake_hf_success_failure_subdirectory_and_missing(self):
+        seen = {engine: self.run_engine(engine, install_hf=True) for engine in ("hemlock", "rust")}
+        self.assertEqual(seen["rust"], seen["hemlock"])
+        replies, rows, models, beat, argv, files = seen["rust"]
+        self.assertEqual(argv.splitlines()[0], "download|--local-dir|LAB0/models|--|org/repo|model.Q4.gguf|")
+        statuses = {r["alias"]: (r["status"], r["error"]) for r in rows}
+        self.assertEqual(statuses["ok"], ("complete", None))
+        self.assertEqual(statuses["nested"], ("complete", None))
+        self.assertTrue(statuses["fail"][1].startswith("hf download exited 4: "))
+        self.assertEqual(len(statuses["fail"][1]) - len("hf download exited 4: "), 1024)
+        self.assertEqual(statuses["missing"][1], "hf download said success but expected file at "
+                         "LAB0/models/missing.gguf is missing — check repo path")
+        self.assertEqual(models, ["nested", "ok", "same"])
+        self.assertEqual(beat, ["nested", "ok", "same"])
+        self.assertEqual(sorted(files), ["nested.gguf", "ok.gguf", "same.gguf"])
+
+    def test_missing_hf_binary(self):
+        seen = {engine: self.run_engine(engine, install_hf=False) for engine in ("hemlock", "rust")}
+        self.assertEqual(seen["rust"], seen["hemlock"])
+        self.assertEqual({r["error"] for r in seen["rust"][1]},
+                         {"hf download exited 127: exec_argv() failed to execute 'hf': No such file or directory\n"})
+
+
+class TransferHandoffRelease(TransferTestCase):
+    def test_rows_survive_sequential_handoffs_both_ways(self):
+        schemas = {}
+        for engine in ("hemlock", "rust"):
+            with fixture() as lab:
+                self.boot(lab, engine)
+                lab.handoff()
+                with lab.read_db() as db:
+                    schemas[engine] = db.execute(
+                        "select type, name, tbl_name, sql from sqlite_master where tbl_name = 'model_transfers' "
+                        "order by name").fetchall()
+        self.assertEqual(schemas["rust"], schemas["hemlock"])
+        self.assertEqual(len(schemas["rust"]), 3)  # table, primary-key autoindex, status index
+
+        for first, second in (("hemlock", "rust"), ("rust", "hemlock")):
+            with self.subTest(first=first), fixture() as lab:
+                self.stage_find(lab)
+                self.stage_hf(lab)
+                self.boot(lab, first)
+                for alias, file in (("one", "one.gguf"), ("bad", "fail.gguf")):
+                    reply = self.pull(lab, {"alias": alias, "source": {"kind": "huggingface", "repo": "o/r", "file": file}})[1]
+                    self.settle(lab, reply["transfer_id"])
+                before = self.transfers(lab)
+                lab.handoff()
+                with contextlib.closing(sqlite3.connect(lab.root / "state/witchgrid-agent.db")) as db, db:
+                    db.execute("insert into model_transfers (id, alias, source_kind, source_url, target_path, status, "
+                               "started_at) values ('00000000000000AA', 'stuck', 'peer', 'http://127.0.0.1:1/', "
+                               "'/x/stuck.gguf', 'downloading', datetime('now', '-3 hours'))")
+                    db.execute("insert into model_transfers (id, alias, source_kind, target_path, status, "
+                               "started_at) values ('00000000000000BB', 'old', 'huggingface', '/x/old.gguf', "
+                               "'complete', datetime('now', '-3 hours'))")
+                self.boot(lab, second)
+                after = self.transfers(lab)
+                self.assertEqual(self.by_alias(after), self.by_alias(before + [r for r in after if r["alias"] == "stuck"]))
+                self.assertEqual([r["alias"] for r in after][-1], "stuck")
+                self.assertIn("one", aliases(lab.call("GET", "/models")[1]))
+                reply = self.pull(lab, {"alias": "two", "source": {"kind": "huggingface", "repo": "o/r", "file": "two.gguf"}})[1]
+                self.settle(lab, reply["transfer_id"])
+                handed = self.transfers(lab)
+                lab.handoff()
+                self.boot(lab, first)
+                self.assertEqual(self.by_alias(self.transfers(lab)), self.by_alias(handed))
+                self.assertEqual(sorted(aliases(lab.call("GET", "/models")[1])), ["one", "two"])
+                lab.handoff()
+
 def enable_child_reaping():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
