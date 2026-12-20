@@ -4322,6 +4322,127 @@ def kill_marked_fakes(lab):
                 os.close(pidfd)
 
 
+DUMP = CRATE / "tests/fake_dump.py"
+
+
+class LocalLaunchEnvRelease(unittest.TestCase):
+    """Per-case argv/env/cwd/session of a local launch, both runtimes."""
+
+    def declare(self, lab, name, argv, **extra):
+        work = lab.root / "work"
+        declaration = {"name": name, "argv": argv, "port": 19300,
+                       "env": {"DUMP_DIR": str(work), "DUMP_LABEL": name} | extra.pop("env", {})} | extra
+        path = lab.root / "declarations" / f"{name}.json"
+        path.write_text(json.dumps(declaration))
+        path.chmod(0o600)
+
+    def launch(self, lab, norm, name, *, port_label=None, **request_extra):
+        port = norm.port(available_port(), port_label or name)
+        profile = {"binary": "local", "local_service": name} | request_extra.pop("profile", {})
+        payload = {"profile_name": name, "port": port, "profile": profile} | request_extra
+        status, created = request(lab.agent_port, "POST", "/services", payload, timeout=10)
+        self.assertEqual(status, 201, created)
+        dump = deadline(lambda: json.loads((lab.root / f"work/dump-{name}.json").read_text()))
+        return port, created, dump
+
+    def view(self, norm, dump):
+        # Normalize only the temp root, ports and PIDs (different per run by construction).
+        return norm({
+            "argv": dump["argv"], "env": dump["env"], "cwd": dump["cwd"], "stdin": dump["stdin"],
+            "stdout_is_stderr": dump["stdout_is_stderr"],
+            "own_session": dump["sid"] == dump["pgid"], "leader": dump["pid"] == dump["pgid"],
+        })
+
+    def stop(self, lab, created):
+        self.assertEqual(request(lab.agent_port, "POST", "/services/stop",
+                                 {"id": created["id"], "grace_s": 0}, timeout=10)[0], 204)
+
+    def stage(self, lab):
+        work = lab.root / "work"
+        (work / "exec.sh").write_text(f'#!/bin/sh\nexec {DUMP} "$@"\n')
+        (work / "child.sh").write_text(f'#!/bin/sh\n{DUMP} "$@"\n')
+        for script in ("exec.sh", "child.sh"):
+            (work / script).chmod(0o700)
+        (lab.root / "home/svc").mkdir()
+        dump = str(DUMP)
+        self.declare(lab, "ports", [dump, "{port}", "--p={port}:{port}", "x{port}y", LITERAL, "{PORT}"],
+                     cwd=str(work), inherit_env=["WG_TEST_PASS", "WG_TEST_ABSENT"],
+                     env={"LANG": "declared", "DEVICE": "x", "WITCHGRID_SHARED_SECRET": "declared-value"})
+        self.declare(lab, "defaults", [dump])  # cwd: directory of argv[0]
+        self.declare(lab, "tilde", [dump], cwd="~/svc")
+        self.declare(lab, "gpu", [dump], cwd=str(work), vram_mb=512)
+        self.declare(lab, "exec-wrapper", [str(work / "exec.sh"), "via-exec", "{port}"], cwd=str(work))
+        self.declare(lab, "child-wrapper", [str(work / "child.sh"), "via-child"], cwd=str(work))
+        self.declare(lab, "no-listener", [dump], cwd=str(work))
+        self.declare(lab, "late-listener", [dump], cwd=str(work), env={"LISTEN_AFTER": "3"})
+
+    def run_engine(self, engine):
+        out = {}
+        with fixture() as lab:
+            norm = Normalizer(lab)
+            self.stage(lab)
+            lab.agent(engine, heartbeat_seconds=120)
+            norm.port(lab.agent_port, "agent")
+            cases = (
+                # The request model and argv-shaped profile fields are ignored.
+                ("ports", {"model": "/bin/false", "profile": {
+                    "intent": {"context": 4096}, "extra_flags": ["--evil"], "argv": ["/bin/false"],
+                    "model": "/bin/false", "default_port": 1}}),
+                ("defaults", {}),
+                ("tilde", {}),
+                ("gpu", {}),  # vram_mb > 0, unpinned: the agent's CUDA_VISIBLE_DEVICES
+                ("gpu", {"gpus": [2, 0], "label": "gpu-pinned"}),
+                ("gpu", {"profile": {"intent": {"gpu_layers": 0}}, "label": "gpu-cpu-intent"}),
+                ("defaults", {"gpus": [1], "label": "zero-vram-pinned"}),
+                ("exec-wrapper", {}),
+                ("child-wrapper", {}),
+                ("no-listener", {}),
+                ("late-listener", {}),
+            )
+            for name, extra in cases:
+                extra = dict(extra)
+                label = extra.pop("label", name)
+                port, created, dump = self.launch(lab, norm, name, port_label=label, **extra)
+                (lab.root / f"work/dump-{name}.json").unlink()
+                status, listing = request(lab.agent_port, "GET", "/services")
+                entry = next(e for e in listing if e["id"] == created["id"])
+                view = self.view(norm, dump)
+                if label == "late-listener":
+                    view["closed_at_create"] = port_closed(port)
+                    view["health_after"] = deadline(lambda: request(port, "GET", "/health")[0], limit=10)
+                out[label] = (view, entry["alive"], entry["state"], norm(created["model_path"]))
+                self.stop(lab, created)
+            # PATH fallback and an agent without CUDA_VISIBLE_DEVICES.
+            lab.handoff()
+            bare = {k: v for k, v in lab.env().items() if k not in ("PATH", "CUDA_VISIBLE_DEVICES")}
+            with mock.patch.object(lab, "env", return_value=bare):
+                lab.agent(engine, heartbeat_seconds=120)
+            norm.port(lab.agent_port, "agent")
+            for name, label in (("gpu", "bare-gpu"), ("defaults", "bare-defaults")):
+                port, created, dump = self.launch(lab, norm, name, port_label=label)
+                (lab.root / f"work/dump-{name}.json").unlink()
+                out[label] = (self.view(norm, dump),)
+                self.stop(lab, created)
+        return out
+
+    def test_argv_env_cwd_wrappers_and_listeners(self):
+        self.maxDiff = None
+        hemlock, rust = (self.run_engine(engine) for engine in ("hemlock", "rust"))
+        self.assertEqual(hemlock, rust)
+        view = rust["ports"][0]
+        self.assertEqual(view["argv"][:4], ["<port:ports>", "--p=<port:ports>:<port:ports>",
+                                            "x<port:ports>y", LITERAL])
+        self.assertEqual(view["env"]["LANG"], "declared")
+        self.assertEqual(view["env"]["PORT"], "<port:ports>")
+        self.assertNotIn("WG_TEST_CANARY", view["env"])
+        self.assertEqual(rust["gpu"][0]["env"]["CUDA_VISIBLE_DEVICES"], "99")
+        self.assertEqual(rust["gpu-pinned"][0]["env"]["CUDA_VISIBLE_DEVICES"], "2,0")
+        self.assertEqual(rust["gpu-cpu-intent"][0]["env"]["CUDA_VISIBLE_DEVICES"], "")
+        self.assertEqual(rust["bare-defaults"][0]["env"]["PATH"], "/usr/local/bin:/usr/bin:/bin")
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", rust["bare-gpu"][0]["env"])
+        self.assertTrue(rust["late-listener"][0]["closed_at_create"])
+
+
 class ServiceCreateListRelease(unittest.TestCase):
     """POST /services and GET /services for local services, both runtimes."""
 
