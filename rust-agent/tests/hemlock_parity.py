@@ -2024,8 +2024,8 @@ class JsonDispatchTestCase(unittest.TestCase):
         with socket.create_connection(("127.0.0.1", lab.agent_port), timeout=4) as conn:
             conn.sendall((request + "\r\n").encode() + body)
             with conn.makefile("rb") as stream:
-                # The packaged status_text falls back to OK for 401.
-                reason = "OK" if engine == "hemlock" and status == 401 else http.client.responses[status]
+                # The packaged status_text falls back to OK for 401; Rust matches.
+                reason = "OK" if status == 401 else http.client.responses[status]
                 self.assertEqual(stream.readline(128), f"HTTP/1.1 {status} {reason}\r\n".encode())
                 headers = http.client.parse_headers(stream)
                 names = ["connection", "content-length", "content-type"]
@@ -2185,8 +2185,8 @@ class StopDispatchRelease(EmptyServicesDispatchTestCase):
         denied, missing = b'{"error":"unauthorized"}', b'{"error":"not found"}'
         payload = b'{"id":"nonexistent"}'
         fallback = json.dumps({"id": "nonexistent", "_auth_token": token}).encode()
-        # Only Hemlock uses the route-miss body for an unknown service too.
-        unknown = missing if engine == "hemlock" else b'{"error":"local service not found"}'
+        # Both runtimes use the route-miss body for an unknown service too.
+        unknown = missing
         for label, cred, body, authorized in (
             ("missing", None, payload, False),
             ("wrong bearer", wrong, payload, False),
@@ -6268,6 +6268,721 @@ class InventoryCollectorCrashRelease(unittest.TestCase):
                 self.assertTrue(all(gpus == [] for gpus in rust["gpus"]))
 
 
+# ── Startup, agent database and HTTP envelope ─────────────────────────────
+
+SCHEMA_HISTORY = Path(__file__).with_name("fixtures") / "agent_schema_history.json"
+NETNS_CHILD = "--netns-startup-child"
+FAKE_HOSTNAME = "netns-fixture-host"
+
+
+def wait_exit(proc, limit=10):
+    try:
+        return proc.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def tree_files(root):
+    # The DB's -wal/-shm siblings come and go with checkpoints; the file
+    # that matters for "where does the DB land" is the main file.
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*")
+                  if not p.name.endswith(("-wal", "-shm")))
+
+
+def netns_child(spec):
+    """Runs inside `unshare --user --map-root-user --net --mount`: a private
+    loopback where the default 0.0.0.0:8766 bind is safe, and a private
+    /var/lib so the release's /var/lib/witchgrid fallback can be exercised."""
+    subprocess.run(["/usr/bin/ip", "link", "set", "lo", "up"], check=True)
+    subprocess.run(["/usr/bin/mount", "--bind", spec["var_lib"], "/var/lib"], check=True)
+    server = HTTPServer(("127.0.0.1", 0), FakeCP)
+    server.expected_secret, server.envelopes, server.registrations = None, [], []
+    server.raw_capture = server.inventory_capture = server.reply = None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {"PATH": spec["path"], "LANG": "C",
+           "WITCHGRID_CP_URL": f"http://127.0.0.1:{server.server_port}",
+           "WITCHGRID_AGENT_URL": "http://127.0.0.1:8766"}
+    env.update(spec["env"])
+    result = {}
+    with open(spec["log"], "wb") as log:
+        proc = subprocess.Popen([spec["binary"]], cwd=spec["cwd"], env=env,
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        try:
+            def up():
+                if proc.poll() is not None:
+                    raise AssertionError(f"agent exited with {proc.returncode}")
+                return request(8766, "GET", "/healthz")[0] == 200 and server.registrations
+            deadline(up, limit=20)
+            result["healthz"] = request(8766, "GET", "/healthz")
+            result["scan_dirs"] = request(8766, "GET", "/scan-dirs")[1]
+            result["local"] = [s["name"] for s in request(8766, "GET", "/local-services")[1]["services"]]
+            record = server.registrations[0]
+            result["registration"] = {key: record.get(key) for key in ("node_id", "hostname", "agent_url")}
+            result["local_registered"] = [s["name"] for s in record.get("local_services", [])]
+        finally:
+            proc.terminate()
+            result["exit"] = wait_exit(proc)
+            if result["exit"] is None:
+                proc.kill()
+                proc.wait()
+    server.shutdown()
+    return result
+
+
+class StartupConfigRelease(unittest.TestCase):
+    """Env names, defaults and failures as v0.9.7: a unit written for the
+    release must start the Rust agent unchanged."""
+
+    @contextlib.contextmanager
+    def lab(self):
+        with tempfile.TemporaryDirectory(prefix="witchgrid-startup-", dir="/tmp") as directory:
+            root = Path(directory)
+            for name in ("home", "cwd", "bin", "var-lib"):
+                (root / name).mkdir(mode=0o700)
+            copy_verified_oracle(root / "hemlock-agent")
+            # Both runtimes detect the node with `hostname` from PATH.
+            script = root / "bin/hostname"
+            script.write_text(f"#!/bin/sh\necho {FAKE_HOSTNAME}\n")
+            script.chmod(0o700)
+            for name in ("id", "stat", "ps"):
+                if (Path("/usr/bin") / name).is_file():
+                    (root / "bin" / name).symlink_to(Path("/usr/bin") / name)
+            yield root
+
+    def binary(self, root, engine):
+        return str(root / "hemlock-agent") if engine == "hemlock" else str(RUST)
+
+    def run_failure(self, engine, env, *, expect_exit=True):
+        with self.lab() as root:
+            port = available_port()
+            base = {"HOME": str(root / "home"), "PATH": str(root / "bin"), "LANG": "C",
+                    "WITCHGRID_CP_URL": "http://127.0.0.1:9",
+                    "WITCHGRID_AGENT_URL": f"http://127.0.0.1:{port}",
+                    "WITCHGRID_AGENT_HOST": "127.0.0.1", "WITCHGRID_AGENT_PORT": str(port)}
+            for key, value in env.items():
+                if value is None:
+                    base.pop(key, None)
+                else:
+                    base[key] = value
+            log = root / "log"
+            with log.open("wb") as out:
+                proc = subprocess.Popen([self.binary(root, engine)], cwd=root / "cwd", env=base,
+                                        stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+            code = wait_exit(proc)
+            if code is None:
+                proc.kill()
+                proc.wait()
+            return {"exit": code, "log": log.read_text(errors="replace"),
+                    "files": tree_files(root / "home") + tree_files(root / "cwd")}
+
+    def test_missing_required_urls_exit_1_before_side_effects(self):
+        for key in ("WITCHGRID_CP_URL", "WITCHGRID_AGENT_URL"):
+            for value in (None, ""):
+                results = {}
+                for engine in ("hemlock", "rust"):
+                    with self.subTest(key=key, unset=value is None, engine=engine):
+                        results[engine] = result = self.run_failure(engine, {key: value})
+                        self.assertIn(f"[agent] missing required env var: {key}", result["log"])
+                self.assertEqual(results["hemlock"]["exit"], 1)
+                self.assertEqual(results["rust"]["exit"], 1)
+                self.assertEqual(results["hemlock"]["files"], [])
+                self.assertEqual(results["rust"]["files"], [])
+
+    def test_unparseable_port_and_heartbeat_exit_1(self):
+        for key, value in (("WITCHGRID_AGENT_PORT", "abc"), ("WITCHGRID_HEARTBEAT_SECONDS", "abc")):
+            with self.subTest(key=key):
+                hemlock = self.run_failure("hemlock", {key: value})
+                rust = self.run_failure("rust", {key: value})
+                self.assertEqual((hemlock["exit"], rust["exit"]), (1, 1))
+                self.assertIn("Cannot parse 'abc' as integer", hemlock["log"])
+                self.assertEqual((hemlock["files"], rust["files"]), ([], []))
+
+    def test_values_the_release_mishandles_fail_clearly_in_rust(self):
+        # Decided difference: v0.9.7 throws on a non-IP host only after it
+        # created the DB and registered; Rust exits 1 before any side effect.
+        hemlock = self.run_failure("hemlock", {"WITCHGRID_AGENT_HOST": "localhost"})
+        self.assertEqual(hemlock["exit"], 1)
+        self.assertIn("Invalid IP address: localhost", hemlock["log"])
+        self.assertIn("witchgrid-agent.db", hemlock["files"])
+        rust = self.run_failure("rust", {"WITCHGRID_AGENT_HOST": "localhost"})
+        self.assertEqual((rust["exit"], rust["files"]), (1, []))
+        self.assertIn("Invalid IP address: localhost", rust["log"])
+        # Decided difference: v0.9.7 binds an out-of-range port truncated to
+        # 16 bits (65536 + P listens on P); Rust refuses it.
+        with fixture() as lab:
+            port = available_port()
+            lab.agent_port = port
+            env = lab.env() | {"WITCHGRID_CP_URL": f"http://127.0.0.1:{lab.cp_port}",
+                               "WITCHGRID_AGENT_URL": f"http://127.0.0.1:{port}",
+                               "WITCHGRID_AGENT_HOST": "127.0.0.1",
+                               "WITCHGRID_AGENT_PORT": str(65536 + port),
+                               "WITCHGRID_DATA_DIR": str(lab.root / "state"),
+                               "WITCHGRID_LOCAL_SERVICES": str(lab.root / "declarations"),
+                               "WITCHGRID_MODEL_DIR": str(lab.root / "models"),
+                               "WITCHGRID_HEARTBEAT_SECONDS": "120"}
+            with (lab.root / "truncated.log").open("wb") as log:
+                lab.owner = subprocess.Popen([lab.oracle], env=env, cwd=lab.root,
+                                             stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            deadline(lambda: lab.call("GET", "/healthz")[0] == 200)
+            lab.handoff()
+        rust = self.run_failure("rust", {"WITCHGRID_AGENT_PORT": "70000"})
+        self.assertEqual((rust["exit"], rust["files"]), (1, []))
+        self.assertIn("WITCHGRID_AGENT_PORT 70000 is not 0-65535", rust["log"])
+        # Decided difference: a zero heartbeat makes v0.9.7 POST /register in
+        # a busy loop; Rust refuses it at startup.
+        with fixture() as lab:
+            lab.agent("hemlock", heartbeat_seconds=0)
+            time.sleep(1.5)
+            # One boot POST plus back-to-back heartbeats (30 s apart by default).
+            self.assertGreater(len(lab.server.registrations), 5)
+        rust = self.run_failure("rust", {"WITCHGRID_HEARTBEAT_SECONDS": "0"})
+        self.assertEqual((rust["exit"], rust["files"]), (1, []))
+
+    def run_netns(self, root, engine, env, *, cwd="cwd"):
+        spec = {"binary": self.binary(root, engine), "cwd": str(root / cwd),
+                "var_lib": str(root / "var-lib"), "path": str(root / "bin"),
+                "log": str(root / f"{engine}.log"), "env": env}
+        result = subprocess.run(
+            ["/usr/bin/unshare", "--user", "--map-root-user", "--net", "--mount",
+             sys.executable, "-I", str(Path(__file__).resolve()), NETNS_CHILD],
+            input=json.dumps(spec), capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            raise AssertionError(f"netns child failed: {result.stderr[-3000:]}\n"
+                                 f"{Path(spec['log']).read_text(errors='replace')[-3000:]}")
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def compare_netns(self, env_for, check):
+        """Run each runtime in its own private netns on fresh dirs; return
+        results with the temp root replaced by <root> (it differs per run)."""
+        results = {}
+        for engine in ("hemlock", "rust"):
+            with self.lab() as root:
+                env = env_for(root)
+                extra_setup = env.pop("__setup__", None)
+                if extra_setup:
+                    extra_setup(root)
+                result = self.run_netns(root, engine, env)
+                files = {name: tree_files(root / name) for name in ("home", "cwd", "var-lib")}
+                text = json.dumps({"result": result, "files": files}).replace(str(root), "<root>")
+                results[engine] = json.loads(text)
+        check(results)
+        return results
+
+    def assert_rust_extra_files(self, results):
+        # Rust's single-writer lock file sits next to the DB; it is the only
+        # file Rust adds (the release has no lock).
+        for name in ("home", "cwd", "var-lib"):
+            rust = [f for f in results["rust"]["files"][name] if not f.endswith("rust-agent.lock")]
+            self.assertEqual(rust, results["hemlock"]["files"][name], name)
+
+    def test_defaults_in_a_private_netns(self):
+        def env_for(root):
+            return {"HOME": str(root / "home")}
+
+        def check(results):
+            for engine in ("hemlock", "rust"):
+                result = results[engine]["result"]
+                self.assertEqual(result["healthz"], [200, {"status": "ok"}])
+                self.assertEqual(result["registration"],
+                                 {"node_id": FAKE_HOSTNAME, "hostname": FAKE_HOSTNAME,
+                                  "agent_url": "http://127.0.0.1:8766"})
+                self.assertEqual(result["scan_dirs"]["canonical"], "<root>/home/.witchgrid/models")
+                self.assertEqual(result["scan_dirs"]["extra"], [])
+                files = results[engine]["files"]
+                self.assertIn("witchgrid-agent.db", files["cwd"])
+                self.assertIn(".witchgrid/models", files["home"])
+            self.assertEqual(results["hemlock"]["result"]["scan_dirs"], results["rust"]["result"]["scan_dirs"])
+            self.assertIn("rust-agent.lock", results["rust"]["files"]["cwd"])
+            self.assert_rust_extra_files(results)
+
+        self.compare_netns(env_for, check)
+
+    def test_empty_home_falls_back_to_var_lib(self):
+        def env_for(root):
+            decl = root / "var-lib/witchgrid/local-services"
+            def setup(root):
+                decl.mkdir(parents=True)
+                write_declaration(decl, root / "cwd")
+            return {"HOME": "", "__setup__": setup}
+
+        def check(results):
+            for engine in ("hemlock", "rust"):
+                result = results[engine]["result"]
+                self.assertEqual(result["scan_dirs"]["canonical"], "/var/lib/witchgrid/models", engine)
+                self.assertEqual(result["local"], ["fake"])
+                self.assertEqual(result["local_registered"], ["fake"])
+                self.assertIn("witchgrid/models", results[engine]["files"]["var-lib"])
+                self.assertEqual(results[engine]["files"]["home"], [])
+            self.assert_rust_extra_files(results)
+
+        self.compare_netns(env_for, check)
+
+    def test_relative_paths_and_extra_dirs(self):
+        def env_for(root):
+            def setup(root):
+                (root / "cwd/rel/ls").mkdir(parents=True)
+                write_declaration(root / "cwd/rel/ls", root / "cwd")
+            return {"HOME": str(root / "home"), "WITCHGRID_DATA_DIR": "rel/data//",
+                    "WITCHGRID_MODEL_DIR": "rel/models", "WITCHGRID_LOCAL_SERVICES": "rel/ls",
+                    "WITCHGRID_MODEL_DIRS_EXTRA": " x : :/abs/extra:", "WITCHGRID_NODE_ID": "explicit-node",
+                    "__setup__": setup}
+
+        def check(results):
+            hemlock, rust = results["hemlock"]["result"], results["rust"]["result"]
+            for result in (hemlock, rust):
+                self.assertEqual(result["registration"]["node_id"], "explicit-node")
+                self.assertEqual(result["registration"]["hostname"], FAKE_HOSTNAME)
+                self.assertEqual(result["local"], ["fake"])
+            # Same directories: the DB lands in CWD/rel/data, the canonical dir
+            # is created under CWD in both runtimes.
+            for engine in ("hemlock", "rust"):
+                files = results[engine]["files"]["cwd"]
+                self.assertIn("rel/data/witchgrid-agent.db", files)
+                self.assertIn("rel/models", files)
+            self.assert_rust_extra_files(results)
+            # Decided difference: v0.9.7 keeps the relative spelling; Rust
+            # resolved it once against the startup CWD.
+            self.assertEqual(hemlock["scan_dirs"], {"canonical": "rel/models", "extra": ["x", "/abs/extra"]})
+            self.assertEqual(rust["scan_dirs"], {"canonical": "<root>/cwd/rel/models",
+                                                 "extra": ["<root>/cwd/x", "/abs/extra"]})
+
+        self.compare_netns(env_for, check)
+
+
+def write_declaration(directory, cwd):
+    path = directory / "fake.json"
+    path.write_text(json.dumps({
+        "name": "fake", "argv": [str(CRATE / "tests/fake_service.py"), "port={port}"],
+        "cwd": str(cwd), "port": 40999, "health_path": "/ready-test"}))  # declared, never spawned
+    path.chmod(0o600)
+    directory.chmod(0o700)
+
+
+def sqlite_dump(path):
+    """sqlite_master (with root pages) and every row of every table."""
+    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        master = db.execute("select type, name, tbl_name, rootpage, sql from sqlite_master order by rowid").fetchall()
+        rows = {}
+        for (name,) in db.execute("select name from sqlite_master where type = 'table' order by name"):
+            rows[name] = db.execute(f'select * from "{name}" order by rowid').fetchall()
+        columns = {name: [c[1] for c in db.execute(f"pragma table_info('{name}')")] for name in rows}
+        return {"master": master, "rows": rows, "columns": columns}
+
+
+def schema_history():
+    return {r["release"]: [s["sql"] for s in r["statements"]]
+            for r in json.loads(SCHEMA_HISTORY.read_text())["releases"]}
+
+
+# Unrelated state on every fixture DB: nothing either runtime manages or
+# prunes (terminal rows on unused ports 1 and 2, inside the history window).
+# Schemas before v0.7.0 have no `state` column: a row there migrates to
+# 'running', i.e. a desired service, not unrelated state, so those fixtures
+# carry only the unknown column and the other tables' rows.
+UNKNOWN_COLUMN = "alter table services add column operator_note text"
+UNRELATED_SERVICES = [
+    """insert into services (id, profile, model_path, pid, port, log_path, args_json, started_at,
+       state, operator_note) values ('whisper-history', 'audio', '/fixture/whisper.bin', 2147483000, 1,
+       '/fixture/w.log', '["whisper-server"]', '{hour_ago}', 'dead', 'operator kept this')""",
+    """insert into services (id, profile, model_path, pid, port, log_path, args_json, started_at,
+       state, profile_json) values ('piper-history', 'tts', '/fixture/voice.onnx', 2147483001, 2,
+       '/fixture/p.log', '["piper"]', '{two_hours_ago}', 'stopped', '{{"binary":"piper"}}')""",
+]
+UNRELATED_SETTINGS = [
+    "insert or replace into agent_settings (key, value) values ('operator:note', 'keep')",
+    "insert or replace into agent_settings (key, value) values ('auto_restart', 'false')",
+]
+UNRELATED_TRANSFERS = [
+    """insert into model_transfers (id, alias, source_kind, target_path, status, bytes_downloaded,
+       bytes_total, started_at, completed_at) values ('transfer-done', 'm', 'peer', '/fixture/m.gguf',
+       'complete', 7, 7, '2026-01-01 00:00:00', '2026-01-01 00:00:01')""",
+]
+UNRELATED_INSTALL = """insert into {table} (id, tag, flavor, source_url, target_dir, status, started_at,
+    completed_at) values ('install-done', 'b1', 'cpu', 'https://fixture.invalid/b1.zip', '/fixture/{table}',
+    'complete', '2026-01-01 00:00:00', '2026-01-01 00:00:09')"""
+
+
+class AgentDatabaseRelease(unittest.TestCase):
+    """Both runtimes on identical DBs: empty, release-created (v0.9.7 and the
+    earlier release ALTER chain), Rust-touched; plus a sequential handoff."""
+
+    def setUp(self):
+        # One recent time per test, inside the 7-day history window, so both
+        # runtimes see byte-identical fixture rows.
+        now = time.time()
+        self.times = {key: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now - hours * 3600))
+                      for key, hours in (("hour_ago", 1), ("two_hours_ago", 2))}
+
+    def stage(self, lab, statements):
+        path = lab.root / "state/witchgrid-agent.db"
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            for sql in statements:
+                if sql.startswith("PRAGMA"):
+                    db.execute(sql).fetchall()
+                else:
+                    db.execute(sql)
+            db.commit()
+            tables = {name for (name,) in db.execute("select name from sqlite_master where type='table'")}
+            columns = {c[1] for c in db.execute("pragma table_info('services')")}
+            extra = [UNKNOWN_COLUMN]
+            if "profile_json" in columns:
+                extra += [sql.format(**self.times) for sql in UNRELATED_SERVICES]
+            if "agent_settings" in tables:
+                extra += UNRELATED_SETTINGS
+            if "model_transfers" in tables:
+                extra += UNRELATED_TRANSFERS
+            extra += [UNRELATED_INSTALL.format(table=t) for t in sorted(tables) if t.endswith("_installs")]
+            for sql in extra:
+                db.execute(sql)
+            db.commit()
+
+    def boot_once(self, lab, engine):
+        lab.agent(engine, heartbeat_seconds=1)
+        before = len(lab.server.registrations)
+        deadline(lambda: len(lab.server.registrations) >= before + 1)  # one heartbeat
+        lab.handoff()
+        return sqlite_dump(lab.root / "state/witchgrid-agent.db")
+
+    def normalize(self, dump, lab):
+        # live:* hold this boot's catalog/scan snapshot (temp paths and, for
+        # caps, each runtime's JSON spelling of the same empty probes); the
+        # values are compared by the catalog classes. Here: present or not.
+        text = json.dumps(dump["rows"]).replace(str(lab.root), "<root>")
+        rows = json.loads(text)
+        rows["agent_settings"] = [[k, "<live>" if k.startswith("live:") else v]
+                                  for k, v in rows.get("agent_settings", [])]
+        return {"master": [list(m) for m in dump["master"]], "rows": rows, "columns": dump["columns"]}
+
+    def run_case(self, statements):
+        out = {}
+        for engine in ("hemlock", "rust"):
+            with fixture() as lab:
+                if statements is not None:
+                    self.stage(lab, statements)
+                before = sqlite_dump(lab.root / "state/witchgrid-agent.db") if statements is not None else None
+                out[engine] = (before, self.normalize(self.boot_once(lab, engine), lab))
+        return out
+
+    def assert_equal_except_identity(self, results, label):
+        hemlock, rust = results["hemlock"][1], results["rust"][1]
+        identity = [m for m in rust["master"] if "rust_local_identity" in m[2]]
+        # The additive Rust table (and its primary-key index) is the only
+        # schema difference, and it is created after every release table.
+        self.assertEqual([m[1] for m in identity], ["rust_local_identity", "sqlite_autoindex_rust_local_identity_1"])
+        self.assertEqual(rust["master"][:len(hemlock["master"])], hemlock["master"], label)
+        self.assertEqual(len(rust["master"]), len(hemlock["master"]) + 2, label)
+        self.assertEqual(rust["rows"].pop("rust_local_identity"), [])
+        rust["columns"].pop("rust_local_identity")
+        self.assertEqual(rust["rows"], hemlock["rows"], label)
+        self.assertEqual(rust["columns"], hemlock["columns"], label)
+
+    def assert_retained(self, results, label):
+        # Every pre-existing row keeps its values in its original columns.
+        for engine in ("hemlock", "rust"):
+            before, (after) = results[engine][0], results[engine][1]
+            for table, rows in before["rows"].items():
+                now = after["rows"][table]
+                for old in rows:
+                    old = json.loads(json.dumps(old))
+                    matching = [row for row in now if row[:len(old)] == old]
+                    self.assertTrue(matching, f"{label} {engine}: {table} lost {old}")
+
+    def test_empty_and_release_created_databases(self):
+        history = schema_history()
+        with self.subTest(db="empty"):
+            results = self.run_case(None)
+            self.assert_equal_except_identity(results, "empty")
+            self.assertEqual(results["rust"][1]["rows"]["agent_settings"][:2],
+                             [["auto_restart", "true"], ["node_id", NODE]])
+        for release in ("v0.1.0", "v0.5.0", "v0.7.0", "v0.8.0", "v0.9.4", "v0.9.7", "rust-prototype-2dcb162"):
+            with self.subTest(db=release):
+                results = self.run_case(history[release])
+                if release == "rust-prototype-2dcb162":
+                    # Its services/agent_settings/identity SQL text is the old
+                    # prototype's; both runtimes keep it (CREATE IF NOT EXISTS).
+                    hemlock, rust = results["hemlock"][1], results["rust"][1]
+                    self.assertEqual(rust["master"], hemlock["master"])
+                    self.assertEqual(rust["rows"], hemlock["rows"])
+                else:
+                    self.assert_equal_except_identity(results, release)
+                self.assert_retained(results, release)
+                columns = results["rust"][1]["columns"]["services"]
+                self.assertIn("operator_note", columns)
+                if release not in ("v0.1.0", "v0.5.0"):
+                    rows = results["rust"][1]["rows"]
+                    note = [r for r in rows["services"] if r[0] == "whisper-history"][0]
+                    self.assertIn("operator kept this", note)
+
+    def test_rust_touched_database_and_sequential_handoff(self):
+        history = schema_history()
+        with fixture() as lab:
+            self.stage(lab, history["v0.8.0"])
+            dumps = []
+            for engine in ("hemlock", "rust", "hemlock", "rust"):
+                lab.agent(engine, heartbeat_seconds=1)
+                self.assertEqual(lab.call("GET", "/healthz"), (200, {"status": "ok"}))
+                # Unrelated rows are listed by neither and survive each owner.
+                self.assertEqual(lab.call("GET", "/services"), (200, []))
+                self.assertEqual(lab.call("GET", "/settings"), (200, {"auto_restart": False}))
+                lab.handoff()
+                dumps.append(self.normalize(sqlite_dump(lab.root / "state/witchgrid-agent.db"), lab))
+            for dump in dumps:
+                services = {r[0]: r for r in dump["rows"]["services"]}
+                self.assertEqual(sorted(services), ["piper-history", "whisper-history"])
+                self.assertIn("operator kept this", services["whisper-history"])
+                self.assertIn(["operator:note", "keep"], dump["rows"]["agent_settings"])
+                self.assertEqual(len(dump["rows"]["model_transfers"]), 1)
+            # Rust adds only its identity table; v0.9.7 then boots on the DB
+            # Rust touched and leaves it exactly as Rust left it, and back.
+            rust_only = [m for m in dumps[1]["master"] if m not in dumps[0]["master"]]
+            self.assertEqual([m[1] for m in rust_only],
+                             ["rust_local_identity", "sqlite_autoindex_rust_local_identity_1"])
+            self.assertEqual(dumps[1]["rows"] | {"rust_local_identity": []}, dumps[1]["rows"])
+            self.assertEqual({k: v for k, v in dumps[1]["rows"].items() if k != "rust_local_identity"},
+                             dumps[0]["rows"])
+            self.assertEqual(dumps[2], dumps[1])
+            self.assertEqual(dumps[3], dumps[1])
+        # A DB the Rust agent created, booted by each runtime.
+        out = {}
+        for engine in ("hemlock", "rust"):
+            with fixture() as lab:
+                self.boot_once(lab, "rust")
+                before = sqlite_dump(lab.root / "state/witchgrid-agent.db")
+                out[engine] = (before, self.normalize(self.boot_once(lab, engine), lab))
+        self.assertEqual(out["hemlock"][1]["master"], out["rust"][1]["master"])
+        self.assertEqual(out["hemlock"][1]["rows"], out["rust"][1]["rows"])
+
+
+def raw_exchange(port, data, *, half_close=False, timeout=6, settle=0.0):
+    """Send raw bytes and read to EOF. Returns (status line or a transport
+    outcome, headers dict, body)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
+        try:
+            conn.sendall(data)
+        except (BrokenPipeError, ConnectionResetError):
+            return "reset during send", {}, b""
+        if settle:
+            time.sleep(settle)
+        if half_close:
+            conn.shutdown(socket.SHUT_WR)
+        out = b""
+        try:
+            while chunk := conn.recv(65536):
+                out += chunk
+        except ConnectionResetError:
+            if not out:
+                return "reset", {}, b""
+        except socket.timeout:
+            return "timeout", {}, out
+    if not out:
+        return "closed", {}, b""
+    head, _, body = out.partition(b"\r\n\r\n")
+    line, *fields = head.decode("latin-1").split("\r\n")
+    headers = {}
+    for field in fields:
+        name, _, value = field.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    return line, headers, body
+
+
+def raw_request(method, target, headers=(), body=b""):
+    lines = [f"{method} {target} HTTP/1.1", "Host: 127.0.0.1"]
+    lines += [f"{k}: {v}" for k, v in headers]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
+JSON_CT = ("Content-Type", "application/json")
+
+
+class HttpEnvelopeRelease(unittest.TestCase):
+    """401, error texts, limits, framing, disconnects and concurrency, on the
+    wire against both runtimes."""
+
+    def settings(self, lab, auth=None):
+        response, body = exchange(lab.agent_port, "GET", "/settings", authorization=auth)
+        return json.loads(body)["auto_restart"]
+
+    def test_unauthorized_status_line_headers_and_body(self):
+        secret = secrets.token_hex(24)
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture(secret=secret) as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                for method, target, body in (("GET", "/settings", b""), ("POST", "/services", b"{}"),
+                                             ("GET", "/models/m/blob", b""), ("GET", "/models/transfers", b"")):
+                    line, headers, data = raw_exchange(lab.agent_port, raw_request(
+                        method, target, [JSON_CT, ("Content-Length", len(body))], body))
+                    self.assertEqual(line, "HTTP/1.1 401 OK", target)  # release status_text falls back to OK
+                    self.assertEqual(data, b'{"error":"unauthorized"}')
+                    expected = {"content-type": "application/json", "www-authenticate": 'Bearer realm="witchgrid"',
+                                "content-length": "24", "connection": "close"}
+                    if engine == "rust":
+                        # Kept: RFC 9110 requires an origin server with a clock to send Date.
+                        self.assertRegex(headers.pop("date"), r"^[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} ")
+                    self.assertEqual(headers, expected)
+
+    def test_error_texts_and_uncaught_handler_errors(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                self.assertEqual(lab.call("POST", "/services", {"profile": {}}),
+                                 (400, {"error": "profile+model required (CP must inline profile object since v0.7)"}))
+                self.assertEqual(lab.call("POST", "/services/stop", {"id": "no-such-service"}),
+                                 (404, {"error": "not found"}))
+                # An uncaught failure inside a handler: the services table is gone.
+                with contextlib.closing(sqlite3.connect(lab.root / "state/witchgrid-agent.db", timeout=5)) as db:
+                    db.execute("alter table services rename to services_moved")
+                    db.commit()
+                line, headers, body = raw_exchange(lab.agent_port, raw_request("GET", "/services"))
+                self.assertEqual(line, "HTTP/1.1 500 Internal Server Error")
+                self.assertEqual(body, b'{"error":"internal"}')
+                self.assertEqual(headers["content-type"], "application/json")
+                with contextlib.closing(sqlite3.connect(lab.root / "state/witchgrid-agent.db", timeout=5)) as db:
+                    db.execute("alter table services_moved rename to services")
+                    db.commit()
+                lab.handoff()
+                self.assertIn("[error] ", lab.logs[-1].read_text(errors="replace"))
+
+    def test_header_limits(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                ok = raw_exchange(lab.agent_port, raw_request("GET", "/healthz", [("X-Pad", "a" * 65536)]))
+                self.assertEqual((ok[0], ok[2]), ("HTTP/1.1 200 OK", b'{"status":"ok"}'))
+                big = raw_exchange(lab.agent_port, raw_request("GET", "/healthz", [("X-Pad", "a" * 1048576)]))
+                many = raw_exchange(lab.agent_port, raw_request("GET", "/healthz",
+                                                                [(f"X-{i}", "v") for i in range(200)]))
+                if engine == "hemlock":
+                    # Unbounded header reads: 1 MiB and 200 fields are accepted.
+                    self.assertEqual(big[0], "HTTP/1.1 200 OK")
+                    self.assertEqual(many[0], "HTTP/1.1 200 OK")
+                else:
+                    # Kept: Hyper bounds the header buffer and field count.
+                    self.assertEqual(big[0], "HTTP/1.1 431 Request Header Fields Too Large")
+                    self.assertEqual(many[0], "HTTP/1.1 431 Request Header Fields Too Large")
+
+    def test_body_framing_and_limits(self):
+        restart = b'{"auto_restart":false}'
+        big = restart.ljust(3 * 1048576)
+        cases = (
+            ("bad", [("Content-Length", "abc")], restart),
+            ("negative", [("Content-Length", "-5")], restart),
+            ("missing", [], restart),
+            ("duplicate", [("Content-Length", "22"), ("Content-Length", "23")], restart + b" "),
+            ("chunked", [("Transfer-Encoding", "chunked")], b"16\r\n" + restart + b"\r\n0\r\n\r\n"),
+            ("3MiB", [("Content-Length", str(len(big)))], big),
+        )
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                status, applied, bodies = {}, {}, {}
+                for name, headers, body in cases:
+                    self.assertEqual(lab.call("PUT", "/settings", {"auto_restart": True})[0], 200)
+                    line, _, data = raw_exchange(lab.agent_port, raw_request("PUT", "/settings", [JSON_CT] + headers, body))
+                    status[name], bodies[name] = line, data
+                    applied[name] = not self.settings(lab)
+                if engine == "hemlock":
+                    # The release's parser: i32("abc") throws (connection closed
+                    # without a response), a negative or missing length reads no
+                    # body, the last duplicate length wins, chunked framing is
+                    # ignored, and one short recv of the 3 MiB body yields the
+                    # JSON object plus padding, which it then applies.
+                    self.assertEqual(status["bad"], "reset")
+                    self.assertEqual(status["negative"], "HTTP/1.1 400 Bad Request")
+                    self.assertEqual(status["missing"], "HTTP/1.1 400 Bad Request")
+                    self.assertEqual(status["duplicate"], "HTTP/1.1 200 OK")
+                    self.assertEqual(status["chunked"], "HTTP/1.1 400 Bad Request")
+                    self.assertEqual(bodies["chunked"], b'{"error":"bad json"}')
+                    self.assertEqual(applied, {"bad": False, "negative": False, "missing": False,
+                                               "duplicate": True, "chunked": False, "3MiB": True})
+                else:
+                    # Kept: Hyper rejects unparseable or conflicting framing
+                    # before any handler, decodes chunked bodies, and the JSON
+                    # extractor caps bodies at 2 MiB.
+                    self.assertEqual(status["bad"], "HTTP/1.1 400 Bad Request")
+                    self.assertEqual(status["negative"], "HTTP/1.1 400 Bad Request")
+                    self.assertEqual(status["missing"], "HTTP/1.1 400 Bad Request")
+                    self.assertEqual(status["duplicate"], "HTTP/1.1 400 Bad Request")
+                    self.assertEqual(status["chunked"], "HTTP/1.1 200 OK")
+                    self.assertEqual(applied, {"bad": False, "negative": False, "missing": False,
+                                               "duplicate": False, "chunked": True, "3MiB": False})
+                self.assertIn(status["3MiB"], ("reset", "reset during send", "closed",
+                                               "HTTP/1.1 400 Bad Request", "HTTP/1.1 413 Payload Too Large"))
+
+    def test_disconnect_mid_body_and_slow_clients(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                lab.call("PUT", "/settings", {"auto_restart": False})
+                # 21 of 100 announced bytes, then the client goes away.
+                partial = raw_request("PUT", "/settings", [JSON_CT, ("Content-Length", "100")],
+                                      b'{"auto_restart":true}')
+                with socket.create_connection(("127.0.0.1", lab.agent_port), timeout=4) as conn:
+                    conn.sendall(partial)
+                time.sleep(0.5)
+                # v0.9.7 applies the truncated prefix as the whole body; Rust
+                # never runs the handler on an incomplete body (kept).
+                self.assertEqual(self.settings(lab), engine == "hemlock")
+                # A client stalled mid-headers and one stalled mid-body hold
+                # their connections; others are served meanwhile, in both.
+                stalled = [socket.create_connection(("127.0.0.1", lab.agent_port), timeout=4) for _ in range(2)]
+                try:
+                    stalled[0].sendall(b"GET /healthz HTTP/1.1\r\nHost")
+                    stalled[1].sendall(raw_request("PUT", "/settings", [JSON_CT, ("Content-Length", "100")], b"{"))
+                    started = time.monotonic()
+                    self.assertEqual(lab.call("GET", "/healthz"), (200, {"status": "ok"}))
+                    self.assertEqual(lab.call("GET", "/services"), (200, []))
+                    self.assertLess(time.monotonic() - started, 2)
+                    # Neither runtime times out a client stalled mid-headers.
+                    stalled[0].settimeout(3)
+                    with self.assertRaises(socket.timeout):
+                        stalled[0].recv(1)
+                    stalled[1].settimeout(3)
+                    if engine == "hemlock":
+                        # One short read: it never waits for the announced
+                        # length and answers the 1-byte prefix at once.
+                        self.assertTrue(stalled[1].recv(128).startswith(b"HTTP/1.1 400 Bad Request\r\n"))
+                    else:
+                        # Kept: Rust waits for the whole announced body.
+                        with self.assertRaises(socket.timeout):
+                            stalled[1].recv(1)
+                finally:
+                    for conn in stalled:
+                        conn.close()
+
+    def test_requests_served_while_a_handler_blocks(self):
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                port = available_port()
+                lab.declare(port, "envelope", drain=3)
+                lab.agent("rust", workload_ports=(port,))
+                status, record = lab.call("POST", "/services", placement(port, []))
+                self.assertEqual(status, 201, record)
+                if engine == "hemlock":
+                    lab.handoff()
+                    lab.agent(engine, heartbeat_seconds=180, workload_ports=(port,))
+                lab.inspect(port)
+                outcome = {}
+
+                def stop():
+                    outcome["stop"] = request(lab.agent_port, "POST", "/services/stop",
+                                              {"id": record["id"], "grace_s": 10, "report": True}, timeout=20)
+
+                blocker = threading.Thread(target=stop)
+                blocker.start()
+                deadline(lambda: (lab.root / "work/draining").exists())
+                started = time.monotonic()
+                answers = [lab.call("GET", "/healthz"), lab.call("GET", "/settings")[0]]
+                listing = lab.call("GET", "/services")
+                elapsed = time.monotonic() - started
+                self.assertTrue(blocker.is_alive(), "stop must still be draining")
+                blocker.join(timeout=20)
+                self.assertEqual(answers, [(200, {"status": "ok"}), 200])
+                self.assertEqual(listing[0], 200)
+                self.assertLess(elapsed, 1.5)
+                self.assertEqual(outcome["stop"][0], 200)
+                self.assertTrue(outcome["stop"][1]["gone"])
+
+
 def enable_child_reaping():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
@@ -6275,5 +6990,8 @@ def enable_child_reaping():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == [NETNS_CHILD]:
+        print(json.dumps(netns_child(json.load(sys.stdin))))
+        sys.exit(0)
     enable_child_reaping()
     unittest.main(verbosity=2)
