@@ -73,13 +73,18 @@ pub fn model_dirs_from_env() -> io::Result<(String, Vec<String>)> {
             default_canonical(&home)?
         }
     };
-    let extra_dirs = env_string("WITCHGRID_MODEL_DIRS_EXTRA")?
+    let extra_dirs = split_paths(&env_string("WITCHGRID_MODEL_DIRS_EXTRA")?);
+    Ok((canonical, extra_dirs))
+}
+
+/// v0.9.7 `split_paths`: colon-separated, each part trimmed, empties dropped.
+pub fn split_paths(value: &str) -> Vec<String> {
+    value
         .split(':')
         .map(|path| path.trim_matches([' ', '\t', '\n', '\r']))
         .filter(|path| !path.is_empty())
         .map(str::to_owned)
-        .collect();
-    Ok((canonical, extra_dirs))
+        .collect()
 }
 
 fn env_string(key: &str) -> io::Result<String> {

@@ -22,7 +22,7 @@ pub use acquisition::{
 };
 pub use amd::{AmdCommandOutput, run_rocm_smi};
 pub use cmdline::{CmdlineReadError, MAX_CMDLINE_BYTES, read_cmdline};
-pub use config::{HardwareConfig, model_dirs_from_env};
+pub use config::{HardwareConfig, model_dirs_from_env, split_paths};
 pub use cpu_temp::read_cpu_temp;
 pub use df::run_df;
 pub use gpu_command::GpuCaptureError;

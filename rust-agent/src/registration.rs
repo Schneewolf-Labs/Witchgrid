@@ -1,13 +1,12 @@
+use crate::config::Config;
 use crate::{Result, Shared, run};
 use axum::body::Body;
-use axum::http::{HeaderValue, Request, header};
+use axum::http::{HeaderValue, Request, Uri, header};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
 use std::convert::Infallible;
-use std::env;
 use std::ffi::OsStr;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
@@ -30,15 +29,9 @@ pub fn heartbeat_interval(value: &OsStr) -> Result<Duration> {
         .ok_or_else(|| "WITCHGRID_HEARTBEAT_SECONDS must be a positive 32-bit integer".into())
 }
 
-// Accept only literal loopback origins. Build the destination from the
-// parsed address so the client never has to resolve a name or parse userinfo.
-fn loopback(url: &str) -> Option<SocketAddr> {
-    let addr: SocketAddr = url.strip_prefix("http://")?.parse().ok()?;
-    (addr.ip().is_loopback() && addr.port() != 0 && !url.contains('%')).then_some(addr)
-}
-
 pub struct Registration<E = Infallible> {
-    cp: SocketAddr,
+    /// `WITCHGRID_CP_URL + "/register"` (validated by `config`).
+    register: Uri,
     agent_url: String,
     hostname: String,
     credential: Option<(HeaderValue, String)>,
@@ -46,8 +39,8 @@ pub struct Registration<E = Infallible> {
 }
 
 impl Registration<Infallible> {
-    pub fn from_env() -> Result<Option<Self>> {
-        Self::from_env_with_hardware(None)
+    pub fn new(config: &Config, hostname: &str) -> Result<Self> {
+        Self::with_hardware(config, hostname, None)
     }
 
     // Boot and the periodic loop only accept infallible providers. A fallible
@@ -70,24 +63,13 @@ impl Registration<Infallible> {
 }
 
 impl<E> Registration<E> {
-    // The caller supplies the provider. Environment variables configure only
-    // the existing loopback transport and never enable hardware collection.
-    pub fn from_env_with_hardware(hardware: Option<HardwareSampler<E>>) -> Result<Option<Self>> {
-        let Some(cp_url) = env::var_os("WITCHGRID_CP_URL").filter(|s| !s.is_empty()) else {
-            return Ok(None); // Standalone offline mode.
-        };
-        let cp = cp_url.to_str().and_then(loopback).ok_or("invalid CP URL")?;
-        let agent_url = env::var("WITCHGRID_AGENT_URL")?;
-        loopback(&agent_url).ok_or("invalid agent URL")?;
-        let hostname = env::var("HOSTNAME").unwrap_or_default();
-        let hostname = match hostname.trim() {
-            "" => "unknown",
-            name => name,
-        }
-        .to_owned();
-        let credential = if let Some(secret) =
-            env::var_os("WITCHGRID_SHARED_SECRET").filter(|s| !s.is_empty())
-        {
+    /// The caller supplies the hardware provider (tests inject one).
+    pub fn with_hardware(
+        config: &Config,
+        hostname: &str,
+        hardware: Option<HardwareSampler<E>>,
+    ) -> Result<Self> {
+        let credential = if let Some(secret) = &config.secret {
             // An unrepresentable credential must never become an anonymous POST.
             let secret = secret.to_str().ok_or("invalid secret encoding")?;
             let mut bearer = HeaderValue::from_str(&format!("Bearer {secret}"))?;
@@ -96,13 +78,20 @@ impl<E> Registration<E> {
         } else {
             None
         };
-        Ok(Some(Self {
-            cp,
-            agent_url,
-            hostname,
+        Ok(Self {
+            register: config.register.clone(),
+            agent_url: config.agent_url.clone(),
+            hostname: hostname.to_owned(),
             credential,
             hardware,
-        }))
+        })
+    }
+
+    /// From the process environment (the ignored packaged-CP fixtures).
+    #[cfg(test)]
+    pub fn from_env_with_hardware(hardware: Option<HardwareSampler<E>>) -> Result<Self> {
+        let config = Config::from_env()?;
+        Self::with_hardware(&config, &crate::config::detect_hostname(), hardware)
     }
 
     async fn request(
@@ -123,8 +112,8 @@ impl<E> Registration<E> {
     fn build_request(&self, mut payload: Value) -> Result<Request<Body>> {
         payload["hostname"] = self.hostname.as_str().into();
         payload["agent_url"] = self.agent_url.as_str().into();
-        let mut request = Request::post(format!("http://{}/register", self.cp))
-            .header(header::CONTENT_TYPE, "application/json");
+        let mut request =
+            Request::post(self.register.clone()).header(header::CONTENT_TYPE, "application/json");
         if let Some((bearer, secret)) = &self.credential {
             request = request.header(header::AUTHORIZATION, bearer.clone());
             payload["_auth_token"] = secret.as_str().into();
@@ -136,7 +125,7 @@ impl<E> Registration<E> {
     /// transport failures retain their existing handling.
     pub async fn send_once(&mut self, payload: Option<Value>) -> std::result::Result<(), E> {
         let Some(request) = self.request(payload).await? else {
-            eprintln!("[register] cannot build loopback registration, continuing");
+            eprintln!("[register] cannot build the registration request, continuing");
             return Ok(());
         };
 
@@ -173,26 +162,20 @@ mod tests {
     }
 
     #[test]
-    fn only_literal_loopback_http_origins_with_ports_are_accepted() {
-        for url in ["http://127.0.0.1:8765", "http://[::1]:8765"] {
-            assert!(loopback(url).is_some());
-        }
-        for url in [
-            "http://127.0.0.1",
-            "http://127.0.0.1:0",
-            "http://localhost:8765",
-            "http://192.0.2.1:8765",
-            "http://[2001:db8::1]:8765",
-            "http://[::1%2]:8765",
-            "http://127.0.0.1:8765@example.com:80",
-            "http://user@127.0.0.1:8765",
-            "http://127.0.0.1:8765/path",
-            "http://127.0.0.1:8765?key=value",
-            "http://127.0.0.1:8765#fragment",
-            "https://127.0.0.1:8765",
-        ] {
-            assert!(loopback(url).is_none(), "{url}");
-        }
+    fn requests_target_the_configured_cp_url_with_both_credentials() {
+        // Any reachable http:// CP (LAN hosts included) as v0.9.7; config.rs
+        // rejects TLS, userinfo, queries and fragments at startup.
+        let config = crate::config::tests::config(&[
+            ("WITCHGRID_CP_URL", "http://cp.lan:8765/base"),
+            ("WITCHGRID_SHARED_SECRET", "s3cret"),
+        ]);
+        let registration = Registration::new(&config, "box").unwrap();
+        let request = registration
+            .build_request(serde_json::json!({"node_id": "n"}))
+            .unwrap();
+        assert_eq!(request.uri(), "http://cp.lan:8765/base/register");
+        assert_eq!(request.headers()[header::AUTHORIZATION], "Bearer s3cret");
+        assert!(request.headers()[header::AUTHORIZATION].is_sensitive());
     }
 
     #[cfg(target_os = "linux")]
@@ -285,11 +268,11 @@ mod tests {
         }
 
         fn registration<E>(
-            cp: SocketAddr,
+            cp: std::net::SocketAddr,
             hardware: Option<HardwareSampler<E>>,
         ) -> Registration<E> {
             Registration {
-                cp,
+                register: format!("http://{cp}/register").parse().unwrap(),
                 agent_url: "http://127.0.0.1:8766".into(),
                 hostname: "fixture".into(),
                 credential: None,
@@ -307,8 +290,9 @@ mod tests {
             for pair in expected.windows(2) {
                 assert_ne!(pair[0]["hardware"], pair[1]["hardware"]);
             }
-            let root = crate::absolute_env("WITCHGRID_DATA_DIR")
+            let root = crate::config::Config::from_env()
                 .unwrap()
+                .data_dir
                 .join("probes");
             fs::create_dir(&root).unwrap();
             let df = root.join("df");
@@ -348,7 +332,7 @@ exec ./bin/df "$1" "$3"
             (sampler, expected)
         }
 
-        fn fixture(cp: SocketAddr) -> (Registration, Vec<Value>) {
+        fn fixture(cp: std::net::SocketAddr) -> (Registration, Vec<Value>) {
             let (sampler, expected) = fixture_sampler();
             (registration(cp, Some(sampler)), expected)
         }
@@ -378,11 +362,11 @@ exec ./bin/df "$1" "$3"
             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
         }
 
-        fn failing_registration(cp: SocketAddr) -> Registration<HardwareError> {
+        fn failing_registration(cp: std::net::SocketAddr) -> Registration<HardwareError> {
             registration(
                 cp,
                 Some(Box::new(|| {
-                    let root = env::temp_dir().join("unused-after-ram-error");
+                    let root = std::env::temp_dir().join("unused-after-ram-error");
                     let inputs = HardwareInputs {
                         canonical: None,
                         scan_dirs: vec![],
@@ -464,7 +448,7 @@ exec ./bin/df "$1" "$3"
                 }
             };
             tokio::select! {
-                result = crate::run_agent(|| Ok(Some(registration))) => panic!("agent stopped: {result:?}"),
+                result = crate::run_agent(|_, _| Ok(registration)) => panic!("agent stopped: {result:?}"),
                 result = axum::serve(listener, cp) => panic!("fake CP stopped: {result:?}"),
                 result = timeout(Duration::from_secs(8), check_posts) => result.expect("boot and heartbeat POSTs"),
             }
@@ -474,8 +458,9 @@ exec ./bin/df "$1" "$3"
         #[ignore = "run_inventory_source.py --packaged-cp checks each snapshot before releasing the next"]
         async fn injected_hardware_registers_with_packaged_cp() {
             async fn checked(count: usize) {
-                let marker = crate::absolute_env("WITCHGRID_DATA_DIR")
+                let marker = crate::config::Config::from_env()
                     .unwrap()
+                    .data_dir
                     .join(format!("checked-{count}"));
                 while !marker.try_exists().unwrap() {
                     sleep(Duration::from_millis(20)).await;
@@ -498,11 +483,10 @@ exec ./bin/df "$1" "$3"
                     probe.await
                 })
             });
-            let registration = Registration::from_env_with_hardware(Some(gated))
-                .unwrap()
-                .expect("private loopback CP");
+            let registration =
+                Registration::from_env_with_hardware(Some(gated)).expect("private loopback CP");
             tokio::select! {
-                result = crate::run_agent(|| Ok(Some(registration))) => panic!("agent stopped: {result:?}"),
+                result = crate::run_agent(|_, _| Ok(registration)) => panic!("agent stopped: {result:?}"),
                 result = timeout(Duration::from_secs(30), checked(count)) => result.expect("CP registry checks"),
             }
         }

@@ -1,4 +1,5 @@
 mod auth;
+mod config;
 mod declaration;
 mod engine;
 mod installs;
@@ -27,9 +28,7 @@ use axum::routing::any;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use std::error::Error;
-use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use supervisor::{ApiError, Start, Stop, Supervisor};
@@ -175,58 +174,87 @@ async fn exact_dispatch(req: Request, next: middleware::Next) -> impl IntoRespon
     ([(header::CONNECTION, "close")], response)
 }
 
-fn absolute_env(key: &str) -> Result<PathBuf> {
-    let path = std::env::var_os(key)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{key} must be an absolute path"),
-            )
-        })?;
-    Ok(path)
-}
+const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    run_agent(registration::Registration::from_env).await
+    run_agent(registration::Registration::new).await
+}
+
+/// v0.9.7 `init_auth`: report the inbound auth posture once at boot.
+fn log_auth(config: &config::Config) {
+    match &config.secret {
+        Some(secret) => eprintln!(
+            "[auth] enabled ({}-char shared secret)",
+            secret.to_string_lossy().chars().count()
+        ),
+        None => eprintln!(
+            "[auth] DISABLED — WITCHGRID_SHARED_SECRET is unset, so every agent endpoint \
+             (spawn, stop, model pull/delete) is open to anyone who can reach this port. \
+             Set it on the CP and every agent.{}",
+            if config.host.is_loopback() {
+                ""
+            } else {
+                " The agent binds a non-loopback address."
+            }
+        ),
+    }
+}
+
+/// v0.9.7 `resolve_data_path` / `ensure_canonical_dir`: create if missing,
+/// log a failure and carry on (opening the DB then reports it).
+fn ensure_dir(what: &str, path: &std::path::Path) {
+    if !path.exists()
+        && let Err(error) = std::fs::create_dir_all(path)
+    {
+        eprintln!(
+            "[agent] could not create {what} {}: {error}",
+            path.display()
+        );
+    }
 }
 
 async fn run_agent(
-    registration: impl FnOnce() -> Result<Option<registration::Registration>>,
+    registration: impl FnOnce(&config::Config, &str) -> Result<registration::Registration>,
 ) -> Result<()> {
-    let home = absolute_env("HOME")?;
-    let data = absolute_env("WITCHGRID_DATA_DIR")?;
-    let declarations = absolute_env("WITCHGRID_LOCAL_SERVICES")?;
-    let node = std::env::var("WITCHGRID_NODE_ID")?;
-    if node.trim().is_empty() {
-        return Err("WITCHGRID_NODE_ID must be nonempty".into());
-    }
-    let host: IpAddr = std::env::var("WITCHGRID_AGENT_HOST")
-        .unwrap_or_else(|_| "127.0.0.1".to_owned())
-        .parse()?;
-    if !host.is_loopback() {
-        return Err("the offline prototype accepts only a loopback agent bind".into());
-    }
-    let port: u16 = std::env::var("WITCHGRID_AGENT_PORT")
-        .unwrap_or_else(|_| "0".to_owned())
-        .parse()?;
-    let heartbeat_interval = registration::heartbeat_interval(
-        &std::env::var_os("WITCHGRID_HEARTBEAT_SECONDS").unwrap_or_default(),
-    )?;
-    let mut registration = registration().unwrap_or_else(|_| {
-        eprintln!("[register] cannot build loopback registration, continuing");
-        None
-    });
+    eprintln!("[agent] witchgrid agent {VERSION}");
+    let config = config::Config::from_env().inspect_err(|error| {
+        if let config::ConfigError::Missing(name) = error {
+            eprintln!("[agent] missing required env var: {name}");
+        }
+    })?;
+    log_auth(&config);
+    // Nothing above forks, binds or writes: the preflight runs first.
     let capabilities = process::ProcessCapabilities::preflight()?;
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
+    let hostname = config::detect_hostname();
+    let node = config.node_id(&hostname);
+    let host = config.host;
+    let mut registration = registration(&config, &hostname).map_or_else(
+        |_| {
+            eprintln!("[register] cannot build the registration request, continuing");
+            None
+        },
+        Some,
+    );
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, config.port)).await?;
     let addr = listener.local_addr()?;
-    let (canonical, extra_dirs) = witchgrid_rust_agent::inventory::linux::model_dirs_from_env()?;
+    ensure_dir("WITCHGRID_DATA_DIR", &config.data_dir);
+    ensure_dir("canonical dir", std::path::Path::new(&config.canonical));
+    let db_path = config.db_path();
+    if !db_path.exists() {
+        eprintln!(
+            "[agent] creating NEW database at {} — if unexpected, check CWD or set WITCHGRID_DATA_DIR",
+            db_path.display()
+        );
+    }
+    let heartbeat_interval = config.heartbeat;
+    let canonical = config.canonical.clone();
+    let extra_dirs = config.extra_dirs.clone();
+    let home = config.home.clone();
     let mut agent = Supervisor::open(
         capabilities,
-        data,
-        declarations,
+        config.data_dir.clone(),
+        config.declarations.clone(),
         home.clone(),
         node,
         addr.port(),
@@ -243,6 +271,7 @@ async fn run_agent(
     let env_extra = extra_dirs.clone();
     agent.boot_catalog(engines, canonical, extra_dirs)?;
     if let Some(registration) = &mut registration {
+        eprintln!("[agent] registering with CP at {}", config.register);
         // v0.9.7 probes hardware with the environment's extras, then
         // measures VRAM and lists unmanaged GPU processes, before /register.
         let payload = match agent.registration() {
@@ -449,7 +478,9 @@ async fn run_agent(
             }
         }
     });
-    eprintln!("witchgrid Rust prototype listening on {addr}");
+    eprintln!("[agent] heartbeat every {}s", heartbeat_interval.as_secs());
+    eprintln!("[agent] sqlite ready: {}", db_path.display());
+    eprintln!("[http] listening on {addr}");
     axum::serve(listener, routes).await?;
     Ok(())
 }

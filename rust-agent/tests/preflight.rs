@@ -81,7 +81,13 @@ fn check_failure(name: &str, syscall: libc::c_long, errno: i32, check: &str, exi
         .env("HOME", &home)
         .env("WITCHGRID_DATA_DIR", &data)
         .env("WITCHGRID_LOCAL_SERVICES", &declarations)
-        .env("WITCHGRID_NODE_ID", "offline-preflight-test");
+        .env("WITCHGRID_NODE_ID", "offline-preflight-test")
+        // Required as in v0.9.7. The preflight fails before any socket, so
+        // neither URL is contacted; port 9 and loopback keep it inert anyway.
+        .env("WITCHGRID_CP_URL", "http://127.0.0.1:9")
+        .env("WITCHGRID_AGENT_URL", "http://127.0.0.1:9")
+        .env("WITCHGRID_AGENT_HOST", "127.0.0.1")
+        .env("WITCHGRID_AGENT_PORT", "0");
     // SAFETY: pre_exec only makes prctl syscalls on the child and reports the
     // OS errno on failure. The initialized BPF array stays alive and the
     // kernel copies it during PR_SET_SECCOMP.
