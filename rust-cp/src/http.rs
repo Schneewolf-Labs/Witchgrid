@@ -73,6 +73,20 @@ pub enum Handler {
     StopService,
     Resolve,
     Ready,
+    Spawn,
+    KillUnmanaged,
+    ServiceLog,
+    ListProfiles,
+    CreateProfile,
+    GetProfile,
+    UpdateProfile,
+    DeleteProfile,
+    ListAliases,
+    UpsertAlias,
+    DeleteAlias,
+    ModelDelete,
+    ScanDirs,
+    PlacementPreview,
     /// A v0.9.7 route that a later Rust slice owns.
     NotInSlice,
 }
@@ -118,11 +132,11 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/metrics", Read, NotInSlice),
     route("POST", "/mcp", Control, NotInSlice),
     route("GET", "/mcp", Control, NotInSlice),
-    route("POST", "/services", Control, NotInSlice),
+    route("POST", "/services", Control, Spawn),
     route("GET", "/services", Control, ListServices),
     route("POST", "/services/stop", Control, StopService),
-    route("POST", "/unmanaged/kill", Control, NotInSlice),
-    prefix("GET", "/services/log/", Read, NotInSlice),
+    route("POST", "/unmanaged/kill", Control, KillUnmanaged),
+    prefix("GET", "/services/log/", Read, ServiceLog),
     prefix("GET", "/resolve/", Read, Resolve),
     route("GET", "/", Public, NotInSlice),
     route("GET", "/catalog", Public, NotInSlice),
@@ -144,28 +158,28 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/api/state", Read, NotInSlice),
     prefix("GET", "/api/ready/", Read, Ready),
     route("GET", "/api/capabilities", Read, NotInSlice),
-    route("GET", "/api/profiles", Read, NotInSlice),
-    route("POST", "/api/profiles", Control, NotInSlice),
+    route("GET", "/api/profiles", Read, ListProfiles),
+    route("POST", "/api/profiles", Control, CreateProfile),
     route("GET", "/api/settings", Read, NotInSlice),
     route("GET", "/api/config", Read, NotInSlice),
     route("PUT", "/api/settings", Control, NotInSlice),
-    route("GET", "/api/profile-aliases", Read, NotInSlice),
-    route("PUT", "/api/profile-aliases", Control, NotInSlice),
-    prefix("DELETE", "/api/profile-aliases/", Control, NotInSlice),
-    prefix("GET", "/api/profiles/", Read, NotInSlice),
-    prefix("PUT", "/api/profiles/", Control, NotInSlice),
-    prefix("DELETE", "/api/profiles/", Control, NotInSlice),
+    route("GET", "/api/profile-aliases", Read, ListAliases),
+    route("PUT", "/api/profile-aliases", Control, UpsertAlias),
+    prefix("DELETE", "/api/profile-aliases/", Control, DeleteAlias),
+    prefix("GET", "/api/profiles/", Read, GetProfile),
+    prefix("PUT", "/api/profiles/", Control, UpdateProfile),
+    prefix("DELETE", "/api/profiles/", Control, DeleteProfile),
     route("GET", "/api/catalog", Read, NotInSlice),
     route("GET", "/ui/catalog", Read, NotInSlice),
     route("POST", "/models/distribute", Control, NotInSlice),
-    route("POST", "/models/delete", Control, NotInSlice),
-    route("POST", "/api/scan-dirs", Control, NotInSlice),
+    route("POST", "/models/delete", Control, ModelDelete),
+    route("POST", "/api/scan-dirs", Control, ScanDirs),
     route("POST", "/api/hf/search", Control, NotInSlice),
     route("POST", "/api/hf/files", Control, NotInSlice),
     route("POST", "/api/hf/card", Control, NotInSlice),
     route("POST", "/api/hf/discover", Control, NotInSlice),
     route("POST", "/models/pull_hf", Control, NotInSlice),
-    route("POST", "/api/placement_preview", Read, NotInSlice),
+    route("POST", "/api/placement_preview", Read, PlacementPreview),
     route("GET", "/api/layout", Read, NotInSlice),
     route("POST", "/api/layout/plan", Read, NotInSlice),
     route("POST", "/api/layout/apply", Control, NotInSlice),
@@ -210,33 +224,32 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         Register => crate::registry::register(app, req),
         ListNodes => crate::registry::list_nodes(app),
         PatchNode => crate::registry::patch_node(app, req),
-        NodeSubresource => Ok(node_subresource(req)),
+        NodeSubresource => crate::proxies::node_subresource(app, req).await,
         Health => Ok(crate::registry::health()),
         ListServices => crate::services::list_services(app).await,
         StopService => crate::services::stop_service(app, req).await,
         Resolve => crate::services::resolve(app, req).await,
         Ready => crate::services::ready(app, req).await,
+        Spawn => crate::placement::spawn(app, req).await,
+        KillUnmanaged => crate::proxies::kill_unmanaged(app, req).await,
+        ServiceLog => crate::proxies::service_log(app, req).await,
+        ListProfiles => crate::profiles::list_profiles(app),
+        CreateProfile => crate::profiles::create_profile(app, req),
+        GetProfile => crate::profiles::get_profile(app, req),
+        UpdateProfile => crate::profiles::update_profile(app, req),
+        DeleteProfile => crate::profiles::delete_profile(app, req).await,
+        ListAliases => crate::profiles::list_aliases(app),
+        UpsertAlias => crate::profiles::upsert_alias(app, req),
+        DeleteAlias => crate::profiles::delete_alias(app, req),
+        ModelDelete => crate::proxies::model_delete(app, req).await,
+        ScanDirs => crate::proxies::scan_dirs(app, req).await,
+        PlacementPreview => crate::placement::preview(app, req),
         NotInSlice => Ok(not_in_slice(route)),
     };
     result.unwrap_or_else(|Internal(error)| {
         eprintln!("[error] {} {}: {}", req.method, req.path, error);
         Reply::internal()
     })
-}
-
-/// `/api/nodes/{id}/...` for non-PATCH methods. The release proxies
-/// `/llama_cpp/` and `/auto-restart` to the agent; those are later slices.
-fn node_subresource(req: &Req) -> Reply {
-    if req.path.contains("/llama_cpp/") || req.path.contains("/auto-restart") {
-        return Reply::value(
-            501,
-            &serde_json::json!({
-                "error": "not implemented in witchgrid-rust-cp",
-                "route": req.path,
-            }),
-        );
-    }
-    Reply::not_found()
 }
 
 fn not_in_slice(route: &Route) -> Reply {
@@ -292,10 +305,15 @@ pub fn into_response(reply: Reply) -> Response<Body> {
             builder = builder.header(name.as_str(), value);
         }
     }
-    builder
-        .header("connection", "close")
-        .body(Body::from(reply.body))
-        .expect("valid response parts")
+    let builder = builder.header("connection", "close");
+    match builder.body(Body::from(reply.body)) {
+        Ok(response) => response,
+        Err(_) => {
+            let mut response = Response::new(Body::from(r#"{"error":"internal"}"#));
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            response
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,1245 @@
+//! Spawn and placement, following v0.9.7 `cp/cp.hml`: `handle_spawn_proxy`,
+//! `handle_placement_preview` and their helpers (`pick_gpu_subset`,
+//! `pick_placement_via_alias`, `pick_placement`, `gpu_free_mb`,
+//! `shared_join_cost_mb`, `find_shared_join`, `local_decl_on_node`,
+//! `pick_placement_local`, `extract_port`, `port_free_on_agent`,
+//! `pick_port`, `resolve_device`, `is_valid_device`, `apply_device`,
+//! `device_label`).
+//!
+//! The profile forwarded to the agent is kept as an ordered
+//! [`HValue`] (stored member order, `intent.gpu_layers` rewritten in
+//! place), because the agent renders argv in `intent` order. Placement
+//! logic reads a serde view of the same value.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+
+use rusqlite::Connection;
+use rusqlite::types::Value as Sql;
+use serde_json::{Map, Value, json};
+
+use crate::App;
+use crate::gguf;
+use crate::hjson::HValue;
+use crate::http::{Reply, Req};
+use crate::hval::{self, HResult, Internal, bind, concat, opt, req as field};
+use crate::lora_share;
+use crate::profiles::{fetch_profile_by_name, parse_body};
+use crate::registry::{list_all_agents, lookup_agent, node_is_live};
+use crate::rpc;
+
+const MULTI_GPU_OVERHEAD_FRACTION: f64 = 0.10;
+const SHARED_LORA_DEFAULT_MB: f64 = 512.0;
+const PORT_PROBE_MAX_ATTEMPTS: usize = 50;
+/// Above this many GPUs on one node, `pick_gpu_subset` uses an equivalent
+/// selection instead of enumerating every bitmask (2^n).
+const EXHAUSTIVE_GPU_LIMIT: usize = 16;
+
+/// A placement decision.
+#[derive(Debug, Clone)]
+pub struct Pick {
+    pub node_id: Value,
+    pub agent_url: String,
+    pub gpu_indices: Value,
+    pub tensor_split: Value,
+    pub est_mb: Value,
+    pub model_path: Value,
+    pub decl: Value,
+}
+
+fn rows(db: &Connection, sql: &str, params: Vec<Sql>) -> HResult<Vec<Value>> {
+    let mut statement = db.prepare(sql)?;
+    let names: Vec<String> = statement
+        .column_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let out = statement
+        .query_map(rusqlite::params_from_iter(params), |row| {
+            let mut map = Map::new();
+            for (i, name) in names.iter().enumerate() {
+                map.insert(name.clone(), hval::from_sql(row.get::<_, Sql>(i)?));
+            }
+            Ok(Value::Object(map))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(out)
+}
+
+fn stale_window(app: &App) -> Sql {
+    Sql::Text(format!("-{} seconds", app.config.stale_node_seconds))
+}
+
+/// `parse(text)` of a stored JSON column into a serde view.
+fn parse_json(text: &Value) -> HResult<Value> {
+    Ok(parse_body(text.as_str().unwrap_or(""))?.1)
+}
+
+/// Hemlock `==` between two scalars: numbers compare by value.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        _ => a == b,
+    }
+}
+
+fn number(value: &Value) -> HResult<f64> {
+    value
+        .as_f64()
+        .ok_or_else(|| Internal("arithmetic on a non-number".into()))
+}
+
+fn f64_value(x: f64) -> Value {
+    serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number)
+}
+
+/// `profile?.intent?.gpu_layers`.
+fn gpu_layers(profile: &Value) -> HResult<Option<Value>> {
+    Ok(match opt(profile, "intent")? {
+        Some(intent) => opt(intent, "gpu_layers")?.cloned(),
+        None => None,
+    })
+}
+
+fn is_zero(value: Option<&Value>) -> bool {
+    matches!(value, Some(Value::Number(n)) if n.as_f64() == Some(0.0))
+}
+
+fn as_list(value: &Value) -> HResult<&Vec<Value>> {
+    match value {
+        Value::Array(items) => Ok(items),
+        _ => Err(Internal("expected a list".into())),
+    }
+}
+
+/// `"" + v` for a value that may be absent (`null`).
+fn concat_or_null(value: Option<&Value>) -> String {
+    value.map_or_else(|| "null".to_owned(), concat)
+}
+
+// ── GPU subset ────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subset {
+    pub indices: Vec<Value>,
+    pub tensor_split: Vec<Value>,
+}
+
+/// `pick_gpu_subset(gpus, needed_mb)`: the smallest set of GPUs whose free
+/// memory covers `needed_mb` + 10%; within a size, the largest total, and
+/// on a tie the first in bitmask order.
+pub fn pick_gpu_subset(gpus: &Value, needed_mb: f64) -> HResult<Option<Subset>> {
+    let list = as_list(gpus)?;
+    let n = list.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    // Every GPU's fields are read on the first pass of the release loop.
+    let mut entries = Vec::with_capacity(n);
+    for g in list {
+        let index = field(g, "index")?.clone();
+        let free = field(g, "free_mb")?.clone();
+        entries.push((index, free.clone(), number(&free)?.trunc()));
+    }
+    let needed = needed_mb * (1.0 + MULTI_GPU_OVERHEAD_FRACTION);
+    let chosen = if n <= EXHAUSTIVE_GPU_LIMIT {
+        exhaustive(&entries, needed)
+    } else {
+        greedy(&entries, needed)
+    };
+    Ok(chosen.map(|bits| Subset {
+        indices: bits.iter().map(|&i| entries[i].0.clone()).collect(),
+        tensor_split: bits.iter().map(|&i| entries[i].1.clone()).collect(),
+    }))
+}
+
+fn exhaustive(entries: &[(Value, Value, f64)], needed: f64) -> Option<Vec<usize>> {
+    let n = entries.len();
+    for size in 1..=n {
+        let mut best: Option<(f64, Vec<usize>)> = None;
+        for mask in 1u64..(1u64 << n) {
+            if mask.count_ones() as usize != size {
+                continue;
+            }
+            let bits: Vec<usize> = (0..n).filter(|b| mask & (1 << b) != 0).collect();
+            let total: f64 = bits.iter().map(|&b| entries[b].2).sum();
+            if total >= needed && best.as_ref().is_none_or(|(t, _)| total > *t) {
+                best = Some((total, bits));
+            }
+        }
+        if let Some((_, bits)) = best {
+            return Some(bits);
+        }
+    }
+    None
+}
+
+/// Same answer without enumerating: for each size the best total is the
+/// largest `size` values, and the first such mask takes the lowest
+/// positions among equal values.
+fn greedy(entries: &[(Value, Value, f64)], needed: f64) -> Option<Vec<usize>> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        entries[b]
+            .2
+            .partial_cmp(&entries[a].2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    for size in 1..=entries.len() {
+        let total: f64 = order[..size].iter().map(|&i| entries[i].2).sum();
+        if total >= needed {
+            let mut bits = order[..size].to_vec();
+            bits.sort_unstable();
+            return Some(bits);
+        }
+    }
+    None
+}
+
+fn subset_pick(
+    node_id: Value,
+    agent_url: String,
+    subset: Subset,
+    est_mb: f64,
+    model_path: Value,
+) -> Pick {
+    let split = if subset.indices.len() > 1 {
+        Value::Array(subset.tensor_split)
+    } else {
+        Value::Null
+    };
+    Pick {
+        node_id,
+        agent_url,
+        gpu_indices: Value::Array(subset.indices),
+        tensor_split: split,
+        est_mb: f64_value(est_mb),
+        model_path,
+        decl: Value::Null,
+    }
+}
+
+// ── catalog and path placement ────────────────────────────────────────
+
+/// `nodes_with_alias`.
+pub fn nodes_with_alias(db: &Connection, alias: &Value) -> HResult<Vec<Value>> {
+    rows(
+        db,
+        "select node_id, path, size_mb, architecture, n_layers, n_heads, \
+         n_kv_heads, embedding_length, claimed_context, source_url \
+         from node_models where alias = ?",
+        vec![bind(alias)?],
+    )
+}
+
+/// `pick_placement_via_alias(alias, profile)`.
+pub fn pick_placement_via_alias(
+    app: &App,
+    alias: &Value,
+    profile: &Value,
+) -> HResult<Option<Pick>> {
+    let db = app.db();
+    let candidates = nodes_with_alias(&db, alias)?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let cpu_only = is_zero(gpu_layers(profile)?.as_ref());
+    for cand in candidates {
+        let nodes = rows(
+            &db,
+            "select agent_url, hardware_json from nodes where node_id = ? \
+             and agent_url is not null and state = 'active' \
+             and last_seen_at > datetime('now', ?)",
+            vec![bind(field(&cand, "node_id")?)?, stale_window(app)],
+        )?;
+        let Some(n) = nodes.first() else { continue };
+        let (context, kv) = gguf::profile_context_and_kv(profile)?;
+        let est = gguf::estimate_from_ingredients(&cand, context, &kv)?;
+        let node_id = field(&cand, "node_id")?.clone();
+        let agent_url = concat(field(n, "agent_url")?);
+        let model_path = field(&cand, "path")?.clone();
+        if cpu_only {
+            return Ok(Some(Pick {
+                node_id,
+                agent_url,
+                gpu_indices: json!([]),
+                tensor_split: Value::Null,
+                est_mb: f64_value(est.total_mb),
+                model_path,
+                decl: Value::Null,
+            }));
+        }
+        let hw = parse_json(field(n, "hardware_json")?)?;
+        let gpus = opt(&hw, "gpus")?.cloned().unwrap_or_else(|| json!([]));
+        if let Some(subset) = pick_gpu_subset(&gpus, est.total_mb)? {
+            return Ok(Some(subset_pick(
+                node_id,
+                agent_url,
+                subset,
+                est.total_mb,
+                model_path,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// `pick_placement(model_path, profile)`: `Err((status, message))` for the
+/// release's structured error, `Ok(None)` when nothing fits.
+pub fn pick_placement(
+    app: &App,
+    model_path: &Value,
+    profile: &Value,
+) -> HResult<Result<Option<Pick>, (u16, String)>> {
+    let path_text = concat(model_path);
+    if !model_path.is_string() || !Path::new(&path_text).exists() {
+        return Ok(Err((
+            422,
+            format!(
+                "CP cannot read model file at '{path_text}'. This usually means the path exists \
+                 on the agent's box but not on CP's box. Until agent-side model introspection \
+                 lands, either (a) make the model accessible at the same path on CP's box \
+                 (NFS / bind mount / scp), or (b) pin placement explicitly with node_id + gpus \
+                 + port and skip auto-placement."
+            ),
+        )));
+    }
+    let parsed = gguf::read_metadata(Path::new(&path_text)).map_err(Internal)?;
+    let (context, kv) = gguf::profile_context_and_kv(profile)?;
+    let needed = gguf::estimate_vram_mb(&parsed, context, &kv)?.total_mb;
+    let cpu_only = is_zero(gpu_layers(profile)?.as_ref());
+    let db = app.db();
+    let nodes = rows(
+        &db,
+        "select node_id, agent_url, hardware_json from nodes where agent_url is not null \
+         and state = 'active' and last_seen_at > datetime('now', ?) \
+         order by registered_at desc",
+        vec![stale_window(app)],
+    )?;
+    for row in nodes {
+        let node_id = field(&row, "node_id")?.clone();
+        let agent_url = concat(field(&row, "agent_url")?);
+        if cpu_only {
+            return Ok(Ok(Some(Pick {
+                node_id,
+                agent_url,
+                gpu_indices: json!([]),
+                tensor_split: Value::Null,
+                est_mb: f64_value(needed),
+                model_path: Value::Null,
+                decl: Value::Null,
+            })));
+        }
+        let hw = parse_json(field(&row, "hardware_json")?)?;
+        let gpus = opt(&hw, "gpus")?.cloned().unwrap_or_else(|| json!([]));
+        if let Some(subset) = pick_gpu_subset(&gpus, needed)? {
+            return Ok(Ok(Some(subset_pick(
+                node_id,
+                agent_url,
+                subset,
+                needed,
+                Value::Null,
+            ))));
+        }
+    }
+    Ok(Ok(None))
+}
+
+// ── shared-LoRA joins ─────────────────────────────────────────────────
+
+/// `gpu_free_mb(node_id, indices)`.
+fn gpu_free_mb(db: &Connection, node_id: &Value, indices: &[Value]) -> HResult<f64> {
+    let found = rows(
+        db,
+        "select hardware_json from nodes where node_id = ?",
+        vec![bind(node_id)?],
+    )?;
+    let Some(row) = found.first() else {
+        return Ok(0.0);
+    };
+    let Ok(hw) = parse_json(field(row, "hardware_json")?) else {
+        return Ok(0.0);
+    };
+    let mut total = 0.0;
+    if let Some(gpus) = opt(&hw, "gpus")? {
+        for g in as_list(gpus)? {
+            for i in indices {
+                if same(field(g, "index")?, i) {
+                    total += number(field(g, "free_mb")?)?;
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn opt_num(value: &Value, key: &str) -> HResult<f64> {
+    match opt(value, key)? {
+        Some(v) => number(v),
+        None => Ok(0.0),
+    }
+}
+
+/// `shared_join_cost_mb(profile, sh, cand)`.
+fn shared_join_cost_mb(profile: &Value, sh: &Value, cand: Option<&Value>) -> HResult<f64> {
+    let mine = lora_share::profile_adapters(profile).unwrap_or_default();
+    let loaded = opt(sh, "adapters")?.cloned().unwrap_or_else(|| json!([]));
+    let mut new_adapters = 0u32;
+    for path in &mine {
+        let present = match &loaded {
+            Value::Array(items) => items.iter().any(|v| v.as_str() == Some(path)),
+            Value::String(text) => text.contains(path.as_str()),
+            _ => return Err(Internal("adapters is not a list".into())),
+        };
+        if !present {
+            new_adapters += 1;
+        }
+    }
+    let m_slots = lora_share::member_slots(profile)? as f64;
+    let m_cps = lora_share::member_ctx_per_slot(profile)? as f64;
+    let want_slots = opt_num(sh, "slots_in_use")? + m_slots;
+    let mut want_cps = opt_num(sh, "ctx_per_slot_in_use")?;
+    if m_cps > want_cps {
+        want_cps = m_cps;
+    }
+    if new_adapters == 0
+        && want_slots <= opt_num(sh, "slots")?
+        && want_cps <= opt_num(sh, "ctx_per_slot")?
+    {
+        return Ok(0.0);
+    }
+    let per_adapter = match opt(profile, "lora_mb")? {
+        Some(v) => gguf::to_f64(v)?,
+        None => SHARED_LORA_DEFAULT_MB,
+    };
+    let mut kv_delta = 0.0;
+    if let Some(cand) = cand {
+        let attempt = || -> HResult<f64> {
+            let kv = gguf::kv_or_f16(profile)?;
+            let new_ctx = (want_cps * want_slots).trunc() as i64;
+            let cur_ctx = opt_num(sh, "context")?.trunc() as i64;
+            Ok(
+                gguf::estimate_from_ingredients(cand, new_ctx, &kv)?.kv_total_mb
+                    - gguf::estimate_from_ingredients(cand, cur_ctx, &kv)?.kv_total_mb,
+            )
+        };
+        kv_delta = attempt().unwrap_or(0.0);
+    }
+    if kv_delta < 0.0 {
+        kv_delta = 0.0;
+    }
+    Ok(kv_delta + per_adapter * f64::from(new_adapters))
+}
+
+const CATALOG_COLUMNS: &str = "select node_id, path, size_mb, architecture, n_layers, n_heads, \
+     n_kv_heads, embedding_length, claimed_context from node_models";
+
+/// `find_shared_join(profile_name, profile, explicit_model)`.
+async fn find_shared_join(
+    app: &Arc<App>,
+    profile_name: &Value,
+    profile: &Value,
+    explicit_model: Option<&Value>,
+) -> HResult<Option<Pick>> {
+    if !lora_share::is_sharing_profile(profile)? {
+        return Ok(None);
+    }
+    let group = Value::String(concat(field(profile, "share_group")?));
+    let pin = opt(profile, "pin")?;
+    let agents = list_all_agents(&app.db(), app.config.stale_node_seconds)?;
+    for (node_id, agent_url) in agents {
+        if let Some(pin) = pin
+            && !same(&node_id, field(pin, "node_id")?)
+        {
+            continue;
+        }
+        let Ok(response) = rpc::get_fast(app, &format!("{agent_url}/services")).await else {
+            continue;
+        };
+        if !rpc::is_2xx(&response) {
+            continue;
+        }
+        let Ok((_, entries)) = parse_body(&response.body) else {
+            continue;
+        };
+        let Value::Array(entries) = entries else {
+            continue;
+        };
+        for s in &entries {
+            let sh = opt(s, "shared")?.cloned().unwrap_or(Value::Null);
+            if opt(&sh, "role")?.and_then(Value::as_str) != Some("server")
+                || opt(&sh, "group")? != Some(&group)
+                || opt(s, "alive")? != Some(&Value::Bool(true))
+            {
+                continue;
+            }
+            let db = app.db();
+            let mut model = explicit_model.cloned();
+            let mut cand = None;
+            if model.is_none()
+                && let Some(alias) = opt(profile, "model_alias")?
+            {
+                let found = rows(
+                    &db,
+                    &format!("{CATALOG_COLUMNS} where alias = ? and node_id = ?"),
+                    vec![bind(alias)?, bind(&node_id)?],
+                )?;
+                if let Some(row) = found.into_iter().next() {
+                    model = Some(field(&row, "path")?.clone());
+                    cand = Some(row);
+                }
+            }
+            if model.is_none() {
+                model = opt(profile, "default_model")?.cloned();
+            }
+            let Some(model) = model else { continue };
+            if !same(&model, field(s, "model_path")?) {
+                continue;
+            }
+            if cand.is_none() {
+                let found = rows(
+                    &db,
+                    &format!("{CATALOG_COLUMNS} where path = ? and node_id = ?"),
+                    vec![bind(&model)?, bind(&node_id)?],
+                )?;
+                cand = found.into_iter().next();
+            }
+            let gpus = opt(s, "gpus")?.cloned().unwrap_or_else(|| json!([]));
+            if let Some(pin) = pin
+                && HValue::from_serde(&gpus).stringify()
+                    != HValue::from_serde(field(pin, "gpus")?).stringify()
+            {
+                continue;
+            }
+            let need = shared_join_cost_mb(profile, &sh, cand.as_ref())?;
+            let gpu_list = as_list(&gpus)?;
+            let key = concat(field(&sh, "key")?);
+            if !gpu_list.is_empty() && need > 0.0 {
+                let free = gpu_free_mb(&db, &node_id, gpu_list)?;
+                if free < need * (1.0 + MULTI_GPU_OVERHEAD_FRACTION) {
+                    println!(
+                        "[share] {}: shared server {key} on {} lacks headroom (join needs ~{} MB, \
+                         {free} MB free) — placing normally",
+                        concat(profile_name),
+                        concat(&node_id),
+                        need.trunc()
+                    );
+                    continue;
+                }
+            }
+            println!(
+                "[share] {} → joins {key} on {} (adds ~{} MB)",
+                concat(profile_name),
+                concat(&node_id),
+                need.trunc()
+            );
+            let _joined = field(s, "id")?;
+            return Ok(Some(Pick {
+                node_id,
+                agent_url,
+                gpu_indices: gpus,
+                tensor_split: Value::Null,
+                est_mb: f64_value(need),
+                model_path: model,
+                decl: Value::Null,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+// ── local services ────────────────────────────────────────────────────
+
+/// `local_decl_on_node(node_id, name)`.
+pub fn local_decl_on_node(
+    db: &Connection,
+    node_id: &Value,
+    name: Option<&Value>,
+) -> HResult<Option<Value>> {
+    let found = rows(
+        db,
+        "select local_services_json from nodes where node_id = ?",
+        vec![bind(node_id)?],
+    )?;
+    let Some(json) = found
+        .first()
+        .and_then(|r| r.get("local_services_json"))
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let Ok(Value::Array(list)) = parse_json(json) else {
+        return Ok(None);
+    };
+    for entry in list {
+        if opt(&entry, "name")? == name {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
+}
+
+/// `pick_placement_local(profile)`.
+fn pick_placement_local(app: &App, profile: &Value) -> HResult<Result<Pick, (u16, String)>> {
+    let name = opt(profile, "local_service")?;
+    let label = concat_or_null(name);
+    let db = app.db();
+    let nodes = rows(
+        &db,
+        "select node_id, agent_url, hardware_json from nodes where agent_url is not null \
+         and state = 'active' and last_seen_at > datetime('now', ?) \
+         order by registered_at desc",
+        vec![stale_window(app)],
+    )?;
+    let mut declared = false;
+    let mut need = json!(0);
+    for row in nodes {
+        let node_id = field(&row, "node_id")?.clone();
+        let Some(decl) = local_decl_on_node(&db, &node_id, name)? else {
+            continue;
+        };
+        declared = true;
+        need = opt(&decl, "vram_mb")?.cloned().unwrap_or_else(|| json!(0));
+        let need_mb = number(&need)?;
+        let agent_url = concat(field(&row, "agent_url")?);
+        let model_path = Value::String(format!("local:{label}"));
+        if is_zero(gpu_layers(profile)?.as_ref()) || need_mb <= 0.0 {
+            return Ok(Ok(Pick {
+                node_id,
+                agent_url,
+                gpu_indices: json!([]),
+                tensor_split: Value::Null,
+                est_mb: json!(0),
+                model_path,
+                decl,
+            }));
+        }
+        let hw = parse_json(field(&row, "hardware_json")?)?;
+        let mut best: Option<(&Value, f64)> = None;
+        if let Some(gpus) = opt(&hw, "gpus")? {
+            for g in as_list(gpus)? {
+                let free = number(field(g, "free_mb")?)?;
+                if free >= need_mb && best.is_none_or(|(_, b)| free > b) {
+                    best = Some((g, free));
+                }
+            }
+        }
+        if let Some((g, _)) = best {
+            return Ok(Ok(Pick {
+                node_id,
+                agent_url,
+                gpu_indices: json!([field(g, "index")?]),
+                tensor_split: Value::Null,
+                est_mb: need.clone(),
+                model_path,
+                decl,
+            }));
+        }
+    }
+    if !declared {
+        return Ok(Err((
+            503,
+            format!(
+                "no live node declares local service '{label}' (add {label}.json to an \
+                 agent's WITCHGRID_LOCAL_SERVICES dir)"
+            ),
+        )));
+    }
+    Ok(Err((
+        503,
+        format!(
+            "no single GPU has {} MB free for local service '{label}'",
+            concat(&need)
+        ),
+    )))
+}
+
+// ── ports ─────────────────────────────────────────────────────────────
+
+/// `extract_port(agent_url)`: 0 without a port; a non-numeric port throws.
+pub fn extract_port(agent_url: &str) -> HResult<i64> {
+    let mut rest = agent_url;
+    if let Some(i) = rest.find("://") {
+        rest = &rest[i + 3..];
+    }
+    if let Some(i) = rest.find('/') {
+        rest = &rest[..i];
+    }
+    let Some(colon) = rest.find(':') else {
+        return Ok(0);
+    };
+    hval::to_i64(&Value::String(rest[colon + 1..].to_owned()))
+}
+
+/// `port_free_on_agent`: only a 2xx `{available: false}`-ish answer means
+/// taken; anything else (old agent, error, bad body) is optimistic.
+async fn port_free_on_agent(app: &Arc<App>, agent_url: &str, port: &Value) -> bool {
+    let body = HValue::Obj(vec![("port".into(), HValue::from_serde(port))]);
+    match rpc::post_json(app, &format!("{agent_url}/port_check"), &body).await {
+        Ok(response) if rpc::is_2xx(&response) => match parse_body(&response.body) {
+            Ok((_, parsed)) => match opt(&parsed, "available") {
+                Ok(available) => available == Some(&Value::Bool(true)),
+                Err(_) => true,
+            },
+            Err(_) => true,
+        },
+        _ => true,
+    }
+}
+
+/// Hemlock `port + 1`.
+fn next_port(port: &Value) -> HResult<Value> {
+    match port {
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Ok(json!(i + 1)),
+            None => Ok(f64_value(n.as_f64().unwrap_or(f64::NAN) + 1.0)),
+        },
+        Value::String(text) => Ok(Value::String(format!("{text}1"))),
+        _ => Err(Internal("cannot add 1 to a non-number port".into())),
+    }
+}
+
+/// `pick_port(agent_url, default_port)`.
+async fn pick_port(app: &Arc<App>, agent_url: &str, default_port: &Value) -> HResult<Value> {
+    let mut used = HashSet::new();
+    let agent_port = extract_port(agent_url)?;
+    if agent_port > 0 {
+        used.insert(agent_port.to_string());
+    }
+    if let Ok(response) = rpc::get(app, &format!("{agent_url}/services")).await
+        && rpc::is_2xx(&response)
+        && let Ok((_, Value::Array(services))) = parse_body(&response.body)
+    {
+        for s in &services {
+            match field(s, "port") {
+                Ok(port) => {
+                    used.insert(concat(port));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let mut port = default_port.clone();
+    for _ in 0..PORT_PROBE_MAX_ATTEMPTS {
+        if !used.contains(&concat(&port)) && port_free_on_agent(app, agent_url, &port).await {
+            return Ok(port);
+        }
+        port = next_port(&port)?;
+    }
+    Ok(default_port.clone())
+}
+
+// ── device ────────────────────────────────────────────────────────────
+
+fn is_valid_device(d: &Value) -> bool {
+    matches!(d.as_str(), Some("cpu" | "gpu" | "auto"))
+}
+
+fn blank(d: Option<&Value>) -> bool {
+    d.is_none_or(|d| d.as_str() == Some(""))
+}
+
+/// `resolve_device(req_device, profile)`.
+fn resolve_device(req_device: Option<&Value>, profile: &Value) -> HResult<Value> {
+    let mut d = req_device.cloned();
+    if blank(d.as_ref()) {
+        d = opt(profile, "default_device")?.cloned();
+    }
+    if blank(d.as_ref()) {
+        d = Some(Value::String("auto".into()));
+    }
+    Ok(d.unwrap_or(Value::Null))
+}
+
+/// `apply_device(profile, device)` on the ordered profile.
+fn apply_device(profile: &mut HValue, device: &Value) -> HResult<()> {
+    if device.as_str() == Some("auto") || device.is_null() {
+        return Ok(());
+    }
+    let view = profile.to_serde();
+    let current = opt(&view, "intent")?;
+    let layers = match current {
+        Some(intent) => opt(intent, "gpu_layers")?.cloned(),
+        None => None,
+    }
+    .unwrap_or_else(|| json!(0));
+    let mut intent = profile
+        .field("intent")
+        .cloned()
+        .unwrap_or(HValue::Obj(Vec::new()));
+    let value = if device.as_str() == Some("cpu") {
+        HValue::Int(0)
+    } else if number(&layers)? > 0.0 {
+        HValue::from_serde(&layers)
+    } else {
+        HValue::Int(99)
+    };
+    intent.set("gpu_layers", value).map_err(Internal)?;
+    profile.set("intent", intent).map_err(Internal)?;
+    Ok(())
+}
+
+/// `device_label(profile)`.
+fn device_label(profile: &Value) -> HResult<&'static str> {
+    let layers = gpu_layers(profile)?.unwrap_or_else(|| json!(0));
+    Ok(if same(&layers, &json!(0)) {
+        "cpu"
+    } else {
+        "gpu"
+    })
+}
+
+fn invalid_device(device: &Value) -> Reply {
+    Reply::value(
+        400,
+        &json!({"error": format!("invalid device '{}' (expected auto|cpu|gpu)", concat(device))}),
+    )
+}
+
+fn error_reply(status: u16, message: String) -> Reply {
+    Reply::value(status, &json!({"error": message}))
+}
+
+// ── POST /services ────────────────────────────────────────────────────
+
+/// Hemlock `.length` of a value the release indexes as a list or string.
+fn length(value: &Value) -> Result<usize, String> {
+    match value {
+        Value::Array(items) => Ok(items.len()),
+        Value::String(text) => Ok(text.chars().count()),
+        _ => Err("length of a non-list".into()),
+    }
+}
+
+pub async fn spawn(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let (_, payload) = parse_body(&req.body)?;
+    let profile_name = opt(&payload, "profile")?.cloned();
+    let mut model = opt(&payload, "model")?.cloned();
+    let Some(profile_name) = profile_name else {
+        return Ok(Reply::json(400, r#"{"error":"profile required"}"#));
+    };
+    let mut node_id = opt(&payload, "node_id")?.cloned();
+    let mut gpus = opt(&payload, "gpus")?.cloned();
+    let mut port = opt(&payload, "port")?.cloned();
+    let mut tensor_split = opt(&payload, "tensor_split")?.cloned();
+
+    let stored = fetch_profile_by_name(&app.db(), &profile_name)?;
+    let Some(mut profile_h) = stored else {
+        let name = concat(&profile_name);
+        return Ok(error_reply(
+            400,
+            format!("unknown profile: {name} (PUT /api/profiles/{name} to create)"),
+        ));
+    };
+    let req_device = opt(&payload, "device")?;
+    if let Some(d) = req_device
+        && d.as_str() != Some("")
+        && !is_valid_device(d)
+    {
+        return Ok(invalid_device(d));
+    }
+    let device = resolve_device(req_device, &profile_h.to_serde())?;
+    apply_device(&mut profile_h, &device)?;
+    let profile = profile_h.to_serde();
+
+    let mut pinned_by_profile = false;
+    if node_id.is_none()
+        && gpus.is_none()
+        && let Some(pin) = opt(&profile, "pin")?
+        && opt(&payload, "ignore_pin")? != Some(&Value::Bool(true))
+    {
+        node_id = Some(field(pin, "node_id")?.clone());
+        gpus = Some(field(pin, "gpus")?.clone());
+        if port.is_none() {
+            port = opt(pin, "port")?.cloned();
+        }
+        pinned_by_profile = true;
+        let target = concat_or_null(node_id.as_ref());
+        let live = node_is_live(&app.db(), app.config.stale_node_seconds, &target)?;
+        if !live {
+            return Ok(error_reply(
+                503,
+                format!(
+                    "profile {} is pinned to node {target} which is not live (stale, disabled or \
+                     unknown); pass ignore_pin: true to place it elsewhere",
+                    concat(&profile_name)
+                ),
+            ));
+        }
+    }
+
+    let binary = opt(&profile, "binary")?.and_then(Value::as_str);
+    if binary == Some("local") {
+        let name = opt(&profile, "local_service")?.cloned();
+        if node_id.is_none() || gpus.is_none() {
+            let lp = match pick_placement_local(app, &profile)? {
+                Ok(lp) => lp,
+                Err((status, message)) => return Ok(error_reply(status, message)),
+            };
+            node_id = Some(lp.node_id.clone());
+            gpus = Some(lp.gpu_indices.clone());
+            if port.is_none() {
+                let default = match opt(&profile, "default_port")? {
+                    Some(p) => p.clone(),
+                    None => field(&lp.decl, "port")?.clone(),
+                };
+                port = Some(pick_port(app, &lp.agent_url, &default).await?);
+            }
+        } else if port.is_none() {
+            port = match opt(&profile, "default_port")? {
+                Some(p) => Some(p.clone()),
+                None => {
+                    let node = node_id.clone().unwrap_or(Value::Null);
+                    let decl = local_decl_on_node(&app.db(), &node, name.as_ref())?;
+                    match decl {
+                        Some(decl) => opt(&decl, "port")?.cloned(),
+                        None => None,
+                    }
+                }
+            };
+        }
+        tensor_split = None;
+        model = Some(Value::String(format!(
+            "local:{}",
+            concat_or_null(name.as_ref())
+        )));
+    } else if node_id.is_none() || gpus.is_none() {
+        let mut pick = None;
+        let mut resolved_model = model.clone();
+        if lora_share::is_sharing_profile(&profile)? {
+            pick = find_shared_join(app, &profile_name, &profile, resolved_model.as_ref()).await?;
+            if let Some(p) = &pick {
+                resolved_model = Some(p.model_path.clone());
+            }
+        }
+        if pick.is_none()
+            && resolved_model.is_none()
+            && let Some(alias) = opt(&profile, "model_alias")?
+        {
+            pick = pick_placement_via_alias(app, alias, &profile)?;
+            if let Some(p) = &pick {
+                resolved_model = Some(p.model_path.clone());
+            }
+        }
+        if pick.is_none() {
+            if resolved_model.is_none() {
+                resolved_model = opt(&profile, "default_model")?.cloned();
+            }
+            let Some(path) = resolved_model.as_ref() else {
+                return Ok(error_reply(
+                    400,
+                    format!(
+                        "no model resolved for {} (request had no model, profile has no \
+                         model_alias in catalog, and no default_model)",
+                        concat(&profile_name)
+                    ),
+                ));
+            };
+            match pick_placement(app, path, &profile)? {
+                Err((status, message)) => return Ok(error_reply(status, message)),
+                Ok(found) => pick = found,
+            }
+        }
+        let Some(pick) = pick else {
+            return Ok(error_reply(
+                503,
+                format!(
+                    "no GPU has enough free VRAM for {} + this model at context {}",
+                    concat(&profile_name),
+                    concat(field(&profile, "context")?)
+                ),
+            ));
+        };
+        node_id = Some(pick.node_id.clone());
+        gpus = Some(pick.gpu_indices.clone());
+        tensor_split = Some(pick.tensor_split.clone()).filter(|v| !v.is_null());
+        model = resolved_model;
+        if port.is_none() {
+            let default = field(&profile, "default_port")?.clone();
+            port = Some(pick_port(app, &pick.agent_url, &default).await?);
+        }
+    } else {
+        let node = node_id.clone().unwrap_or(Value::Null);
+        if model.is_none()
+            && let Some(alias) = opt(&profile, "model_alias")?
+        {
+            let found = rows(
+                &app.db(),
+                "select path from node_models where alias = ? and node_id = ?",
+                vec![bind(alias)?, bind(&node)?],
+            )?;
+            if let Some(row) = found.first() {
+                model = Some(field(row, "path")?.clone());
+            }
+        }
+        if model.is_none() {
+            model = opt(&profile, "default_model")?.cloned();
+        }
+        if model.is_none() {
+            return Ok(error_reply(
+                400,
+                format!(
+                    "no model resolved for {} on node {} (request had no model, profile's \
+                     model_alias isn't in that node's catalog, and no default_model)",
+                    concat(&profile_name),
+                    concat(&node)
+                ),
+            ));
+        }
+    }
+
+    let node = node_id.clone().unwrap_or(Value::Null);
+    let Some(agent_url) = lookup_agent(&app.db(), &bind(&node)?)? else {
+        return Ok(error_reply(
+            404,
+            format!("no agent for node_id: {}", concat(&node)),
+        ));
+    };
+    let h = |v: &Option<Value>| v.as_ref().map_or(HValue::Null, HValue::from_serde);
+    let agent_payload = HValue::Obj(vec![
+        ("profile_name".into(), HValue::from_serde(&profile_name)),
+        ("profile".into(), profile_h.clone()),
+        ("model".into(), h(&model)),
+        ("port".into(), h(&port)),
+        ("gpus".into(), h(&gpus)),
+        ("tensor_split".into(), h(&tensor_split)),
+    ]);
+    let url = format!("{agent_url}/services");
+    let response = match rpc::post_json(app, &url, &agent_payload).await {
+        Ok(response) => response,
+        Err(error) => return Ok(unreachable(&error)),
+    };
+    if !rpc::is_2xx(&response) {
+        return Ok(Reply::json(response.status, response.body));
+    }
+    let tagged = (|| -> Result<String, String> {
+        let mut body = crate::hjson::parse_str(&response.body)?;
+        body.set("node_id", HValue::from_serde(&node))?;
+        let placed_by = if pinned_by_profile { "pin" } else { "cp" };
+        body.set("placed_by", HValue::Str(placed_by.into()))?;
+        let gpus_out = gpus.clone().unwrap_or_else(|| json!([]));
+        body.set("gpus", HValue::from_serde(&gpus_out))?;
+        let mut device = device_label(&profile).map_err(|Internal(e)| e)?;
+        if binary == Some("local") {
+            device = match &gpus {
+                Some(g) if length(g)? > 0 => "gpu",
+                _ => "cpu",
+            };
+        }
+        body.set("device", HValue::Str(device.into()))?;
+        Ok(body.stringify())
+    })();
+    Ok(match tagged {
+        Ok(body) => Reply::json(response.status, body),
+        Err(error) => unreachable(&error),
+    })
+}
+
+fn unreachable(error: &str) -> Reply {
+    Reply::value(
+        502,
+        &json!({"error": format!("agent unreachable: {error}")}),
+    )
+}
+
+// ── POST /api/placement_preview ───────────────────────────────────────
+
+pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let (_, payload) = parse_body(&req.body)?;
+    let profile_name = opt(&payload, "profile_name")?.cloned();
+    let Some(profile_name) = profile_name.filter(|p| p.as_str() != Some("")) else {
+        return Ok(Reply::value(
+            400,
+            &json!({"error": "profile_name required"}),
+        ));
+    };
+    let stored = fetch_profile_by_name(&app.db(), &profile_name)?;
+    let Some(mut profile_h) = stored else {
+        return Ok(Reply::value(
+            404,
+            &json!({"ok": false, "reason": format!("no profile named {}", concat(&profile_name))}),
+        ));
+    };
+    let req_device = opt(&payload, "device")?;
+    if let Some(d) = req_device
+        && d.as_str() != Some("")
+        && !is_valid_device(d)
+    {
+        return Ok(invalid_device(d));
+    }
+    let device = resolve_device(req_device, &profile_h.to_serde())?;
+    apply_device(&mut profile_h, &device)?;
+    let profile = profile_h.to_serde();
+    let failed = |reason: String| Reply::value(200, &json!({"ok": false, "reason": reason}));
+
+    if opt(&profile, "binary")?.and_then(Value::as_str) == Some("local") {
+        return Ok(match pick_placement_local(app, &profile)? {
+            Err((_, reason)) => failed(reason),
+            Ok(lp) => Reply::value(
+                200,
+                &json!({
+                    "ok": true,
+                    "node_id": lp.node_id,
+                    "cpu_only": as_list(&lp.gpu_indices)?.is_empty(),
+                    "gpu_indices": lp.gpu_indices,
+                    "est_mb": lp.est_mb,
+                    "model_path": lp.model_path,
+                }),
+            ),
+        });
+    }
+    let Some(alias) = opt(&profile, "model_alias")?.cloned() else {
+        return Ok(failed(
+            "profile has no model_alias; placement preview only covers the catalog path. \
+             Spawn will fall back to default_model resolution."
+                .into(),
+        ));
+    };
+    let Some(pick) = pick_placement_via_alias(app, &alias, &profile)? else {
+        let candidates = nodes_with_alias(&app.db(), &alias)?;
+        let Some(first) = candidates.first() else {
+            return Ok(failed(format!(
+                "alias '{}' is not on any node's disk. Pull it via the catalog page first.",
+                concat(&alias)
+            )));
+        };
+        let (context, kv) = gguf::profile_context_and_kv(&profile)?;
+        let est = gguf::estimate_from_ingredients(first, context, &kv)?;
+        return Ok(Reply::value(
+            200,
+            &json!({
+                "ok": false,
+                "reason": format!(
+                    "no node has free VRAM to fit the model + KV cache (~{} MB needed)",
+                    est.total_mb.trunc() as i64
+                ),
+                "est_mb": f64_value(est.total_mb),
+            }),
+        ));
+    };
+    let indices = as_list(&pick.gpu_indices)?.clone();
+    let cpu_only = indices.is_empty();
+    let mut free_total = 0.0;
+    let db = app.db();
+    let found = rows(
+        &db,
+        "select hardware_json from nodes where node_id = ?",
+        vec![bind(&pick.node_id)?],
+    )?;
+    if let Some(row) = found.first() {
+        let hw = parse_json(field(row, "hardware_json")?)?;
+        if cpu_only {
+            free_total = opt(&hw, "ram_free_mb")?.map_or(Ok(0.0), number)?.trunc();
+        } else if let Some(gpus) = opt(&hw, "gpus")? {
+            for g in as_list(gpus)? {
+                for idx in &indices {
+                    if same(field(g, "index")?, idx) {
+                        free_total += number(field(g, "free_mb")?)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(Reply::value(
+        200,
+        &json!({
+            "ok": true,
+            "node_id": pick.node_id,
+            "gpu_indices": pick.gpu_indices,
+            "cpu_only": cpu_only,
+            "est_mb": pick.est_mb,
+            "free_mb_on_picked_gpus": f64_value(free_total),
+            "model_path": pick.model_path,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpus(free: &[i64]) -> Value {
+        Value::Array(
+            free.iter()
+                .enumerate()
+                .map(|(i, f)| json!({"index": i, "free_mb": f}))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn subset_prefers_fewest_cards_then_most_headroom() {
+        let pick = pick_gpu_subset(&gpus(&[4000, 9000, 9000]), 8000.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pick.indices, [json!(1)]);
+        let pick = pick_gpu_subset(&gpus(&[6000, 5000, 6000]), 10000.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pick.indices, [json!(0), json!(2)]);
+        assert_eq!(pick.tensor_split, [json!(6000), json!(6000)]);
+        assert!(pick_gpu_subset(&gpus(&[100]), 1000.0).unwrap().is_none());
+        assert!(pick_gpu_subset(&json!([]), 1.0).unwrap().is_none());
+        assert!(pick_gpu_subset(&json!([{"index": 0}]), 1.0).is_err());
+    }
+
+    #[test]
+    fn greedy_matches_exhaustive_enumeration() {
+        let mut seed = 0x9e37_79b9_u64;
+        for _ in 0..2000 {
+            let n = (seed % 7 + 1) as usize;
+            let entries: Vec<(Value, Value, f64)> = (0..n)
+                .map(|i| {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let free = ((seed >> 33) % 5) as f64 * 1000.0;
+                    (json!(i), json!(free), free)
+                })
+                .collect();
+            let needed = ((seed >> 20) % 15000) as f64;
+            assert_eq!(
+                exhaustive(&entries, needed),
+                greedy(&entries, needed),
+                "{entries:?} {needed}"
+            );
+        }
+    }
+
+    #[test]
+    fn ports_and_devices() {
+        assert_eq!(extract_port("http://10.0.0.5:8766").unwrap(), 8766);
+        assert_eq!(extract_port("http://host/x").unwrap(), 0);
+        assert!(extract_port("http://[::1]:9").is_err());
+        assert_eq!(next_port(&json!(18080)).unwrap(), json!(18081));
+        assert!(next_port(&Value::Null).is_err());
+        let mut p = crate::hjson::parse_str(
+            r#"{"binary":"x","intent":{"context":1,"gpu_layers":20},"k":1}"#,
+        )
+        .unwrap();
+        apply_device(&mut p, &json!("cpu")).unwrap();
+        assert_eq!(
+            p.stringify(),
+            r#"{"binary":"x","intent":{"context":1,"gpu_layers":0},"k":1}"#
+        );
+        apply_device(&mut p, &json!("gpu")).unwrap();
+        assert_eq!(
+            p.stringify(),
+            r#"{"binary":"x","intent":{"context":1,"gpu_layers":99},"k":1}"#
+        );
+        let mut bare = crate::hjson::parse_str(r#"{"binary":"x"}"#).unwrap();
+        apply_device(&mut bare, &json!("tpu")).unwrap();
+        assert_eq!(
+            bare.stringify(),
+            r#"{"binary":"x","intent":{"gpu_layers":99}}"#
+        );
+        assert_eq!(device_label(&bare.to_serde()).unwrap(), "gpu");
+        assert_eq!(
+            resolve_device(Some(&json!("")), &json!({"default_device": "cpu"})).unwrap(),
+            json!("cpu")
+        );
+        assert_eq!(resolve_device(None, &json!({})).unwrap(), json!("auto"));
+    }
+}

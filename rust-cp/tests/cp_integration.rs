@@ -243,9 +243,14 @@ async fn health_unknown_routes_and_out_of_slice_routes() {
             "{method} {path}"
         );
     }
+    // Profiles are served now (17 seeded defaults); layout is still a
+    // later slice and keeps its 501.
     let r = get(cp.port, "/api/profiles").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json().as_object().map(|m| m.len()), Some(17));
+    let r = get(cp.port, "/api/layout").await;
     assert_eq!(r.status, 501);
-    assert_eq!(r.json()["route"], "/api/profiles");
+    assert_eq!(r.json()["route"], "/api/layout");
 }
 
 #[tokio::test]
@@ -350,13 +355,14 @@ async fn register_validation_and_operator_state_survive_heartbeats() {
         let r = call(cp.port, "PATCH", path, &[], body).await;
         assert_eq!((r.status, r.json()), (status, expected), "{path} {body}");
     }
-    // Non-PATCH node subroutes: llama_cpp/auto-restart are later slices.
+    // Non-PATCH node subroutes: only llama_cpp/auto-restart are proxied.
+    // (n1's URL is not loopback, so the proxy is exercised on an unknown
+    // node; the parity suite covers forwarding.)
     assert_eq!(get(cp.port, "/api/nodes/n1").await.status, 404);
+    let r = get(cp.port, "/api/nodes/ghost/llama_cpp/installed").await;
     assert_eq!(
-        get(cp.port, "/api/nodes/n1/llama_cpp/installed")
-            .await
-            .status,
-        501
+        (r.status, r.json()),
+        (404, json!({"error": "no agent for node_id: ghost"}))
     );
 }
 

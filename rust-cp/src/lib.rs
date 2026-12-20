@@ -1,16 +1,25 @@
-//! Witchgrid control plane, Rust replacement (first slice).
+//! Witchgrid control plane, Rust replacement.
 //!
 //! Reproduces the v0.9.7 Hemlock CP (`cp/cp.hml`) for startup/config/auth,
 //! the node registry, the `/services` fan-out, the stop proxy, profile
-//! resolution and readiness. See `PARITY.md` for scope and evidence.
+//! resolution and readiness, profile and alias CRUD, spawn and placement,
+//! the placement preview and the owner-agent proxies. See `PARITY.md` for
+//! scope and evidence.
 
 pub mod auth;
 pub mod client;
 pub mod config;
 pub mod db;
+pub mod gguf;
+pub mod hjson;
 pub mod http;
 pub mod hval;
+pub mod lora_share;
+pub mod placement;
+pub mod profiles;
+pub mod proxies;
 pub mod registry;
+pub mod rpc;
 pub mod services;
 
 use std::future::Future;

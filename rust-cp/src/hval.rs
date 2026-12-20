@@ -26,7 +26,7 @@ impl<E: std::fmt::Display> From<E> for Internal {
 
 pub type HResult<T> = Result<T, Internal>;
 
-fn type_name(value: &Value) -> &'static str {
+pub fn type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "bool",
@@ -85,21 +85,43 @@ pub fn as_int(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// Hemlock `i32(v)` for numeric fields: integers pass, floats truncate.
+/// Hemlock `i32(v)` for numeric fields: integers pass, floats truncate,
+/// numeric strings parse (float spellings such as `"1e3"` included). Error
+/// texts are the v0.9.7 runtime's where observed (they surface in
+/// `share_group:` validation messages).
 pub fn to_i64(value: &Value) -> HResult<i64> {
     match value {
         Value::Number(number) => number
             .as_i64()
             .or_else(|| number.as_f64().map(|f| f.trunc() as i64))
             .ok_or_else(|| Internal("numeric conversion failed".to_owned())),
-        Value::String(text) => text
-            .trim()
-            .parse()
-            .map_err(|_| Internal(format!("cannot convert '{text}' to i32"))),
+        Value::String(text) => {
+            let trimmed = c_number_text(text);
+            trimmed
+                .parse::<i64>()
+                .ok()
+                .or_else(|| {
+                    trimmed
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .map(|f| f.trunc() as i64)
+                })
+                .ok_or_else(|| Internal(format!("Cannot parse '{text}' as integer")))
+        }
         Value::Bool(flag) => Ok(i64::from(*flag)),
-        Value::Null => Err(Internal("cannot convert null to i32".to_owned())),
-        _ => Err(Internal("cannot convert value to i32".to_owned())),
+        other => Err(Internal(format!(
+            "Cannot convert {} to i32",
+            type_name(other)
+        ))),
     }
+}
+
+/// The runtime parses numeric strings like C `strtol`/`strtod` and then
+/// insists the whole text was consumed: leading whitespace is skipped,
+/// trailing whitespace is refused.
+pub fn c_number_text(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
 }
 
 /// Bind a JSON value as a SQLite parameter the way Hemlock's sqlite module
@@ -165,5 +187,14 @@ mod tests {
         assert_eq!(as_int(Some(&json!(5))), Some(5));
         assert_eq!(as_int(Some(&json!(5.0))), None);
         assert_eq!(to_i64(&json!(2.9)).unwrap(), 2);
+        assert_eq!(to_i64(&json!(" 1e3")).unwrap(), 1000);
+        assert_eq!(
+            to_i64(&json!(" 2 ")).unwrap_err().0,
+            "Cannot parse ' 2 ' as integer"
+        );
+        assert_eq!(
+            to_i64(&json!([1])).unwrap_err().0,
+            "Cannot convert array to i32"
+        );
     }
 }

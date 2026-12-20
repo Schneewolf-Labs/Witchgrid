@@ -71,7 +71,7 @@ pub fn host_is_lan(host: &str) -> bool {
 }
 
 /// Same rule as the agent's `local_services.valid_service_name`.
-fn valid_local_name(name: &str) -> bool {
+pub fn valid_local_name(name: &str) -> bool {
     let count = name.chars().count();
     if count == 0 || count > 63 {
         return false;
@@ -580,10 +580,9 @@ pub fn list_nodes(app: &Arc<App>) -> HResult<Reply> {
         let gusage = parse_opt(as_text(13));
         if let Some(gpus) = opt(&hardware, "gpus")?.cloned() {
             let view = gpus_with_usage(&gpus, gusage.as_ref(), svram.as_ref())?;
-            hardware
-                .as_object_mut()
-                .expect("opt() succeeded on an object")
-                .insert("gpus".into(), view);
+            if let Some(map) = hardware.as_object_mut() {
+                map.insert("gpus".into(), view);
+            }
         }
         let runtime = parse_opt(as_text(8)).unwrap_or(Value::Null);
         let local_services = match as_text(11) {

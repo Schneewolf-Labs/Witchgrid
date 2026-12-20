@@ -1,0 +1,213 @@
+//! Owner-agent proxies, following v0.9.7 `cp/cp.hml`:
+//! `parse_node_lcpp_path` / `handle_node_llama_cpp`,
+//! `handle_node_auto_restart`, `handle_kill_unmanaged_proxy`,
+//! `handle_service_log`, `handle_scan_dirs_proxy` and
+//! `handle_model_delete_proxy`.
+//!
+//! Each looks up the node's agent URL (404 when unknown or URL-less),
+//! forwards one request and passes the agent's status and body through;
+//! a transport failure is `502 agent unreachable: …`.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::App;
+use crate::client;
+use crate::hjson::HValue;
+use crate::http::{Reply, Req};
+use crate::hval::{HResult, bind, concat, opt};
+use crate::profiles::parse_body;
+use crate::registry::lookup_agent;
+use crate::rpc;
+
+fn unreachable(error: &str) -> Reply {
+    Reply::value(
+        502,
+        &json!({"error": format!("agent unreachable: {error}")}),
+    )
+}
+
+fn passthrough(result: Result<client::Response, String>) -> Reply {
+    match result {
+        Ok(response) => Reply::json(response.status, response.body),
+        Err(error) => unreachable(&error),
+    }
+}
+
+fn no_agent(label: &str, node: &str) -> Reply {
+    Reply::value(
+        404,
+        &json!({"error": format!("no agent for {label}: {node}")}),
+    )
+}
+
+fn agent_for(app: &App, node_id: &Value) -> HResult<Option<String>> {
+    lookup_agent(&app.db(), &bind(node_id)?)
+}
+
+/// `/api/nodes/{id}/...` for every method but PATCH.
+pub async fn node_subresource(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    if req.path.contains("/llama_cpp/") {
+        return node_llama_cpp(app, req).await;
+    }
+    if req.path.contains("/auto-restart") {
+        return node_auto_restart(app, req).await;
+    }
+    Ok(Reply::json(404, r#"{"error":"not found"}"#))
+}
+
+/// `parse_node_lcpp_path`: `(node_id, action)` or `None`.
+fn parse_node_lcpp_path(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("/api/nodes/")?;
+    let (node_id, after) = rest.split_once('/')?;
+    let action = after.strip_prefix("llama_cpp/")?;
+    Some((node_id.to_owned(), action.to_owned()))
+}
+
+async fn node_llama_cpp(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let Some((node_id, action)) = parse_node_lcpp_path(&req.path) else {
+        return Ok(Reply::json(
+            404,
+            r#"{"error":"expected /api/nodes/{id}/llama_cpp/{action}"}"#,
+        ));
+    };
+    let Some(agent_url) = agent_for(app, &Value::String(node_id.clone()))? else {
+        return Ok(no_agent("node_id", &node_id));
+    };
+    let target = format!("{agent_url}/llama_cpp/{action}");
+    if req.method == "GET" {
+        return Ok(passthrough(rpc::get(app, &target).await));
+    }
+    // Every other method becomes a POST of the parsed body; a parse
+    // failure happens inside the release's try and reads as a 502.
+    let body = match crate::hjson::parse_str(&req.body) {
+        Ok(body) => body,
+        Err(error) => return Ok(unreachable(&error)),
+    };
+    Ok(passthrough(rpc::post_json(app, &target, &body).await))
+}
+
+async fn node_auto_restart(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let rest = req.path.get("/api/nodes/".len()..).unwrap_or("");
+    let Some((node_id, _)) = rest.split_once('/') else {
+        return Ok(Reply::json(
+            404,
+            r#"{"error":"expected /api/nodes/{id}/auto-restart"}"#,
+        ));
+    };
+    let Ok((_, payload)) = parse_body(&req.body) else {
+        return Ok(Reply::json(400, r#"{"error":"bad json"}"#));
+    };
+    let Some(wanted) = opt(&payload, "auto_restart")? else {
+        return Ok(Reply::json(
+            400,
+            r#"{"error":"auto_restart (bool) required"}"#,
+        ));
+    };
+    let on = *wanted == Value::Bool(true);
+    let Some(agent_url) = agent_for(app, &Value::String(node_id.to_owned()))? else {
+        return Ok(no_agent("node_id", node_id));
+    };
+    let body = HValue::Obj(vec![("auto_restart".into(), HValue::Bool(on))]);
+    match rpc::put_json(app, &format!("{agent_url}/settings"), &body).await {
+        Ok(response) => {
+            if rpc::is_2xx(&response) {
+                app.db().execute(
+                    "update nodes set auto_restart = ? where node_id = ?",
+                    (i64::from(on), node_id),
+                )?;
+            }
+            Ok(Reply::json(response.status, response.body))
+        }
+        Err(error) => Ok(unreachable(&error)),
+    }
+}
+
+/// `POST /unmanaged/kill {node_id, pid}`.
+pub async fn kill_unmanaged(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let (_, payload) = parse_body(&req.body)?;
+    let (Some(pid), Some(node_id)) = (opt(&payload, "pid")?, opt(&payload, "node_id")?) else {
+        return Ok(Reply::json(400, r#"{"error":"pid+node_id required"}"#));
+    };
+    let Some(agent_url) = agent_for(app, node_id)? else {
+        return Ok(no_agent("node_id", &concat(node_id)));
+    };
+    let body = HValue::Obj(vec![("pid".into(), HValue::from_serde(pid))]);
+    Ok(passthrough(
+        rpc::post_json(app, &format!("{agent_url}/unmanaged/kill"), &body).await,
+    ))
+}
+
+/// `GET /services/log/{node}/{id}`: the agent's log text, as text/plain.
+pub async fn service_log(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let rest = req.path.get("/services/log/".len()..).unwrap_or("");
+    let Some((node_id, id)) = rest.split_once('/').filter(|(node, _)| !node.is_empty()) else {
+        return Ok(Reply::json(
+            400,
+            r#"{"error":"expected /services/log/{node}/{id}"}"#,
+        ));
+    };
+    let Some(agent_url) = agent_for(app, &Value::String(node_id.to_owned()))? else {
+        return Ok(no_agent("node", node_id));
+    };
+    Ok(
+        match rpc::get(app, &format!("{agent_url}/services/log/{id}")).await {
+            Ok(response) => Reply::json(response.status, response.body)
+                .header("content-type", "text/plain; charset=utf-8"),
+            Err(error) => unreachable(&error),
+        },
+    )
+}
+
+/// `POST /api/scan-dirs {node_id, extra?}`: POST when `extra` is present
+/// (even null), GET otherwise.
+pub async fn scan_dirs(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let (tree, payload) = parse_body(&req.body)?;
+    let Some(node_id) = opt(&payload, "node_id")? else {
+        return Ok(Reply::json(400, r#"{"error":"node_id required"}"#));
+    };
+    let Some(agent_url) = agent_for(app, node_id)? else {
+        return Ok(no_agent("node_id", &concat(node_id)));
+    };
+    let url = format!("{agent_url}/scan-dirs");
+    if let Some(extra) = tree.get("extra") {
+        let body = HValue::Obj(vec![("extra".into(), extra.clone())]);
+        return Ok(passthrough(rpc::post_json(app, &url, &body).await));
+    }
+    Ok(passthrough(rpc::get(app, &url).await))
+}
+
+/// `POST /models/delete {node_id, path}`.
+pub async fn model_delete(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let (_, payload) = parse_body(&req.body)?;
+    let (Some(node_id), Some(path)) = (opt(&payload, "node_id")?, opt(&payload, "path")?) else {
+        return Ok(Reply::json(400, r#"{"error":"node_id+path required"}"#));
+    };
+    let Some(agent_url) = agent_for(app, node_id)? else {
+        return Ok(no_agent("node_id", &concat(node_id)));
+    };
+    let body = HValue::Obj(vec![("path".into(), HValue::from_serde(path))]);
+    Ok(passthrough(
+        rpc::post_json(app, &format!("{agent_url}/models/delete"), &body).await,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llama_cpp_paths() {
+        assert_eq!(
+            parse_node_lcpp_path("/api/nodes/n1/llama_cpp/install"),
+            Some(("n1".into(), "install".into()))
+        );
+        assert_eq!(
+            parse_node_lcpp_path("/api/nodes/n1/llama_cpp/"),
+            Some(("n1".into(), String::new()))
+        );
+        assert_eq!(parse_node_lcpp_path("/api/nodes/n1/x/llama_cpp/a"), None);
+        assert_eq!(parse_node_lcpp_path("/api/nodes/llama_cpp/"), None);
+    }
+}
