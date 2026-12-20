@@ -246,14 +246,14 @@ async fn health_unknown_routes_and_out_of_slice_routes() {
             "{method} {path}"
         );
     }
-    // Profiles are served now (17 seeded defaults); layout is still a
-    // later slice and keeps its 501.
+    // Profiles and layout are served now (17 seeded defaults); bench is
+    // still a later slice and keeps its 501.
     let r = get(cp.port, "/api/profiles").await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json().as_object().map(|m| m.len()), Some(17));
-    let r = get(cp.port, "/api/layout").await;
+    let r = get(cp.port, "/api/bench").await;
     assert_eq!(r.status, 501);
-    assert_eq!(r.json()["route"], "/api/layout");
+    assert_eq!(r.json()["route"], "/api/bench");
 }
 
 #[tokio::test]
@@ -1642,4 +1642,381 @@ async fn llama_proxy_inference_auth_tier() {
             .iter()
             .all(|r| !r.to_lowercase().contains("authorization"))
     );
+}
+
+// ── declarative layout ────────────────────────────────────────────────
+
+/// A stateful fake agent for layout runs: GET /services lists what it runs,
+/// GET /vram attributes 3000 MB per service on its GPUs (plus 500 MB of
+/// other use), POST /services starts and POST /services/stop removes.
+#[derive(Default)]
+struct FleetState {
+    services: Vec<Value>,
+    count: usize,
+    refuse: Vec<String>,
+    spawns: Vec<Value>,
+    stops: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Fleet {
+    port: u16,
+    state: Arc<Mutex<FleetState>>,
+}
+
+impl Fleet {
+    async fn start() -> Self {
+        let state = Arc::new(Mutex::new(FleetState::default()));
+        let shared = Arc::clone(&state);
+        let router = Router::new().fallback(move |request: Request<Body>| {
+            let state = Arc::clone(&shared);
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                let body = to_bytes(request.into_body(), 1 << 20).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let mut s = state.lock().unwrap();
+                let (status, reply) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/services") => (200, Value::Array(s.services.clone())),
+                    ("GET", "/vram") => {
+                        let gpus: Vec<Value> = (0..2)
+                            .map(|i| {
+                                let held: i64 = s
+                                    .services
+                                    .iter()
+                                    .filter(|e| e["gpus"].as_array().unwrap().contains(&json!(i)))
+                                    .count() as i64
+                                    * 3000;
+                                json!({"index": i, "name": "fake", "total_mb": 24000,
+                                       "used_mb": 500 + held, "free_mb": 23500 - held,
+                                       "other_mb": 500})
+                            })
+                            .collect();
+                        (200, json!({ "gpus": gpus }))
+                    }
+                    ("POST", "/services") => {
+                        let name = body["profile_name"].as_str().unwrap().to_owned();
+                        s.spawns.push(body.clone());
+                        if s.refuse.contains(&name) {
+                            (500, json!({"error": "spawn died"}))
+                        } else {
+                            s.count += 1;
+                            let id = format!("svc-{}", s.count);
+                            let gpus = body["gpus"].clone();
+                            let per: serde_json::Map<String, Value> = gpus
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|g| (g.to_string(), json!(3000)))
+                                .collect();
+                            s.services.push(json!({
+                                "id": id, "profile": name, "port": body["port"],
+                                "gpus": gpus, "state": "running", "alive": true,
+                                "binary": "llama-server", "vram_mb": per,
+                                "vram_total_mb": 3000 * per.len(),
+                            }));
+                            (
+                                200,
+                                json!({"id": id, "port": body["port"], "state": "starting"}),
+                            )
+                        }
+                    }
+                    ("POST", "/services/stop") => {
+                        let id = body["id"].as_str().unwrap_or("").to_owned();
+                        s.stops.push(id.clone());
+                        let before = s.services.len();
+                        s.services.retain(|e| e["id"] != json!(id));
+                        if s.services.len() < before {
+                            (200, json!({"found": true, "gone": true, "id": id}))
+                        } else {
+                            (404, json!({"error": "not found"}))
+                        }
+                    }
+                    ("POST", "/port_check") => (200, json!({"available": true})),
+                    _ => (404, json!({"error": "not found"})),
+                };
+                Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Body::from(reply.to_string()))
+                    .unwrap()
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Fleet { port, state }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+async fn layout_fleet(cp: &Cp) -> (Fleet, Workload, Workload) {
+    let fleet = Fleet::start().await;
+    let hardware = json!({"gpus": [
+        {"index": 0, "name": "fake", "total_mb": 24000, "free_mb": 23500},
+        {"index": 1, "name": "fake", "total_mb": 24000, "free_mb": 23500}]});
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": "a", "hostname": "a", "agent_url": fleet.url(), "hardware": hardware}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let healthy = Workload::start(Act::Json(200, "application/json", "{}".into())).await;
+    healthy.ready_in(Duration::ZERO);
+    let sick = Workload::start(Act::Json(200, "application/json", "{}".into())).await;
+    create_profile(
+        cp,
+        "chat",
+        json!({"binary": "llama-server", "vram_mb": 3000, "default_model": "/models/chat.gguf",
+               "default_port": healthy.port}),
+    )
+    .await;
+    create_profile(
+        cp,
+        "sick",
+        json!({"binary": "llama-server", "vram_mb": 3000, "default_model": "/models/sick.gguf",
+               "default_port": sick.port}),
+    )
+    .await;
+    (fleet, healthy, sick)
+}
+
+fn profile_json(cp: &Cp, name: &str) -> (Value, i64) {
+    cp.app
+        .db()
+        .query_row(
+            "select profile_json, version from profiles where name = ?",
+            [name],
+            |r| {
+                Ok((
+                    serde_json::from_str(&r.get::<_, String>(0)?).unwrap(),
+                    r.get(1)?,
+                ))
+            },
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn layout_document_plan_and_validation() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let (fleet, healthy, _sick) = layout_fleet(&cp).await;
+    let r = get(cp.port, "/api/layout").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let doc = r.json();
+    assert_eq!(doc["desired"], json!([]));
+    assert_eq!(doc["keep_unlisted"], json!(true));
+    assert_eq!(doc["margin_mb"], json!(512));
+    assert_eq!(doc["nodes"][0]["node_id"], "a");
+    assert_eq!(doc["nodes"][0]["gpus"][1]["used_mb"], json!(500));
+
+    for (body, needle) in [
+        (json!("nope"), "body must be a JSON object"),
+        (json!({}), "desired"),
+        (
+            json!({"desired": [{"profile": "ghost", "node_id": "a", "gpus": [0]}]}),
+            "unknown profile 'ghost'",
+        ),
+        (
+            json!({"desired": [{"profile": "chat", "node_id": "zz", "gpus": [0]}]}),
+            "is not live",
+        ),
+        (
+            json!({"desired": [{"profile": "chat", "node_id": "a", "gpus": [7]}]}),
+            "has no GPU 7",
+        ),
+    ] {
+        let r = call(cp.port, "POST", "/api/layout/plan", &[], &body.to_string()).await;
+        assert_eq!(r.status, 400, "{body}: {}", r.body);
+        assert!(
+            r.json()["error"].as_str().unwrap().contains(needle),
+            "{}",
+            r.body
+        );
+    }
+
+    // Planning a start: one step, projected with the profile's vram_mb, and
+    // nothing is executed.
+    let r = post(
+        cp.port,
+        "/api/layout/plan",
+        &json!({"desired": [{"profile": "chat", "node_id": "a", "gpus": [1]}]}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let plan = r.json();
+    assert_eq!(plan["ok"], json!(true));
+    let steps = plan["steps"].as_array().unwrap();
+    assert_eq!(steps.last().unwrap()["op"], "start");
+    assert_eq!(steps.last().unwrap()["port"], json!(healthy.port));
+    assert_eq!(plan["final_mb"]["a:1"], json!(3500));
+    assert!(fleet.state.lock().unwrap().spawns.is_empty());
+
+    // More than the card holds: infeasible (409), with a per-GPU overflow.
+    let r = post(
+        cp.port,
+        "/api/layout/plan",
+        &json!({"desired": [{"profile": "chat", "node_id": "a", "gpus": [1]}], "margin_mb": 21000}),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.json()["ok"], json!(false));
+    assert!(r.json()["overflows"].is_array(), "{}", r.body);
+
+    // Apply without confirm is refused; an unknown run is a 404.
+    let r = post(
+        cp.port,
+        "/api/layout/apply",
+        &json!({"desired": [{"profile": "chat", "node_id": "a", "gpus": [1]}]}),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(get(cp.port, "/api/layout/runs/nope").await.status, 404);
+}
+
+#[tokio::test]
+async fn layout_apply_starts_pins_and_records_the_run() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let (fleet, healthy, _sick) = layout_fleet(&cp).await;
+    let body = json!({"desired": [{"profile": "chat", "node_id": "a", "gpus": [1]}],
+                      "confirm": true, "health_timeout_s": 10, "wait_s": 60});
+    let r = post(cp.port, "/api/layout/apply", &body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let run = r.json();
+    assert_eq!(run["status"], "done", "{}", r.body);
+    let id = run["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(id.len(), 16);
+    {
+        let s = fleet.state.lock().unwrap();
+        assert_eq!(s.spawns.len(), 1);
+        assert_eq!(s.spawns[0]["gpus"], json!([1]));
+        assert_eq!(s.spawns[0]["port"], json!(healthy.port));
+    }
+    assert!(healthy.probes() >= 1);
+    // The placement is recorded as the profile's pin.
+    let (profile, version) = profile_json(&cp, "chat");
+    assert_eq!(
+        profile["pin"],
+        json!({"node_id": "a", "gpus": [1], "port": healthy.port})
+    );
+    assert_eq!(version, 2);
+    // Startup time is recorded for the next plan's downtime estimate.
+    let timed: i64 = cp
+        .app
+        .db()
+        .query_row(
+            "select count(*) from profile_vram where key = 'chat' and startup_s is not null",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(timed, 1);
+    let r = get(cp.port, &format!("/api/layout/runs/{id}")).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["status"], "done");
+    // The pin is written first, then the start.
+    assert_eq!(r.json()["log"][0]["op"], "patch_profile");
+    assert_eq!(r.json()["log"][1]["op"], "start");
+    assert_eq!(r.json()["log"][1]["ok"], json!(true));
+
+    // Applying the same layout again is a no-op run.
+    let r = post(cp.port, "/api/layout/apply", &body).await;
+    assert_eq!((r.status, r.json()["status"].clone()), (200, json!("noop")));
+    assert_eq!(fleet.state.lock().unwrap().spawns.len(), 1);
+}
+
+#[tokio::test]
+async fn layout_apply_rolls_back_when_health_never_comes() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let (fleet, _healthy, sick) = layout_fleet(&cp).await;
+    let (before, _) = profile_json(&cp, "sick");
+    let body = json!({"desired": [{"profile": "sick", "node_id": "a", "gpus": [0]}],
+                      "profile_patches": {"sick": {"description": "patched"}},
+                      "confirm": true, "health_timeout_s": 1, "wait_s": 60});
+    let r = post(cp.port, "/api/layout/apply", &body).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    let run = r.json();
+    assert_eq!(run["status"], "rolled_back", "{}", r.body);
+    assert!(
+        run["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("did not become healthy within 1s"),
+        "{}",
+        r.body
+    );
+    assert!(sick.probes() >= 1);
+    // The started service was stopped and the patch (and pin) reverted.
+    {
+        let s = fleet.state.lock().unwrap();
+        assert!(s.services.is_empty());
+        assert_eq!(s.stops, vec!["svc-1".to_owned()]);
+    }
+    let (after, version) = profile_json(&cp, "sick");
+    assert_eq!(after, before);
+    assert_eq!(version, 3);
+
+    // A refused spawn rolls back too, without anything to stop.
+    fleet.state.lock().unwrap().refuse.push("chat".into());
+    let r = post(
+        cp.port,
+        "/api/layout/apply",
+        &json!({"desired": [{"profile": "chat", "node_id": "a", "gpus": [0]}],
+                "confirm": true, "pin": false, "wait_s": 60}),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.json()["status"], "rolled_back");
+    assert!(
+        r.json()["result"]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("spawn 500")
+    );
+}
+
+#[tokio::test]
+async fn layout_apply_background_runs_and_busy_guard() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let (_fleet, _healthy, _sick) = layout_fleet(&cp).await;
+    // A run already in progress (fresh) blocks another apply.
+    exec(
+        &cp,
+        "insert into layout_runs (id, status, request_json, started_at) \
+         values ('0123456789abcdef', 'running', '{}', datetime('now'))",
+    );
+    let body = json!({"desired": [{"profile": "chat", "node_id": "a", "gpus": [0]}],
+                      "confirm": true, "wait_s": 0});
+    let r = post(cp.port, "/api/layout/apply", &body).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        json!({"error": "a layout apply is already running", "run_id": "0123456789abcdef"})
+    );
+    // Older than two hours: no longer counts as running.
+    exec(
+        &cp,
+        "update layout_runs set started_at = datetime('now', '-3 hours')",
+    );
+    let r = post(cp.port, "/api/layout/apply", &body).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json()["run_id"].as_str().unwrap().to_owned();
+    assert!(r.json()["note"].as_str().unwrap().contains(&id));
+    let started = Instant::now();
+    loop {
+        let r = get(cp.port, &format!("/api/layout/runs/{id}")).await;
+        assert_eq!(r.status, 200);
+        if r.json()["status"] != "running" {
+            assert_eq!(r.json()["status"], "done", "{}", r.body);
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let r = get(cp.port, "/api/layout/runs/").await;
+    assert_eq!(r.status, 200, "{}", r.body);
 }

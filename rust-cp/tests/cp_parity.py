@@ -280,8 +280,8 @@ class Lab:
             return value
         return value
 
-    def call(self, method, path, body=None, headers=None):
-        status, reason, response_headers, data = request(self.port, method, path, body, headers)
+    def call(self, method, path, body=None, headers=None, *, timeout=20):
+        status, reason, response_headers, data = request(self.port, method, path, body, headers, timeout=timeout)
         try:
             parsed = json.loads(data) if data else None
         except ValueError:
@@ -1283,8 +1283,8 @@ class Proxies(Differential):
 
 class Database(unittest.TestCase):
     maxDiff = None
-    SLICE_TABLES = ("nodes", "profile_vram", "node_services_cache", "node_models", "node_samples",
-                    "node_unmanaged_procs", "profiles", "profile_aliases")
+    SLICE_TABLES = ("nodes", "profile_vram", "node_services_cache", "layout_runs", "node_models",
+                    "node_samples", "node_unmanaged_procs", "profiles", "profile_aliases")
 
     def snapshot(self, l):
         with l.db() as db:
@@ -1841,6 +1841,515 @@ class LlamaProxy(Differential):
                 steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b'{"stream":true}'))
             steps.append(upstream_log(l, work))
             steps.append(agent_logs(l, agent))
+            return steps
+        self.run_both(scenario)
+
+
+# ── declarative layout and measured VRAM ─────────────────────────────
+
+FP_FIELDS = ("binary", "intent", "extra_flags", "model_alias", "default_model", "lora", "share_group",
+             "local_service", "context", "kv_type")
+RUN_ID = re.compile(r"\b[0-9a-f]{16}\b")
+EMBEDDED_TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
+# Wall-clock durations a run records; compared as "present".
+TIMINGS = ("seconds", "startup_s")
+
+
+def fingerprint(profile):
+    """agent/fingerprint.hml profile_fingerprint for integer/string/bool
+    profiles (what a v0.9.7 agent stamps on each /services row)."""
+    sub = {}
+    for name in FP_FIELDS:
+        value = profile.get(name)
+        if value is None or (name == "extra_flags" and value == []) or (name == "intent" and value == {}):
+            continue
+        sub[name] = value
+    canonical = json.dumps(sub, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+def scrub(value):
+    """Normalize what differs run to run: run ids, timestamps inside
+    strings and recorded durations."""
+    if isinstance(value, dict):
+        return {k: ("<timing>" if k in TIMINGS and v is not None else scrub(v)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub(v) for v in value]
+    if isinstance(value, str):
+        return EMBEDDED_TS.sub("<ts>", RUN_ID.sub("<run>", value))
+    return value
+
+
+class FleetAgent:
+    """A stateful fake agent: GET /services lists what it runs, GET /vram
+    attributes memory per GPU, POST /services starts (listing the requested
+    port, stamping the inline profile's fingerprint), POST /services/stop
+    removes and reports. `sizes` maps profile → MB per GPU."""
+
+    def __init__(self, l, name, gpus, sizes):
+        self.fake = l.fake(name)
+        self.name = name
+        self.gpus = gpus
+        self.sizes = sizes
+        self.services = []
+        self.count = 0
+        self.refuse = set()
+        self.lock = threading.Lock()
+        self.fake.answer("/services", lambda _: (200, self.listing()), method="GET")
+        self.fake.answer("/vram", lambda _: (200, self.vram()), method="GET")
+        self.fake.answer("/services", self.spawn, method="POST")
+        self.fake.answer("/services/stop", self.stop, method="POST")
+        self.fake.answer("/port_check", port_check, method="POST")
+
+    @property
+    def url(self):
+        return self.fake.url
+
+    def run(self, profile_name, profile, port, gpus, mb=None, **extra):
+        size = self.sizes.get(profile_name, 1000) if mb is None else mb
+        with self.lock:
+            self.count += 1
+            entry = {"id": f"{self.name}-{profile_name}-{self.count}", "profile": profile_name, "port": port,
+                     "gpus": gpus, "state": "running", "alive": True, "profile_fp": fingerprint(profile),
+                     "binary": profile.get("binary", "llama-server"), "model_path": extra.pop("model", None),
+                     "vram_mb": {str(g): size for g in gpus}, "vram_total_mb": size * len(gpus)}
+            entry.update(extra)
+            self.services.append(entry)
+            return entry
+
+    def listing(self):
+        with self.lock:
+            return json.loads(json.dumps(self.services))
+
+    def vram(self):
+        with self.lock:
+            out = []
+            for g in self.gpus:
+                held = sum(int(e["vram_mb"].get(str(g["index"]), 0)) for e in self.services)
+                used = g["other_mb"] + held
+                out.append({"index": g["index"], "name": "fake", "total_mb": g["total_mb"], "used_mb": used,
+                            "free_mb": g["total_mb"] - used, "other_mb": g["other_mb"]})
+            return {"gpus": out}
+
+    def spawn(self, text):
+        body = json.loads(text)
+        if body["profile_name"] in self.refuse:
+            return 500, {"error": "spawn died"}
+        entry = self.run(body["profile_name"], body["profile"], body["port"], body["gpus"], model=body.get("model"))
+        return 200, {"id": entry["id"], "port": entry["port"], "state": "starting"}
+
+    def stop(self, text):
+        wanted = json.loads(text).get("id")
+        with self.lock:
+            for e in self.services:
+                if e["id"] == wanted:
+                    self.services.remove(e)
+                    return 200, {"found": True, "gone": True, "id": wanted, "signal": "TERM"}
+        return 404, {"error": "not found"}
+
+
+def healthy_workload(l, name):
+    fake = l.fake(name)
+    fake.set("/health", 200, {"status": "ok"})
+    return fake
+
+
+LAYOUT_PROFILES = {
+    "chat": {"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99}, "context": 8192,
+             "kv_type": "f16", "model_alias": "m7"},
+    "embed": {"binary": "llama-server", "intent": {"context": 2048}, "vram_mb": 2000, "model_alias": "m7"},
+    "img": {"binary": "sd-server", "vram_mb": 6000},
+    "noport": {"binary": "llama-server", "vram_mb": 10},
+}
+
+
+def layout_fleet(l, **env):
+    """Node `a` (two 24 GB cards) running `chat` on GPU 0, node `b` (one
+    12 GB card), healthy workloads for every profile's default port, and
+    one workload that never answers /health (`sick`)."""
+    l.start(**env)
+    a = FleetAgent(l, "a", [{"index": 0, "total_mb": 24000, "other_mb": 500},
+                            {"index": 1, "total_mb": 24000, "other_mb": 400}],
+                   {"chat": 7000, "embed": 2000, "img": 6000, "sick": 1000})
+    b = FleetAgent(l, "b", [{"index": 0, "total_mb": 12000, "other_mb": 300}],
+                   {"chat": 7000, "embed": 2000, "img": 6000, "sick": 1000})
+    work = {name: healthy_workload(l, f"w-{name}") for name in ("chat", "chat2", "embed", "img")}
+    sick = l.fake("w-sick")
+    profiles = dict(LAYOUT_PROFILES)
+    for name in ("chat", "embed", "img"):
+        profiles[name] = dict(profiles[name], default_port=work[name].port)
+    profiles["sick"] = {"binary": "llama-server", "vram_mb": 1000, "default_port": sick.port}
+    for name, profile in profiles.items():
+        l.call("POST", "/api/profiles", {"name": name, "profile": profile})
+    hw = {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 16500}, {"index": 1, "total_mb": 24000,
+                                                                         "free_mb": 23600}]}
+    l.call("POST", "/register", register_body("a", a.url, hardware=hw,
+                                              models=[catalog_entry("m7", "/models/m7.gguf", 5000)]))
+    l.call("POST", "/register", register_body("b", b.url, hardware={
+        "gpus": [{"index": 0, "total_mb": 12000, "free_mb": 11700}]},
+        models=[catalog_entry("m7", "/srv/m7.gguf", 5000)]))
+    a.run("chat", profiles["chat"], work["chat"].port, [0], model="/models/m7.gguf")
+    return a, b, work, sick, profiles
+
+
+def entry(profile, node, gpus, port=None, **extra):
+    out = {"profile": profile, "node_id": node, "gpus": gpus}
+    if port is not None:
+        out["port"] = port
+    out.update(extra)
+    return out
+
+
+def name_ports(l, value):
+    """Ports written as "port N" (not ":N") in layout messages."""
+    if isinstance(value, dict):
+        return {k: name_ports(l, v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [name_ports(l, v) for v in value]
+    if isinstance(value, str):
+        for port, name in l.names.items():
+            value = value.replace(f"port {port} ", f"port <port:{name}> ")
+    return value
+
+
+def layout_call(l, method, path, body=None):
+    # An apply waits for its run (up to the request's wait_s).
+    step = l.call(method, path, body, timeout=150)
+    step["request"] = scrub(step["request"])
+    step["body"] = name_ports(l, scrub(step["body"]))
+    if step["status"] == 202 and isinstance(step["body"], dict):
+        # Whether the background run has written its plan or first log
+        # entry by the first poll is a race in both engines.
+        step["body"] = {k: v for k, v in step["body"].items() if k in ("run_id", "status", "note")}
+    return step
+
+
+def run_rows(l):
+    rows = []
+    with l.db() as db:
+        for r in db.execute("select * from layout_runs order by started_at, rowid"):
+            r = dict(r)
+            for k in ("request_json", "plan_json", "log_json", "result_json"):
+                if r[k] is not None:
+                    r[k] = json.loads(r[k])
+            r["finished"] = r.pop("finished_at") is not None
+            rows.append(r)
+    return scrub(l.normalize(rows))
+
+
+def wait_for_run(l, run_id, limit=90):
+    def finished():
+        status, _, _, data = request(l.port, "GET", f"/api/layout/runs/{run_id}")
+        return status == 200 and json.loads(data)["status"] != "running"
+    deadline(finished, limit=limit)
+
+
+class Layout(Differential):
+    def test_document_and_plan_golden_cases(self):
+        def scenario(l, _):
+            a, b, work, sick, profiles = layout_fleet(l)
+            steps = [layout_call(l, "GET", "/api/layout")]
+            chat_here = entry("chat", "a", [0], work["chat"].port)
+            plans = [
+                # No-op: already there, pins left alone.
+                {"desired": [chat_here], "pin": False},
+                # The same layout writes the pin (a profile patch only).
+                {"desired": [chat_here]},
+                # Port defaults to the running instance's on the same node.
+                {"desired": [entry("chat", "a", [0])], "pin": False},
+                # Move to the other card (same port: stop, then start).
+                {"desired": [entry("chat", "a", [1])], "pin": False},
+                # Move to another node (new copy first).
+                {"desired": [entry("chat", "b", [0], work["chat2"].port)], "pin": False},
+                # Start more; sd-server's default startup is 20 s.
+                {"desired": [chat_here, entry("img", "a", [1]), entry("embed", "b", [0])]},
+                # Infeasible: request vram_mb on top of what runs.
+                {"desired": [chat_here, entry("img", "a", [0], vram_mb=20000)]},
+                {"desired": [chat_here, entry("img", "a", [0, 1], vram_mb={"0": 15000, "1": 9000})]},
+                # A smaller margin makes it fit.
+                {"desired": [chat_here, entry("img", "a", [0], vram_mb=15000)], "margin_mb": 0},
+                {"desired": [chat_here, entry("img", "a", [0], vram_mb=15000)], "margin_mb": 1500},
+                # A profile patch that changes the process restarts it.
+                {"desired": [chat_here], "profile_patches": {"chat": {"intent": {"context": 4096}}}},
+                # A patch that only edits bookkeeping does not.
+                {"desired": [chat_here], "profile_patches": {"chat": {"description": "x", "pin": None}},
+                 "pin": False},
+                # Patches for unlisted profiles, and a "full profile" patch.
+                {"desired": [], "profile_patches": {"img": {"vram_mb": 5000}, "embed": profiles["embed"]}},
+                # keep_unlisted false stops what is not listed.
+                {"desired": [entry("embed", "b", [0])], "keep_unlisted": False},
+                {"desired": [], "keep_unlisted": False, "pin": False},
+                # Two services swapping onto each other's ports park one.
+                {"desired": [entry("chat", "a", [1], work["img"].port), entry("img", "a", [0], work["chat"].port)],
+                 "pin": False},
+            ]
+            for body in plans:
+                steps.append(layout_call(l, "POST", "/api/layout/plan", body))
+            invalid = [
+                "nope", "", "null", "[1]", "5", {}, {"desired": {}}, {"desired": [5]},
+                {"desired": [{"node_id": "a", "gpus": []}]},
+                {"desired": [entry("chat", "a", [0]), entry("chat", "b", [0])]},
+                {"desired": [{"profile": "chat", "node_id": "", "gpus": []}]},
+                {"desired": [{"profile": "chat", "node_id": "a"}]},
+                {"desired": [entry("chat", "a", [-1])]},
+                {"desired": [entry("chat", "a", [0], 80)]},
+                {"desired": [entry("chat", "a", [0], 9000), entry("img", "a", [1], 9000)]},
+                {"desired": [entry("chat", "a", [0], vram_mb="x")]},
+                {"desired": [], "profile_patches": []},
+                {"desired": [], "margin_mb": -1},
+                {"desired": [entry("ghost", "a", [0])]},
+                {"desired": [], "profile_patches": {"ghost": {}}},
+                {"desired": [entry("chat", "zz", [0])]},
+                {"desired": [entry("chat", "a", [5])]},
+                {"desired": [entry("noport", "a", [0])]},
+                {"desired": [entry("chat", "a", [0], a.fake.port)]},
+                {"desired": [chat_here], "profile_patches": {"chat": 5}},
+                {"desired": [chat_here], "profile_patches": {"chat": {"binary": "vllm"}}},
+                {"desired": [chat_here], "profile_patches": {"chat": {"pin": {"node_id": "a"}}}, "pin": False},
+            ]
+            for body in invalid:
+                steps.append(layout_call(l, "POST", "/api/layout/plan", body))
+            # A live node whose agent does not answer makes plans unsafe; the
+            # document still lists its cached services.
+            dead = available_port()
+            l.names[dead] = "dead"
+            l.call("POST", "/register", register_body("c", f"http://127.0.0.1:{dead}"))
+            l.execute("insert into node_services_cache values ('c', ?, datetime('now'))",
+                      (json.dumps([{"id": "c1", "profile": "img", "port": 1, "gpus": [0],
+                                    "vram_mb": {"0": 5}}]),))
+            steps.append(layout_call(l, "GET", "/api/layout"))
+            steps.append(layout_call(l, "POST", "/api/layout/plan", {"desired": [chat_here]}))
+            steps.append(tables(l, ("profiles", "select name, profile_json, version from profiles "
+                                                "where name in ('chat', 'embed', 'img') order by name")))
+            steps.append(agent_logs(l, a.fake, b.fake))
+            return steps
+        self.run_both(scenario)
+
+    def test_document_shapes_shared_servers_and_stopping_processes(self):
+        def scenario(l, _):
+            a, b, work, sick, profiles = layout_fleet(l)
+            shared = {"binary": "llama-server", "share_group": "grp", "lora": "/l/a.gguf",
+                      "intent": {"context": 8192, "parallel_slots": 1}, "context": 8192, "kv_type": "f16",
+                      "model_alias": "m7", "default_port": work["embed"].port}
+            shared_b = dict(shared, lora="/l/b.gguf", default_port=work["img"].port)
+            l.call("POST", "/api/profiles", {"name": "sa", "profile": shared})
+            l.call("POST", "/api/profiles", {"name": "sb", "profile": shared_b})
+            b.run("shared:grp", {}, 18500, [0], mb=6000, model="/srv/m7.gguf",
+                  shared={"role": "server", "group": "grp", "adapters": ["/l/a.gguf"], "slots": 1,
+                          "ctx_per_slot": 8192, "members": [{"profile": "sa", "fp": fingerprint(shared)}]})
+            server_id = b.services[-1]["id"]
+            b.run("sa", shared, work["embed"].port, [0], mb=0,
+                  shared={"role": "member", "group": "grp", "server_id": server_id, "adapters": ["/l/a.gguf"]})
+            a.run("img", profiles["img"], 18600, [1], mb=3000, state="stopping")
+            a.run("embed", profiles["embed"], 18601, [], mb=0, state="failed")
+            a.run("chat", profiles["chat"], work["chat2"].port, [1], mb=500)
+            steps = [layout_call(l, "GET", "/api/layout")]
+            for body in (
+                {"desired": [entry("sa", "b", [0]), entry("sb", "b", [0])], "pin": False},
+                {"desired": [entry("sa", "b", [0]), entry("sb", "b", [0])],
+                 "profile_patches": {"sa": {"intent": {"context": 4096}}}, "pin": False},
+                {"desired": [entry("chat", "a", [0])], "pin": False},
+                {"desired": [entry("img", "a", [1], 18600)], "pin": False},
+                {"desired": [entry("chat", "a", [0])], "keep_unlisted": False, "pin": False},
+            ):
+                steps.append(layout_call(l, "POST", "/api/layout/plan", body))
+            steps.append(agent_logs(l, a.fake, b.fake))
+            return steps
+        self.run_both(scenario)
+
+    def test_apply_happy_path_pins_and_runs(self):
+        def scenario(l, _):
+            a, b, work, sick, profiles = layout_fleet(l)
+            target = [entry("chat", "a", [1]), entry("embed", "b", [0])]
+            steps = [
+                layout_call(l, "POST", "/api/layout/apply", "nope"),
+                layout_call(l, "POST", "/api/layout/apply", {"desired": target}),
+                layout_call(l, "POST", "/api/layout/apply", {"desired": target, "confirm": 1}),
+                layout_call(l, "POST", "/api/layout/apply", {"desired": {}, "confirm": True}),
+                layout_call(l, "POST", "/api/layout/apply", "[1]"),
+                layout_call(l, "GET", "/api/layout/runs/"),
+                layout_call(l, "GET", "/api/layout/runs/nope"),
+            ]
+            applied = layout_call(l, "POST", "/api/layout/apply",
+                                  {"desired": target, "confirm": True, "health_timeout_s": 5, "wait_s": 60})
+            steps.append(applied)
+            # Already there: a no-op run.
+            steps.append(layout_call(l, "POST", "/api/layout/apply",
+                                     {"desired": target, "confirm": True, "wait_s": 60}))
+            # A plan that fails before changing anything.
+            steps.append(layout_call(l, "POST", "/api/layout/apply",
+                                     {"desired": [entry("ghost", "a", [0])], "confirm": True, "wait_s": 60}))
+            steps.append(layout_call(l, "GET", "/api/layout/runs/"))
+            steps.append(layout_call(l, "GET", "/api/layout"))
+            steps.append(tables(l, ("profiles", "select name, profile_json, version from profiles "
+                                                "where name in ('chat', 'embed') order by name"),
+                                ("startup", "select key, fp, total_mb, startup_s is not null as timed "
+                                            "from profile_vram order by key")))
+            steps.append({"runs": run_rows(l)})
+            steps.append(agent_logs(l, a.fake, b.fake))
+            return steps
+        self.run_both(scenario)
+
+    def test_apply_rolls_back_when_health_never_comes(self):
+        def scenario(l, _):
+            a, b, work, sick, profiles = layout_fleet(l)
+            # sick starts but never answers /health: the run stops it and
+            # reverts the chat patch and both pins.
+            body = {"desired": [entry("chat", "a", [0], work["chat"].port), entry("sick", "a", [1])],
+                    "profile_patches": {"chat": {"description": "patched"}}, "confirm": True,
+                    "health_timeout_s": 2, "wait_s": 60}
+            steps = [layout_call(l, "POST", "/api/layout/apply", body)]
+            # A refused spawn also rolls back.
+            b.refuse.add("embed")
+            steps.append(layout_call(l, "POST", "/api/layout/apply",
+                                     {"desired": [entry("embed", "b", [0])], "confirm": True, "wait_s": 60}))
+            steps.append(tables(l, ("profiles", "select name, profile_json, version from profiles "
+                                                "where name in ('chat', 'sick', 'embed') order by name")))
+            steps.append({"runs": run_rows(l)})
+            steps.append({"sick_probes": len(sick.seen("/health"))})
+            steps.append(agent_logs(l, a.fake, b.fake))
+            return steps
+        self.run_both(scenario)
+
+    def test_apply_cross_node_move_oscillates_until_it_gives_up(self):
+        """Reproduced release defect: the planner treats a profile's first
+        listed instance (nodes in node_id order) as current and later ones as
+        extras. After a make-before-break move to a node sorting after the
+        old one, the next plan stops the new copy, the one after starts it
+        again, and so on until LAYOUT_MAX_ITERATIONS, then rolls back."""
+        def scenario(l, _):
+            a, b, work, sick, profiles = layout_fleet(l)
+            body = {"desired": [entry("chat", "b", [0], work["chat2"].port)], "confirm": True,
+                    "health_timeout_s": 2, "wait_s": 0}
+            steps = [layout_call(l, "POST", "/api/layout/apply", body)]
+            with l.db() as db:
+                run_id = db.execute("select id from layout_runs").fetchone()[0]
+            wait_for_run(l, run_id, limit=400)
+            steps.append(tables(l, ("profiles", "select name, profile_json, version from profiles "
+                                                "where name = 'chat'")))
+            runs = run_rows(l)
+            for run in runs:
+                run["ops"] = [(e.get("op"), e.get("node_id"), e.get("ok")) for e in run.pop("log_json")]
+                result = run.pop("result_json")
+                run["result"] = {k: result.get(k) for k in ("ok", "error", "rollback")}
+            steps.append({"runs": runs})
+            steps.append(layout_call(l, "GET", "/api/layout"))
+            return steps
+        self.run_both(scenario)
+
+    def test_apply_in_background_and_busy_runs(self):
+        def scenario(l, _):
+            a, b, work, sick, profiles = layout_fleet(l)
+            body = {"desired": [entry("sick", "a", [1])], "confirm": True, "health_timeout_s": 3,
+                    "wait_s": 0, "pin": False}
+            first = layout_call(l, "POST", "/api/layout/apply", body)
+            steps = [first, layout_call(l, "POST", "/api/layout/apply", dict(body, wait_s=1))]
+            with l.db() as db:
+                run_id = db.execute("select id from layout_runs").fetchone()[0]
+            wait_for_run(l, run_id)
+            steps.append(layout_call(l, "GET", f"/api/layout/runs/{run_id}"))
+            steps.append(layout_call(l, "GET", f"/api/layout/runs/{run_id}?x=1"))
+            # wait_s that i32() refuses: the run starts, then the handler fails.
+            steps.append(layout_call(l, "POST", "/api/layout/apply",
+                                     {"desired": [entry("chat", "a", [0])], "confirm": True, "pin": False,
+                                      "wait_s": "soon"}))
+            with l.db() as db:
+                latest = db.execute("select id from layout_runs order by rowid desc").fetchone()[0]
+            wait_for_run(l, latest)
+            steps.append({"runs": run_rows(l)})
+            steps.append(agent_logs(l, a.fake, b.fake))
+            return steps
+        self.run_both(scenario)
+
+
+class ProfileVram(Differential):
+    def test_measurements_est_mb_refresh_and_sizing(self):
+        def scenario(l, _):
+            l.start(WITCHGRID_MEASURE_MIN_UPTIME_S="10")
+            a = FleetAgent(l, "a", [{"index": 0, "total_mb": 24000, "other_mb": 500},
+                                    {"index": 1, "total_mb": 24000, "other_mb": 400}], {})
+            work = healthy_workload(l, "w-chat")
+            chat = dict(LAYOUT_PROFILES["chat"], default_port=work.port)
+            gguf = l.root / "models/tiny.gguf"
+            write_tiny_gguf(gguf)
+            path_profile = {"binary": "llama-server", "intent": {"context": 4096}, "kv_type": "f16",
+                            "default_model": str(gguf), "default_port": 18300}
+            profiles = {"chat": chat, "img": dict(LAYOUT_PROFILES["img"], default_port=18301),
+                        "pathy": path_profile, "cpu": dict(chat, intent={"gpu_layers": 0}),
+                        "sa": {"binary": "llama-server", "share_group": "grp", "lora": "/l/a.gguf",
+                               "intent": {"context": 4096, "parallel_slots": 1}, "model_alias": "m7",
+                               "default_port": 18400}}
+            for name, profile in profiles.items():
+                l.call("POST", "/api/profiles", {"name": name, "profile": profile})
+            hw = {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 10000},
+                           {"index": 1, "total_mb": 24000, "free_mb": 20000}]}
+
+            def svram(chat_mb, uptime=100, chat_fp=None):
+                return [
+                    {"id": "s1", "profile": "chat", "port": work.port, "state": "running", "gpus": [0],
+                     "vram_mb": {"0": chat_mb}, "vram_total_mb": chat_mb, "uptime_s": uptime,
+                     "profile_fp": chat_fp or fingerprint(chat)},
+                    {"id": "s2", "profile": "pathy", "port": 18300, "state": "running", "gpus": [1],
+                     "vram_mb": {"1": 900}, "vram_total_mb": 900, "uptime_s": uptime,
+                     "profile_fp": fingerprint(path_profile)},
+                    {"id": "s3", "profile": "img", "port": 18301, "state": "running", "gpus": [1],
+                     "vram_mb": {"1": 4000}, "vram_total_mb": 4000, "uptime_s": uptime,
+                     "profile_fp": fingerprint(profiles["img"])},
+                    {"id": "s4", "profile": "shared:grp", "port": 18500, "state": "running", "gpus": [1],
+                     "vram_mb": {"1": 3000}, "vram_total_mb": 3000, "uptime_s": uptime,
+                     "members": [{"profile": "sa", "fp": fingerprint(profiles["sa"])}]},
+                    {"id": "s5", "profile": "ghost", "port": 1, "state": "running", "gpus": [0],
+                     "vram_mb": {"0": 10}, "vram_total_mb": 10, "uptime_s": uptime, "profile_fp": "f"},
+                ]
+            query = ("profile_vram", "select key, fp, node_id, gpus_json, vram_json, total_mb, startup_s, "
+                                     "est_mb, measured_at from profile_vram order by key")
+            # pathy's default_model is under each lab's private root, so its
+            # fingerprint differs per engine; name it instead.
+            path_fp = fingerprint(path_profile)
+
+            def vram_rows():
+                out = tables(l, query)
+                for row in out["profile_vram"]:
+                    if row["fp"] == path_fp:
+                        row["fp"] = "<fingerprint of pathy>"
+                return out
+            # First register: no catalog yet when measurements are recorded,
+            # so only the path profile (GGUF readable by the CP) gets est_mb.
+            steps = [l.call("POST", "/register", register_body(
+                "a", a.url, hardware=hw, service_vram=svram(6800),
+                models=[catalog_entry("m7", "/models/m7.gguf", 5000)]))]
+            steps.append(vram_rows())
+            # Heartbeat: the catalog is there now; a smaller reading keeps the peak.
+            steps.append(l.call("POST", "/register", register_body(
+                "a", a.url, hardware=hw, service_vram=svram(6500),
+                models=[catalog_entry("m7", "/models/m7.gguf", 5000)])))
+            steps.append(vram_rows())
+            # A larger one raises it; too young and fingerprint-less are skipped.
+            steps.append(l.call("POST", "/register", register_body(
+                "a", a.url, hardware=hw, service_vram=svram(7200) + [
+                    {"id": "s6", "profile": "img", "state": "running", "vram_total_mb": 1, "uptime_s": 1,
+                     "profile_fp": "young"},
+                    {"id": "s7", "profile": "nofp", "state": "running", "vram_total_mb": 1, "uptime_s": 100}],
+                models=[catalog_entry("m7", "/models/m7.gguf", 5000)])))
+            steps.append(vram_rows())
+            # Sizing: the listing shows chat below its recorded peak.
+            a.run("chat", chat, work.port, [0], mb=5000, model="/models/m7.gguf")
+            for body in (
+                {"desired": [entry("chat", "a", [0])], "pin": False},
+                {"desired": [entry("chat", "a", [0, 1])], "pin": False},
+                {"desired": [entry("chat", "a", [1])], "pin": False,
+                 "profile_patches": {"chat": {"intent": {"context": 4096}}}},
+                {"desired": [entry("pathy", "a", [0]), entry("img", "a", [1]), entry("cpu", "a", [])],
+                 "pin": False},
+                {"desired": [entry("sa", "a", [1])], "pin": False},
+                {"desired": [entry("sa", "a", [0])], "pin": False},
+                {"desired": [entry("chat", "a", [1], vram_mb=100)], "pin": False},
+            ):
+                steps.append(layout_call(l, "POST", "/api/layout/plan", body))
+            # Spawn sizing stays GGUF-only in v0.9.7, measurements or not.
+            steps.append(l.call("POST", "/api/placement_preview", {"profile_name": "chat"}))
+            steps.append(scrub(vram_rows()))
+            steps.append(agent_logs(l, a.fake))
             return steps
         self.run_both(scenario)
 
