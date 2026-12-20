@@ -3846,3 +3846,12 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Verified by Oxana: fmt/clippy -D warnings OK; cargo test --locked 326 passed/0 failed; tests/install_agent_test.py 13 OK; hemlock_parity.py UpgradeRollbackRelease 2 OK (v0.9.7 oracle sha 9dfa5605…, setsid).
 - Code agent reported (not rerun by me): reproducible tarball sha 4e7b56a1… twice; glibc max 2.34 ≤ 2.35; cargo deny licenses/bans/sources OK; TakeoverRelease+InstallHandoffRelease 9 OK.
 - Open: CI cargo test needs kernel ≥6.9 (GH ubuntu-22.04 runners are 6.8); macOS; real systemd stop/reboot; DB backup/restore via Rust agent.
+
+## macOS arm64 agent (2026-12-20)
+- Flake: fake executables were written in-process, so a sibling test's fork held a write fd at exec (ETXTBSY, 57/60). `src/test_exe.rs` writes them via `/bin/sh` out of process (3168fd4); lib/inventory_df/main binaries 30/30 each.
+- macOS: `src/macos.rs` pure parsers; `src/process/macos.rs` (proc_pidinfo identity re-verified before `kill(-pgid)`, `ps`/`lsof`/`netstat` at absolute paths); sysctl/mach RAM; Metal via `system_profiler` only without vendor GPUs (92db3bc, df2466f, 68dc812).
+- Oracle (fc2bd3c): `tests/run_macos_source.py` splices pinned v0.9.7 functions (Hemlock 2.16.0) into a fake-`exec` harness; 210 cases equal (services 87, sd 38, hardware 33, llama 17, whisper 17, piper 14, common 4).
+- Decided: `macos`/`arm64` → `macos-arm64` flavor (v0.9.7 null); leader verified before group signal (v0.9.7 bare); `ps -ax` snapshot not `pgrep`; `hw.memsize` failure → RAM 0, not exit; Linux never runs `system_profiler`; `ps` (1 s start time) not used for signalling identity.
+- Packaging (1681663): launchd plist `AbandonProcessGroup=true` + plistlib test; CI `rust-agent-macos` (macos-14: fmt, clippy, test).
+- Checks: fmt OK; clippy -D warnings OK on Linux and aarch64-apple-darwin (+ check); `cargo test` 337 passed / 0 failed / 61 ignored; deny OK; reproducible (e985909d…) and glibc 2.34 ≤ 2.35 OK.
+- Open: any macOS runtime run (no host; the CI job's `cargo test` is unproven), macOS signalling TOCTOU (no pidfd), macOS tarball, `install-agent.sh` on macOS.
