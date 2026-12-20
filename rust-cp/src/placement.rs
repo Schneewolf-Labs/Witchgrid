@@ -48,7 +48,8 @@ pub struct Pick {
     pub decl: Value,
 }
 
-fn rows(db: &Connection, sql: &str, params: Vec<Sql>) -> HResult<Vec<Value>> {
+/// Query rows as JSON objects keyed by column name.
+pub(crate) fn rows(db: &Connection, sql: &str, params: Vec<Sql>) -> HResult<Vec<Value>> {
     let mut statement = db.prepare(sql)?;
     let names: Vec<String> = statement
         .column_names()

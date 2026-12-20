@@ -114,6 +114,10 @@ pub enum Handler {
     ScanDirs,
     PlacementPreview,
     Llama,
+    GetLayout,
+    PlanLayout,
+    ApplyLayout,
+    LayoutRun,
     /// A v0.9.7 route that a later Rust slice owns.
     NotInSlice,
 }
@@ -207,10 +211,10 @@ pub const ROUTES: &[Route] = &[
     route("POST", "/api/hf/discover", Control, NotInSlice),
     route("POST", "/models/pull_hf", Control, NotInSlice),
     route("POST", "/api/placement_preview", Read, PlacementPreview),
-    route("GET", "/api/layout", Read, NotInSlice),
-    route("POST", "/api/layout/plan", Read, NotInSlice),
-    route("POST", "/api/layout/apply", Control, NotInSlice),
-    prefix("GET", "/api/layout/runs/", Read, NotInSlice),
+    route("GET", "/api/layout", Read, GetLayout),
+    route("POST", "/api/layout/plan", Read, PlanLayout),
+    route("POST", "/api/layout/apply", Control, ApplyLayout),
+    prefix("GET", "/api/layout/runs/", Read, LayoutRun),
     route("GET", "/api/transfers", Read, NotInSlice),
     route("POST", "/api/bench", Control, NotInSlice),
     route("GET", "/api/bench", Read, NotInSlice),
@@ -272,6 +276,10 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         ScanDirs => crate::proxies::scan_dirs(app, req).await,
         PlacementPreview => crate::placement::preview(app, req),
         Llama => crate::llama::handle(app, req).await,
+        GetLayout => crate::layout_api::get_layout(app).await,
+        PlanLayout => crate::layout_api::plan(app, req).await,
+        ApplyLayout => crate::layout_api::apply(app, req).await,
+        LayoutRun => crate::layout_api::get_run(app, req),
         NotInSlice => Ok(not_in_slice(route)),
     };
     result.unwrap_or_else(|Internal(error)| {

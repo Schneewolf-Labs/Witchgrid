@@ -2,8 +2,8 @@
 //!
 //! The DDL below is copied verbatim from `cp/cp.hml::init_db` for the tables
 //! this slice reads or writes, so either implementation can open a file the
-//! other created. Tables owned by later slices (layout runs, bench runs,
-//! settings, HF card cache) are left for the release CP to create when it
+//! other created. Tables owned by later slices (bench runs, settings, HF
+//! card cache) are left for the release CP to create when it
 //! next opens the file; it uses `create table if not exists` throughout.
 
 use std::path::Path;
@@ -43,6 +43,16 @@ const SCHEMA: &[&str] = &[
      node_id text primary key,\
      body text not null,\
      fetched_at text not null\
+     )",
+    "create table if not exists layout_runs (\
+     id text primary key,\
+     status text not null,\
+     request_json text not null,\
+     plan_json text,\
+     log_json text,\
+     result_json text,\
+     started_at text not null,\
+     finished_at text\
      )",
     "create table if not exists node_models (\
      node_id text not null,\

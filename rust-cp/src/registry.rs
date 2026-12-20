@@ -242,7 +242,12 @@ pub fn register(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             ],
         )?;
         if let Some(entries) = svram
-            && let Err(Internal(error)) = record_measurements(app, &db, &node_key, entries)
+            && let Err(Internal(error)) = crate::profile_vram::record_measurements(
+                &db,
+                app.config.measure_min_uptime_s,
+                node_id,
+                entries,
+            )
         {
             eprintln!(
                 "[vram] recording measurements from {} failed: {error}",
@@ -395,88 +400,6 @@ fn iterate(value: &Value) -> HResult<Box<dyn Iterator<Item = &Value> + '_>> {
         Value::Object(map) if map.is_empty() => Ok(Box::new(std::iter::empty())),
         _ => Err(Internal("cannot iterate inventory value".to_owned())),
     }
-}
-
-/// `record_measurements` / `record_profile_vram`: keep the largest measured
-/// VRAM per profile fingerprint and GPU set. The release also refreshes
-/// `est_mb` from the GGUF estimate; that belongs to the placement slice.
-fn record_measurements(app: &App, db: &Connection, node_key: &Sql, entries: &Value) -> HResult<()> {
-    for e in iterate(entries)? {
-        if opt(e, "state")?.and_then(Value::as_str) != Some("running") {
-            continue;
-        }
-        let total = hval::to_i64(opt(e, "vram_total_mb")?.unwrap_or(&json!(0)))?;
-        if total <= 0 {
-            continue;
-        }
-        if hval::to_i64(opt(e, "uptime_s")?.unwrap_or(&json!(0)))? < app.config.measure_min_uptime_s
-        {
-            continue;
-        }
-        let profile = concat_opt(opt(e, "profile")?);
-        let (key, fp) = if profile.starts_with("shared:") {
-            let mut parts = Vec::new();
-            if let Some(members) = opt(e, "members")? {
-                for m in iterate(members)? {
-                    parts.push(format!(
-                        "{}={}",
-                        concat(field(m, "profile")?),
-                        concat(field(m, "fp")?)
-                    ));
-                }
-            }
-            if parts.is_empty() {
-                continue;
-            }
-            parts.sort();
-            let key = format!("{profile}|{}", parts.join(","));
-            (key.clone(), key)
-        } else {
-            (profile, concat_opt(opt(e, "profile_fp")?))
-        };
-        if fp.is_empty() {
-            continue;
-        }
-        let gpus_json = opt(e, "gpus")?
-            .cloned()
-            .unwrap_or_else(|| json!([]))
-            .to_string();
-        let vram_json = opt(e, "vram_mb")?
-            .cloned()
-            .unwrap_or_else(|| json!({}))
-            .to_string();
-        let existing: Option<(String, Option<String>, i64)> = db
-            .query_row(
-                "select fp, gpus_json, total_mb from profile_vram where key = ?",
-                [&key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .ok();
-        if let Some((old_fp, old_gpus, old_total)) = existing
-            && old_fp == fp
-            && old_gpus.as_deref() == Some(gpus_json.as_str())
-            && old_total >= total
-        {
-            continue;
-        }
-        exec(
-            db,
-            "insert into profile_vram (key, fp, node_id, gpus_json, vram_json, total_mb, measured_at) \
-             values (?, ?, ?, ?, ?, ?, datetime('now')) on conflict(key) do update set \
-             fp = excluded.fp, node_id = excluded.node_id, gpus_json = excluded.gpus_json, \
-             vram_json = excluded.vram_json, total_mb = excluded.total_mb, \
-             measured_at = excluded.measured_at",
-            vec![
-                text(key),
-                text(fp),
-                node_key.clone(),
-                text(gpus_json),
-                text(vram_json),
-                Sql::Integer(total),
-            ],
-        )?;
-    }
-    Ok(())
 }
 
 fn parse_opt(text: Option<String>) -> Option<Value> {
