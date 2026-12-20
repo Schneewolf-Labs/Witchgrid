@@ -1163,8 +1163,14 @@ impl Supervisor {
                 let Some(managed) = self.managed.get_mut(&row.id) else {
                     return Ok(());
                 };
+                // v0.9.7 names local rows "local service" in this line.
+                let label = if matches!(kind, RowKind::Local) {
+                    "local service"
+                } else {
+                    "service"
+                };
                 eprintln!(
-                    "[watchdog] service {} (pgid {}) still running {}s after SIGTERM; \
+                    "[watchdog] {label} {} (pgid {}) still running {}s after SIGTERM; \
                      sending SIGKILL to the group",
                     row.id,
                     row.pid,

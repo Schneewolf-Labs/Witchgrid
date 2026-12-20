@@ -996,6 +996,94 @@ class FingerprintGeneratedRelease(unittest.TestCase):
         print(f"generated corpus: {len(cases)} cases, {accepted} accepted, {len(bind)} bind errors", flush=True)
 
 
+ZOMBIE_GROUP = CRATE / "tests/fake_zombie_group.py"
+WATCHDOG_KILL = re.compile(r"\[watchdog\] local service (\S+) \(pgid (\d+)\) still running (\d+)s after SIGTERM; "
+                           r"sending SIGKILL to the group")
+
+
+class StopStuckGroupRelease(unittest.TestCase):
+    """A group SIGKILL cannot empty (a zombie member whose parent left the
+    group and never reaps it): the stop answers 202 with a report, and the
+    watchdog re-sends SIGKILL on ticks until the group finally empties."""
+
+    def keeper_kill(self, lab):
+        keeper = json.loads((lab.root / "work/keeper.json").read_text())
+        pidfd = os.pidfd_open(keeper["pid"])
+        try:
+            if proc_stat(keeper["pid"])[4] == keeper["ticks"]:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        finally:
+            os.close(pidfd)
+
+    def run_engine(self, engine):
+        with fixture() as lab:
+            port = available_port()
+            path = lab.root / "declarations/stuck.json"
+            path.write_text(json.dumps({"name": "stuck", "argv": [str(ZOMBIE_GROUP)], "port": port,
+                                        "cwd": str(lab.root / "work"), "health_path": "/"}))
+            path.chmod(0o600)
+            lab.agent(engine, heartbeat_seconds=1)
+            status, created = lab.call("POST", "/services", {
+                "profile_name": "stuck", "port": port, "profile": {"binary": "local", "local_service": "stuck"}})
+            self.assertEqual(status, 201, created)
+            deadline(lambda: (lab.root / "work/keeper.json").exists())
+            group = created["pid"]
+            started = time.monotonic()
+            try:
+                status, report = request(lab.agent_port, "POST", "/services/stop",
+                                         {"id": created["id"], "grace_s": 1, "report": True}, timeout=40)
+                elapsed = time.monotonic() - started
+                os.killpg(group, 0)  # the zombie keeps the group present
+                out = {"status": status, "report": report, "elapsed": elapsed,
+                       "row_after_202": lab.row(created["id"])["state"],
+                       "listing_after_202": [(e["state"], e["alive"]) for e in lab.call("GET", "/services")[1]
+                                             if e["id"] == created["id"]]}
+
+                def escalations():
+                    text = lab.logs[-1].read_text(errors="replace")
+                    hits = [m.groups() for m in WATCHDOG_KILL.finditer(text)]
+                    return hits if len(hits) >= 2 else None
+                hits = deadline(escalations, limit=30)
+                out["escalation"] = [(i == created["id"], int(p) == group, int(s) >= 15) for i, p, s in hits]
+            finally:
+                self.keeper_kill(lab)
+            deadline(lambda: not Path(f"/proc/{group}").exists() or not _group_present(group))
+            time.sleep(2.5)  # ticks after the group emptied
+            out["row_final"] = lab.row(created["id"])["state"]
+            out["listing_final"] = [(e["state"], e["alive"]) for e in lab.call("GET", "/services")[1]
+                                    if e["id"] == created["id"]]
+            out["report_shape"] = {k: v for k, v in report.items() if k not in ("id", "pid", "waited_s")}
+            out["report_ids"] = (report.get("id") == created["id"], report.get("pid") == group)
+            return out
+
+    def test_202_and_tick_escalation_until_the_group_empties(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        print("stuck stop", {"hemlock": hemlock, "rust": rust}, flush=True)
+        self.assertEqual(hemlock["status"], 202)
+        self.assertEqual(rust["status"], hemlock["status"])
+        self.assertEqual(rust["report_shape"], hemlock["report_shape"])
+        self.assertEqual(list(rust["report"]), list(hemlock["report"]))  # key order
+        self.assertEqual(rust["report_ids"], (True, True))
+        self.assertEqual(hemlock["report_ids"], (True, True))
+        for key in ("row_after_202", "listing_after_202", "row_final", "listing_final"):
+            self.assertEqual(rust[key], hemlock[key], key)
+        # Both re-send SIGKILL on later ticks, 15 s+ after stopped_at.
+        self.assertTrue(all(all(hit) for hit in hemlock["escalation"]), hemlock["escalation"])
+        self.assertTrue(all(all(hit) for hit in rust["escalation"]), rust["escalation"])
+        # Decided (Stop row): Rust waits 2 s after KILL before answering 202, v0.9.7 15 s.
+        self.assertLess(rust["elapsed"], 8)
+        self.assertGreater(hemlock["elapsed"], 15)
+
+
+def _group_present(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 class LongGraceRelease(unittest.TestCase):
     def launch(self, lab, engine, drain, *, hemlock_heartbeat=180):
         port = available_port()

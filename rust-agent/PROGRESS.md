@@ -3815,3 +3815,11 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Regression (bdcfa21): LongGraceRelease + StopDispatchRelease 6/6 after replacing retired Rust-only 422s with v0.9.7's 500 (1e309 is now admission's 422); SharedLoraJoin/Proxy/Lifecycle/Handoff 5/5. One unreproduced LongGrace listing flake (2/2 green alone).
 - Final: `cargo fmt --check` OK, `cargo clippy --all-targets -- -D warnings` OK, `cargo test` 305 passed / 0 failed / 60 ignored (baseline 299).
 - Open: uninterruptible-sleep stop untested; decided differences are in the PARITY rows; full oracle suite not run.
+
+## Takeover, canonical bytes and engine inventory
+
+- Takeover (A 52999bb): `TakeoverRelease` 7/7 (103 s): mixed local/llama/sd swaps v0.9.7↔Rust and Rust→Rust, graceful and kill -9 with WAL, declaration edit, live second owner, backup restored over a live replacement. Rust refuses to start while another process holds the DB open. Boot-ID change unit-tested.
+- Canonical bytes (B 6e61cb6): seeded 320-profile corpus `tests/fingerprint_generated.json` with recorded v0.9.7 results; 304 accepted equal; object/array `__version` now gets v0.9.7's 400 bind error before launch. `FingerprintGeneratedRelease` takes ~24 min (not rerun after the fix; the Rust unit replay passes).
+- Stop (C): `StopStuckGroupRelease` 1/1 (45 s), real zombie-in-group fixture; 202 report, states and tick escalation equal.
+- Checks: `cargo fmt --check` OK, `cargo clippy --all-targets -- -D warnings` OK, `cargo test` 308 passed / 0 failed / 60 ignored (baseline 305).
+- Open: Part D (engine inventory missing `binary`, Whisper/Piper rows); wrapper-exec takeover not separately exercised; full oracle suite not run.
