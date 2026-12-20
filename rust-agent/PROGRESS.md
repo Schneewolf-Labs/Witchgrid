@@ -3855,3 +3855,10 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Packaging (1681663): launchd plist `AbandonProcessGroup=true` + plistlib test; CI `rust-agent-macos` (macos-14: fmt, clippy, test).
 - Checks: fmt OK; clippy -D warnings OK on Linux and aarch64-apple-darwin (+ check); `cargo test` 337 passed / 0 failed / 61 ignored; deny OK; reproducible (e985909d…) and glibc 2.34 ≤ 2.35 OK.
 - Open: any macOS runtime run (no host; the CI job's `cargo test` is unproven), macOS signalling TOCTOU (no pidfd), macOS tarball, `install-agent.sh` on macOS.
+
+## Rust CP: profiles, spawn, placement and proxies (2026-12-20)
+- 77b9631 (feat): `rust-cp/` profile CRUD/versioning and aliases (`profiles.rs`, release JSON reader/writer `hjson.rs`), `POST /services` spawn with path/catalog/local/shared-join placement, pins and devices (`placement.rs`, `gguf.rs`, `lora_share.rs`, `rpc.rs`), placement preview, node `llama_cpp`/`auto-restart` and kill/log/scan-dirs/model-delete proxies (`proxies.rs`).
+- 1173bed (test): `tests/cp_parity.py` gained `Profiles`, `Spawn`, `Preview`, `Proxies` against the pinned v0.9.7 CP (SHA-256 `3c30cf3e…259de`), comparing status, body, SQLite rows and each fake agent's request log.
+- f87341a (docs): `rust-cp/PARITY.md` rows, 13 observed differences, reproduced release defects, `GET /nodes` ordering flake fix.
+- Checks: `cp_parity.py` 30 tests OK with 1 expected failure (401/502 reason phrase), run three times.
+- Open: `/v1/llama/*` proxy and auto-spawn, layout, catalog/HF, bench, MCP, dashboard; real-agent interoperability.
