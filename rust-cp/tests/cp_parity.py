@@ -96,13 +96,22 @@ class FakeHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else b""
         path = self.path.split("?", 1)[0]
         server = self.server
+        text = body.decode("utf-8", "replace")
         with server.lock:
             server.seen.append({
                 "method": self.command, "path": path,
                 "authorization": self.headers.get("Authorization"),
-                "body": body.decode("utf-8", "replace"),
+                "body": text,
             })
-            status, payload = server.routes.get(path, (404, b'{"error":"not found"}'))
+            route = server.routes.get((self.command, path), server.routes.get(path))
+        if route is None:
+            status, payload = 404, b'{"error":"not found"}'
+        elif callable(route):
+            status, payload = route(text)
+            if not isinstance(payload, (bytes, str)):
+                payload = json.dumps(payload)
+        else:
+            status, payload = route
         if isinstance(payload, str):
             payload = payload.encode()
         self.send_response(status)
@@ -136,11 +145,30 @@ class Fake:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
-    def set(self, path, status, body):
+    def set(self, path, status, body, method=None):
         if not isinstance(body, (bytes, str)):
             body = json.dumps(body)
         with self.server.lock:
-            self.server.routes[path] = (status, body)
+            self.server.routes[(method, path) if method else path] = (status, body)
+
+    def answer(self, path, handler, method=None):
+        """Route to a callable taking the request body text and returning
+        (status, payload)."""
+        with self.server.lock:
+            self.server.routes[(method, path) if method else path] = handler
+
+    def log(self):
+        """Every request so far: method, path, bearer and parsed body."""
+        with self.server.lock:
+            seen = [dict(r) for r in self.server.seen]
+        out = []
+        for r in seen:
+            try:
+                body = json.loads(r["body"]) if r["body"] else None
+            except ValueError:
+                body = {"<raw>": r["body"]}
+            out.append({"method": r["method"], "path": r["path"], "auth": r["authorization"], "body": body})
+        return out
 
     def seen(self, path):
         with self.server.lock:
@@ -244,6 +272,7 @@ class Lab:
         if isinstance(value, str):
             if TIMESTAMP.match(value):
                 return "<ts>"
+            value = value.replace(str(self.root), "<root>")
             if value.startswith("agent unreachable: "):
                 return "agent unreachable: <transport error>"
             for port, name in self.names.items():
@@ -298,6 +327,20 @@ class Differential(unittest.TestCase):
                               if index < len(transcripts["hemlock"]) else None}, sort_keys=True), flush=True)
         self.assertEqual(strip_reason(transcripts["rust"]), strip_reason(transcripts["hemlock"]))
         return transcripts, extras
+
+
+def order_registrations(l, *node_ids):
+    """Give nodes distinct registered_at values, newest first in the given
+    order. `GET /nodes` and path/local placement sort by registered_at desc,
+    which has one-second resolution: nodes registered within the same
+    second tie, and whether two registrations straddle a second boundary
+    differs run to run (and engine to engine), so listings of several nodes
+    must pin the order explicitly to compare deterministically. Fixed
+    literals, not datetime('now', ...): each UPDATE would read the clock
+    again, and a second boundary between two of them recreates the tie."""
+    for age, node in enumerate(node_ids):
+        l.execute("update nodes set registered_at = ? where node_id = ?",
+                  (f"2000-01-01 00:00:{59 - age:02d}", node))
 
 
 def register_body(node, url, **extra):
@@ -412,6 +455,7 @@ class Registry(Differential):
                 "gpu", agent.url, models=[{"alias": "c", "path": "/m/c", "size_mb": 1}],
                 unmanaged_processes=[], hardware={"gpus": [{"index": 0, "total_mb": 10, "free_mb": 4}]})))
             steps.append(l.call("POST", "/register", register_body("cpu", agent.url, hardware={"ram_free_mb": 1})))
+            order_registrations(l, "cpu", "gpu")
             steps.append(l.call("GET", "/nodes"))
             with l.db() as db:
                 tables = {}
@@ -457,6 +501,7 @@ class Registry(Differential):
             steps = [l.call("POST", "/register", register_body(n, agent.url)) for n in ("fresh", "old", "off")]
             l.execute("update nodes set last_seen_at = datetime('now', '-91 seconds') where node_id = 'old'")
             l.execute("update nodes set state = 'disabled' where node_id = 'off'")
+            order_registrations(l, "off", "old", "fresh")
             steps.append(l.call("GET", "/nodes"))
             steps.append(l.call("GET", "/services"))
             steps.append(l.call("GET", "/resolve/p"))
@@ -643,6 +688,595 @@ class Resolve(Differential):
             down["body"]["port"] = "<closed>"
             steps.append(down)
             steps.append({"probe_auth": sorted({str(r["authorization"]) for r in workload.server.seen})})
+            return steps
+        self.run_both(scenario)
+
+
+def write_tiny_gguf(path):
+    """A minimal GGUF v3 header: llama, 32 layers, 32 heads (8 KV), 4096
+    wide, plus a string array and a float to exercise the skip paths."""
+    import struct
+
+    def s(text):
+        raw = text.encode()
+        return struct.pack("<Q", len(raw)) + raw
+    out = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 0) + struct.pack("<Q", 7)
+    out += s("general.architecture") + struct.pack("<I", 8) + s("llama")
+    for key, value in (("llama.block_count", 32), ("llama.attention.head_count", 32),
+                       ("llama.attention.head_count_kv", 8), ("llama.embedding_length", 4096)):
+        out += s(key) + struct.pack("<I", 4) + struct.pack("<I", value)
+    out += s("tokenizer.ggml.tokens") + struct.pack("<I", 9) + struct.pack("<I", 8) + struct.pack("<Q", 2)
+    out += s("a") + s("bc")
+    out += s("llama.rope.freq_base") + struct.pack("<I", 6) + struct.pack("<f", 10000.0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(out)
+
+
+def catalog_entry(alias, path, size_mb, **extra):
+    entry = {"alias": alias, "path": path, "size_mb": size_mb, "architecture": "llama",
+             "n_layers": 32, "n_heads": 32, "n_kv_heads": 8, "embedding_length": 4096}
+    entry.update(extra)
+    return entry
+
+
+def tables(l, *queries):
+    out = {}
+    with l.db() as db:
+        for name, sql in queries:
+            out[name] = [dict(r) for r in db.execute(sql)]
+    return l.normalize(out)
+
+
+def agent_logs(l, *fakes):
+    return {"agent_requests": {f.name: l.normalize(f.log()) for f in fakes}}
+
+
+class Profiles(Differential):
+    PROFILE_ROWS = ("profiles", "select name, typeof(name) as t, profile_json, version, created_at, updated_at "
+                                "from profiles order by name")
+
+    def test_crud_validation_versioning_and_seeding(self):
+        sharing = {"binary": "llama-server", "share_group": "grp",
+                   "intent": {"context": 8192, "parallel_slots": 2}, "lora": ["/l/a.gguf"]}
+        bad_profiles = [
+            [1], 5, "text", True, {"profile": {"binary": "x"}},
+            {"binary": "vllm"}, {"binary": 5}, {"intent": [1]}, {"intent": "x"}, {"extra_flags": "--jinja"},
+            {"pin": 5}, {"pin": []}, {"pin": {"gpus": [0]}}, {"pin": {"node_id": "", "gpus": [0]}},
+            {"pin": {"node_id": 5, "gpus": [0]}}, {"pin": {"node_id": "n"}}, {"pin": {"node_id": "n", "gpus": 0}},
+            {"pin": {"node_id": "n", "gpus": [0, 256]}}, {"pin": {"node_id": "n", "gpus": [1.5]}},
+            {"pin": {"node_id": "n", "gpus": [], "port": 80}}, {"pin": {"node_id": "n", "gpus": [], "port": "9000"}},
+            {"vram_mb": -1}, {"vram_mb": 1.5}, {"vram_mb": "1"},
+            {"binary": "sd-server", "share_group": "g"}, {"share_group": "Bad Group"}, {"share_group": 5},
+            {"share_group": "g"}, {"share_group": "g", "intent": {"context": 10}},
+            {"share_group": "g", "intent": {"context": 10, "parallel_slots": 0}},
+            {"share_group": "g", "intent": {"context": 10, "parallel_slots": 1}, "extra_flags": ["-c", "5"]},
+            {"share_group": "g", "intent": {"context": 10, "parallel_slots": 1}, "extra_flags": ["--lora"]},
+            {"share_group": "g", "intent": {"context": 10, "parallel_slots": 1}, "lora": 5},
+            {"share_group": "g", "intent": {"context": 10, "parallel_slots": 1}, "lora": [5]},
+            {"share_group": "g", "intent": {"context": 10, "parallel_slots": 1}, "lora": "/a,b"},
+            {"share_group": "g", "intent": {"context": 10, "parallel_slots": 1}, "lora": "/a",
+             "extra_flags": ["--lora-scaled", "/a:0.5"]},
+            {"share_group": "g", "intent": {"context": 10, "parallel_slots": 1},
+             "extra_flags": ["--lora-scaled", "/a"]},
+            {"binary": "local"}, {"binary": "local", "local_service": "Bad"},
+            {"binary": "local", "local_service": "v", "extra_flags": ["x"]},
+            {"binary": "local", "local_service": "v", "default_port": 80},
+            {"binary": "local", "local_service": "v", "default_port": 9000.5},
+        ]
+
+        def scenario(l, _):
+            l.start()
+            agent, stale = l.fake("agent"), l.fake("stale")
+            agent.set("/services", 200, [{"id": "s", "profile": "busy", "alive": True, "port": 1},
+                                         {"id": "s2", "profile": "busy", "alive": True, "port": 2},
+                                         {"id": "s3", "profile": "idle", "alive": False, "port": 3}])
+            stale.set("/services", 200, [{"id": "s", "profile": "idle", "alive": True, "port": 1}])
+            steps = [l.call("POST", "/register", register_body("box", agent.url)),
+                     l.call("POST", "/register", register_body("old", stale.url))]
+            l.execute("update nodes set last_seen_at = datetime('now', '-300 seconds') where node_id = 'old'")
+            for path in ("/api/profiles/chat-mahou", "/api/profiles/", "/api/profiles/ghost",
+                         "/api/profiles/chat-mahou?x=1", "/api/profiles/chat-mahou/x"):
+                steps.append(l.call("GET", path))
+            for body in ("nope", "", "null", "[1]", "5", '{"name":"a"}', '{"profile":{}}',
+                         '{"name":null,"profile":{}}', '{"name":"a","profile":null}'):
+                steps.append(l.call("POST", "/api/profiles", body))
+            for profile in bad_profiles:
+                steps.append(l.call("POST", "/api/profiles", {"name": "bad", "profile": profile}))
+            ordered = ('{"name":"zeta","profile":{"zz":1,"binary":"llama-server","intent":{"gpu_layers":99,'
+                       '"context":4096,"flash_attention":true},"aa":[1.5,2.0,1e20,"x\\u00e9"],'
+                       '"extra_flags":["--jinja"],"context":4096,"kv_type":"f16","n":null}}')
+            for body in (ordered, ordered,
+                         {"name": "share", "profile": sharing},
+                         {"name": "voice", "profile": {"binary": "local", "local_service": "riko-voice",
+                                                       "default_port": 18093}},
+                         {"name": "pinned", "profile": {"binary": "llama-server", "pin": {
+                             "node_id": "box", "gpus": [0, 1], "port": 18080}, "vram_mb": 0}},
+                         {"name": "", "profile": {}},
+                         {"name": 5, "profile": {"intent": {}}},
+                         {"name": {"x": 1}, "profile": {}},
+                         {"name": "busy", "profile": {"binary": "piper", "extra": {"b": 1, "a": 2}}},
+                         {"name": "idle", "profile": {}}):
+                steps.append(l.call("POST", "/api/profiles", body))
+            for path, body in (
+                ("/api/profiles/", "{}"), ("/api/profiles/zeta", "nope"), ("/api/profiles/zeta", ""),
+                ("/api/profiles/zeta", "null"), ("/api/profiles/zeta", "[1]"),
+                ("/api/profiles/zeta", '{"profile":{"binary":"llama-server"}}'),
+                ("/api/profiles/zeta", '{"binary":"vllm"}'),
+                ("/api/profiles/ghost", '{"binary":"piper"}'),
+                ("/api/profiles/zeta", '{"binary":"sd-server","intent":{},"b":2,"a":1}'),
+                ("/api/profiles/zeta", '{"binary":"sd-server","intent":{"x":true},"a":1}'),
+                ("/api/profiles/chat-mahou", '{"binary":"llama-server","intent":{"context":2048},'
+                                             '"context":2048,"kv_type":"f16","model_alias":"edited"}'),
+                ("/api/profiles/5", "{}"),
+            ):
+                steps.append(l.call("PUT", path, body))
+            steps.append(l.call("GET", "/api/profiles/zeta"))
+            steps.append(l.call("GET", "/api/profiles/5"))
+            steps.append(l.call("GET", "/api/profiles"))
+            for path in ("/api/profiles/", "/api/profiles/ghost", "/api/profiles/busy", "/api/profiles/idle",
+                         "/api/profiles/idle", "/api/profiles/5"):
+                steps.append(l.call("DELETE", path))
+            steps.append(tables(l, self.PROFILE_ROWS))
+            # Restart: seeding is insert-or-ignore, so edits and versions survive.
+            l.stop()
+            l.start()
+            steps.append(l.call("GET", "/api/profiles/chat-mahou"))
+            steps.append(tables(l, self.PROFILE_ROWS))
+            steps.append(agent_logs(l, agent, stale))
+            return steps
+        self.run_both(scenario)
+
+    def test_runtime_conversion_messages(self):
+        """share_group validation embeds the runtime's i32()/f64() errors."""
+        cases = [
+            {"lora": [{"path": "/a", "scale": "x"}]}, {"lora": [{"path": "/a", "scale": True}]},
+            {"lora": [{"path": "/a", "scale": "0.5"}]}, {"extra_flags": ["--lora-scaled", "/a:x"]},
+            {"extra_flags": ["--lora-scaled", " /a : 0.5 "]},
+            {"intent": {"context": 10, "parallel_slots": "abc"}}, {"intent": {"context": "1e3", "parallel_slots": 1}},
+            {"intent": {"context": [1], "parallel_slots": 1}}, {"intent": {"context": 10.7, "parallel_slots": 2.9}},
+            {"intent": {"context": 10, "parallel_slots": " 2 "}},
+        ]
+
+        def scenario(l, _):
+            l.start()
+            steps = []
+            for index, case in enumerate(cases):
+                profile = {"share_group": "g", "intent": {"context": 10, "parallel_slots": 1}}
+                profile.update(case)
+                steps.append(l.call("POST", "/api/profiles", {"name": f"p{index}", "profile": profile}))
+            steps.append(tables(l, ("profiles", "select name, profile_json from profiles "
+                                                "where name like 'p%' order by name")))
+            return steps
+        self.run_both(scenario)
+
+    def test_aliases_and_collisions(self):
+        def scenario(l, _):
+            l.start()
+            steps = [l.call("GET", "/api/profile-aliases")]
+            for body in ("", "nope", "[1]", "null", "{}", '{"alias_name":"lily"}',
+                         '{"alias_name":"","target_profile":"chat-mahou"}',
+                         '{"alias_name":"lily","target_profile":""}',
+                         '{"alias_name":"lily","target_profile":"ghost"}',
+                         '{"alias_name":"chat-mahou","target_profile":"chat-mahou"}',
+                         '{"alias_name":"designer-cpu","target_profile":"chat-mahou"}',
+                         '{"alias_name":"lily","target_profile":"chat-mahou"}',
+                         '{"alias_name":"lily","target_profile":"image-niku"}',
+                         '{"alias_name":"zed","target_profile":"embed-nomic"}',
+                         '{"alias_name":5,"target_profile":"embed-nomic"}',
+                         '{"alias_name":"x","target_profile":5}',
+                         '{"alias_name":"x","target_profile":["a"]}'):
+                steps.append(l.call("PUT", "/api/profile-aliases", body))
+            steps.append(l.call("GET", "/api/profile-aliases"))
+            steps.append(l.call("GET", "/resolve/lily"))
+            # A profile may take a name an alias already uses; the alias then
+            # still wins resolution (aliases are looked up first).
+            steps.append(l.call("POST", "/api/profiles", {"name": "lily", "profile": {"binary": "piper"}}))
+            steps.append(l.call("PUT", "/api/profile-aliases", {"alias_name": "lily",
+                                                                "target_profile": "chat-mahou"}))
+            # Deleting a target leaves a dangling alias.
+            steps.append(l.call("DELETE", "/api/profiles/embed-nomic"))
+            steps.append(l.call("GET", "/api/profile-aliases"))
+            for path in ("/api/profile-aliases/", "/api/profile-aliases/ghost", "/api/profile-aliases/zed",
+                         "/api/profile-aliases/5?x"):
+                steps.append(l.call("DELETE", path))
+            steps.append(l.call("GET", "/api/profile-aliases"))
+            steps.append(tables(l, ("aliases", "select alias_name, typeof(alias_name) as t, target_profile, "
+                                               "created_at, updated_at from profile_aliases order by alias_name")))
+            return steps
+        self.run_both(scenario)
+
+
+PORT_TAKEN = {18081, 18201, 18094}
+
+
+def port_check(body):
+    port = json.loads(body).get("port")
+    return 200, {"port": port, "available": port not in PORT_TAKEN}
+
+
+def shared_server(**overrides):
+    entry = {"id": "shr", "profile": "shared:grp", "alive": True, "port": 18500,
+             "model_path": "/models/m7.gguf", "gpus": [0],
+             "shared": {"role": "server", "group": "grp", "key": "k1", "adapters": ["/l/a.gguf"],
+                        "slots": 4, "ctx_per_slot": 8192, "slots_in_use": 1, "ctx_per_slot_in_use": 8192,
+                        "context": 32768}}
+    entry.update(overrides)
+    return entry
+
+
+def build_fleet(l, *, secret=None):
+    """Two GPU nodes, a CPU node, a dead agent and a URL-less node, with
+    catalogs, local declarations and a set of profiles for spawn/preview."""
+    l.start(**({"WITCHGRID_SHARED_SECRET": secret} if secret else {}))
+    headers = {"Authorization": f"Bearer {secret}"} if secret else None
+    a, b, c = l.fake("a"), l.fake("b"), l.fake("c")
+    # The "selfport" profile defaults to a's own port, so pick_port moves
+    # on to the next one. bind(0) hands out even ports, so this odd port
+    # never names another listener.
+    l.names.setdefault(a.port + 1, "a+1")
+    tiny = l.root / "models/tiny.gguf"
+    write_tiny_gguf(tiny)
+    for fake in (a, b, c):
+        fake.answer("/port_check", port_check)
+        fake.set("/services", 200, {"id": "svc-new", "state": "starting"}, method="POST")
+    a.set("/services", 200, [{"id": "s1", "profile": "x", "port": 18080, "alive": True}, shared_server()],
+          method="GET")
+    b.set("/services", 200, [], method="GET")
+    c.set("/services", 200, [{"id": "s9", "profile": "y", "port": 18300, "alive": True}], method="GET")
+    dead = available_port()
+    l.names[dead] = "dead"
+    steps = [
+        l.call("POST", "/register", register_body(
+            "gpu1", a.url,
+            hardware={"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000},
+                               {"index": 1, "total_mb": 16000, "free_mb": 12000}], "ram_free_mb": 64000},
+            models=[catalog_entry("m7", "/models/m7.gguf", 5000), catalog_entry("mid", "/models/mid.gguf", 25000),
+                    catalog_entry("big", "/models/big.gguf", 90000),
+                    {"alias": "bare", "path": "/models/bare.gguf", "size_mb": 10}],
+            local_services=[{"name": "voice", "port": 18093, "vram_mb": 2048},
+                            {"name": "cpuvoice", "port": 18094},
+                            {"name": "hugevoice", "port": 18095, "vram_mb": 900000}]), headers),
+        l.call("POST", "/register", register_body(
+            "gpu2", b.url, hardware={"gpus": [{"index": 0, "total_mb": 12000, "free_mb": 8000}],
+                                     "ram_free_mb": 1000},
+            models=[catalog_entry("m7", "/srv/m7.gguf", 5000)],
+            local_services=[{"name": "voice", "port": 18093, "vram_mb": 2048}]), headers),
+        l.call("POST", "/register", register_body(
+            "cpu", c.url, hardware={"ram_free_mb": 32000},
+            models=[catalog_entry("m7", "/cpu/m7.gguf", 5000)]), headers),
+        l.call("POST", "/register", register_body("dead", f"http://127.0.0.1:{dead}"), headers),
+        l.call("POST", "/register", register_body("nourl", None), headers),
+    ]
+    order_registrations(l, "cpu", "gpu2", "gpu1", "dead", "nourl")
+    base = {"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99, "kv_cache_k": "q8_0"},
+            "extra_flags": [], "context": 8192, "kv_type": "q8_0", "default_port": 18080, "model_alias": "m7"}
+    profiles = {
+        "chat": base,
+        "cpuchat": dict(base, intent={"context": 4096, "gpu_layers": 0}, kv_type="f16", default_port=18200),
+        "nointent": {"binary": "llama-server", "context": 2048, "kv_type": "f16", "default_port": 18210,
+                     "model_alias": "m7"},
+        "devcpu": dict(base, default_device="cpu"),
+        "devweird": dict(base, intent={"context": 8192}, default_device="tpu"),
+        "pinned": dict(base, pin={"node_id": "gpu2", "gpus": [0], "port": 19000}),
+        "pinned-noport": dict(base, pin={"node_id": "gpu1", "gpus": [1]}),
+        "pinned-ghost": dict(base, pin={"node_id": "ghost", "gpus": [0]}),
+        "pinned-dead": dict(base, pin={"node_id": "dead", "gpus": []}),
+        "huge": dict(base, model_alias="big"),
+        "split": dict(base, model_alias="mid"),
+        "bare": dict(base, model_alias="bare"),
+        "noalias": {"binary": "llama-server", "intent": {"gpu_layers": 99}, "context": 4096, "kv_type": "f16",
+                    "default_port": 18300},
+        "dflt": {"binary": "llama-server", "intent": {"gpu_layers": 99}, "context": 4096, "kv_type": "f16",
+                 "default_port": 18300, "default_model": "/fixed/missing.gguf"},
+        "gguf": {"binary": "llama-server", "intent": {"gpu_layers": 99}, "context": 8192, "kv_type": "q8_0",
+                 "default_port": 18300, "default_model": str(tiny)},
+        "gguf-huge": {"binary": "llama-server", "intent": {"gpu_layers": 99}, "context": 100000000,
+                      "kv_type": "f16", "default_port": 18300, "default_model": str(tiny)},
+        "gguf-cpu": {"binary": "llama-server", "intent": {"gpu_layers": 0}, "context": 8192, "kv_type": "q8_0",
+                     "default_port": 18300, "default_model": str(tiny)},
+        "selfport": dict(base, default_port=a.port),
+        "local-voice": {"binary": "local", "local_service": "voice"},
+        "local-cpu": {"binary": "local", "local_service": "cpuvoice", "default_port": 18201},
+        "local-huge": {"binary": "local", "local_service": "hugevoice"},
+        "local-missing": {"binary": "local", "local_service": "nothere"},
+        "shared-a": {"binary": "llama-server", "share_group": "grp", "lora": "/l/a.gguf",
+                     "intent": {"context": 8192, "parallel_slots": 1}, "context": 8192, "kv_type": "f16",
+                     "default_port": 18400, "model_alias": "m7"},
+        "shared-b": {"binary": "llama-server", "share_group": "grp", "lora": ["/l/b.gguf"],
+                     "intent": {"context": 16384, "parallel_slots": 2}, "context": 16384, "kv_type": "f16",
+                     "default_port": 18400, "model_alias": "m7"},
+        "shared-big": {"binary": "llama-server", "share_group": "grp", "lora": "/l/c.gguf", "lora_mb": 50000,
+                       "intent": {"context": 8192, "parallel_slots": 1}, "context": 8192, "kv_type": "f16",
+                       "default_port": 18400, "model_alias": "m7"},
+        "shared-other": {"binary": "llama-server", "share_group": "other", "lora": "/l/a.gguf",
+                         "intent": {"context": 8192, "parallel_slots": 1}, "context": 8192, "kv_type": "f16",
+                         "default_port": 18400, "model_alias": "m7"},
+        "shared-pinned": {"binary": "llama-server", "share_group": "grp", "lora": "/l/a.gguf",
+                          "intent": {"context": 8192, "parallel_slots": 1}, "context": 8192, "kv_type": "f16",
+                          "default_port": 18400, "model_alias": "m7", "pin": {"node_id": "gpu1", "gpus": [1]}},
+    }
+    for name, profile in profiles.items():
+        steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": profile}, headers))
+    return steps, (a, b, c), headers
+
+
+class Spawn(Differential):
+    def spawn_all(self, l, bodies, headers):
+        return [l.call("POST", "/services", body, headers) for body in bodies]
+
+    def test_validation_catalog_capacity_and_ports(self):
+        bodies = [
+            "nope", "", "[1]", "null", {}, {"profile": None}, {"profile": "ghost"}, {"profile": 5},
+            {"profile": "chat", "device": "tpu"}, {"profile": "chat", "device": 7},
+            {"profile": "chat"},
+            {"profile": "chat", "device": ""},
+            {"profile": "chat", "node_id": "gpu2"},
+            {"profile": "chat", "gpus": [1]},
+            {"profile": "chat", "port": 21000},
+            {"profile": "chat", "node_id": "gpu2", "gpus": [0]},
+            {"profile": "chat", "node_id": "gpu2", "gpus": [0], "model": "/x.gguf", "port": 19999,
+             "tensor_split": [3, 1], "extra": "ignored"},
+            {"profile": "chat", "node_id": "ghost", "gpus": [0]},
+            {"profile": "dflt", "node_id": "ghost", "gpus": [0]},
+            {"profile": "dflt", "node_id": "nourl", "gpus": [0]},
+            {"profile": "chat", "node_id": "cpu", "gpus": []},
+            {"profile": "huge"},
+            {"profile": "split"},
+            {"profile": "bare"},
+            {"profile": "noalias"},
+            {"profile": "selfport"},
+        ]
+
+        def scenario(l, _):
+            steps, fakes, headers = build_fleet(l, secret=SECRET)
+            steps += self.spawn_all(l, bodies, headers)
+            steps.append(agent_logs(l, *fakes))
+            return steps
+        self.run_both(scenario)
+
+    def test_pins_and_devices(self):
+        bodies = [
+            {"profile": "cpuchat"}, {"profile": "cpuchat", "device": "gpu"}, {"profile": "chat", "device": "cpu"},
+            {"profile": "chat", "device": "auto"}, {"profile": "nointent", "device": "cpu"},
+            {"profile": "nointent", "device": "gpu"}, {"profile": "nointent"},
+            {"profile": "devcpu"}, {"profile": "devcpu", "device": "gpu"}, {"profile": "devweird"},
+            {"profile": "pinned"}, {"profile": "pinned", "port": 19500},
+            {"profile": "pinned", "ignore_pin": True}, {"profile": "pinned", "ignore_pin": "yes"},
+            {"profile": "pinned", "node_id": "gpu1", "gpus": [1]}, {"profile": "pinned", "gpus": [1]},
+            {"profile": "pinned", "device": "cpu"},
+            {"profile": "pinned-noport"},
+            {"profile": "pinned-ghost"}, {"profile": "pinned-ghost", "ignore_pin": True},
+            {"profile": "pinned-dead"},
+        ]
+
+        def scenario(l, _):
+            steps, fakes, headers = build_fleet(l)
+            steps += self.spawn_all(l, bodies[:-1], headers)
+            # A pinned node that is live but whose agent is down: 502.
+            l.execute("update nodes set last_seen_at = datetime('now') where node_id = 'dead'")
+            steps += self.spawn_all(l, bodies[-1:], headers)
+            l.execute("update nodes set state = 'draining' where node_id = 'gpu2'")
+            steps += self.spawn_all(l, [{"profile": "pinned"}, {"profile": "chat"}], headers)
+            steps.append(agent_logs(l, *fakes))
+            return steps
+        self.run_both(scenario)
+
+    def test_path_local_and_shared_placement(self):
+        bodies = [
+            {"profile": "dflt"}, {"profile": "gguf"}, {"profile": "gguf-cpu"}, {"profile": "gguf-huge"},
+            {"profile": "gguf", "model": "/nonexistent/model.gguf"},
+            {"profile": "local-voice"}, {"profile": "local-voice", "device": "cpu"},
+            {"profile": "local-voice", "model": "/ignored.gguf", "port": 20001},
+            {"profile": "local-voice", "node_id": "gpu2", "gpus": [0]},
+            {"profile": "local-voice", "node_id": "gpu1", "gpus": []},
+            {"profile": "local-cpu"}, {"profile": "local-cpu", "node_id": "gpu1", "gpus": []},
+            {"profile": "local-huge"}, {"profile": "local-missing"},
+            {"profile": "local-missing", "node_id": "gpu1", "gpus": [0]},
+            {"profile": "shared-a"}, {"profile": "shared-b"}, {"profile": "shared-big"},
+            {"profile": "shared-other"}, {"profile": "shared-pinned"},
+            {"profile": "shared-a", "model": "/models/m7.gguf"},
+            {"profile": "shared-a", "model": "/other.gguf"},
+        ]
+
+        def scenario(l, _):
+            steps, fakes, headers = build_fleet(l)
+            steps += self.spawn_all(l, [dict(b, model=str(l.root / "models/tiny.gguf"))
+                                        for b in ({"profile": "chat"}, {"profile": "noalias"})], headers)
+            steps += self.spawn_all(l, bodies, headers)
+            steps.append(agent_logs(l, *fakes))
+            return steps
+        self.run_both(scenario)
+
+    def test_agent_replies_are_tagged_or_passed_through(self):
+        def scenario(l, _):
+            steps, (a, b, c), headers = build_fleet(l, secret=SECRET)
+            body = {"profile": "chat", "node_id": "gpu2", "gpus": [0]}
+            for status, reply in ((200, {"b": 1, "node_id": "spoof", "a": [2]}), (201, {"id": "x"}),
+                                  (409, {"error": "port busy"}), (500, "plain text"), (200, "not json"),
+                                  (200, "[1]"), (200, "[]"), (200, "[1,2]"), (200, "5"), (200, "true"),
+                                  (200, "null"), (204, ""), (202, '"str"')):
+                b.set("/services", status, reply, method="POST")
+                steps.append(l.call("POST", "/services", body, headers))
+            steps.append(l.call("POST", "/services", {"profile": "dflt", "node_id": "dead", "gpus": [0]},
+                                headers))
+            steps.append(l.call("POST", "/services", {"profile": "chat"}))
+            steps.append(agent_logs(l, a, b, c))
+            return steps
+        self.run_both(scenario)
+
+
+class Preview(Differential):
+    def test_placement_preview_matrix(self):
+        bodies = [
+            "", "nope", "[1]", "{}", {"profile_name": ""}, {"profile_name": "ghost"},
+            {"profile_name": "chat", "device": "tpu"},
+            {"profile_name": "chat"}, {"profile_name": "chat", "device": "cpu"}, {"profile_name": "cpuchat"},
+            {"profile_name": "cpuchat", "device": "gpu"}, {"profile_name": "devcpu"},
+            {"profile_name": "devweird"}, {"profile_name": "pinned"}, {"profile_name": "pinned-ghost"},
+            {"profile_name": "huge"}, {"profile_name": "split"}, {"profile_name": "noalias"},
+            {"profile_name": "dflt"}, {"profile_name": "gguf"}, {"profile_name": "shared-a"},
+            {"profile_name": "local-voice"}, {"profile_name": "local-voice", "device": "cpu"},
+            {"profile_name": "local-cpu"}, {"profile_name": "local-huge"}, {"profile_name": "local-missing"},
+            {"profile_name": "chat-mahou"}, {"profile_name": "image-niku"}, {"profile_name": "lily"},
+            {"profile_name": "bare"}, {"profile": "chat"},
+        ]
+
+        def scenario(l, _):
+            steps, fakes, headers = build_fleet(l)
+            steps.append(l.call("PUT", "/api/profile-aliases", {"alias_name": "lily", "target_profile": "chat"}))
+            steps += [l.call("POST", "/api/placement_preview", body) for body in bodies]
+            l.execute("update nodes set state = 'disabled' where node_id = 'gpu1'")
+            steps += [l.call("POST", "/api/placement_preview", body) for body in
+                      ({"profile_name": "chat"}, {"profile_name": "split"}, {"profile_name": "cpuchat"},
+                       {"profile_name": "local-voice"})]
+            steps.append(agent_logs(l, *fakes))
+            return steps
+        self.run_both(scenario)
+
+    def test_many_gpu_nodes_pick_the_same_subset(self):
+        """Above 16 GPUs the Rust CP selects without enumerating 2^n masks;
+        the answer (smallest set, most headroom, first mask on ties) must
+        not change."""
+        def scenario(l, _):
+            l.start()
+            a = l.fake("a")
+            steps = []
+            for node, count in (("g17", 17), ("g20", 20)):
+                gpus = [{"index": i, "total_mb": 24000, "free_mb": 1000 + (i * 7 % 5) * 1000}
+                        for i in range(count)]
+                steps.append(l.call("POST", "/register", register_body(
+                    node, a.url, hardware={"gpus": gpus},
+                    models=[catalog_entry(f"m-{node}", f"/{node}.gguf", 9000),
+                            catalog_entry(f"x-{node}", f"/{node}-x.gguf", 60000)])))
+                for alias in (f"m-{node}", f"x-{node}"):
+                    name = f"p-{alias}"
+                    steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": {
+                        "binary": "llama-server", "intent": {"gpu_layers": 99}, "context": 8192,
+                        "kv_type": "q8_0", "default_port": 18080, "model_alias": alias}}))
+                    steps.append(l.call("POST", "/api/placement_preview", {"profile_name": name}))
+            return steps
+        self.run_both(scenario)
+
+    def test_preview_requires_bearer_only_when_reads_are_protected(self):
+        def scenario(l, _):
+            l.start(WITCHGRID_SHARED_SECRET=SECRET, WITCHGRID_AUTH_PROTECT_READ="1")
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            return [l.call("POST", "/api/placement_preview", {"profile_name": "chat-mahou"}),
+                    l.call("POST", "/api/placement_preview", {"profile_name": "chat-mahou"}, bearer),
+                    l.call("GET", "/api/profiles"), l.call("GET", "/api/profile-aliases", None, bearer),
+                    l.call("POST", "/api/profiles", {"name": "x", "profile": {}}),
+                    l.call("DELETE", "/api/profile-aliases/x"),
+                    l.call("POST", "/services", {"profile": "x"}),
+                    l.call("GET", "/services/log/n/x"),
+                    l.call("POST", "/unmanaged/kill", {"pid": 1, "node_id": "n"}, bearer),
+                    l.call("GET", "/api/nodes/n/llama_cpp/installed", None, bearer)]
+        self.run_both(scenario)
+
+
+class Proxies(Differential):
+    def test_node_llama_cpp_and_auto_restart(self):
+        def scenario(l, _):
+            l.start(WITCHGRID_SHARED_SECRET=SECRET)
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            agent = l.fake("agent")
+            agent.set("/llama_cpp/installed", 200, {"installed": ["b1"]})
+            agent.set("/llama_cpp/install", 202, {"job": "j1"})
+            agent.set("/llama_cpp/activate", 409, "busy")
+            agent.set("/settings", 200, {"auto_restart": True})
+            dead = available_port()
+            l.names[dead] = "dead"
+            steps = [l.call("POST", "/register", register_body("n1", agent.url), bearer),
+                     l.call("POST", "/register", register_body("dead", f"http://127.0.0.1:{dead}"), bearer),
+                     l.call("POST", "/register", register_body("nourl", None), bearer)]
+            for method, path, body in (
+                ("GET", "/api/nodes/n1/llama_cpp/installed", None),
+                ("GET", "/api/nodes/n1/llama_cpp/installed?all=1", None),
+                ("POST", "/api/nodes/n1/llama_cpp/install", '{"build":"b2","x":[1]}'),
+                ("PUT", "/api/nodes/n1/llama_cpp/activate", '{"build":"b2"}'),
+                ("DELETE", "/api/nodes/n1/llama_cpp/install", "null"),
+                ("POST", "/api/nodes/n1/llama_cpp/install", ""),
+                ("POST", "/api/nodes/n1/llama_cpp/install", "nope"),
+                ("POST", "/api/nodes/n1/llama_cpp/install", "[1]"),
+                ("POST", "/api/nodes/n1/llama_cpp/install", "[]"),
+                ("POST", "/api/nodes/n1/llama_cpp/install", "[1,2]"),
+                ("POST", "/api/nodes/n1/llama_cpp/install", "5"),
+                ("POST", "/api/nodes/n1/llama_cpp/install", "true"),
+                ("POST", "/api/nodes/n1/llama_cpp/install", '"s"'),
+                ("POST", "/api/nodes/n1/llama_cpp/", "{}"),
+                ("POST", "/api/nodes/n1/x/llama_cpp/install", "{}"),
+                ("GET", "/api/nodes/ghost/llama_cpp/installed", None),
+                ("GET", "/api/nodes//llama_cpp/installed", None),
+                ("GET", "/api/nodes/nourl/llama_cpp/installed", None),
+                ("GET", "/api/nodes/dead/llama_cpp/installed", None),
+                ("PATCH", "/api/nodes/n1/llama_cpp/install", '{"state":"active"}'),
+                ("GET", "/api/nodes/n1/other", None),
+                ("PUT", "/api/nodes/n1/auto-restart", '{"auto_restart":false}'),
+                ("PUT", "/api/nodes/n1/auto-restart", '{"auto_restart":true}'),
+                ("POST", "/api/nodes/n1/auto-restart", '{"auto_restart":1}'),
+                ("GET", "/api/nodes/n1/auto-restart", None),
+                ("PUT", "/api/nodes/n1/auto-restart", "nope"),
+                ("PUT", "/api/nodes/n1/auto-restart", "{}"),
+                ("PUT", "/api/nodes/n1/auto-restart", '{"auto_restart":null}'),
+                ("PUT", "/api/nodes/n1/auto-restart", "[1]"),
+                ("PUT", "/api/nodes/auto-restart", '{"auto_restart":true}'),
+                ("PUT", "/api/nodes/n1/x/auto-restart-y", '{"auto_restart":true}'),
+                ("PUT", "/api/nodes/ghost/auto-restart", '{"auto_restart":true}'),
+                ("PUT", "/api/nodes/dead/auto-restart", '{"auto_restart":true}'),
+            ):
+                steps.append(l.call(method, path, body, bearer))
+            steps.append(tables(l, ("auto", "select node_id, auto_restart, typeof(auto_restart) as t "
+                                            "from nodes order by node_id")))
+            agent.set("/settings", 500, {"error": "no"})
+            steps.append(l.call("PUT", "/api/nodes/n1/auto-restart", '{"auto_restart":false}', bearer))
+            steps.append(tables(l, ("auto", "select node_id, auto_restart from nodes order by node_id")))
+            steps.append(l.call("GET", "/api/nodes/n1/llama_cpp/installed"))
+            steps.append(agent_logs(l, agent))
+            return steps
+        self.run_both(scenario)
+
+    def test_kill_log_scan_dirs_and_model_delete(self):
+        def scenario(l, _):
+            l.start(WITCHGRID_SHARED_SECRET=SECRET)
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            agent = l.fake("agent")
+            agent.set("/unmanaged/kill", 200, {"killed": True})
+            agent.set("/services/log/svc-1", 200, "line 1\nline 2\n")
+            agent.set("/services/log/missing", 404, '{"error":"no such service"}')
+            agent.set("/scan-dirs", 200, {"dirs": ["/m"]})
+            agent.set("/models/delete", 403, {"error": "outside scan dirs"})
+            dead = available_port()
+            l.names[dead] = "dead"
+            steps = [l.call("POST", "/register", register_body("n1", agent.url), bearer),
+                     l.call("POST", "/register", register_body("dead", f"http://127.0.0.1:{dead}"), bearer),
+                     l.call("POST", "/register", register_body("nourl", None), bearer)]
+            for path, body in (
+                ("/unmanaged/kill", {"node_id": "n1", "pid": 4242, "signal": "KILL"}),
+                ("/unmanaged/kill", {"node_id": "n1", "pid": "x"}),
+                ("/unmanaged/kill", {"node_id": "n1"}), ("/unmanaged/kill", {"pid": 1}),
+                ("/unmanaged/kill", "nope"), ("/unmanaged/kill", ""), ("/unmanaged/kill", "[1]"),
+                ("/unmanaged/kill", {"node_id": "ghost", "pid": 1}),
+                ("/unmanaged/kill", {"node_id": "nourl", "pid": 1}),
+                ("/unmanaged/kill", {"node_id": "dead", "pid": 1}),
+                ("/unmanaged/kill", {"node_id": 7, "pid": 1}),
+                ("/api/scan-dirs", {"node_id": "n1"}),
+                ("/api/scan-dirs", {"node_id": "n1", "extra": ["/a", "/b"]}),
+                ("/api/scan-dirs", {"node_id": "n1", "extra": None}),
+                ("/api/scan-dirs", {"extra": []}), ("/api/scan-dirs", "{}"), ("/api/scan-dirs", ""),
+                ("/api/scan-dirs", "nope"), ("/api/scan-dirs", {"node_id": "ghost"}),
+                ("/api/scan-dirs", {"node_id": "dead"}),
+                ("/models/delete", {"node_id": "n1", "path": "/m/a.gguf", "force": True}),
+                ("/models/delete", {"node_id": "n1"}), ("/models/delete", {"path": "/x"}),
+                ("/models/delete", ""), ("/models/delete", "nope"),
+                ("/models/delete", {"node_id": "ghost", "path": "/x"}),
+                ("/models/delete", {"node_id": "dead", "path": "/x"}),
+            ):
+                steps.append(l.call("POST", path, body, bearer))
+            for path in ("/services/log/n1/svc-1", "/services/log/n1/missing", "/services/log/n1/",
+                         "/services/log/n1/a/b?tail=5", "/services/log/n1", "/services/log//x",
+                         "/services/log/", "/services/log/ghost/x", "/services/log/nourl/x",
+                         "/services/log/dead/x"):
+                steps.append(l.call("GET", path))
+            steps.append(agent_logs(l, agent))
             return steps
         self.run_both(scenario)
 
