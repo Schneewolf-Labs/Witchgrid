@@ -13,7 +13,11 @@ pub mod gpu_projection;
 pub mod gpu_residual;
 pub mod lingering;
 pub mod lingering_compose;
-#[cfg(target_os = "linux")]
+/// Native inventory collection. The name is historical: on macOS it hosts
+/// the same bounded command adapters (whose `/proc`/`ss`/`stat` probes
+/// come back empty exactly as v0.9.7's do there) plus the macOS memory and
+/// Metal adapters; Linux-only syscalls inside are gated.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod linux;
 pub mod listing_storage;
 pub mod main_sql;

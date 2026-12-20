@@ -23,7 +23,7 @@ impl Supervisor {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn set_clock(&mut self, epoch: Option<i64>) {
         self.clock = epoch;
     }

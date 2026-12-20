@@ -88,7 +88,7 @@ impl<E> Registration<E> {
     }
 
     /// From the process environment (the ignored packaged-CP fixtures).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn from_env_with_hardware(hardware: Option<HardwareSampler<E>>) -> Result<Self> {
         let config = Config::from_env()?;
         Self::with_hardware(&config, &crate::config::detect_hostname(), hardware)

@@ -592,8 +592,16 @@ fn errno() -> i32 {
 }
 
 fn set_errno(value: i32) {
+    #[cfg(target_os = "linux")]
     // SAFETY: __errno_location returns this thread's errno slot.
-    unsafe { *libc::__errno_location() = value };
+    unsafe {
+        *libc::__errno_location() = value
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: Darwin's __error returns this thread's errno slot.
+    unsafe {
+        *libc::__error() = value
+    };
 }
 
 /// `hml_parse_string_to_type(s, f64)`.

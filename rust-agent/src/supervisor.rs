@@ -1023,7 +1023,7 @@ impl Supervisor {
         Ok(report)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn stop(&mut self, payload: Stop) -> Result<StopReport> {
         let mut stop = self.begin_stop(payload)?;
         stop.terminate();
@@ -1341,7 +1341,7 @@ mod shared;
 mod inventory;
 pub use inventory::failed_measurement;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "supervisor_tests.rs"]
 mod tests;
 

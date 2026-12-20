@@ -13,6 +13,9 @@ use crate::inventory::{
 pub enum Gpu<'a> {
     Nvidia(NvidiaGpu<'a>),
     Amd(AmdGpu),
+    /// The macOS unified-memory fallback (v0.9.7 `probe_gpus_metal`).
+    #[cfg(target_os = "macos")]
+    Metal(crate::macos::MetalGpu),
 }
 
 #[derive(Debug, PartialEq, Eq)]

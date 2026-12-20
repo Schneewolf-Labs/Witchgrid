@@ -139,20 +139,19 @@ fn unlink_contained(path: &str, roots: &[&str]) -> Result<(), Unlink> {
     let parent = if parent.is_empty() { "/" } else { parent };
     let parent = CString::new(parent).map_err(|_| Unlink::Outside)?;
     let name = CString::new(name).map_err(|_| Unlink::Outside)?;
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // macOS has no O_PATH; a read-only directory handle serves the same role.
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
     // SAFETY: parent is a NUL-terminated path; the result is checked.
-    let fd = unsafe {
-        libc::open(
-            parent.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
+    let fd = unsafe { libc::open(parent.as_ptr(), flags) };
     if fd < 0 {
         return Err(Unlink::Failed(io::Error::last_os_error()));
     }
     // SAFETY: fd is a fresh descriptor owned only here.
     let dir = unsafe { OwnedFd::from_raw_fd(fd) };
-    let real =
-        fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(Unlink::Failed)?;
+    let real = dir_path(&dir).map_err(Unlink::Failed)?;
     let inside = roots
         .iter()
         .filter_map(|root| fs::canonicalize(root).ok())
@@ -165,6 +164,26 @@ fn unlink_contained(path: &str, roots: &[&str]) -> Result<(), Unlink> {
         return Err(Unlink::Failed(io::Error::last_os_error()));
     }
     Ok(())
+}
+
+/// The resolved path of an open directory handle.
+#[cfg(target_os = "linux")]
+fn dir_path(dir: &OwnedFd) -> io::Result<std::path::PathBuf> {
+    fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+/// The resolved path of an open directory handle (`fcntl(F_GETPATH)`).
+#[cfg(target_os = "macos")]
+fn dir_path(dir: &OwnedFd) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most MAXPATHLEN (== PATH_MAX) bytes,
+    // NUL-terminated, into buf; dir is a live descriptor.
+    if unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(std::ffi::OsStr::from_bytes(&buf[..len]).into())
 }
 
 /// Catalog state shared by the routes and registration.

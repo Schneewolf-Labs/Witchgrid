@@ -9,21 +9,31 @@
 //! `<pid>/exe` must be that file (v0.9.7 matched the engine *name* anywhere in
 //! argv[0]), and all four UIDs must be the agent's (v0.9.7 read the owner of
 //! `/proc/<pid>`).
+//!
+//! On macOS there is no procfs: v0.9.7's `host_has_proc()` is false there and
+//! each predicate reads one `ps -o <column>= -p <pid>` instead. Rust does the
+//! same through the pure parsers in `witchgrid_rust_agent::macos` (compared
+//! with the pinned source by `tests/run_macos_source.py`); the `root`
+//! argument is ignored. Boot discovery reads one `ps` snapshot.
 
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use witchgrid_rust_agent::macos::{ps_runs_binary, ps_state_alive, ps_uid_matches};
 
 /// v0.9.7 `STOP_ESCALATE_WINDOW_SECONDS`: a stopped row older than this is
 /// never treated as still lingering (its PID is more likely recycled).
 pub const STOP_ESCALATE_WINDOW_SECONDS: i64 = 3600;
 
 /// v0.9.7 `host_has_proc`.
+#[cfg(target_os = "linux")]
 pub fn host_has_proc(root: &Path) -> bool {
     root.join("self").exists()
 }
 
+#[cfg(target_os = "linux")]
 fn raw_cmdline(root: &Path, pid: i32) -> Option<Vec<u8>> {
     let bytes = fs::read(root.join(pid.to_string()).join("cmdline")).ok()?;
     (!bytes.is_empty()).then_some(bytes)
@@ -31,6 +41,7 @@ fn raw_cmdline(root: &Path, pid: i32) -> Option<Vec<u8>> {
 
 /// `read_arg_after`'s argv: each NUL-terminated segment (a trailing segment
 /// without its NUL is dropped, as in v0.9.7). Bytes decode lossily.
+#[cfg(target_os = "linux")]
 pub fn argv(root: &Path, pid: i32) -> Option<Vec<String>> {
     let bytes = raw_cmdline(root, pid)?;
     let mut out = Vec::new();
@@ -53,6 +64,7 @@ pub fn arg_after<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
 
 /// v0.9.7 `proc_runs_binary` on Linux: `name` appears in argv[0] (the bytes
 /// before the first NUL; all bytes when argv[0] is empty).
+#[cfg(target_os = "linux")]
 pub fn runs_binary_name(root: &Path, pid: i32, name: &str) -> bool {
     let Some(bytes) = raw_cmdline(root, pid) else {
         return false;
@@ -66,6 +78,7 @@ pub fn runs_binary_name(root: &Path, pid: i32, name: &str) -> bool {
 
 /// v0.9.7 `process_alive` on Linux: `/proc/<pid>/status` state is not
 /// Z, X or T.
+#[cfg(target_os = "linux")]
 pub fn process_alive(root: &Path, pid: i32) -> bool {
     let Ok(status) = fs::read_to_string(root.join(pid.to_string()).join("status")) else {
         return false;
@@ -80,6 +93,7 @@ pub fn process_alive(root: &Path, pid: i32) -> bool {
 }
 
 /// All four `Uid:` values in `/proc/<pid>/status` are `uid`.
+#[cfg(target_os = "linux")]
 pub fn uid_matches(root: &Path, pid: i32, uid: u32) -> bool {
     let Ok(status) = fs::read_to_string(root.join(pid.to_string()).join("status")) else {
         return false;
@@ -89,6 +103,18 @@ pub fn uid_matches(root: &Path, pid: i32, uid: u32) -> bool {
     };
     let uids: Vec<_> = uids.split_ascii_whitespace().collect();
     uids.len() == 4 && uids.iter().all(|value| value.parse() == Ok(uid))
+}
+
+/// v0.9.7 `proc_runs_binary` on macOS: `ps -o command=` contains `name`.
+#[cfg(target_os = "macos")]
+pub fn runs_binary_name(_root: &Path, pid: i32, name: &str) -> bool {
+    ps_runs_binary(crate::process::ps_column(pid, "command").as_deref(), name)
+}
+
+/// v0.9.7 `process_alive` on macOS: `ps -o state=` is not Z or T.
+#[cfg(target_os = "macos")]
+pub fn process_alive(_root: &Path, pid: i32) -> bool {
+    ps_state_alive(crate::process::ps_column(pid, "state").as_deref())
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -136,8 +162,54 @@ pub struct Target<'a> {
     pub port_flag: &'a str,
 }
 
+/// Where eligibility reads a process's argv, executable and UID.
+trait View {
+    fn argv(&self, pid: i32) -> Option<Vec<String>>;
+    fn same_exe(&self, pid: i32, program: &Path) -> bool;
+    fn uid_matches(&self, pid: i32, uid: u32) -> bool;
+}
+
+/// procfs under `root`.
+#[cfg(target_os = "linux")]
+struct ProcView<'a>(&'a Path);
+
+#[cfg(target_os = "linux")]
+impl View for ProcView<'_> {
+    fn argv(&self, pid: i32) -> Option<Vec<String>> {
+        argv(self.0, pid)
+    }
+    fn same_exe(&self, pid: i32, program: &Path) -> bool {
+        same_file(&self.0.join(pid.to_string()).join("exe"), program)
+    }
+    fn uid_matches(&self, pid: i32, uid: u32) -> bool {
+        uid_matches(self.0, pid, uid)
+    }
+}
+
+/// One `ps -ax -o pid=,uid=,state=,command=` snapshot: argv is the command
+/// split on spaces (v0.9.7 `read_arg_after`'s macOS view), UID the `uid`
+/// column (`is_our_uid`), executable from `proc_pidpath`.
+#[cfg(target_os = "macos")]
+struct PsView(std::collections::HashMap<i32, (String, String)>);
+
+#[cfg(target_os = "macos")]
+impl View for PsView {
+    fn argv(&self, pid: i32) -> Option<Vec<String>> {
+        let (_, command) = self.0.get(&pid)?;
+        (!command.trim().is_empty()).then(|| crate::process::split_command(command))
+    }
+    fn same_exe(&self, pid: i32, program: &Path) -> bool {
+        crate::process::executable_path(pid).is_ok_and(|exe| same_file(&exe, program))
+    }
+    fn uid_matches(&self, pid: i32, uid: u32) -> bool {
+        let column = self.0.get(&pid).map(|(uid, _)| uid.as_str());
+        i32::try_from(uid).is_ok_and(|uid| ps_uid_matches(column, uid))
+    }
+}
+
 /// One process's eligibility, in v0.9.7's check order (binary, tracked,
 /// UID, port) with Rust's executable check after the binary name.
+#[cfg(all(test, target_os = "linux"))]
 pub fn eligible(
     root: &Path,
     pid: i32,
@@ -145,18 +217,27 @@ pub fn eligible(
     uid: u32,
     known: &HashSet<i32>,
 ) -> Result<Orphan, Ineligible> {
-    let argv = argv(root, pid).ok_or(Ineligible::NoProc)?;
+    eligible_in(&ProcView(root), pid, target, uid, known)
+}
+
+fn eligible_in(
+    view: &impl View,
+    pid: i32,
+    target: &Target<'_>,
+    uid: u32,
+    known: &HashSet<i32>,
+) -> Result<Orphan, Ineligible> {
+    let argv = view.argv(pid).ok_or(Ineligible::NoProc)?;
     if argv.first().map(String::as_str) != Some(target.binary) {
         return Err(Ineligible::OtherBinary);
     }
-    let exe = root.join(pid.to_string()).join("exe");
-    if !same_file(&exe, target.program) {
+    if !view.same_exe(pid, target.program) {
         return Err(Ineligible::OtherExecutable);
     }
     if known.contains(&pid) {
         return Err(Ineligible::Tracked);
     }
-    if !uid_matches(root, pid, uid) {
+    if !view.uid_matches(pid, uid) {
         return Err(Ineligible::OtherUid);
     }
     let port = arg_after(&argv, target.port_flag).ok_or(Ineligible::NoPort)?;
@@ -171,6 +252,7 @@ pub fn eligible(
 /// Every adoptable orphan under `root`, in ascending PID order (as `pgrep`
 /// lists them). Ineligible processes are skipped silently except for a
 /// missing port, which v0.9.7 logs.
+#[cfg(target_os = "linux")]
 pub fn scan(root: &Path, target: &Target<'_>, uid: u32, known: &HashSet<i32>) -> Vec<Orphan> {
     if !host_has_proc(root) {
         return Vec::new();
@@ -178,14 +260,39 @@ pub fn scan(root: &Path, target: &Target<'_>, uid: u32, known: &HashSet<i32>) ->
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
-    let mut pids: Vec<i32> = entries
+    let pids = entries
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|pid| *pid > 1)
         .collect();
+    scan_in(&ProcView(root), pids, target, uid, known)
+}
+
+/// macOS: every PID of one `ps` snapshot (the `root` is unused).
+#[cfg(target_os = "macos")]
+pub fn scan(_root: &Path, target: &Target<'_>, uid: u32, known: &HashSet<i32>) -> Vec<Orphan> {
+    let Some(snapshot) = crate::process::ps_snapshot() else {
+        return Vec::new();
+    };
+    let rows: std::collections::HashMap<i32, (String, String)> =
+        witchgrid_rust_agent::macos::parse_ps_table(&snapshot)
+            .into_iter()
+            .map(|row| (row.pid, (row.uid.to_owned(), row.command.to_owned())))
+            .collect();
+    let pids = rows.keys().copied().collect();
+    scan_in(&PsView(rows), pids, target, uid, known)
+}
+
+fn scan_in(
+    view: &impl View,
+    mut pids: Vec<i32>,
+    target: &Target<'_>,
+    uid: u32,
+    known: &HashSet<i32>,
+) -> Vec<Orphan> {
+    pids.retain(|pid| *pid > 1);
     pids.sort_unstable();
     let mut out = Vec::new();
     for pid in pids {
-        match eligible(root, pid, target, uid, known) {
+        match eligible_in(view, pid, target, uid, known) {
             Ok(orphan) => out.push(orphan),
             Err(Ineligible::NoPort | Ineligible::BadPort) => {
                 eprintln!(
@@ -199,7 +306,7 @@ pub fn scan(root: &Path, target: &Target<'_>, uid: u32, known: &HashSet<i32>) ->
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

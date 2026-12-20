@@ -1,3 +1,6 @@
+// Seccomp, prctl and pidfd fixtures for the Linux process preflight.
+#![cfg(target_os = "linux")]
+
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;

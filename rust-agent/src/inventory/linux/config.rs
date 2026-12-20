@@ -58,6 +58,8 @@ impl HardwareConfig {
             nvidia_smi: bin.join("nvidia-smi"),
             rocm_smi: bin.join("rocm-smi"),
             sysfs_root: self.root.join("sys"),
+            #[cfg(target_os = "macos")]
+            system_profiler: self.root.join("usr/sbin/system_profiler"),
         }
     }
 }

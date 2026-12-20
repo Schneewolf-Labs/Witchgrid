@@ -46,7 +46,7 @@ pub use unmanaged_batch::{
     ProcessMetadataInput, UnmanagedBatch, UnmanagedBatchError, read_unmanaged_batch,
 };
 
-use std::{fs, io, mem::MaybeUninit, os::fd::AsRawFd, path::Path};
+use std::{fs, io, os::fd::AsRawFd, path::Path};
 
 use super::{
     Disk, DiskParseError, DiskRole, Inventory, Memory, bytes_to_mib, parse_cpu_temp, parse_disk,
@@ -61,7 +61,10 @@ fn nonblocking_stdout_pipe() -> io::Result<(io::PipeReader, io::PipeWriter)> {
     Ok((reader, writer))
 }
 
-/// The Linux sysinfo counters used by the Hemlock runtime.
+/// The RAM counters the Hemlock runtime reads: Linux `sysinfo(2)`. On
+/// macOS [`read_sysinfo`] fills the same shape from the runtime's sources
+/// there (`hw.memsize` total, `host_statistics64` free + inactive pages,
+/// with `mem_unit` 1 and no buffers).
 pub struct SysinfoSample {
     pub totalram: libc::c_ulong,
     pub freeram: libc::c_ulong,
@@ -216,8 +219,9 @@ fn online_cpus() -> libc::c_long {
     unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }
 }
 
+#[cfg(target_os = "linux")]
 fn read_sysinfo() -> io::Result<SysinfoSample> {
-    let mut info = MaybeUninit::<libc::sysinfo>::zeroed();
+    let mut info = std::mem::MaybeUninit::<libc::sysinfo>::zeroed();
     // SAFETY: info provides aligned, writable storage for a libc::sysinfo.
     if unsafe { libc::sysinfo(info.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
@@ -230,6 +234,116 @@ fn read_sysinfo() -> io::Result<SysinfoSample> {
         bufferram: info.bufferram,
         mem_unit: info.mem_unit,
     })
+}
+
+/// Hemlock 2.16.0 `total_memory()`/`free_memory()` on macOS. A failed
+/// `hw.memsize` read is an error (Hemlock exits the process); a failed
+/// `host_statistics64` falls back to a tenth of `hw.memsize` as Hemlock does.
+#[cfg(target_os = "macos")]
+fn read_sysinfo() -> io::Result<SysinfoSample> {
+    let memsize = macos_native::memsize()?;
+    let free = crate::macos::free_memory_bytes(memsize, macos_native::vm_sample().ok())
+        .ok_or_else(|| io::Error::other("free memory out of range"))?;
+    let unsigned = |bytes: i64| {
+        libc::c_ulong::try_from(bytes).map_err(|_| io::Error::other("negative memory size"))
+    };
+    Ok(SysinfoSample {
+        totalram: unsigned(memsize)?,
+        freeram: unsigned(free)?,
+        bufferram: 0,
+        mem_unit: 1,
+    })
+}
+
+#[cfg(target_os = "macos")]
+mod macos_native {
+    use std::{io, mem::MaybeUninit};
+
+    use crate::macos::VmSample;
+
+    // <mach/mach_init.h>, <mach/mach_host.h> and <mach/mach_port.h>. libc
+    // deprecates its bindings of the first two in favour of the mach2 crate;
+    // these four signatures do not warrant a new dependency.
+    unsafe extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_host_self() -> libc::mach_port_t;
+        fn host_page_size(
+            host: libc::mach_port_t,
+            out: *mut libc::vm_size_t,
+        ) -> libc::kern_return_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+
+    /// `sysctl({CTL_HW, HW_MEMSIZE})`.
+    pub(super) fn memsize() -> io::Result<i64> {
+        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let mut value: i64 = 0;
+        let mut len = std::mem::size_of::<i64>();
+        // SAFETY: mib names a two-level integer sysctl; value/len describe
+        // writable i64 storage and no new value is supplied.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&raw mut value).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len != std::mem::size_of::<i64>() {
+            return Err(io::Error::other("unexpected hw.memsize size"));
+        }
+        Ok(value)
+    }
+
+    /// `host_page_size` + `host_statistics64(HOST_VM_INFO64)`.
+    pub(super) fn vm_sample() -> io::Result<VmSample> {
+        // SAFETY: mach_host_self has no preconditions; it returns a send
+        // right that is released below.
+        let host = unsafe { mach_host_self() };
+        let result = sample(host);
+        // SAFETY: mach_task_self_ is initialised by libSystem before main;
+        // host is the send right returned above, owned by this task.
+        unsafe { mach_port_deallocate(mach_task_self_, host) };
+        result
+    }
+
+    fn sample(host: libc::mach_port_t) -> io::Result<VmSample> {
+        let mut page_size: libc::vm_size_t = 0;
+        // SAFETY: page_size is writable storage for one vm_size_t.
+        if unsafe { host_page_size(host, &mut page_size) } != libc::KERN_SUCCESS {
+            return Err(io::Error::other("host_page_size failed"));
+        }
+        let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: stats is zeroed storage of HOST_VM_INFO64_COUNT integers,
+        // the size count declares, for the HOST_VM_INFO64 flavor.
+        let rc = unsafe {
+            libc::host_statistics64(
+                host,
+                libc::HOST_VM_INFO64,
+                stats.as_mut_ptr().cast(),
+                &mut count,
+            )
+        };
+        if rc != libc::KERN_SUCCESS {
+            return Err(io::Error::other("host_statistics64 failed"));
+        }
+        // SAFETY: the call succeeded and filled the structure (it was zeroed).
+        let stats = unsafe { stats.assume_init() };
+        Ok(VmSample {
+            free_count: stats.free_count,
+            inactive_count: stats.inactive_count,
+            page_size: page_size as u64,
+        })
+    }
 }
 
 #[cfg(test)]

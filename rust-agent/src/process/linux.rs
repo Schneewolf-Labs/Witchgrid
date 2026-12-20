@@ -1,13 +1,14 @@
+//! Linux backend: procfs identity and pidfd process-group signalling.
+
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+
+use super::UnmanagedTerm;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stat {
@@ -202,16 +203,6 @@ fn send_group_signal(pidfd: &OwnedFd, signal: i32) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
-}
-
-/// What `terminate_unmanaged` did.
-#[derive(Debug, PartialEq, Eq)]
-pub enum UnmanagedTerm {
-    Signaled,
-    /// No such process (or it exited while being pinned): nothing signaled.
-    Gone,
-    /// The process does not run entirely as the agent's effective UID.
-    OtherUser,
 }
 
 /// SIGTERM one process the agent did not spawn, pinned by a pidfd so a
@@ -654,64 +645,6 @@ fn group_owns_listener(proc: &Path, pid: i32, port: u16) -> io::Result<bool> {
         }
     }
     Ok(false)
-}
-
-pub fn spawn(command: &mut Command) -> io::Result<Child> {
-    // SAFETY: the child hook uses async-signal-safe POSIX calls on local
-    // storage before exec. It does not allocate, lock or read Rust globals.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut empty = std::mem::MaybeUninit::uninit();
-            if libc::sigemptyset(empty.as_mut_ptr()) != 0
-                || libc::sigprocmask(libc::SIG_SETMASK, empty.as_ptr(), std::ptr::null_mut()) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    command.spawn()
-}
-
-pub fn wait_gone(group: &Group, child: &mut Option<Child>, duration: Duration) -> io::Result<bool> {
-    // A representable Duration can still overflow an absolute Instant deadline.
-    let start = Instant::now();
-    loop {
-        reap(child)?;
-        if !group.signal(0)? {
-            return Ok(true);
-        }
-        if start.elapsed() >= duration {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-pub fn reap(child: &mut Option<Child>) -> io::Result<()> {
-    if let Some(process) = child
-        && process.try_wait()?.is_some()
-    {
-        *child = None;
-    }
-    Ok(())
-}
-
-pub fn abort_owned_launch(child: &mut Child) {
-    let group = child.id() as i32;
-    if group > 1 {
-        // SAFETY: spawn successfully ran setsid before exec, and the caller
-        // still owns this unreaped child. The kernel cannot recycle its PID
-        // before we wait below. This fallback is only for unpublished launches.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-    }
-    let until = Instant::now() + Duration::from_secs(2);
-    while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 #[cfg(test)]

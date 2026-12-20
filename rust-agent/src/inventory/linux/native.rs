@@ -83,6 +83,8 @@ impl NativeRoots {
             nvidia_smi: self.command("nvidia-smi"),
             rocm_smi: self.command("rocm-smi"),
             sysfs_root: self.sysfs_root.clone(),
+            #[cfg(target_os = "macos")]
+            system_profiler: self.command("system_profiler"),
         }
     }
 }
@@ -228,7 +230,7 @@ pub fn compute_apps(
 }
 
 /// `GET /vram`'s inputs: v0.9.7 `probe_gpu_list()` and the compute apps.
-/// Linux has no Metal fallback, so the RAM reads it makes are not needed.
+/// On Linux there is no Metal fallback, so its RAM reads are skipped.
 pub fn probe_vram(
     roots: &NativeRoots,
 ) -> (
@@ -239,6 +241,24 @@ pub fn probe_vram(
     let mut errors = Vec::new();
     let nvidia = roots.command("nvidia-smi");
     let gpus = sample_gpus_degraded(&nvidia, &roots.command("rocm-smi"), &mut errors);
+    // v0.9.7 `probe_gpu_list` reads RAM first for the Metal budget.
+    #[cfg(target_os = "macos")]
+    let gpus = if gpus.is_empty() {
+        let mib = |bytes: Option<libc::c_ulong>| {
+            bytes
+                .and_then(|bytes| i64::try_from(bytes).ok())
+                .and_then(crate::inventory::bytes_to_mib)
+                .unwrap_or(0)
+        };
+        let total = mib(super::read_sysinfo().ok().map(|info| info.totalram));
+        let free = mib(super::read_sysinfo().ok().map(|info| info.freeram));
+        super::hardware::metal_gpus(&roots.command("system_profiler"), total, free, &mut errors)
+            .into_iter()
+            .filter_map(|gpu| serde_json::to_value(gpu).ok())
+            .collect()
+    } else {
+        gpus
+    };
     let apps = compute_apps(&nvidia, &gpu_uuids(&gpus));
     (gpus, apps, errors)
 }
