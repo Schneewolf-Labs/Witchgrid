@@ -72,6 +72,7 @@ fn bad(message: impl Into<String>) -> ApiError {
     ApiError {
         status: StatusCode::BAD_REQUEST,
         message: message.into(),
+        exposed: true,
     }
 }
 
@@ -79,6 +80,7 @@ fn internal() -> ApiError {
     ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "internal".into(),
+        exposed: true,
     }
 }
 
@@ -892,6 +894,7 @@ fn json_error(status: StatusCode, message: &str) -> Response {
     ApiError {
         status,
         message: message.into(),
+        exposed: true,
     }
     .into_response()
 }

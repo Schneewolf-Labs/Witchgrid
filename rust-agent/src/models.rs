@@ -27,6 +27,7 @@ fn error(status: StatusCode, message: impl Into<String>) -> ApiError {
     ApiError {
         status,
         message: message.into(),
+        exposed: true,
     }
 }
 
@@ -348,7 +349,10 @@ impl Catalog {
             Err(Unlink::Outside) => return Err(forbidden()),
             // v0.9.7 exits on any removal failure. Rust reports it instead.
             Err(Unlink::Failed(err)) => {
-                return Err(ApiError::internal(format!("delete failed: {err}")));
+                return Err(error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("delete failed: {err}"),
+                ));
             }
         }
         let count = self.rescan(db)?;

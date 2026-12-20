@@ -22,6 +22,7 @@ fn error(status: StatusCode, message: impl Into<String>) -> ApiError {
     ApiError {
         status,
         message: message.into(),
+        exposed: true,
     }
 }
 

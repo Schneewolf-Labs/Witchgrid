@@ -40,6 +40,12 @@ const SERVICE_LOG_PREFIX: &str = "/services/log/";
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if !self.exposed {
+            // v0.9.7 `dispatch`: an uncaught handler error is a 500 with a
+            // fixed body; only the log sees the detail.
+            eprintln!("[error] {}", self.message);
+            return (self.status, Json(json!({ "error": "internal" }))).into_response();
+        }
         (self.status, Json(json!({ "error": self.message }))).into_response()
     }
 }

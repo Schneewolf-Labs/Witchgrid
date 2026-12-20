@@ -24,6 +24,9 @@ type Result<T> = std::result::Result<T, ApiError>;
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    /// False for an unexpected failure: like v0.9.7's `dispatch` catch, the
+    /// client gets `{"error":"internal"}` and the detail goes to the log.
+    pub exposed: bool,
 }
 
 impl ApiError {
@@ -31,6 +34,7 @@ impl ApiError {
         Self {
             status,
             message: message.to_string(),
+            exposed: true,
         }
     }
 
@@ -43,7 +47,10 @@ impl ApiError {
     }
 
     pub fn internal(message: impl Display) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+        Self {
+            exposed: false,
+            ..Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+        }
     }
 }
 
@@ -835,7 +842,8 @@ impl Supervisor {
         if self.stopping.contains(&payload.id) {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "not found"));
         }
-        let missing = || ApiError::new(StatusCode::NOT_FOUND, "local service not found");
+        // v0.9.7 answers an unknown ID with the route-miss body.
+        let missing = || ApiError::new(StatusCode::NOT_FOUND, "not found");
         let row = self
             .db
             .rows()?
@@ -859,7 +867,7 @@ impl Supervisor {
 
     /// Record stop intent for one process-backed row and take its group.
     fn begin_stop_row(&mut self, row: Row, grace: Duration) -> Result<PendingStop> {
-        let missing = || ApiError::new(StatusCode::NOT_FOUND, "local service not found");
+        let missing = || ApiError::new(StatusCode::NOT_FOUND, "not found");
         let (kind, profile) = row
             .supported_profile()
             .ok_or_else(|| ApiError::bad("unsupported stored engine or profile"))?;

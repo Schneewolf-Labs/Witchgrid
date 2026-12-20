@@ -81,12 +81,18 @@ impl Auth {
 }
 
 pub fn unauthorized() -> Response {
-    (
+    let mut response = (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, r#"Bearer realm="witchgrid""#)],
         Json(json!({"error": "unauthorized"})),
     )
-        .into_response()
+        .into_response();
+    // v0.9.7 `status_text` has no 401 entry and falls back to "OK". Clients
+    // read the code; the line stays byte-equal for anything that logs it.
+    response
+        .extensions_mut()
+        .insert(hyper::ext::ReasonPhrase::from_static(b"OK"));
+    response
 }
 
 pub async fn check(State(auth): State<Auth>, req: Request, next: Next) -> Response {
