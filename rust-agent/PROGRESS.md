@@ -3862,3 +3862,11 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - f87341a (docs): `rust-cp/PARITY.md` rows, 13 observed differences, reproduced release defects, `GET /nodes` ordering flake fix.
 - Checks: `cp_parity.py` 30 tests OK with 1 expected failure (401/502 reason phrase), run three times.
 - Open: `/v1/llama/*` proxy and auto-spawn, layout, catalog/HF, bench, MCP, dashboard; real-agent interoperability.
+
+## Rust CP: /v1/llama proxy, auto-spawn and readiness (2026-12-20)
+- 3d39cb5 (feat): `rust-cp/src/llama.rs` routes `/v1/llama/{profile}/{suffix}` (inference tier). It covers alias resolution, the raw-query split, the release's exact upstream head, NUL-cut bodies, buffered passthrough as JSON, SSE pumping, `auto_spawn` (catalog, default model, shared join, pinned, local) through the existing `placement.rs`, and `wait_for_service_ready`. Adds `http-body` (already locked).
+- Measured on the pinned v0.9.7 binary, not the source: 502 when response headers take over 20 s (the source says 600 s); a stalled buffered body after the headers is waited for; streams end after 60 s idle; no total stream cap (690 s seen).
+- 2bdc81a (test): 8 integration tests; `cp_parity.py LlamaProxy` (7 scenarios) compares status, headers, bodies, exact upstream bytes, SSE event order and flushing, probe counts and agent request logs. LlamaProxy 7/7 OK (165 s). Full suite not run in this session.
+- Differences: chunked vs close-delimited stream framing (15); the upstream is closed on client disconnect where the release drains it (16), asserted on both sides.
+- Reproduced defects: concurrent cold starts double-spawn; upstream content type dropped; truncated bodies look complete; body `_auth_token` reaches the workload.
+- Open: bench readiness (120 s), real llama-server/agent interop, backpressure, HEAD/odd statuses.

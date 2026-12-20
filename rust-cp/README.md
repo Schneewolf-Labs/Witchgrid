@@ -1,10 +1,14 @@
 # Experimental Witchgrid Rust control plane
 
-This development-branch crate is the first control-plane (CP) slice of the Rust replacement. It reproduces the Witchgrid v0.9.7 Hemlock CP (`cp/cp.hml`) for:
+This development-branch crate is the Rust replacement for the control plane (CP), built slice by slice. It reproduces the Witchgrid v0.9.7 Hemlock CP (`cp/cp.hml`) for:
 
 - Startup, configuration, the shared-bearer auth and the SQLite database.
 - The node registry: `POST /register`, `GET /nodes`, `PATCH /api/nodes/{id}`, `GET /healthz` and the 90-second staleness rule.
 - `GET /services`, `POST /services/stop`, `GET /resolve/{profile-or-alias}` and `GET /api/ready/{profile-or-alias}`.
+- Profiles and aliases: `GET`/`POST /api/profiles`, `GET`/`PUT`/`DELETE /api/profiles/{name}`, `GET`/`PUT /api/profile-aliases`, `DELETE /api/profile-aliases/{alias}`.
+- Spawn and placement: `POST /services` and `POST /api/placement_preview`.
+- Owner-agent proxies: `/api/nodes/{id}/llama_cpp/{action}`, `/api/nodes/{id}/auto-restart`, `POST /unmanaged/kill`, `GET /services/log/{node}/{id}`, `POST /api/scan-dirs`, `POST /models/delete`.
+- The inference proxy `/v1/llama/{profile-or-alias}/{suffix}` (any method): routing to a live service, auto-spawn (catalog, default model, shared-LoRA join, pinned and local profiles) with the cold-start readiness wait, buffered passthrough and SSE streaming.
 
 Every other v0.9.7 route keeps its auth tier and returns `501 {"error":"not implemented in witchgrid-rust-cp","route":…}`. Scope, evidence and deviations are in [PARITY.md](PARITY.md). It is not ready for production. Run it only against disposable state.
 
@@ -29,7 +33,7 @@ The environment matches v0.9.7:
 
 The database opens with `busy_timeout=5000`, `journal_mode=WAL` and `synchronous=NORMAL`, as in v0.9.7. The CP creates only the tables this slice uses, with DDL copied verbatim from the release, plus the release's additive `ALTER`s. It seeds the 17 default profiles byte-for-byte as the release stores them (`src/default_profiles.json`, captured from a fresh release database) using insert-or-ignore. The release CP can open a Rust-created file and creates its remaining tables itself. The reverse also works. SIGTERM or SIGINT runs `PRAGMA wal_checkpoint(TRUNCATE)` and exits 0.
 
-Rust and Cargo 1.94.0 were tested. Dependencies are a subset of `rust-agent`'s, at the same locked versions, so the build works offline. SQLite is linked from the system library, as in `rust-agent`.
+Rust and Cargo 1.94.0 were tested. Every dependency is already in `rust-agent`'s `Cargo.lock` at the same version, so the build works offline. `http-body` (axum's own dependency) is named directly only to implement the streamed response body. SQLite is linked from the system library, as in `rust-agent`.
 
 ## Checks
 
@@ -37,8 +41,8 @@ From `rust-cp/`:
 
 ```sh
 cargo fmt --check
-cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline
+cargo clippy --offline --all-targets --locked -- -D warnings
+cargo test --offline --locked
 cargo build --offline --locked
 ```
 
@@ -46,7 +50,7 @@ cargo build --offline --locked
 
 ## Differential parity suite
 
-`tests/cp_parity.py` runs the v0.9.7 Hemlock CP release binary and the Rust CP against the same fake agents, fake workloads and request sequences. It compares status codes, the `content-type`, `www-authenticate`, `x-witchgrid-unreachable`, `x-witchgrid-stale` and `connection` headers, normalized JSON bodies (ports, timestamps and transport-error text are normalized) and SQLite rows.
+`tests/cp_parity.py` runs the v0.9.7 Hemlock CP release binary and the Rust CP against the same fake agents, fake workloads and request sequences. It compares status codes, the `content-type`, `www-authenticate`, `x-witchgrid-unreachable`, `x-witchgrid-stale` and `connection` headers, normalized JSON bodies (ports, timestamps and transport-error text are normalized) and SQLite rows. The `LlamaProxy` class also compares the exact request bytes each fake workload received, SSE event sequences with their flush timing, readiness probe counts and the fake agents' request logs. It takes a few minutes longer than the rest, mostly the real 60 s auto-spawn readiness budget.
 
 **Oracle.** The oracle is the `witchgrid-cp-linux-x86_64` asset from the [v0.9.7 release](https://github.com/Schneewolf-Labs/Witchgrid/releases/tag/v0.9.7) (commit `bf54c615694463ba42e10b794ae2649388003ecb`, built by CI with Hemlock 2.16.0). Its pinned SHA-256 is:
 
@@ -75,6 +79,8 @@ rmdir "$fixture"
 The release CP calls `curl` and `sh` for its `/services` fan-out, so `PATH` must include `/usr/bin`. Every CP binds `127.0.0.1` on an ephemeral port and uses its own temporary data directory. To check the oracle path and checksum handling without sockets, run `/usr/bin/python3 -I tests/cp_parity.py OracleValidation`.
 
 ## Limits
+
+- Inference proxy timing follows the measured v0.9.7 binary, not its source: an upstream request fails with 502 when response headers take more than 20 s (so a non-streaming generation longer than that fails, as in the release), and a stream ends after 60 s without a chunk. When a client disconnects mid-stream, the Rust CP closes the upstream connection; the release keeps reading it.
 
 - Outbound CP→agent calls support `http://` only. A registered `https://` agent URL is accepted, as in v0.9.7, but calls to it fail. They show up as unreachable or as a 502.
 - `/register` does not refresh `profile_vram.est_mb` (the release's GGUF estimate for the measured profile). That value belongs to the placement slice.
