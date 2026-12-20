@@ -1,0 +1,5 @@
+// Entry point for run_macos_source.py: the pinned slices live in ./pinned,
+// an imported module, as they are imported modules of agent.hml in v0.9.7.
+import { stringify } from "@stdlib/json";
+import { observe } from "./pinned";
+print(stringify(observe()));
