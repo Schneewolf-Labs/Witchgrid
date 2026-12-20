@@ -606,6 +606,51 @@ mod tests {
         assert_fingerprint_cases(corpus.projection);
     }
 
+    /// The seeded generated corpus with v0.9.7's recorded storage bytes and
+    /// listing hashes (`FingerprintGeneratedRelease`), replayed without the oracle.
+    #[test]
+    fn generated_fingerprint_corpus_matches_recorded_v097() {
+        #[derive(Deserialize)]
+        struct Recorded {
+            status: u16,
+            stored_profile_json: Option<String>,
+            profile_fp: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Generated {
+            name: String,
+            profile_json: String,
+            hemlock: Recorded,
+        }
+        #[derive(Deserialize)]
+        struct Corpus {
+            cases: Vec<Generated>,
+        }
+        let corpus: Corpus =
+            serde_json::from_str(include_str!("../tests/fingerprint_generated.json")).unwrap();
+        assert!(corpus.cases.len() >= 300);
+        let mut accepted = 0;
+        for case in corpus.cases {
+            if case.hemlock.status != 201 {
+                continue;
+            }
+            accepted += 1;
+            let body = format!(r#"{{"profile":{}}}"#, case.profile_json);
+            let axum::Json(Envelope { profile: input }) =
+                axum::Json::from_bytes(body.as_bytes()).unwrap();
+            let stored = case.hemlock.stored_profile_json.unwrap();
+            assert_eq!(input.stored, stored, "{}", case.name);
+            read_stored_operational(&stored).unwrap();
+            assert_eq!(
+                fingerprint(&stored).unwrap(),
+                case.hemlock.profile_fp.unwrap(),
+                "{}",
+                case.name
+            );
+        }
+        assert!(accepted >= 250, "{accepted}");
+    }
+
     fn assert_fingerprint_cases(cases: impl IntoIterator<Item = Case>) {
         for case in cases {
             let body = format!(r#"{{"profile":{}}}"#, case.profile_json);

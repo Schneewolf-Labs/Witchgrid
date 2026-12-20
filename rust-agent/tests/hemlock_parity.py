@@ -922,6 +922,80 @@ class JsonBoundaryRelease(RawFingerprintRelease):
         self.check_raw_cases(("rust",), cases=cases)
 
 
+FINGERPRINT_GENERATED = Path(__file__).with_name("fingerprint_generated.json")
+RECORD_GENERATED_ENV = "WITCHGRID_RECORD_GENERATED"
+
+
+class FingerprintGeneratedRelease(unittest.TestCase):
+    """The seeded generated corpus (tests/gen_fingerprint_corpus.py) created
+    through both runtimes: status, error body, SQLite profile_json bytes and
+    the listing profile_fp must be equal for every case."""
+
+    BATCH = 20
+
+    def run_engine(self, engine, cases):
+        out = {}
+        with fixture() as lab:
+            lab.agent(engine, heartbeat_seconds=120)
+            for start in range(0, len(cases), self.BATCH):
+                created = {}
+                for case in cases[start:start + self.BATCH]:
+                    port = available_port()
+                    lab.declare(port, "generated")
+                    envelope = json.dumps({"profile_name": case["name"], "port": port, "gpus": []})
+                    raw = (envelope[:-1] + ',"profile":' + case["profile_json"] + "}").encode("utf-8")
+                    status, body = request(lab.agent_port, "POST", "/services", raw, timeout=10,
+                                           raw_response=True)
+                    if status == 201:
+                        created[case["name"]] = json.loads(body)
+                        out[case["name"]] = {"status": status}
+                    else:
+                        out[case["name"]] = {"status": status, "error_body": body.decode("utf-8", "replace")}
+                status, listing = lab.call("GET", "/services")
+                self.assertEqual(status, 200, listing)
+                by_id = {e["id"]: e for e in listing}
+                with lab.read_db() as db:
+                    stored = dict(db.execute("select id, cast(profile_json as blob) from services"))
+                for name, record in created.items():
+                    out[name]["stored_profile_json"] = stored[record["id"]].decode("utf-8")
+                    out[name]["profile_fp"] = by_id[record["id"]]["profile_fp"]
+                for record in created.values():
+                    status, _ = lab.call("POST", "/services/stop", {"id": record["id"], "grace_s": 1})
+                    self.assertEqual(status, 204, record)
+            # Two markers (wrapper + worker) per process the runtime launched.
+            out["<launched>"] = len(list((lab.root / "work").glob("process-*.json"))) // 2
+        return out
+
+    def test_generated_corpus_matches_v097(self):
+        corpus = json.loads(FINGERPRINT_GENERATED.read_text(encoding="utf-8"))
+        cases = corpus["cases"]
+        self.assertGreaterEqual(len(cases), 300)
+        hemlock, rust = self.run_engine("hemlock", cases), self.run_engine("rust", cases)
+        launched = {"hemlock": hemlock.pop("<launched>"), "rust": rust.pop("<launched>")}
+        mismatches = {name: {"hemlock": hemlock[name], "rust": rust[name]}
+                      for name in hemlock if hemlock[name] != rust[name]}
+        record = os.environ.get(RECORD_GENERATED_ENV)
+        if record:
+            for case in cases:
+                case["hemlock"] = hemlock[case["name"]]
+            Path(record).write_text(json.dumps(corpus, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        self.maxDiff = None
+        self.assertEqual(mismatches, {})
+        # Decided: an object/array `__version` gets v0.9.7's 400 bind error,
+        # but v0.9.7 has already launched (and leaves running) the process;
+        # Rust refuses before launch.
+        bind = [name for name, v in hemlock.items()
+                if v.get("error_body", "").startswith('{"error":"Cannot bind value of type: ')]
+        accepted = sum(1 for v in hemlock.values() if v["status"] == 201)
+        self.assertEqual(accepted + len(bind), len(cases))
+        self.assertEqual(launched, {"hemlock": len(cases), "rust": accepted})
+        for case in cases:
+            if "hemlock" in case:
+                with self.subTest(case=case["name"]):
+                    self.assertEqual(hemlock[case["name"]], case["hemlock"])
+        print(f"generated corpus: {len(cases)} cases, {accepted} accepted, {len(bind)} bind errors", flush=True)
+
+
 class LongGraceRelease(unittest.TestCase):
     def launch(self, lab, engine, drain, *, hemlock_heartbeat=180):
         port = available_port()

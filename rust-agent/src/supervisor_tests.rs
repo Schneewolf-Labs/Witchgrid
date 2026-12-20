@@ -166,6 +166,23 @@ fn start_payload(name: &str, port: u16, gpus: &[u32]) -> Value {
     })
 }
 
+/// v0.9.7 answers an object/array `__version` with its SQLite bind error
+/// (after launching); Rust gives the same 400 and launches nothing.
+#[test]
+fn structured_version_gets_the_release_bind_error_before_launch() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "never");
+    for (version, kind) in [(json!({"a": 1}), "object"), (json!([1]), "array")] {
+        let mut payload = start_payload("service", PORT, &[]);
+        payload["profile"]["__version"] = version;
+        let error = lab.agent().start(decode_start(&payload)).err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.message, format!("Cannot bind value of type: {kind}"));
+        assert!(lab.agent().db.rows().unwrap().is_empty());
+        assert!(!lab.root.join("service").join("ready").exists());
+    }
+}
+
 fn decode_start(payload: &Value) -> Start {
     serde_json::from_str(&payload.to_string()).unwrap()
 }

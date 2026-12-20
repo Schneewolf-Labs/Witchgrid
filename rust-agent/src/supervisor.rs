@@ -490,6 +490,16 @@ impl Supervisor {
                 self.engine_kind(&profile.value, &profile.stored, model, port, tensor_split)?
             }
         };
+        // v0.9.7 binds `__version` as the profile_version column; an object
+        // or array fails that bind with this 400 after it has spawned and
+        // leaves the unpublished process running. Same answer, before launch.
+        if let Some(kind) = match &profile.value["__version"] {
+            Value::Object(_) => Some("object"),
+            Value::Array(_) => Some("array"),
+            _ => None,
+        } {
+            return Err(ApiError::bad(format!("Cannot bind value of type: {kind}")));
+        }
         let launch = Launch {
             name,
             profile: profile.value,
