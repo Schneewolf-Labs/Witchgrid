@@ -40,6 +40,7 @@ FINGERPRINT_NUMERIC_EXTREMES = Path(__file__).with_name("fingerprint_numeric_ext
 FINGERPRINT_STRING_VALUES = Path(__file__).with_name("fingerprint_string_values.json")
 JSON_BOUNDARY_CASES = Path(__file__).with_name("json_boundary_cases.json")
 NODE = "offline-fixture"
+INVENTORY_KEYS = ("role", "hardware", "unmanaged_processes", "service_vram", "gpu_usage")
 LITERAL = "space ; $(touch shell-was-used) *"
 
 
@@ -149,6 +150,10 @@ class FakeCP(BaseHTTPRequestHandler):
         # Catalog tests opt in to the measured catalog and runtime values.
         if self.server.raw_capture is not None:
             self.server.raw_capture.append({key: record.get(key) for key in ("models", "runtime")})
+        # Inventory tests opt in to the measured hardware/VRAM/process values.
+        if self.server.inventory_capture is not None:
+            self.server.inventory_capture.append(
+                {key: record.get(key, "<absent>") for key in INVENTORY_KEYS + ("agent_url",)})
         # Only the shape of Hemlock's dynamic inventory is relevant here.
         for key in ("role", "hardware", "models", "runtime", "unmanaged_processes", "service_vram", "gpu_usage"):
             if key in record:
@@ -201,6 +206,7 @@ class Fixture:
             self.server.envelopes = []
             self.server.registrations = []
             self.server.raw_capture = None
+            self.server.inventory_capture = None
             self.server.reply = None
             self.cp_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
             self.cp_thread.start()
@@ -2678,9 +2684,9 @@ class BootRegistrationRelease(unittest.TestCase):
         }
         # Both engines measure the catalog and engine runtime before registering.
         expected.update(models=list, runtime=dict)
-        if engine == "hemlock":
-            expected.update(role=str, hardware=dict,
-                            unmanaged_processes=list, service_vram=list, gpu_usage=list)
+        # Both engines probe hardware, unmanaged processes and VRAM at boot.
+        expected.update(role=str, hardware=dict,
+                        unmanaged_processes=list, service_vram=list, gpu_usage=list)
         self.assertIs(record["auto_restart"], restart)
         self.assertEqual(record, expected)
 
@@ -2819,9 +2825,9 @@ class HeartbeatRegistrationRelease(unittest.TestCase):
                 }
                 # Both engines measure the catalog and engine runtime before registering.
                 expected.update(models=list, runtime=dict)
-                if engine == "hemlock":
-                    expected.update(role=str, hardware=dict,
-                                    unmanaged_processes=list, service_vram=list, gpu_usage=list)
+                # Both engines probe hardware, unmanaged processes and VRAM each tick.
+                expected.update(role=str, hardware=dict,
+                                unmanaged_processes=list, service_vram=list, gpu_usage=list)
                 self.assertEqual(boot, expected)
                 self.assertEqual(updated, expected | {
                     "auto_restart": False,
@@ -3942,13 +3948,13 @@ def launch_view(rec):
 
 
 def row_view(row):
-    # VRAM observations are refreshed by Hemlock's heartbeat; Rust does not
-    # measure VRAM yet (separate PARITY gap), so they are excluded here.
+    # VRAM observations are refreshed by each heartbeat at run-specific times;
+    # the measured values are compared in InventoryServicesVramRelease.
     return durable_fields(row)
 
 
 def listing_view(entry):
-    # Same exclusion as row_view, for the listing's VRAM fields.
+    # Same exclusion as row_view, for the listing's measurement timestamp.
     return {k: v for k, v in entry.items() if k not in ("vram_measured_at",)}
 
 
@@ -5787,6 +5793,479 @@ def lab_has_no_row(lab, service_id):
     with lab.read_db() as db:
         return db.execute("select count(*) from services where id = ?", (service_id,)).fetchone()[0] == 0
 
+
+
+# ── live inventory, measured VRAM and unmanaged processes ───────────────────
+
+INVENTORY_GPUS = ("0, Fake GPU, 24576, 20000, GPU-fake-0, 100.5, 350.0, 45\n"
+                  "1, Fake GPU Two, 12288, 12000, GPU-fake-1, [N/A], [N/A], [N/A]\n")
+SQUATTER_PORT = 23456  # spelled in the squatter's argv (--port)
+SQUATTER_LISTEN = 23999  # what the fake ss reports for it
+INVENTORY_TOOLS = {
+    # Each fake reads its stdout from <root>/inventory so a test can change
+    # the next sample between heartbeats. Unexpected argv exits 64.
+    "nvidia-smi": r"""D=__DATA__
+case "$1" in
+--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu) f=gpus;;
+--query-compute-apps=pid,used_memory,gpu_uuid) f=apps;;
+--query-compute-apps=pid,process_name,used_memory,gpu_uuid) f=procs;;
+*) exit 64;;
+esac
+[ "$#" -eq 2 ] && [ "$2" = --format=csv,noheader,nounits ] || exit 64
+[ -e "$D/nvidia.fail" ] && exit 9
+exec /bin/cat "$D/nvidia.$f"
+""",
+    "ss": r"""[ "$#" -eq 1 ] && [ "$1" = -Hltnp ] || exit 64
+exec /bin/cat __DATA__/ss.out
+""",
+    # Owner lookups get a fixed identity; v0.9.7's orphan UID probe
+    # (stat -c %u) still sees the real owner.
+    "stat": r"""if [ "$#" -eq 3 ] && [ "$1" = -c ] && [ "$2" = "%U %u" ]; then echo "fixture-user 4242"; exit 0; fi
+exec /usr/bin/stat "$@"
+""",
+    # v0.9.7 runs `df -B1 <path>`, Rust `df -B1 -- <path>`.
+    "df": r"""[ "$1" = -B1 ] || exit 64
+p=$2; [ "$p" = -- ] && p=$3
+[ -e __DATA__/df.fail ] && exit 1
+case "$p" in
+*/scan-a) echo 'Filesystem 1B-blocks Used Available Use% Mounted on'; echo '/dev/fake2 5368709120 0 4294967296 20% /scan';;
+*) echo 'Filesystem 1B-blocks Used Available Use% Mounted on'; echo '/dev/fake 10737418240 1073741824 9663676416 10% /';;
+esac
+""",
+}
+
+
+def stage_inventory(lab, *, rocm=None):
+    data = lab.root / "inventory"
+    data.mkdir()
+    (lab.root / "bin/stat").unlink()
+    for name, body in INVENTORY_TOOLS.items():
+        path = lab.root / "bin" / name
+        path.write_text("#!/bin/sh\n" + body.replace("__DATA__", shlex_quote(str(data))))
+        path.chmod(0o700)
+    if rocm is not None:
+        path = lab.root / "bin/rocm-smi"
+        path.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex_quote(rocm)}\n")
+        path.chmod(0o700)
+    # v0.9.7's CPU temperature probe is `sh -c` over /sys with cat.
+    for tool in ("sh", "cat"):
+        (lab.root / "bin" / tool).symlink_to(Path("/bin") / tool)
+    (lab.root / "scan-a").mkdir()
+    write_inventory(lab, "nvidia.gpus", INVENTORY_GPUS)
+    for name in ("nvidia.apps", "nvidia.procs", "ss.out"):
+        write_inventory(lab, name, "")
+    return data
+
+
+def shlex_quote(text):
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def write_inventory(lab, name, text):
+    # Atomic, so a probe never reads a half-written sample.
+    path = lab.root / "inventory" / name
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+@contextlib.contextmanager
+def squatter(lab):
+    """A GPU 'squatter' the agent did not spawn: the only process any kill
+    test may signal besides the fixture's own fake services."""
+    proc = subprocess.Popen(
+        ["/usr/bin/python3", "-I", "-c", "import time; time.sleep(120)", "--port", str(SQUATTER_PORT)],
+        cwd=lab.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, env={"PATH": "/usr/bin:/bin"})
+    try:
+        deadline(lambda: b"--port" in Path(f"/proc/{proc.pid}/cmdline").read_bytes())
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=4)
+
+
+def squat_samples(lab, squat, *apps):
+    """Fake compute apps: every (pid, name, MB, GPU) row, then the squatter."""
+    rows = [*apps, (squat, "python3", 512, "GPU-fake-0")]
+    write_inventory(lab, "nvidia.apps", "".join(f"{p}, {mb}, {g}\n" for p, _, mb, g in rows))
+    write_inventory(lab, "nvidia.procs", "".join(f"{p}, {n}, {mb}, {g}\n" for p, n, mb, g in rows))
+    write_inventory(lab, "ss.out", f'LISTEN 0 128 127.0.0.1:{SQUATTER_LISTEN} 0.0.0.0:* '
+                                   f'users:(("python3",pid={squat},fd=3))\n')
+
+
+class InventoryNormalizer(SharedNormalizer):
+    """SharedNormalizer plus SQLite measurement timestamps (wall clock)."""
+
+    def __call__(self, value, key=None):
+        if key in ("measured_at", "vram_measured_at") and value is not None:
+            return "<time>"
+        return super().__call__(value, key)
+
+
+def inventory_view(record, norm):
+    out = {key: copy_json(record[key]) for key in INVENTORY_KEYS}
+    hardware = out["hardware"]
+    if isinstance(hardware, dict):
+        # Live host readings, not fixtures: free RAM moves between samples,
+        # and the CPU temperature is read from the real /sys at different
+        # moments (compare only that both runtimes found one, or neither).
+        hardware["ram_free_mb"] = "<live>"
+        hardware["cpu_temp_c"] = type(hardware["cpu_temp_c"]).__name__
+    return norm(out)
+
+
+def copy_json(value):
+    return json.loads(json.dumps(value))
+
+
+def registrations_from(lab, url, count):
+    captured = lab.server.inventory_capture
+    return deadline(lambda: (rows := [r for r in captured if r["agent_url"] == url])[count - 1:] and rows,
+                    limit=20)
+
+
+def chat_payload(lab, port, gpus):
+    return {"profile_name": "chat", "port": port, "gpus": gpus, "model": str(lab.root / "models/plain.gguf"),
+            "profile": {"binary": "llama-server", "__version": 2, "intent": {"context": 2048}}}
+
+
+class InventoryRegistrationRelease(unittest.TestCase):
+    """(a) boot + two heartbeats and (b) GET /vram, with a running fake llama
+    and an unmanaged squatter attributed by the fake nvidia-smi."""
+
+    def run_engine(self, engine):
+        with fixture() as lab:
+            build_fake_engine(lab, lab.root / "bin/llama-server")
+            (lab.root / "models/plain.gguf").write_bytes(b"not a real gguf")
+            stage_inventory(lab)
+            norm = InventoryNormalizer(lab)
+            lab.server.inventory_capture = []
+            with squatter(lab) as squat:
+                norm.label("squatter", pid=squat.pid)
+                squat_samples(lab, squat.pid)
+                extra = {"WITCHGRID_MODEL_DIRS_EXTRA": f"{lab.root}/scan-a:{lab.root}/missing-scan"}
+                lab.agent(engine, heartbeat_seconds=1, extra_env=extra)
+                url = f"http://127.0.0.1:{lab.agent_port}"
+                boot = registrations_from(lab, url, 1)[0]
+                port = norm.port(available_port(), "llama")
+                status, body = lab.call("POST", "/services", chat_payload(lab, port, [0]))
+                self.assertEqual(status, 201, body)
+                wait_launch(lab, body["pid"])
+                self.assertEqual(lab.inspect_health(port), 200)
+                norm.label("llama", id=body["id"], pid=body["pid"])
+                # The llama is known (filtered from unmanaged) and measured on
+                # both GPUs; the squatter stays unmanaged and unclaimed.
+                squat_samples(lab, squat.pid, (body["pid"], "llama-server", 2048, "GPU-fake-0"),
+                              (body["pid"], "llama-server", 100, "GPU-fake-1"))
+                # Skip a heartbeat that may have sampled before the write.
+                mark = len(registrations_from(lab, url, 1))
+                beats = registrations_from(lab, url, mark + 3)[mark + 1:mark + 3]
+                status, vram = lab.call("GET", "/vram")
+                self.assertEqual(status, 200)
+                status, listing = lab.call("GET", "/services")
+                self.assertEqual(status, 200)
+                return {
+                    "boot": inventory_view(boot, norm),
+                    "heartbeats": [inventory_view(b, norm) for b in beats],
+                    "vram": norm(vram),
+                    "listing": norm([{k: e[k] for k in ("id", "vram_mb", "vram_total_mb", "vram_measured_at")}
+                                     for e in listing]),
+                }
+
+    def test_boot_heartbeats_and_vram_match(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        self.assertEqual(rust["boot"], hemlock["boot"])
+        self.assertEqual(rust["heartbeats"], hemlock["heartbeats"])
+        self.assertEqual(rust["vram"], hemlock["vram"])
+        self.assertEqual(rust["listing"], hemlock["listing"])
+        # Spot-check what the comparison covers in the oracle's own output.
+        boot = hemlock["boot"]
+        self.assertEqual(boot["role"], "gpu")
+        self.assertEqual([g["uuid"] for g in boot["hardware"]["gpus"]], ["GPU-fake-0", "GPU-fake-1"])
+        self.assertEqual([(d["path"], d["role"]) for d in boot["hardware"]["disks"]],
+                         [("<root>/models", "canonical"), ("<root>/scan-a", "scan")])
+        self.assertEqual(boot["service_vram"], [])
+        self.assertEqual(boot["unmanaged_processes"], [{
+            "pid": "<pid:squatter>", "process_name": "python3", "vram_mb": 512, "gpu_index": 0,
+            "owner_name": "fixture-user", "owner_uid": 4242, "ports": [SQUATTER_LISTEN, SQUATTER_PORT],
+            "cmdline": f"/usr/bin/python3 -I -c import time; time.sleep(120) --port {SQUATTER_PORT}"}])
+        beat = hemlock["heartbeats"][0]
+        self.assertEqual(hemlock["heartbeats"][1], beat)
+        self.assertEqual(beat["unmanaged_processes"], boot["unmanaged_processes"])
+        [service] = beat["service_vram"]
+        self.assertEqual((service["id"], service["vram_mb"], service["vram_total_mb"]),
+                         ("<id:llama>", {"0": 2048, "1": 100}, 2148))
+        self.assertEqual([(g["services_mb"], g["other_mb"]) for g in beat["gpu_usage"]],
+                         [(2048, 4576 - 2048), (100, 288 - 100)])
+        self.assertEqual(hemlock["vram"]["other"], [{"pid": "<pid:squatter>", "gpu_index": 0, "used_mb": 512}])
+        self.assertEqual(hemlock["listing"][0]["vram_total_mb"], 2148)
+
+
+class InventoryServicesVramRelease(unittest.TestCase):
+    """(c) GET /services measured VRAM for llama, sd, local and a shared
+    server + member, after GET /vram measured them."""
+
+    def run_engine(self, engine):
+        with fixture() as lab:
+            stage_shared(lab)  # a LoRA-capable fake llama-server serves both kinds
+            stage_engines(lab, llama=False, sd=True)
+            stage_inventory(lab)
+            norm = InventoryNormalizer(lab)
+            base = shared_port_base()
+            norm.internal(base)
+            lab.agent(engine, heartbeat_seconds=120, extra_env={"WITCHGRID_SHARED_PORT_BASE": str(base)})
+            ports = {label: norm.port(available_port(), label) for label in ("llama", "sd", "local", "luna")}
+            created = {}
+            status, created["llama"] = lab.call("POST", "/services", chat_payload(lab, ports["llama"], [0]))
+            self.assertEqual(status, 201, created["llama"])
+            status, created["sd"] = lab.call("POST", "/services", {
+                "profile_name": "image", "port": ports["sd"], "gpus": [1], "model": str(lab.root / "models/plain.gguf"),
+                "profile": {"binary": "sd-server", "__version": 4, "intent": {}, "extra_flags": []}})
+            self.assertEqual(status, 201, created["sd"])
+            lab.declare(ports["local"], "gpu")
+            status, created["local"] = lab.call("POST", "/services", placement(ports["local"], [0]))
+            self.assertEqual(status, 201, created["local"])
+            worker = lab.inspect(ports["local"])["pid"]
+            status, created["luna"] = lab.call("POST", "/services", share_payload(lab, "luna", ports["luna"]))
+            self.assertEqual(status, 201, created["luna"])
+            [server] = shared_servers(lab)
+            for name in ("llama", "sd", "local", "luna"):
+                norm.label(name, id=created[name]["id"], pid=created[name]["pid"])
+            norm.label("server", id=server["id"], pid=server["pid"])
+            norm.label("worker", pid=worker)
+            for name in ("llama", "sd"):
+                wait_launch(lab, created[name]["pid"])
+            # The local service's GPU process is its worker (a group member);
+            # the shared server's memory is its own row's, never the member's.
+            write_inventory(lab, "nvidia.apps", "".join(f"{p}, {mb}, {g}\n" for p, mb, g in (
+                (created["llama"]["pid"], 3000, "GPU-fake-0"), (created["sd"]["pid"], 2500, "GPU-fake-1"),
+                (worker, 700, "GPU-fake-0"), (server["pid"], 1500, "GPU-fake-1"))))
+            status, vram = lab.call("GET", "/vram")
+            self.assertEqual(status, 200)
+            status, listing = lab.call("GET", "/services")
+            self.assertEqual(status, 200)
+            fields = ("id", "profile", "vram_mb", "vram_total_mb", "vram_measured_at")
+            for entry in vram["services"]:
+                # profile_fp hashes profile_json, which can hold the temp root.
+                if entry["profile_fp"] == profile_fp(lab.row(entry["id"])["profile_json"]):
+                    entry["profile_fp"] = "<fp of profile_json>"
+                for member in entry.get("members", []):
+                    row = next(r for r in (lab.row(c["id"]) for c in created.values())
+                               if r["profile"] == member["profile"])
+                    if member["fp"] == profile_fp(row["profile_json"]):
+                        member["fp"] = "<fp of profile_json>"
+            return {
+                "vram": norm(vram),
+                "listing": sorted((norm({k: e[k] for k in fields}) for e in listing), key=lambda e: e["id"]),
+            }
+
+    def test_listing_reports_measured_vram_for_every_service_kind(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        self.assertEqual(rust["vram"], hemlock["vram"])
+        self.assertEqual(rust["listing"], hemlock["listing"])
+        listed = {e["id"]: (e["vram_mb"], e["vram_total_mb"], e["vram_measured_at"]) for e in hemlock["listing"]}
+        self.assertEqual(listed, {
+            "<id:llama>": ({"0": 3000}, 3000, "<time>"),
+            "<id:sd>": ({"1": 2500}, 2500, "<time>"),
+            "<id:local>": ({"0": 700}, 700, "<time>"),
+            "<id:server>": ({"1": 1500}, 1500, "<time>"),
+            "<id:luna>": ({}, 0, None),  # members are never measured
+        })
+        [shared] = [s for s in hemlock["vram"]["services"] if s["id"] == "<id:server>"]
+        self.assertEqual(shared["members"], [{"profile": "luna-t", "fp": "<fp of profile_json>"}])
+        self.assertEqual(hemlock["vram"]["other"], [])
+
+
+class UnmanagedKillRelease(unittest.TestCase):
+    """(d) POST /unmanaged/kill: success, unknown PID, managed PID, bad
+    bodies and auth. Only fixture-spawned processes are ever signaled."""
+
+    def run_engine(self, engine):
+        secret = secrets.token_hex(16)
+        with fixture(secret=secret) as lab:
+            build_fake_engine(lab, lab.root / "bin/llama-server")
+            (lab.root / "models/plain.gguf").write_bytes(b"not a real gguf")
+            stage_inventory(lab)
+            pid_max = int(Path("/proc/sys/kernel/pid_max").read_text())
+            self.assertLess(pid_max, 2**31 - 1)
+            bearer = "Bearer " + secret
+
+            def kill(body, *, authorization=bearer):
+                data = body if isinstance(body, bytes) else json.dumps(body).encode()
+                response, raw = exchange(lab.agent_port, "POST", "/unmanaged/kill", data,
+                                         authorization=authorization)
+                return response.status, json.loads(raw) if raw else None
+
+            with squatter(lab) as squat:
+                lab.agent(engine, heartbeat_seconds=120)
+                port = available_port()
+                response, raw = exchange(lab.agent_port, "POST", "/services",
+                                         json.dumps(chat_payload(lab, port, [])).encode(), authorization=bearer)
+                self.assertEqual(response.status, 201, raw)
+                llama = json.loads(raw)
+                wait_launch(lab, llama["pid"])
+                local_port = available_port()
+                lab.declare(local_port, "cpu")
+                response, raw = exchange(lab.agent_port, "POST", "/services",
+                                         json.dumps(placement(local_port, [])).encode(), authorization=bearer)
+                self.assertEqual(response.status, 201, raw)
+                worker = lab.inspect(local_port)["pid"]
+                out = {"auth": [], "bodies": {}}
+                for authorization in (None, "Bearer wrong"):
+                    out["auth"].append(kill({"pid": squat.pid}, authorization=authorization))
+                    out["auth"].append(exchange(lab.agent_port, "GET", "/vram", authorization=authorization)[0].status)
+                self.assertIsNone(squat.poll(), "an unauthorized request signaled the squatter")
+                for label, body in (("bad-json", b"{bad"), ("empty", b""), ("array", b"[]"), ("string", b'"x"'),
+                                    ("no-pid", {}), ("null-pid", {"pid": None}), ("text-pid", {"pid": "abc"}),
+                                    ("overflow", {"pid": 2**31}), ("one", {"pid": 1}), ("zero", {"pid": 0}),
+                                    ("negative", {"pid": -5}), ("bool", {"pid": True}),
+                                    ("agent", {"pid": lab.owner.pid})):
+                    out["bodies"][label] = kill(body)
+                # Above pid_max no process can exist: nothing is signaled.
+                out["unknown"] = kill({"pid": pid_max + 1})
+                out["unknown-text"] = kill({"pid": str(pid_max + 7)})
+                out["managed"] = kill({"pid": llama["pid"]})
+                out["managed_alive"] = Path(f"/proc/{llama['pid']}").exists() and stat(llama["pid"])[0] not in "ZX"
+                # v0.9.7 refuses only a running row's own PID; Rust also refuses
+                # the local service's group member (asserted as a difference).
+                out["group_member"] = kill({"pid": worker})
+                time.sleep(0.3)
+                out["group_member_alive"] = process_alive_view(worker)
+                out["squatter"] = kill({"pid": squat.pid})
+                squat.wait(timeout=4)
+                out["squatter_exit"] = squat.returncode
+                # The body credential is accepted like the bearer.
+                out["body_token"] = kill(json.dumps({"pid": pid_max + 3, "_auth_token": secret}).encode(),
+                                         authorization=None)
+                out["get"] = exchange(lab.agent_port, "GET", "/unmanaged/kill", authorization=bearer)[0].status
+                out["vram_post"] = exchange(lab.agent_port, "POST", "/vram", b"{}", authorization=bearer)[0].status
+                out["vram_query"] = exchange(lab.agent_port, "GET", "/vram?now=1", authorization=bearer)[0].status
+                return out
+
+    def test_statuses_bodies_auth_and_signals(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        managed = (409, {"error": "that pid is a managed witchgrid service — use stop"})
+        # Intentional difference (PARITY "Observed mismatches"): v0.9.7 signals
+        # a local service's group member; Rust refuses it as managed.
+        self.assertEqual(hemlock.pop("group_member"), (200, {"ok": True}))
+        self.assertFalse(hemlock.pop("group_member_alive"))
+        self.assertEqual(rust.pop("group_member"), managed)
+        self.assertTrue(rust.pop("group_member_alive"))
+        self.assertEqual(rust, hemlock)
+        self.assertEqual(hemlock["auth"], [(401, {"error": "unauthorized"}), 401] * 2)
+        self.assertEqual(hemlock["bodies"]["bad-json"], (500, {"error": "internal"}))
+        self.assertEqual(hemlock["bodies"]["no-pid"], (400, {"error": "pid required"}))
+        self.assertEqual(hemlock["bodies"]["one"],
+                         (400, {"error": "pid must be >= 2 (group/broadcast kills refused)"}))
+        self.assertEqual(hemlock["bodies"]["agent"], (400, {"error": "refusing to kill the agent itself"}))
+        self.assertEqual(hemlock["unknown"], (200, {"ok": True}))
+        self.assertEqual(hemlock["managed"], managed)
+        self.assertTrue(hemlock["managed_alive"])
+        self.assertEqual((hemlock["squatter"], hemlock["squatter_exit"]), ((200, {"ok": True}), -signal.SIGTERM))
+        self.assertEqual((hemlock["get"], hemlock["vram_post"], hemlock["vram_query"]), (404, 404, 404))
+
+
+def process_alive_view(pid):
+    try:
+        return stat(pid)[0] not in ("Z", "X")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+COLLECTOR_FAILURES = (
+    # label, staging. Each is a failure v0.9.7 survives at boot and heartbeat.
+    ("no-nvidia-smi", lambda lab: (lab.root / "bin/nvidia-smi").unlink()),
+    ("failing-nvidia-smi", lambda lab: write_inventory(lab, "nvidia.fail", "")),
+    ("garbage-rocm-smi", None),
+    ("failing-df", lambda lab: write_inventory(lab, "df.fail", "")),
+)
+
+
+class InventoryCollectorFailureRelease(unittest.TestCase):
+    """(e) Collector failures still register on boot and on heartbeats."""
+
+    def run_engine(self, engine, label, stage):
+        with fixture() as lab:
+            stage_inventory(lab, rocm="not json {{{" if label == "garbage-rocm-smi" else None)
+            norm = InventoryNormalizer(lab)
+            lab.server.inventory_capture = []
+            with squatter(lab) as squat:
+                norm.label("squatter", pid=squat.pid)
+                squat_samples(lab, squat.pid)
+                if stage is not None:
+                    stage(lab)
+                lab.agent(engine, heartbeat_seconds=1)
+                url = f"http://127.0.0.1:{lab.agent_port}"
+                rows = registrations_from(lab, url, 3)[:3]
+                self.assertIsNone(lab.owner.poll(), f"{engine} exited")
+                return [inventory_view(r, norm) for r in rows]
+
+    def test_failures_degrade_like_the_release(self):
+        self.maxDiff = None
+        for label, stage in COLLECTOR_FAILURES:
+            with self.subTest(failure=label):
+                hemlock, rust = self.run_engine("hemlock", label, stage), self.run_engine("rust", label, stage)
+                self.assertEqual(rust, hemlock)
+                for row in hemlock:
+                    self.assertNotIn("<absent>", row.values())
+                gpus = hemlock[0]["hardware"]["gpus"]
+                disks = hemlock[0]["hardware"]["disks"]
+                if label in ("no-nvidia-smi", "failing-nvidia-smi"):
+                    self.assertEqual((hemlock[0]["role"], gpus, hemlock[0]["unmanaged_processes"]), ("cpu", [], []))
+                    self.assertEqual(hemlock[0]["gpu_usage"], [])
+                else:
+                    self.assertEqual(len(gpus), 2)
+                    self.assertEqual(len(hemlock[0]["unmanaged_processes"]), 1)
+                self.assertEqual(disks, [] if label == "failing-df" else
+                                 [{"path": "<root>/models", "role": "canonical", "total_mb": 10240, "free_mb": 9216}])
+
+
+class InventoryCollectorCrashRelease(unittest.TestCase):
+    """Malformed nvidia-smi numbers throw out of v0.9.7's probe: the agent
+    exits at boot and the heartbeat task dies silently later. Rust keeps
+    registering with no NVIDIA cards (PARITY "Observed mismatches")."""
+
+    def run_engine(self, engine, phase):
+        with fixture() as lab:
+            stage_inventory(lab)
+            lab.server.inventory_capture = []
+            garbage = "0, Fake GPU, lots, 400, GPU-fake-0\n"
+            if phase == "boot":
+                write_inventory(lab, "nvidia.gpus", garbage)
+            try:
+                lab.agent(engine, heartbeat_seconds=1)
+            except AssertionError:
+                return {"exit": lab.owner.wait(timeout=4), "registrations": len(lab.server.inventory_capture),
+                        "log": lab.logs[-1].read_text(errors="replace")}
+            url = f"http://127.0.0.1:{lab.agent_port}"
+            registrations_from(lab, url, 2)
+            if phase == "heartbeat":
+                write_inventory(lab, "nvidia.gpus", garbage)
+            time.sleep(1.5)  # let any in-flight heartbeat finish
+            mark = len(lab.server.inventory_capture)
+            time.sleep(3.2)
+            later = lab.server.inventory_capture[mark:]
+            return {"exit": lab.owner.poll(), "later": len(later),
+                    "roles": sorted({r["role"] for r in later}), "gpus": [r["hardware"]["gpus"] for r in later]}
+
+    def test_release_dies_rust_registers_without_nvidia_cards(self):
+        boot = self.run_engine("hemlock", "boot")
+        self.assertEqual((boot["exit"], boot["registrations"]), (1, 0))
+        self.assertIn("Uncaught exception: Cannot parse 'lots' as integer", boot["log"])
+        beat = self.run_engine("hemlock", "heartbeat")
+        self.assertEqual((beat["exit"], beat["later"]), (None, 0))
+        for phase in ("boot", "heartbeat"):
+            with self.subTest(phase=phase):
+                rust = self.run_engine("rust", phase)
+                self.assertIsNone(rust["exit"])
+                self.assertGreaterEqual(rust["later"], 2)
+                self.assertEqual(rust["roles"], ["cpu"])
+                self.assertTrue(all(gpus == [] for gpus in rust["gpus"]))
 
 
 def enable_child_reaping():
