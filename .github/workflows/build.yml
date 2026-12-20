@@ -311,6 +311,41 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # macOS arm64 build + lint + tests of the Rust agent. Not packaged or
+  # released; runtime behaviour on a Mac (ps/lsof/proc_pidinfo backend,
+  # Metal probe) is exercised only by these tests.
+  rust-agent-macos:
+    name: rust-agent (macos-arm64)
+    runs-on: macos-14
+    env:
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-agent/Cargo.toml
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: rust-agent
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        # rusqlite links the system libsqlite3 (part of macOS).
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          uname -m
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: launchd plist test
+        run: python3 -I tests/launchd_plist_test.py -v
+
   # ── Rust agent prototype (rust-agent/) ──────────────────────────────
   # Independent of the Hemlock build above. Lints and tests with exactly the
   # MSRV toolchain (Cargo.toml rust-version), builds the reproducible Linux
@@ -368,14 +403,16 @@ jobs:
       - name: cargo test
         run: cargo test --locked
 
-      - name: Install script tests
-        run: python3 -I tests/install_agent_test.py -v
+      - name: Install script + launchd plist tests
+        run: |
+          python3 -I tests/install_agent_test.py -v
+          python3 -I tests/launchd_plist_test.py -v
 
       - name: Script lint + unit verification
         run: |
           for s in scripts/*.sh; do bash -n "$s"; done
           shellcheck scripts/*.sh
-          python3 -I -m py_compile scripts/gen-dependencies.py tests/install_agent_test.py
+          python3 -I -m py_compile scripts/gen-dependencies.py tests/install_agent_test.py tests/launchd_plist_test.py
           scripts/verify-units.sh
 
       - name: Dependency + license review
