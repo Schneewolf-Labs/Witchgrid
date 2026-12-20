@@ -162,31 +162,19 @@ pub struct Store(pub Connection);
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let db = Connection::open(path)?;
-        db.busy_timeout(std::time::Duration::from_secs(2))?;
-        // Existing release tables keep their schema and meaning. A fresh DB
-        // uses the same columns and defaults as the v0.9.7 Hemlock migrations.
-        db.execute_batch("begin immediate;
-            create table if not exists services (
-                id text primary key, profile text not null, model_path text not null,
-                pid integer not null, port integer not null, log_path text not null,
-                args_json text not null, started_at text not null, profile_version integer,
-                state text not null default 'running', profile_json text, gpus_json text,
-                tensor_split_json text, restart_count integer not null default 0,
-                stopped_at text, share_key text, share_role text, vram_json text, vram_measured_at text
-            );
-            create table if not exists agent_settings (key text primary key, value text not null);
-            create table if not exists rust_local_identity (
-                service_id text primary key, boot_id text not null, pid integer not null,
-                start_ticks integer not null
-            );
-            commit;")?;
-        // v0.9.7 `init_transfers_schema`, byte for byte.
-        db.execute(crate::transfers::SCHEMA, [])?;
-        db.execute(crate::transfers::INDEX, [])?;
-        // v0.9.7 `init_{llama,sd,whisper,piper}_cpp_schema`.
-        witchgrid_rust_agent::engine_install::ensure_schemas(&db)?;
+        // v0.9.7 `main`: the same concurrency and durability pragmas.
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        migrate(&db)?;
         db.prepare(ROWS)?;
         Ok(Self(db))
+    }
+
+    /// v0.9.7 `agent_setting_set(db, "node_id", node_id)` at boot; the
+    /// release's watchdog compares a profile's pin with it.
+    pub fn record_node_id(&self, node: &str) -> rusqlite::Result<()> {
+        self.set_setting("node_id", node)
     }
 
     pub fn rows(&self) -> rusqlite::Result<Vec<Row>> {
@@ -252,6 +240,62 @@ impl Store {
             )
             .optional()
     }
+}
+
+/// v0.9.7 `init_services_schema`: the original table, then each release's
+/// additive column, in release order. The text is the release's, so
+/// `sqlite_master` matches what the release leaves behind.
+pub const SERVICES_SCHEMA: &str = "create table if not exists services (id text primary key,\
+    profile text not null,model_path text not null,pid integer not null,port integer not null,\
+    log_path text not null,args_json text not null,started_at text not null)";
+pub const SERVICES_COLUMNS: [&str; 11] = [
+    "profile_version integer",
+    "state text not null default 'running'",
+    "profile_json text",
+    "gpus_json text",
+    "tensor_split_json text",
+    "restart_count integer not null default 0",
+    "stopped_at text",
+    "share_key text",
+    "share_role text",
+    "vram_json text",
+    "vram_measured_at text",
+];
+/// v0.9.7 `init_agent_settings_schema`.
+pub const SETTINGS_SCHEMA: &str =
+    "create table if not exists agent_settings (key text primary key,value text not null)";
+const SETTINGS_DEFAULT: &str =
+    "insert or ignore into agent_settings (key, value) values ('auto_restart', 'true')";
+/// Rust-only and additive: the release ignores it, and dropping it only
+/// costs Rust its stronger process identity for rows it launched.
+const IDENTITY_SCHEMA: &str = "create table if not exists rust_local_identity (
+    service_id text primary key, boot_id text not null, pid integer not null,
+    start_ticks integer not null)";
+
+/// Every table, column and index v0.9.7 creates, in its order, on any DB a
+/// release (or this agent) left behind. Additive and idempotent: unknown
+/// columns, tables and rows are never touched.
+pub fn migrate(db: &Connection) -> rusqlite::Result<()> {
+    db.execute(SERVICES_SCHEMA, [])?;
+    for column in SERVICES_COLUMNS {
+        match db.execute(&format!("alter table services add column {column}"), []) {
+            Ok(_) => {}
+            // The release swallows every ALTER error; only the re-run
+            // ("duplicate column name") is expected, so fail on the rest.
+            Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+                if message.starts_with("duplicate column name") => {}
+            Err(error) => return Err(error),
+        }
+    }
+    db.execute(SETTINGS_SCHEMA, [])?;
+    db.execute(SETTINGS_DEFAULT, [])?;
+    // v0.9.7 `init_transfers_schema`, byte for byte.
+    db.execute(crate::transfers::SCHEMA, [])?;
+    db.execute(crate::transfers::INDEX, [])?;
+    // v0.9.7 `init_{llama,sd,whisper,piper}_cpp_schema`.
+    witchgrid_rust_agent::engine_install::ensure_schemas(db)?;
+    db.execute(IDENTITY_SCHEMA, [])?;
+    Ok(())
 }
 
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
@@ -388,5 +432,273 @@ impl Store {
             (next, id),
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::types::Value as Sql;
+
+    /// Statements each release ran at boot, extracted with `git show` from
+    /// its Hemlock source (the fixture names the file and function).
+    fn history() -> Vec<(String, Vec<String>)> {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/agent_schema_history.json"))
+                .unwrap();
+        fixture["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|release| {
+                let statements = release["statements"].as_array().unwrap();
+                (
+                    release["release"].as_str().unwrap().to_owned(),
+                    statements
+                        .iter()
+                        .map(|s| s["sql"].as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    struct Dir(std::path::PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!(
+            "witchgrid-store-{}-{name}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Dir(dir)
+    }
+
+    /// A DB exactly as the release's boot leaves it (statements run once).
+    fn release_db(path: &Path, statements: &[String]) -> Connection {
+        let db = Connection::open(path).unwrap();
+        for sql in statements {
+            if sql.starts_with("PRAGMA") {
+                db.query_row(sql, [], |_| Ok(())).optional().unwrap();
+            } else {
+                db.execute(sql, []).unwrap();
+            }
+        }
+        db
+    }
+
+    fn master(db: &Connection) -> Vec<Vec<Sql>> {
+        dump(
+            db,
+            "select type, name, tbl_name, rootpage, sql from sqlite_master
+            where name not like '%rust_local_identity%' order by rowid",
+        )
+    }
+
+    fn dump(db: &Connection, sql: &str) -> Vec<Vec<Sql>> {
+        let mut statement = db.prepare(sql).unwrap();
+        let width = statement.column_count();
+        statement
+            .query_map([], |row| (0..width).map(|i| row.get::<_, Sql>(i)).collect())
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn columns(db: &Connection, table: &str) -> Vec<String> {
+        let mut statement = db
+            .prepare(&format!("select name from pragma_table_info('{table}')"))
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn tables(db: &Connection) -> Vec<String> {
+        let mut statement = db
+            .prepare("select name from sqlite_master where type = 'table' order by name")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn fresh_schema_is_the_v0_9_7_schema_plus_the_identity_table() {
+        let (release, statements) = history().into_iter().find(|(r, _)| r == "v0.9.7").unwrap();
+        assert_eq!(release, "v0.9.7");
+        // The constants are the release's text, in its order.
+        let mut ours = vec![SERVICES_SCHEMA.to_owned()];
+        ours.extend(
+            SERVICES_COLUMNS
+                .iter()
+                .map(|c| format!("alter table services add column {c}")),
+        );
+        ours.extend([SETTINGS_SCHEMA.into(), SETTINGS_DEFAULT.into()]);
+        let sql: Vec<_> = statements
+            .iter()
+            .filter(|s| !s.starts_with("PRAGMA"))
+            .cloned()
+            .collect();
+        assert_eq!(&sql[..ours.len()], ours);
+
+        let dir = scratch("fresh");
+        let expected = release_db(&dir.0.join("release.db"), &statements);
+        let store = Store::open(&dir.0.join("rust.db")).unwrap();
+        assert_eq!(master(&store.0), master(&expected));
+        assert_eq!(
+            dump(&store.0, "select * from agent_settings"),
+            dump(&expected, "select * from agent_settings")
+        );
+        let pragma = |db: &Connection, name: &str| -> Sql {
+            db.query_row(&format!("pragma {name}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(pragma(&store.0, "journal_mode"), Sql::Text("wal".into()));
+        // NORMAL
+        assert_eq!(pragma(&store.0, "synchronous"), Sql::Integer(1));
+        assert_eq!(pragma(&store.0, "busy_timeout"), Sql::Integer(5000));
+        assert!(tables(&store.0).contains(&"rust_local_identity".to_owned()));
+    }
+
+    #[test]
+    fn every_release_schema_migrates_keeping_unknown_columns_and_rows() {
+        let v097 = {
+            let (_, statements) = history().into_iter().find(|(r, _)| r == "v0.9.7").unwrap();
+            let dir = scratch("reference");
+            let db = release_db(&dir.0.join("db"), &statements);
+            (columns(&db, "services"), tables(&db))
+        };
+        for (release, statements) in history() {
+            let dir = scratch(&release);
+            let path = dir.0.join("witchgrid-agent.db");
+            let db = release_db(&path, &statements);
+            // Unrelated state any owner may have left: an operator column,
+            // a whisper row, a setting, a transfer and an install job.
+            db.execute("alter table services add column operator_note text", [])
+                .unwrap();
+            db.execute(
+                "insert into services (id, profile, model_path, pid, port, log_path, args_json,
+                started_at, operator_note) values ('w1', 'audio', '/m/whisper.bin', 4242, 18900,
+                '/tmp/w.log', '[\"whisper-server\"]', '2026-12-01 00:00:00', 'keep me')",
+                [],
+            )
+            .unwrap();
+            let present = tables(&db);
+            let has = |table: &str| present.iter().any(|t| t == table);
+            if has("agent_settings") {
+                db.execute_batch(
+                    "insert or replace into agent_settings values ('auto_restart', 'false');
+                    insert into agent_settings values ('operator:note', 'kept');",
+                )
+                .unwrap();
+            }
+            if has("model_transfers") {
+                db.execute(
+                    "insert into model_transfers (id, alias, source_kind, target_path, status,
+                    started_at) values ('t1', 'm', 'peer', '/m/m.gguf', 'complete', 'x')",
+                    [],
+                )
+                .unwrap();
+            }
+            for install in present.iter().filter(|t| t.ends_with("_installs")) {
+                db.execute(
+                    &format!(
+                        "insert into {install} (id, tag, flavor, source_url, target_dir, status,
+                        started_at) values ('i1', 'b1', 'cpu', 'u', '/d', 'complete', 'x')"
+                    ),
+                    [],
+                )
+                .unwrap();
+            }
+            let before: Vec<_> = present
+                .iter()
+                .map(|t| {
+                    (
+                        t.clone(),
+                        dump(&db, &format!("select * from {t} order by rowid")),
+                    )
+                })
+                .collect();
+            drop(db);
+
+            for _ in 0..2 {
+                // Idempotent: the second open re-runs every ALTER.
+                drop(Store::open(&path).unwrap_or_else(|e| panic!("{release}: {e}")));
+            }
+            let db = Connection::open(&path).unwrap();
+            let after = tables(&db);
+            for table in &v097.1 {
+                assert!(after.contains(table), "{release}: {table}");
+            }
+            let services = columns(&db, "services");
+            for column in &v097.0 {
+                assert!(services.contains(column), "{release}: {column}");
+            }
+            assert!(services.contains(&"operator_note".to_owned()));
+            // Every row that existed keeps every value it had.
+            for (table, rows) in before {
+                let now = dump(&db, &format!("select * from {table} order by rowid"));
+                assert_eq!(now.len(), rows.len(), "{release}: {table}");
+                for (old, new) in rows.iter().zip(&now) {
+                    let names = columns(&db, &table);
+                    let width = old.len();
+                    // Columns keep their positions; new ones are appended.
+                    assert_eq!(&new[..width], &old[..], "{release}: {table} {names:?}");
+                }
+            }
+            let (state, restarts, note): (String, i64, String) = db
+                .query_row(
+                    "select state, restart_count, operator_note from services where id = 'w1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (state.as_str(), restarts, note.as_str()),
+                ("running", 0, "keep me")
+            );
+            let auto: String = db
+                .query_row(
+                    "select value from agent_settings where key = 'auto_restart'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // An operator's choice survives; a DB without one gets the default.
+            let expected = if present.iter().any(|t| t == "agent_settings") {
+                "false"
+            } else {
+                "true"
+            };
+            assert_eq!(auto, expected, "{release}");
+        }
+    }
+
+    #[test]
+    fn non_duplicate_alter_failures_are_errors() {
+        let dir = scratch("view");
+        let path = dir.0.join("db");
+        // A view named services cannot be altered: the release would carry
+        // on with a broken table; Rust refuses to boot on it.
+        Connection::open(&path)
+            .unwrap()
+            .execute("create view services as select 1 as id", [])
+            .unwrap();
+        assert!(Store::open(&path).is_err());
     }
 }

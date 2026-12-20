@@ -1,0 +1,364 @@
+{
+ "comment": "Agent DB schema statements in boot order, extracted from each release's Hemlock source with git show (see source). v0.9.6 is identical to v0.9.7, v0.9.0-v0.9.3 to v0.8.0, v0.9.5 to v0.9.4.",
+ "releases": [
+  {
+   "release": "v0.1.0",
+   "statements": [
+    {
+     "sql": "create table if not exists services (id text primary key,profile text not null,model_path text not null,pid integer not null,port integer not null,log_path text not null,args_json text not null,started_at text not null)",
+     "source": "v0.1.0:agent/services.hml init_services_schema"
+    }
+   ]
+  },
+  {
+   "release": "v0.5.0",
+   "statements": [
+    {
+     "sql": "create table if not exists services (id text primary key,profile text not null,model_path text not null,pid integer not null,port integer not null,log_path text not null,args_json text not null,started_at text not null)",
+     "source": "v0.5.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "create table if not exists model_transfers (id text primary key,alias text not null,source_kind text not null,source_url text,hf_repo text,hf_file text,target_path text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.5.0:agent/transfers.hml init_transfers_schema"
+    },
+    {
+     "sql": "create index if not exists ix_transfers_status on model_transfers(status, started_at)",
+     "source": "v0.5.0:agent/transfers.hml init_transfers_schema"
+    }
+   ]
+  },
+  {
+   "release": "v0.7.0",
+   "statements": [
+    {
+     "sql": "create table if not exists services (id text primary key,profile text not null,model_path text not null,pid integer not null,port integer not null,log_path text not null,args_json text not null,started_at text not null)",
+     "source": "v0.7.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column profile_version integer",
+     "source": "v0.7.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column state text not null default 'running'",
+     "source": "v0.7.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column profile_json text",
+     "source": "v0.7.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "create table if not exists model_transfers (id text primary key,alias text not null,source_kind text not null,source_url text,hf_repo text,hf_file text,target_path text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.7.0:agent/transfers.hml init_transfers_schema"
+    },
+    {
+     "sql": "create index if not exists ix_transfers_status on model_transfers(status, started_at)",
+     "source": "v0.7.0:agent/transfers.hml init_transfers_schema"
+    },
+    {
+     "sql": "create table if not exists llama_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.7.0:agent/llama_cpp.hml init_llama_cpp_schema"
+    },
+    {
+     "sql": "create table if not exists sd_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.7.0:agent/sd_cpp.hml init_sd_cpp_schema"
+    }
+   ]
+  },
+  {
+   "release": "v0.8.0",
+   "statements": [
+    {
+     "sql": "PRAGMA busy_timeout=5000",
+     "source": "v0.8.0:agent/agent.hml main"
+    },
+    {
+     "sql": "PRAGMA journal_mode=WAL",
+     "source": "v0.8.0:agent/agent.hml main"
+    },
+    {
+     "sql": "PRAGMA synchronous=NORMAL",
+     "source": "v0.8.0:agent/agent.hml main"
+    },
+    {
+     "sql": "create table if not exists services (id text primary key,profile text not null,model_path text not null,pid integer not null,port integer not null,log_path text not null,args_json text not null,started_at text not null)",
+     "source": "v0.8.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column profile_version integer",
+     "source": "v0.8.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column state text not null default 'running'",
+     "source": "v0.8.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column profile_json text",
+     "source": "v0.8.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column gpus_json text",
+     "source": "v0.8.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column tensor_split_json text",
+     "source": "v0.8.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column restart_count integer not null default 0",
+     "source": "v0.8.0:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "create table if not exists agent_settings (key text primary key,value text not null)",
+     "source": "v0.8.0:agent/services.hml init_agent_settings_schema"
+    },
+    {
+     "sql": "insert or ignore into agent_settings (key, value) values ('auto_restart', 'true')",
+     "source": "v0.8.0:agent/services.hml init_agent_settings_schema"
+    },
+    {
+     "sql": "create table if not exists model_transfers (id text primary key,alias text not null,source_kind text not null,source_url text,hf_repo text,hf_file text,target_path text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.8.0:agent/transfers.hml init_transfers_schema"
+    },
+    {
+     "sql": "create index if not exists ix_transfers_status on model_transfers(status, started_at)",
+     "source": "v0.8.0:agent/transfers.hml init_transfers_schema"
+    },
+    {
+     "sql": "create table if not exists llama_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.8.0:agent/engine_common.hml init_llama_cpp_schema"
+    },
+    {
+     "sql": "create table if not exists sd_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.8.0:agent/engine_common.hml init_sd_cpp_schema"
+    },
+    {
+     "sql": "create table if not exists whisper_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.8.0:agent/engine_common.hml init_whisper_cpp_schema"
+    },
+    {
+     "sql": "create table if not exists piper_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.8.0:agent/engine_common.hml init_piper_cpp_schema"
+    }
+   ]
+  },
+  {
+   "release": "v0.9.4",
+   "statements": [
+    {
+     "sql": "PRAGMA busy_timeout=5000",
+     "source": "v0.9.4:agent/agent.hml main"
+    },
+    {
+     "sql": "PRAGMA journal_mode=WAL",
+     "source": "v0.9.4:agent/agent.hml main"
+    },
+    {
+     "sql": "PRAGMA synchronous=NORMAL",
+     "source": "v0.9.4:agent/agent.hml main"
+    },
+    {
+     "sql": "create table if not exists services (id text primary key,profile text not null,model_path text not null,pid integer not null,port integer not null,log_path text not null,args_json text not null,started_at text not null)",
+     "source": "v0.9.4:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column profile_version integer",
+     "source": "v0.9.4:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column state text not null default 'running'",
+     "source": "v0.9.4:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column profile_json text",
+     "source": "v0.9.4:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column gpus_json text",
+     "source": "v0.9.4:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column tensor_split_json text",
+     "source": "v0.9.4:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column restart_count integer not null default 0",
+     "source": "v0.9.4:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column stopped_at text",
+     "source": "v0.9.4:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "create table if not exists agent_settings (key text primary key,value text not null)",
+     "source": "v0.9.4:agent/services.hml init_agent_settings_schema"
+    },
+    {
+     "sql": "insert or ignore into agent_settings (key, value) values ('auto_restart', 'true')",
+     "source": "v0.9.4:agent/services.hml init_agent_settings_schema"
+    },
+    {
+     "sql": "create table if not exists model_transfers (id text primary key,alias text not null,source_kind text not null,source_url text,hf_repo text,hf_file text,target_path text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.9.4:agent/transfers.hml init_transfers_schema"
+    },
+    {
+     "sql": "create index if not exists ix_transfers_status on model_transfers(status, started_at)",
+     "source": "v0.9.4:agent/transfers.hml init_transfers_schema"
+    },
+    {
+     "sql": "create table if not exists llama_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.9.4:agent/engine_common.hml init_llama_cpp_schema"
+    },
+    {
+     "sql": "create table if not exists sd_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.9.4:agent/engine_common.hml init_sd_cpp_schema"
+    },
+    {
+     "sql": "create table if not exists whisper_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.9.4:agent/engine_common.hml init_whisper_cpp_schema"
+    },
+    {
+     "sql": "create table if not exists piper_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.9.4:agent/engine_common.hml init_piper_cpp_schema"
+    }
+   ]
+  },
+  {
+   "release": "v0.9.7",
+   "statements": [
+    {
+     "sql": "PRAGMA busy_timeout=5000",
+     "source": "v0.9.7:agent/agent.hml main"
+    },
+    {
+     "sql": "PRAGMA journal_mode=WAL",
+     "source": "v0.9.7:agent/agent.hml main"
+    },
+    {
+     "sql": "PRAGMA synchronous=NORMAL",
+     "source": "v0.9.7:agent/agent.hml main"
+    },
+    {
+     "sql": "create table if not exists services (id text primary key,profile text not null,model_path text not null,pid integer not null,port integer not null,log_path text not null,args_json text not null,started_at text not null)",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column profile_version integer",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column state text not null default 'running'",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column profile_json text",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column gpus_json text",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column tensor_split_json text",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column restart_count integer not null default 0",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column stopped_at text",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column share_key text",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column share_role text",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column vram_json text",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "alter table services add column vram_measured_at text",
+     "source": "v0.9.7:agent/services.hml init_services_schema"
+    },
+    {
+     "sql": "create table if not exists agent_settings (key text primary key,value text not null)",
+     "source": "v0.9.7:agent/services.hml init_agent_settings_schema"
+    },
+    {
+     "sql": "insert or ignore into agent_settings (key, value) values ('auto_restart', 'true')",
+     "source": "v0.9.7:agent/services.hml init_agent_settings_schema"
+    },
+    {
+     "sql": "create table if not exists model_transfers (id text primary key,alias text not null,source_kind text not null,source_url text,hf_repo text,hf_file text,target_path text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.9.7:agent/transfers.hml init_transfers_schema"
+    },
+    {
+     "sql": "create index if not exists ix_transfers_status on model_transfers(status, started_at)",
+     "source": "v0.9.7:agent/transfers.hml init_transfers_schema"
+    },
+    {
+     "sql": "create table if not exists llama_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.9.7:agent/engine_common.hml init_llama_cpp_schema"
+    },
+    {
+     "sql": "create table if not exists sd_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.9.7:agent/engine_common.hml init_sd_cpp_schema"
+    },
+    {
+     "sql": "create table if not exists whisper_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.9.7:agent/engine_common.hml init_whisper_cpp_schema"
+    },
+    {
+     "sql": "create table if not exists piper_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "v0.9.7:agent/engine_common.hml init_piper_cpp_schema"
+    }
+   ]
+  },
+  {
+   "release": "rust-prototype-2dcb162",
+   "statements": [
+    {
+     "sql": "create table if not exists services (\n                id text primary key, profile text not null, model_path text not null,\n                pid integer not null, port integer not null, log_path text not null,\n                args_json text not null, started_at text not null, profile_version integer,\n                state text not null default 'running', profile_json text, gpus_json text,\n                tensor_split_json text, restart_count integer not null default 0,\n                stopped_at text, share_key text, share_role text, vram_json text, vram_measured_at text\n            )",
+     "source": "2dcb162:rust-agent/src/store.rs Store::open (previous Rust prototype, synthetic: never released)"
+    },
+    {
+     "sql": "create table if not exists agent_settings (key text primary key, value text not null)",
+     "source": "2dcb162:rust-agent/src/store.rs Store::open (previous Rust prototype, synthetic: never released)"
+    },
+    {
+     "sql": "create table if not exists rust_local_identity (\n                service_id text primary key, boot_id text not null, pid integer not null,\n                start_ticks integer not null\n            )",
+     "source": "2dcb162:rust-agent/src/store.rs Store::open (previous Rust prototype, synthetic: never released)"
+    },
+    {
+     "sql": "create table if not exists model_transfers (id text primary key,alias text not null,source_kind text not null,source_url text,hf_repo text,hf_file text,target_path text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "2dcb162:rust-agent/src/store.rs Store::open via transfers::SCHEMA/INDEX and engine_install::ensure_schemas (v0.9.7 text)"
+    },
+    {
+     "sql": "create index if not exists ix_transfers_status on model_transfers(status, started_at)",
+     "source": "2dcb162:rust-agent/src/store.rs Store::open via transfers::SCHEMA/INDEX and engine_install::ensure_schemas (v0.9.7 text)"
+    },
+    {
+     "sql": "create table if not exists llama_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "2dcb162:rust-agent/src/store.rs Store::open via transfers::SCHEMA/INDEX and engine_install::ensure_schemas (v0.9.7 text)"
+    },
+    {
+     "sql": "create table if not exists sd_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "2dcb162:rust-agent/src/store.rs Store::open via transfers::SCHEMA/INDEX and engine_install::ensure_schemas (v0.9.7 text)"
+    },
+    {
+     "sql": "create table if not exists whisper_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "2dcb162:rust-agent/src/store.rs Store::open via transfers::SCHEMA/INDEX and engine_install::ensure_schemas (v0.9.7 text)"
+    },
+    {
+     "sql": "create table if not exists piper_cpp_installs (id text primary key,tag text not null,flavor text not null,source_url text not null,target_dir text not null,status text not null,bytes_downloaded integer default 0,bytes_total integer default 0,error text,started_at text not null,completed_at text)",
+     "source": "2dcb162:rust-agent/src/store.rs Store::open via transfers::SCHEMA/INDEX and engine_install::ensure_schemas (v0.9.7 text)"
+    }
+   ]
+  }
+ ]
+}

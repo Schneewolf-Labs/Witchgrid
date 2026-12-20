@@ -210,6 +210,7 @@ impl Supervisor {
             ApiError::conflict(format!("cannot acquire Rust state directory lock: {error}"))
         })?;
         let db = Store::open(&data.join("witchgrid-agent.db"))?;
+        db.record_node_id(&node)?;
         Ok(Self {
             _lock: lock,
             db,
