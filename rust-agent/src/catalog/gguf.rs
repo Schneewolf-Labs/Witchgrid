@@ -32,24 +32,24 @@ pub const MAX_SKIP_DEPTH: u32 = 64;
 /// Rust-only: v0.9.7 keeps `general.name`/`general.architecture` at any
 /// length up to 64 MiB. A wanted value longer than this is a parse error.
 pub const MAX_RETAINED_STRING: u64 = 64 * 1024;
-const SHORT_STRING: u64 = 256;
+pub(crate) const SHORT_STRING: u64 = 256;
 
-const UINT8: u32 = 0;
-const INT8: u32 = 1;
-const UINT16: u32 = 2;
-const INT16: u32 = 3;
-const UINT32: u32 = 4;
-const INT32: u32 = 5;
-const FLOAT32: u32 = 6;
-const BOOL: u32 = 7;
-const STRING: u32 = 8;
-const ARRAY: u32 = 9;
-const UINT64: u32 = 10;
-const INT64: u32 = 11;
-const FLOAT64: u32 = 12;
+pub(crate) const UINT8: u32 = 0;
+pub(crate) const INT8: u32 = 1;
+pub(crate) const UINT16: u32 = 2;
+pub(crate) const INT16: u32 = 3;
+pub(crate) const UINT32: u32 = 4;
+pub(crate) const INT32: u32 = 5;
+pub(crate) const FLOAT32: u32 = 6;
+pub(crate) const BOOL: u32 = 7;
+pub(crate) const STRING: u32 = 8;
+pub(crate) const ARRAY: u32 = 9;
+pub(crate) const UINT64: u32 = 10;
+pub(crate) const INT64: u32 = 11;
+pub(crate) const FLOAT64: u32 = 12;
 
 /// Keys v0.9.7 retains even when their string value is long.
-const RELEASE_WANT: [&str; 4] = [
+pub(crate) const RELEASE_WANT: [&str; 4] = [
     "general.architecture",
     "general.name",
     "general.quantization_version",
@@ -268,7 +268,7 @@ impl Reader {
     }
 }
 
-fn scalar_size(t: u32) -> Option<u64> {
+pub(crate) fn scalar_size(t: u32) -> Option<u64> {
     match t {
         UINT8 | INT8 | BOOL => Some(1),
         UINT16 | INT16 => Some(2),

@@ -3823,3 +3823,12 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Stop (C): `StopStuckGroupRelease` 1/1 (45 s), real zombie-in-group fixture; 202 report, states and tick escalation equal.
 - Checks: `cargo fmt --check` OK, `cargo clippy --all-targets -- -D warnings` OK, `cargo test` 308 passed / 0 failed / 60 ignored (baseline 305).
 - Open: Part D (engine inventory missing `binary`, Whisper/Piper rows); wrapper-exec takeover not separately exercised; full oracle suite not run.
+
+## Inspect CLI and engine inventory close-out
+
+- Inspect: `src/bin/witchgrid-inspect.rs` + `src/catalog/inspect.rs` (release-faithful two-pass GGUF read, pure sizing estimators, Hemlock `%.15g`/`i64`/`f64(string)` semantics). Oracle: pinned v0.9.7 `witchgrid-inspect` (SHA-256 `386f5fec…3ea63`), Hemlock 2.16.0 runtime source read for formatting, conversions and error buffers.
+- `tests/inspect_parity.py`: 17/17 OK (~90 s); 434 byte fixtures + CLI/path cases equal in stdout, stderr and exit. `tests/inspect_recorded.json` (431 cases) replayed by `recorded_v097_outputs_replay`.
+- Decided (asserted both sides): FIFO refused (release blocks); keys/string values over 256 KiB, or over 4 MiB per file, refused (release builds strings in quadratic time, over 20 s at 1 MiB).
+- Engine inventory: a profile object without `binary` now gets v0.9.7's exact 400 field error (`EngineLaunchRelease` `no-binary`, `no-binary-intent`, `null-binary`); whisper/piper empty-capabilities 400 confirmed for both runtimes. `EngineLaunchRelease`, `EngineCapabilityVariantsRelease`, `SharedLoraJoinRelease` 3/3 OK.
+- Checks: `cargo fmt --check` OK, `cargo clippy --all-targets -- -D warnings` OK, `cargo test` 321 passed / 0 failed / 60 ignored (baseline 308).
+- Open: the release accepts short trailing f32/f64/scalar-array/string bodies at EOF; the catalog's `gguf.rs` treats them as truncation (not changed). `estimate_vram_*` CP paths not ported.

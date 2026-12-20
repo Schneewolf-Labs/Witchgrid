@@ -4581,6 +4581,10 @@ ENGINE_ERRORS = (
                                       "model": str(m / "plain.gguf"), "port": p}),
     ("whisper", lambda m, p: {"profile": {"binary": "whisper-server"}, "model": str(m / "plain.gguf"), "port": p}),
     ("piper", lambda m, p: {"profile": {"binary": "piper"}, "model": str(m / "plain.gguf"), "port": p}),
+    ("no-binary", lambda m, p: {"profile": {}, "model": str(m / "plain.gguf"), "port": p}),
+    ("no-binary-intent", lambda m, p: {"profile": {"intent": {"context": 64}}, "model": str(m / "plain.gguf"),
+                                       "port": p}),
+    ("null-binary", lambda m, p: {"profile": {"binary": None}, "model": str(m / "plain.gguf"), "port": p}),
     ("died", lambda m, p: {"profile": {"binary": "llama-server", "intent": {"context": 64}},
                             "model": str(m / "die.gguf"), "port": p}),
 )
@@ -5122,6 +5126,12 @@ class EngineLaunchRelease(unittest.TestCase):
         self.assertEqual(hemlock["errors"]["whisper"],
                          (400, {"error": EMPTY_CAPS.format("whisper-server")}))
         self.assertEqual(hemlock["errors"]["piper"], (400, {"error": EMPTY_CAPS.format("piper")}))
+        # No `binary` key: v0.9.7's runtime field error (services.hml:2230),
+        # a 400 from the create handler; a present null is a capabilities miss.
+        missing = (400, {"error": "[agent.hml:2230] Object has no field 'binary' (use ?. for optional access)"})
+        self.assertEqual(hemlock["errors"]["no-binary"], missing)
+        self.assertEqual(hemlock["errors"]["no-binary-intent"], missing)
+        self.assertEqual(hemlock["errors"]["null-binary"], (400, {"error": EMPTY_CAPS.format("null")}))
         self.assertEqual(hemlock["errors"]["died"][0], 502)
         # Shared LoRA (ported): the release's own refusal, status and text.
         self.assertEqual(hemlock["share"][0], 409)

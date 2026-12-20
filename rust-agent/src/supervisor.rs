@@ -278,6 +278,9 @@ const KILL_WAIT: Duration = Duration::from_secs(2);
 /// this long before escalating.
 const STOP_ESCALATE_AFTER_SECONDS: i64 = 15;
 const SPAWN_CHECK: Duration = Duration::from_secs(2);
+/// v0.9.7's create answer for a profile object without `binary`.
+pub(crate) const MISSING_BINARY_FIELD: &str =
+    "[agent.hml:2230] Object has no field 'binary' (use ?. for optional access)";
 
 impl Supervisor {
     pub fn open(
@@ -472,10 +475,23 @@ impl Supervisor {
             .profile_name
             .unwrap_or_else(|| "<unnamed>".to_owned());
         let gpus = payload.gpus.unwrap_or_default();
-        if declaration.is_none() && crate::lora_share::is_sharing_profile(&profile.value) {
+        if declaration.is_none() {
             // The release refuses a reserved port first; Rust also refuses an
-            // occupied one before starting or resizing any shared server.
+            // occupied one before starting or resizing any server.
             self.check_placement(port, None)?;
+            // v0.9.7 then reads `profile.binary` (services.hml:2230); an
+            // object without the field throws this runtime error, which the
+            // create handler answers with 400. A present null goes on to the
+            // empty-capabilities refusal.
+            if profile
+                .value
+                .as_object()
+                .is_some_and(|object| !object.contains_key("binary"))
+            {
+                return Err(ApiError::bad(MISSING_BINARY_FIELD));
+            }
+        }
+        if declaration.is_none() && crate::lora_share::is_sharing_profile(&profile.value) {
             let model = payload.model.expect("checked above");
             let tensor_split = payload.tensor_split.map(|split| split.stored);
             return self.join_shared(&name, profile, model, port, gpus, tensor_split);
@@ -483,8 +499,6 @@ impl Supervisor {
         let kind = match declaration {
             Some(declaration) => LaunchKind::Local(declaration),
             None => {
-                // The release refuses a reserved port before planning.
-                self.check_placement(port, None)?;
                 let model = payload.model.expect("checked above");
                 let tensor_split = payload.tensor_split.map(|split| split.stored);
                 self.engine_kind(&profile.value, &profile.stored, model, port, tensor_split)?

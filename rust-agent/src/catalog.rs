@@ -1,6 +1,7 @@
 //! Local GGUF catalog, as built by v0.9.7 `agent/models.hml::scan`.
 
 pub mod gguf;
+pub mod inspect;
 
 use crate::command::{self, Limits};
 use gguf::{Metadata, Value};

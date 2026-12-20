@@ -20,7 +20,7 @@ From `rust-agent/`, run the socket-free Rust checks and build the debug binary f
 
 ```sh
 cargo fmt --check
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --locked
 ```
@@ -38,6 +38,21 @@ env -i HOME="$fixture" PATH=/usr/bin:/bin LANG=C \
 ```
 
 The full suite requires loopback sockets. Append `BootRegistrationRelease HeartbeatRegistrationRelease` to the sanitized command above to select the registration cases. To check the oracle path and checksum handling without sockets, run `/usr/bin/python3 -I tests/hemlock_parity.py OracleValidation`.
+
+## Inspect CLI parity
+
+`witchgrid-inspect <path-to-model.gguf>` is the Rust port of the v0.9.7 inspect CLI. To compare it with the release binary, retrieve the `witchgrid-inspect-linux-x86_64` asset from the same v0.9.7 release and store it outside the checkout. The suite copies it to a private temporary directory and checks the SHA-256 `386f5fec06f4f2df7af69887c5a2d3d245bccbf90aa309befd156e8b9fc3ea63` before running it. It generates synthetic GGUF fixtures (large sizes are sparse files) and runs both binaries on each one. Every run has a 20-second timeout and a 2 GiB address-space limit. The suite compares stdout, stderr and exit status, and prints the decided deviations. It takes about 90 seconds and needs no sockets beyond one Unix socket fixture.
+
+```sh
+cargo build --locked --bin witchgrid-inspect
+oracle="${WITCHGRID_HEMLOCK_INSPECT_ORACLE:?Set the absolute path to the v0.9.7 witchgrid-inspect Linux x86-64 release binary}"
+fixture=$(mktemp -d)
+trap 'rmdir -- "$fixture"' EXIT
+env -i HOME="$fixture" PATH=/usr/bin:/bin LANG=C \
+  WITCHGRID_HEMLOCK_INSPECT_ORACLE="$oracle" /usr/bin/python3 -I tests/inspect_parity.py
+```
+
+Add `--record` to rewrite `tests/inspect_recorded.json`. `cargo test` replays that file without the oracle. To check only the oracle path and checksum handling, run `/usr/bin/python3 -I tests/inspect_parity.py OracleValidation`.
 
 ## Limits and stop criteria
 

@@ -183,6 +183,39 @@ fn structured_version_gets_the_release_bind_error_before_launch() {
     }
 }
 
+/// v0.9.7 dereferences `profile.binary` after the port checks; a profile
+/// object without the field gets its runtime error as a 400, shared or not.
+#[test]
+fn missing_binary_field_gets_the_release_field_error() {
+    let mut lab = Lab::new();
+    for profile in [
+        json!({}),
+        json!({"intent": {"context": 64}}),
+        json!({"share_group": "spark", "intent": {"context": 1, "parallel_slots": 1}}),
+    ] {
+        let payload = json!({"profile": profile, "model": "/m/plain.gguf", "port": PORT});
+        let error = lab.agent().start(decode_start(&payload)).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST, "{profile}");
+        assert_eq!(error.message, crate::supervisor::MISSING_BINARY_FIELD);
+    }
+    // The model and port checks still come first.
+    let error = lab
+        .agent()
+        .start(decode_start(&json!({"profile": {}, "port": PORT})))
+        .unwrap_err();
+    assert!(error.message.starts_with("profile+model required"));
+    // A present null reaches the empty-capabilities refusal.
+    let payload = json!({"profile": {"binary": null}, "model": "/m/plain.gguf", "port": PORT});
+    let error = lab.agent().start(decode_start(&payload)).unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("agent has no parsed capabilities for null"),
+        "{}",
+        error.message
+    );
+}
+
 fn decode_start(payload: &Value) -> Start {
     serde_json::from_str(&payload.to_string()).unwrap()
 }
