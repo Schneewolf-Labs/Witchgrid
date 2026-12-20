@@ -1557,3 +1557,80 @@ fn stop_report_uses_v097_key_order() {
         r#"{"pid":7,"gone":true,"killed":false,"sigterm_unreceivable":false,"waited_s":0.5,"found":true,"id":"i","server_stopped":true,"server_id":"s","role":"member"}"#
     );
 }
+
+/// A pidfd for a fixture process this test started (never a bare number
+/// for the liveness check that follows).
+fn watch(pid: i32) -> std::os::fd::OwnedFd {
+    // SAFETY: pidfd_open takes a PID and flags and returns a new descriptor.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    assert!(fd >= 0, "pidfd_open: {}", io::Error::last_os_error());
+    // SAFETY: the kernel just returned this descriptor to us.
+    unsafe { std::os::fd::FromRawFd::from_raw_fd(fd as i32) }
+}
+
+fn exited(fd: &std::os::fd::OwnedFd) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for the duration of the call.
+    unsafe { libc::poll(&mut poll, 1, 0) == 1 }
+}
+
+#[test]
+fn watchdog_escalates_lingering_stopped_groups_on_ticks_not_at_boot() {
+    let mut lab = Lab::new();
+    for name in ["due", "recent"] {
+        fs::create_dir(lab.root.join(name)).unwrap();
+    }
+    lab.declare("due", PORT, "ignore", "due");
+    lab.declare("recent", OTHER, "ignore", "recent");
+    let due = lab.service("due", PORT, &[]);
+    let recent = lab.service("recent", OTHER, &[]);
+    let due_fd = watch(lab.read_ready("due")["pid"].as_i64().unwrap() as i32);
+    let recent_fd = watch(lab.read_ready("recent")["pid"].as_i64().unwrap() as i32);
+    let agent = lab.agent();
+    // Stops whose SIGTERM was ignored: rows stopped, groups still present.
+    for (row, offset) in [(&due, "-20 seconds"), (&recent, "-0 seconds")] {
+        agent
+            .db
+            .0
+            .execute(
+                "update services set state = 'stopped', stopped_at = datetime('now', ?) where id = ?",
+                (offset, id(row)),
+            )
+            .unwrap();
+    }
+    // A repeat stop of a lingering row is 404 (v0.9.7 stops running rows only).
+    let error = agent.stop(stop(&due, 0.0)).err().unwrap();
+    assert_eq!(error.status, StatusCode::NOT_FOUND);
+
+    // The first (boot) pass never escalates.
+    agent.reconcile().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!exited(&due_fd) && !exited(&recent_fd));
+    assert!(agent.db.identity(id(&due)).unwrap().is_some());
+
+    // A tick SIGKILLs the verified group 15 s..1 h past stopped_at only.
+    agent.reconcile().unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    while !exited(&due_fd) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(exited(&due_fd));
+    assert!(!agent.managed.contains_key(id(&due)));
+    assert!(agent.db.identity(id(&due)).unwrap().is_none());
+    assert!(!exited(&recent_fd));
+    assert!(agent.db.identity(id(&recent)).unwrap().is_some());
+    // The stopped rows stay stopped: no respawn.
+    let states: Vec<_> = agent
+        .db
+        .rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.state)
+        .collect();
+    assert_eq!(states, ["stopped", "stopped"]);
+}
