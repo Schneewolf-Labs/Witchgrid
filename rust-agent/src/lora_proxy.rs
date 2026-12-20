@@ -70,6 +70,19 @@ pub fn start(
     port: u16,
 ) -> io::Result<JoinHandle<()>> {
     let listener = std::net::TcpListener::bind(SocketAddr::new(bind, port))?;
+    serve(handle, listener, db, id)
+}
+
+/// Serve an already-bound member listener. Split out of [`start`] so a
+/// caller that reserved the port by holding the listener (tests binding
+/// port 0) hands it over without a drop-and-rebind race.
+pub fn serve(
+    handle: &Handle,
+    listener: std::net::TcpListener,
+    db: PathBuf,
+    id: &str,
+) -> io::Result<JoinHandle<()>> {
+    let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     let listener = {
         let _runtime = handle.enter();

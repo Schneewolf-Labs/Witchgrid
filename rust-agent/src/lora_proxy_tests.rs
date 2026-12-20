@@ -134,12 +134,21 @@ fn body_of(response: &[u8]) -> String {
     String::from_utf8(response[at + 4..].to_vec()).unwrap()
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A member listener bound on port 0 and held until handed to [`serve`]:
+/// no window where another process can take the port.
+fn member_listener() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+/// A port that is reserved (bound) but never listening, so connecting to
+/// it is refused for as long as the returned socket lives.
+fn refusing_port() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 struct Running {
@@ -156,7 +165,7 @@ async fn running(member_profile: &str) -> Running {
     let (gate, rx) = mpsc::channel(1);
     let upstream_port = upstream(seen.clone(), rx).await;
     lab.insert("SERVER0001", "server", upstream_port, 1, SERVER, "running");
-    let port = free_port();
+    let (listener, port) = member_listener();
     lab.insert(
         "MEMBER0001",
         "member",
@@ -165,14 +174,7 @@ async fn running(member_profile: &str) -> Running {
         member_profile,
         "running",
     );
-    let task = start(
-        &Handle::current(),
-        "127.0.0.1".parse().unwrap(),
-        lab.db.clone(),
-        "MEMBER0001",
-        port,
-    )
-    .unwrap();
+    let task = serve(&Handle::current(), listener, lab.db.clone(), "MEMBER0001").unwrap();
     Running {
         lab,
         seen,
@@ -377,8 +379,9 @@ async fn malformed_requests() {
 #[tokio::test]
 async fn unreachable_upstream_reports_loading() {
     let lab = Lab::new();
-    lab.insert("SERVER0001", "server", free_port(), 1, SERVER, "running");
-    let port = free_port();
+    let (_refusing, upstream_port) = refusing_port();
+    lab.insert("SERVER0001", "server", upstream_port, 1, SERVER, "running");
+    let (listener, port) = member_listener();
     lab.insert(
         "MEMBER0001",
         "member",
@@ -387,14 +390,7 @@ async fn unreachable_upstream_reports_loading() {
         MEMBER,
         "running",
     );
-    let task = start(
-        &Handle::current(),
-        "127.0.0.1".parse().unwrap(),
-        lab.db.clone(),
-        "MEMBER0001",
-        port,
-    )
-    .unwrap();
+    let task = serve(&Handle::current(), listener, lab.db.clone(), "MEMBER0001").unwrap();
     let response = send(port, b"GET /health HTTP/1.1\r\n\r\n").await;
     assert!(
         body_of(&response)
