@@ -972,9 +972,14 @@ class LongGraceRelease(unittest.TestCase):
                 record = self.launch(lab, engine, 0.15)
                 saved = durable_fields(lab.row(record["id"]))
                 worker = lab.inspect(record["port"])
-                invalid = [('"bad"', 422), ('[]', 422), ('NaN', 400)]
+                # v0.9.7's f64() throws on these (500); Rust now matches.
+                # true and numeric strings are valid graces in both (see
+                # StopIntentRelease). Malformed JSON (NaN) is Rust's admission
+                # 400; a non-finite number is admission's 422 (as in PUT
+                # /settings) and an unrepresentable grace is Rust's 400.
+                invalid = [('"bad"', 500), ('[]', 500), ('{}', 500), ('NaN', 400)]
                 if engine == "rust":
-                    invalid.extend([('true', 422), ('"120"', 422), ('1e309', 400), ('1e300', 400)])
+                    invalid.extend([('1e309', 422), ('1e300', 400)])
                 for value, rust_status in invalid:
                     raw = f'{{"id":"{record["id"]}","grace_s":{value}}}'.encode()
                     response, _ = exchange(lab.agent_port, "POST", "/services/stop", raw)
