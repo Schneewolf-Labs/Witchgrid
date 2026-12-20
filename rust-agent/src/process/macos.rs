@@ -705,9 +705,9 @@ pub fn port_has_listener(port: u16) -> io::Result<bool> {
 /// The argv `ps -o command=` shows for `pid` (v0.9.7's macOS view, lossy
 /// for arguments with spaces), or `None` when ps fails.
 pub fn ps_column(pid: i32, column: &str) -> Option<String> {
-    let pid = pid.to_string();
-    let format = format!("{column}=");
-    let out = run_tool(PS, &["-o", &format, "-p", &pid]).ok()?;
+    let args = witchgrid_rust_agent::macos::ps_column_args(pid, column);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_tool(PS, &args).ok()?;
     (out.exit_code == 0).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 

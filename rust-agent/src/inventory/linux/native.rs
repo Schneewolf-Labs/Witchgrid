@@ -243,7 +243,7 @@ pub fn probe_vram(
     let gpus = sample_gpus_degraded(&nvidia, &roots.command("rocm-smi"), &mut errors);
     // v0.9.7 `probe_gpu_list` reads RAM first for the Metal budget.
     #[cfg(target_os = "macos")]
-    let gpus = if gpus.is_empty() {
+    let gpus = {
         let mib = |bytes: Option<libc::c_ulong>| {
             bytes
                 .and_then(|bytes| i64::try_from(bytes).ok())
@@ -252,12 +252,10 @@ pub fn probe_vram(
         };
         let total = mib(super::read_sysinfo().ok().map(|info| info.totalram));
         let free = mib(super::read_sysinfo().ok().map(|info| info.freeram));
-        super::hardware::metal_gpus(&roots.command("system_profiler"), total, free, &mut errors)
-            .into_iter()
-            .filter_map(|gpu| serde_json::to_value(gpu).ok())
-            .collect()
-    } else {
-        gpus
+        let system_profiler = roots.command("system_profiler");
+        crate::macos::gpus_or_metal(gpus, total, free, || {
+            super::hardware::run_system_profiler(&system_profiler, &mut errors)
+        })
     };
     let apps = compute_apps(&nvidia, &gpu_uuids(&gpus));
     (gpus, apps, errors)

@@ -111,16 +111,14 @@ fn sample(
     #[cfg(target_os = "macos")]
     let gpus = if gpus.is_empty() {
         let mut errors = Vec::new();
-        let metal = metal_gpus(
-            &inputs.system_profiler,
-            ram.total_mb,
-            ram.free_mb,
-            &mut errors,
-        );
+        let output = run_system_profiler(&inputs.system_profiler, &mut errors);
         if let Some(error) = errors.pop() {
             return Err(error);
         }
-        metal.into_iter().map(Gpu::Metal).collect()
+        crate::macos::metal_gpus(output.as_deref(), ram.total_mb, ram.free_mb)
+            .into_iter()
+            .map(Gpu::Metal)
+            .collect()
     } else {
         gpus
     };
@@ -216,16 +214,9 @@ pub(super) fn sample_degraded_with(
 
     let gpus = sample_gpus_degraded(&inputs.nvidia_smi, &inputs.rocm_smi, &mut errors);
     #[cfg(target_os = "macos")]
-    let gpus = if gpus.is_empty() {
-        metal_values(
-            &inputs.system_profiler,
-            ram_total_mb,
-            ram_free_mb,
-            &mut errors,
-        )
-    } else {
-        gpus
-    };
+    let gpus = crate::macos::gpus_or_metal(gpus, ram_total_mb, ram_free_mb, || {
+        run_system_profiler(&inputs.system_profiler, &mut errors)
+    });
 
     let mut disks = Vec::new();
     if inputs.df.is_absolute() {
@@ -319,52 +310,34 @@ pub fn sample_gpus_degraded(
         .collect()
 }
 
-/// v0.9.7 `probe_gpus_metal(ram_total_mb, ram_free_mb)`: run
-/// `system_profiler SPDisplaysDataType` (bounded) and derive the Apple
-/// Silicon unified-memory GPU. A missing command, a nonzero exit or no
-/// Apple chipset is no GPU, as in v0.9.7; a timeout or overflow is also no
-/// GPU but is recorded.
+/// `system_profiler SPDisplaysDataType` for v0.9.7 `probe_gpus_metal`,
+/// bounded. `None` (no GPU) for a missing command or a nonzero exit, as in
+/// v0.9.7; a timeout, overflow or read error is also `None` but recorded.
+/// Invalid UTF-8 is replaced, which cannot create an "Apple " chipset.
 #[cfg(target_os = "macos")]
-pub fn metal_gpus(
+pub fn run_system_profiler(
     system_profiler: &std::path::Path,
-    ram_total_mb: i32,
-    ram_free_mb: i32,
     errors: &mut Vec<HardwareError>,
-) -> Vec<crate::macos::MetalGpu> {
+) -> Option<String> {
     use crate::command::{CaptureError, Limits, capture};
     let limits = Limits {
         bytes: 1 << 20,
         timeout: std::time::Duration::from_secs(20),
     };
-    let output = match capture(
+    match capture(
         system_profiler.as_os_str(),
         &["SPDisplaysDataType".as_ref()],
         limits,
     ) {
-        Ok(captured) if captured.exit_code == 0 => captured.stdout,
-        Ok(_) | Err(CaptureError::Spawn) => return Vec::new(),
+        Ok(captured) if captured.exit_code == 0 => {
+            Some(String::from_utf8_lossy(&captured.stdout).into_owned())
+        }
+        Ok(_) | Err(CaptureError::Spawn) => None,
         Err(error) => {
             errors.push(HardwareError::MetalCapture(error));
-            return Vec::new();
+            None
         }
-    };
-    // v0.9.7 reads stdout as a string; invalid UTF-8 is replaced, which
-    // cannot turn a non-Apple line into an "Apple " chipset.
-    let output = String::from_utf8_lossy(&output);
-    crate::macos::metal_gpus(Some(&output), ram_total_mb, ram_free_mb)
-}
-
-#[cfg(target_os = "macos")]
-fn metal_values(
-    system_profiler: &std::path::Path,
-    ram_total_mb: i32,
-    ram_free_mb: i32,
-    errors: &mut Vec<HardwareError>,
-) -> Vec<Value> {
-    metal_gpus(system_profiler, ram_total_mb, ram_free_mb, errors)
-        .into_iter()
-        .filter_map(|gpu| serde_json::to_value(gpu).ok())
-        .collect()
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

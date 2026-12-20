@@ -64,6 +64,17 @@ pub fn ps_state_alive(state: PsOutput<'_>) -> bool {
         .is_some_and(|first| first != 'Z' && first != 'T')
 }
 
+/// v0.9.7's per-PID `ps` arguments after `argv[0]`:
+/// `ps -o <column>= -p <pid>`.
+pub fn ps_column_args(pid: i32, column: &str) -> [String; 4] {
+    [
+        "-o".to_owned(),
+        format!("{column}="),
+        "-p".to_owned(),
+        pid.to_string(),
+    ]
+}
+
 /// The space-separated argv `ps -o command=` shows, as v0.9.7's
 /// `read_arg_after` splits it (Rust uses token 0 as argv[0]).
 pub fn ps_argv(command: &str) -> Vec<&str> {
@@ -144,6 +155,26 @@ pub fn metal_gpus(output: Option<&str>, ram_total_mb: i32, ram_free_mb: i32) -> 
         free_mb,
         uuid: "metal-0",
     }]
+}
+
+/// v0.9.7 `probe_gpus`: the NVIDIA-then-AMD list when it is nonempty;
+/// only otherwise the Metal fallback, so `system_profiler` (the closure's
+/// output, `None` when it could not run or exited nonzero) is consulted
+/// only on hosts without those GPUs.
+pub fn gpus_or_metal(
+    vendor: Vec<serde_json::Value>,
+    ram_total_mb: i32,
+    ram_free_mb: i32,
+    system_profiler: impl FnOnce() -> Option<String>,
+) -> Vec<serde_json::Value> {
+    if !vendor.is_empty() {
+        return vendor;
+    }
+    let output = system_profiler();
+    metal_gpus(output.as_deref(), ram_total_mb, ram_free_mb)
+        .into_iter()
+        .filter_map(|gpu| serde_json::to_value(gpu).ok())
+        .collect()
 }
 
 // ------------------------------------------------------------ memory ----
@@ -330,6 +361,23 @@ mod tests {
         assert!(metal_gpus(Some(""), 16384, 8000).is_empty());
         assert!(metal_gpus(None, 16384, 8000).is_empty());
         assert!(metal_gpus(Some("Chipset Model:Apple"), 1, 1).is_empty());
+    }
+
+    #[test]
+    fn metal_is_consulted_only_without_vendor_gpus() {
+        let vendor = vec![serde_json::json!({"index": 0, "uuid": "GPU-0"})];
+        let got = gpus_or_metal(vendor.clone(), 1000, 1000, || unreachable!());
+        assert_eq!(got, vendor);
+        let sp = || Some("Chipset Model: Apple M1\n".to_owned());
+        let got = gpus_or_metal(Vec::new(), 1000, 500, sp);
+        assert_eq!(
+            got,
+            [
+                serde_json::json!({"index": 0, "name": "Apple M1", "total_mb": 660, "free_mb": 330, "uuid": "metal-0"})
+            ]
+        );
+        assert!(gpus_or_metal(Vec::new(), 1000, 500, || None).is_empty());
+        assert_eq!(ps_column_args(42, "state"), ["-o", "state=", "-p", "42"]);
     }
 
     #[test]
