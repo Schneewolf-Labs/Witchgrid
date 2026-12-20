@@ -3832,3 +3832,11 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Engine inventory: a profile object without `binary` now gets v0.9.7's exact 400 field error (`EngineLaunchRelease` `no-binary`, `no-binary-intent`, `null-binary`); whisper/piper empty-capabilities 400 confirmed for both runtimes. `EngineLaunchRelease`, `EngineCapabilityVariantsRelease`, `SharedLoraJoinRelease` 3/3 OK.
 - Checks: `cargo fmt --check` OK, `cargo clippy --all-targets -- -D warnings` OK, `cargo test` 321 passed / 0 failed / 60 ignored (baseline 308).
 - Open: the release accepts short trailing f32/f64/scalar-array/string bodies at EOF; the catalog's `gguf.rs` treats them as truncation (not changed). `estimate_vram_*` CP paths not ported.
+
+## Agent contract close-out (Linux, 2026-12-20)
+
+- B (478d02e): lora proxy tests hold their listener (`lora_proxy::serve`) and use a bound-not-listening socket for the refused upstream; no bind-drop ports. J: Engine inventory row → Ported (release-equal whisper/piper refusal); stale catalog launch text fixed (35a9427).
+- H/A/C/D/E/F/G (cf6e131): scalar `__version` stored/echoed/listed as v0.9.7 (`VersionScalarRelease`, 13 cases); catalog GGUF lists short trailing discarded values (`CatalogRelease` +6 fixtures); full row set after respawn compared (`EngineRestartRelease`, `SharedLoraLifecycleRelease`); `[adopt]`/`[watchdog] restarted|failed to restart|ignored SIGTERM` text aligned and log lines compared (`BootOrphanRelease`, `ReconcilePolicyRelease`); `InstallInterruptRelease` (kill mid-build, next heartbeat runtime); `AgentDatabaseRobustnessRelease` (garbage, empty, missing table, half migration, kill -9 WAL). D: no end-state difference, unit test added.
+- I (c65f9c7): Rust-only fault injection: uncommitted spawn left alone, publish failure kills the group, racing creates → one 201 + one 409.
+- Decided: none new. v0.9.7 equalities pinned: stuck `building` job + retry 409 after a killed install; garbage DB exits 1 for both without rewriting.
+- Checks: `cargo fmt --check` OK, clippy OK, `cargo test` 326 passed / 0 failed / 60 ignored twice (baseline 321). Closes the previous section's open GGUF trailing-value item.
