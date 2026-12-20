@@ -2,9 +2,8 @@
 
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -13,28 +12,23 @@ use witchgrid_rust_agent::inventory::{
     linux::{InventoryError, SysinfoSample, collect_with, run_df},
 };
 
-// A concurrent spawn can inherit a writable script descriptor before exec,
-// causing ETXTBSY when another test tries to exec that script.
-static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
+#[path = "../src/test_exe.rs"]
+mod test_exe;
 
 struct Fixture {
     dir: PathBuf,
     executable: PathBuf,
-    _lock: MutexGuard<'static, ()>,
 }
 
 impl Fixture {
     fn new(name: &str, script: &str) -> Self {
-        let lock = FIXTURE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let dir = std::env::temp_dir().join(format!("witchgrid-df-{}-{name}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let fixture = Self {
             executable: dir.join("fake df"),
             dir,
-            _lock: lock,
         };
-        fs::write(&fixture.executable, format!("#!/bin/sh\n{script}")).unwrap();
-        fs::set_permissions(&fixture.executable, fs::Permissions::from_mode(0o700)).unwrap();
+        test_exe::write_executable(&fixture.executable, format!("#!/bin/sh\n{script}"));
         fixture
     }
 

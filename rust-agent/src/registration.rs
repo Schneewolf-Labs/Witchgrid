@@ -182,7 +182,6 @@ mod tests {
     mod hardware {
         use super::*;
         use axum::{Json, Router, extract::State, routing::post};
-        use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
         use std::{fs, io};
         use tokio::{net::TcpListener, sync::mpsc};
@@ -201,8 +200,7 @@ mod tests {
         }
 
         fn executable(path: &Path, script: &str) {
-            fs::write(path, script).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            crate::test_exe::write_executable(path, script);
         }
 
         // Materialize the oracle's raw stdout fixtures before the agent starts.

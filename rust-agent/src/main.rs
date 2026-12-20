@@ -16,6 +16,8 @@ mod profile;
 mod registration;
 mod store;
 mod supervisor;
+#[cfg(test)]
+mod test_exe;
 mod transfers;
 mod wire;
 

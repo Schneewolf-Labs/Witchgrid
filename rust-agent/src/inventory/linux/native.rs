@@ -246,7 +246,6 @@ pub fn probe_vram(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     struct Dir(PathBuf);
 
@@ -305,8 +304,7 @@ mod tests {
         fs::create_dir(&second).unwrap();
         // Not executable in the first entry, executable in the second.
         fs::write(first.join("nvidia-smi"), "#!/bin/sh\n").unwrap();
-        fs::write(second.join("nvidia-smi"), "#!/bin/sh\n").unwrap();
-        fs::set_permissions(second.join("nvidia-smi"), fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_exe::write_executable(second.join("nvidia-smi"), "#!/bin/sh\n");
         fs::create_dir(second.join("rocm-smi")).unwrap(); // a directory is not a command
         let search = std::env::join_paths([
             "relative",

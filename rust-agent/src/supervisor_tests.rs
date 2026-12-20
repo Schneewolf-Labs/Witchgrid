@@ -97,8 +97,7 @@ impl Lab {
         let work = root.join(name);
         // Declarations reject CR/LF in argv. Use a temporary Python fixture file.
         let script = root.join("worker.py");
-        fs::write(&script, format!("#!/usr/bin/python3 -I\n{WORKER}")).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_exe::write_executable(&script, format!("#!/usr/bin/python3 -I\n{WORKER}"));
         let decl = json!({
             "name": name, "argv": [script, "port={port}", "x ; $(touch shell-used) *"],
             "cwd": work, "port": port,
@@ -1482,7 +1481,6 @@ fn kill_unmanaged_keeps_release_statuses_and_refuses_managed_and_foreign_pids() 
 
 #[test]
 fn boot_and_heartbeat_payloads_carry_probed_inventory_and_measurements() {
-    use std::os::unix::fs::PermissionsExt as _;
     let mut lab = Lab::new();
     let (created, leader, worker) = running_local(&mut lab);
     let mut squatter = sleeper();
@@ -1490,8 +1488,7 @@ fn boot_and_heartbeat_payloads_carry_probed_inventory_and_measurements() {
     fs::create_dir(&bin).unwrap();
     let script = |name: &str, body: String| {
         let path = bin.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_exe::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
     };
     let squat = squatter.id();
     script(

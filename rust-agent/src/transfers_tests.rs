@@ -1,6 +1,6 @@
 use super::*;
 use std::net::TcpListener;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 struct Lab(PathBuf);
@@ -657,8 +657,7 @@ async fn blob_body_streams_a_large_sparse_file_with_bounded_read_ahead() {
 
 fn fake_hf(lab: &Lab, script: &str) -> PathBuf {
     let path = lab.0.join("hf");
-    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_exe::write_executable(&path, format!("#!/bin/sh\n{script}\n"));
     path
 }
 

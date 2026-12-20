@@ -125,10 +125,7 @@ mod tests {
     use super::*;
     use crate::inventory::linux::{SysinfoSample, sample_hardware_with};
     use serde_json::{Value, json};
-    use std::{
-        fs,
-        os::unix::fs::{DirBuilderExt, PermissionsExt},
-    };
+    use std::{fs, os::unix::fs::DirBuilderExt};
 
     fn settings() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -206,9 +203,7 @@ mod tests {
             ("nvidia-smi", "exit 0"),
             ("rocm-smi", "echo '{}'"),
         ] {
-            let file = bin.join(name);
-            fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+            crate::test_exe::write_executable(bin.join(name), format!("#!/bin/sh\n{body}\n"));
         }
         let config = HardwareConfig {
             root: root.clone(),

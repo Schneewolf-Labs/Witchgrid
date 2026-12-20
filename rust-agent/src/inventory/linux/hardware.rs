@@ -418,10 +418,8 @@ mod tests {
     }
 
     fn command(root: &std::path::Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = root.join("bin").join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_exe::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
         path
     }
 
