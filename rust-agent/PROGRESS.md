@@ -3784,3 +3784,12 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Covered: llama and sd orphans adopted, ineligible orphans ignored, reap and prune with auto-restart off, respawn rows after a kill, shared-server superseded rows, stopped intent across restart, five-crash park, 120 s reset (injected clock).
 - Changed assertions: EngineRestartRelease now expects v0.9.7's `[]` (the old Rust `["dead"]` gap is closed); SharedLoraProxyRelease asserts the fail-closed 400 for `luna-array-body`.
 - The agent showed the new tests fail on the pre-change source (4/4). Open: macOS `ps` fallback, SHARE_LOCK deferral, log text.
+
+## Live inventory and registration payload
+
+- Commits b5cc891 (feat: `live.rs`, `supervisor_inventory.rs`, `inventory/linux/native.rs`, degraded sampler/acquisition, persisted VRAM in rows, `/vram`, `/unmanaged/kill`, live sysfs links) and 2d56ba5 (5 differential classes).
+- `cargo fmt --check` OK, `cargo clippy --all-targets -- -D warnings` OK, `cargo test` 288 passed / 0 failed / 60 ignored (baseline 273).
+- Oracle (pinned packaged v0.9.7, `setsid --wait env -i … python3 -I tests/hemlock_parity.py`): InventoryRegistration, InventoryServicesVram, UnmanagedKill, InventoryCollectorFailure (4 subcases), InventoryCollectorCrash: 5 tests OK; regression Boot/HeartbeatRegistration, CatalogRegistration, SettingsDispatch/Handoff, BootOrphan, ReconcilePolicy, EngineLaunch, SharedLoraLifecycle, Unmatched/ServicesDispatch: 21 tests OK in 237 s.
+- Covered: boot + two heartbeats, `/vram`, listing VRAM for llama/sd/local/shared server+member, kill statuses/auth/signals, four survivable collector failures, the release's crash on malformed nvidia-smi.
+- Changed assertions: the boot/heartbeat envelope checks expect the inventory keys from Rust too (previously Hemlock-only).
+- Open: macOS/Metal, real GPU and live AMD qualification, RAM-read failure only unit-tested (no oracle hook).
