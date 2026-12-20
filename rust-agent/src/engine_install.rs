@@ -124,9 +124,14 @@ impl Kind {
     }
 
     /// `detect_flavor(role)` for a host platform and arch spelled as
-    /// Hemlock's `platform()`/`arch()` do.
+    /// Hemlock's `platform()`/`arch()` do ([`host_platform`]).
+    ///
+    /// Decided: v0.9.7 tests `platform() == "darwin"`, but the pinned
+    /// Hemlock 2.16.0 runtime spells Apple hosts `"macos"`, so the release
+    /// never auto-detects `macos-arm64` (it answers null on a Mac). Rust
+    /// treats both spellings as Apple, which is what the release intends.
     pub fn detect_flavor_for(self, platform: &str, arch: &str, role: &str) -> Option<&'static str> {
-        if platform == "darwin" && arch == "arm64" {
+        if matches!(platform, "macos" | "darwin") && arch == "arm64" {
             return Some("macos-arm64");
         }
         if platform != "linux" || arch != "x86_64" {
@@ -143,12 +148,8 @@ impl Kind {
     }
 
     pub fn detect_flavor(self, role: &str) -> Option<&'static str> {
-        let platform = std::env::consts::OS.replace("macos", "darwin");
-        let arch = match std::env::consts::ARCH {
-            "aarch64" => "arm64",
-            other => other,
-        };
-        self.detect_flavor_for(&platform, arch, role)
+        let (platform, arch) = host_platform(std::env::consts::OS, std::env::consts::ARCH);
+        self.detect_flavor_for(platform, arch, role)
     }
 
     fn checkout_hint(self) -> &'static str {
@@ -248,6 +249,17 @@ impl Kind {
         ["git", "clone", "--recursive", self.repo(), target]
             .map(str::to_owned)
             .into()
+    }
+}
+
+/// The host as Hemlock 2.16.0 spells it: `platform()` is `"linux"` or
+/// `"macos"`, and `arch()` is `uname -m` (`"arm64"` on Apple Silicon,
+/// `"aarch64"` on 64-bit Arm Linux). Takes Rust's `consts::{OS, ARCH}` so
+/// it is testable for any target on any host.
+pub fn host_platform(os: &'static str, arch: &'static str) -> (&'static str, &'static str) {
+    match (os, arch) {
+        ("macos", "aarch64") => ("macos", "arm64"),
+        other => other,
     }
 }
 

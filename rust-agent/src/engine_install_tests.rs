@@ -464,9 +464,30 @@ fn detect_flavor_table() {
         (Piper, "darwin", "arm64", "cpu", Some("macos-arm64")),
         (Llama, "darwin", "x86_64", "gpu", None),
         (Sd, "linux", "arm64", "cpu", None),
+        // Decided: Hemlock's real Apple spelling (v0.9.7 answers null).
+        (Llama, "macos", "arm64", "gpu", Some("macos-arm64")),
+        (Sd, "macos", "arm64", "cpu", Some("macos-arm64")),
+        (Whisper, "macos", "arm64", "gpu", Some("macos-arm64")),
+        (Piper, "macos", "arm64", "cpu", Some("macos-arm64")),
+        (Whisper, "macos", "x86_64", "gpu", None),
+        (Llama, "linux", "aarch64", "gpu", None),
     ] {
         assert_eq!(kind.detect_flavor_for(platform, arch, role), want);
     }
+}
+
+#[test]
+fn host_platform_uses_hemlock_spelling() {
+    assert_eq!(host_platform("macos", "aarch64"), ("macos", "arm64"));
+    assert_eq!(host_platform("macos", "x86_64"), ("macos", "x86_64"));
+    assert_eq!(host_platform("linux", "x86_64"), ("linux", "x86_64"));
+    assert_eq!(host_platform("linux", "aarch64"), ("linux", "aarch64"));
+    // The compiled host resolves to the same detection as its spelling.
+    let (os, arch) = host_platform(std::env::consts::OS, std::env::consts::ARCH);
+    assert_eq!(
+        Kind::Llama.detect_flavor("cpu"),
+        Kind::Llama.detect_flavor_for(os, arch, "cpu")
+    );
 }
 
 #[test]
