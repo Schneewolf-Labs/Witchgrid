@@ -256,9 +256,296 @@ fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+// ── inference upstream (the `/v1/llama` proxy) ────────────────────────
+
+/// How the body of an upstream response ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// No body (HEAD, 1xx, 204, 304).
+    Empty,
+    /// `Content-Length` bytes remain.
+    Length(usize),
+    /// `Transfer-Encoding: chunked`; `0` while a size line is expected,
+    /// else the bytes left in the current chunk plus its CRLF.
+    Chunked {
+        left: usize,
+        crlf: bool,
+    },
+    /// Close-delimited.
+    Close,
+    Done,
+}
+
+/// An upstream response whose headers have been read and whose body is
+/// read incrementally.
+pub struct Upstream {
+    pub status: u16,
+    stream: TcpStream,
+    buffer: Vec<u8>,
+    framing: Framing,
+}
+
+/// Why an upstream request failed before its response headers arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenError(pub String);
+
+/// Send `head` (request line and header lines, already in wire order,
+/// without the blank line) and `body`, then read the response headers.
+/// Connecting, sending and receiving the headers share one `deadline`.
+pub async fn open_upstream(
+    url: &str,
+    head: &str,
+    body: &[u8],
+    method: &str,
+    deadline: Duration,
+) -> Result<Upstream, OpenError> {
+    let target = parse_url(url).map_err(OpenError)?;
+    timeout(deadline, open_exchange(target, head, body, method))
+        .await
+        .map_err(|_| OpenError("timed out waiting for response headers".to_owned()))?
+}
+
+async fn open_exchange(
+    target: Target,
+    head: &str,
+    body: &[u8],
+    method: &str,
+) -> Result<Upstream, OpenError> {
+    let fail = |what: &str| OpenError(what.to_owned());
+    let mut stream = TcpStream::connect((target.host.as_str(), target.port))
+        .await
+        .map_err(|e| OpenError(format!("connect failed: {e}")))?;
+    let mut request = Vec::with_capacity(head.len() + 2 + body.len());
+    request.extend_from_slice(head.as_bytes());
+    request.extend_from_slice(b"\r\n");
+    request.extend_from_slice(body);
+    stream
+        .write_all(&request)
+        .await
+        .map_err(|e| OpenError(format!("write failed: {e}")))?;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let header_end = loop {
+        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
+        if buffer.len() > 1024 * 1024 {
+            return Err(fail("response headers too large"));
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| OpenError(format!("read failed: {e}")))?;
+        if n == 0 {
+            return Err(fail("connection closed before response headers"));
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+    };
+    let head_text =
+        std::str::from_utf8(&buffer[..header_end]).map_err(|_| fail("malformed response"))?;
+    let (status, framing) = upstream_framing(head_text, method)?;
+    buffer.drain(..header_end + 4);
+    Ok(Upstream {
+        status,
+        stream,
+        buffer,
+        framing,
+    })
+}
+
+fn upstream_framing(head: &str, method: &str) -> Result<(u16, Framing), OpenError> {
+    let bad = || OpenError("malformed status line".to_owned());
+    let mut lines = head.split("\r\n");
+    let mut parts = lines.next().unwrap_or("").split(' ');
+    if !parts.next().unwrap_or("").starts_with("HTTP/") {
+        return Err(bad());
+    }
+    let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    let mut length = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.parse::<usize>().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+    }
+    let framing = if method == "HEAD" || matches!(status, 204 | 304) || status < 200 {
+        Framing::Empty
+    } else if chunked {
+        Framing::Chunked {
+            left: 0,
+            crlf: false,
+        }
+    } else if let Some(length) = length {
+        Framing::Length(length)
+    } else {
+        Framing::Close
+    };
+    Ok((status, framing))
+}
+
+/// The end of an upstream body read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyEnd {
+    /// The framing said the body is complete.
+    Complete,
+    /// The upstream closed, reset or broke framing first.
+    Truncated,
+    /// No byte arrived within the idle budget.
+    Idle,
+}
+
+impl Upstream {
+    /// The next decoded piece of the body, or how it ended.
+    pub async fn next_chunk(&mut self, idle: Duration) -> Result<Vec<u8>, BodyEnd> {
+        loop {
+            if let Some(piece) = self.take_decoded()? {
+                return Ok(piece);
+            }
+            let mut chunk = [0u8; 16 * 1024];
+            let n = match timeout(idle, self.stream.read(&mut chunk)).await {
+                Err(_) => return Err(BodyEnd::Idle),
+                Ok(Err(_)) | Ok(Ok(0)) => {
+                    // Close-delimited bodies end here; anything else was cut.
+                    let end = if self.framing == Framing::Close {
+                        BodyEnd::Complete
+                    } else {
+                        BodyEnd::Truncated
+                    };
+                    self.framing = Framing::Done;
+                    return Err(end);
+                }
+                Ok(Ok(n)) => n,
+            };
+            self.buffer.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    /// Decode what is buffered: `Ok(Some)` data, `Ok(None)` need more
+    /// bytes, `Err` the body ended.
+    fn take_decoded(&mut self) -> Result<Option<Vec<u8>>, BodyEnd> {
+        loop {
+            match self.framing {
+                Framing::Empty | Framing::Done => {
+                    self.framing = Framing::Done;
+                    return Err(BodyEnd::Complete);
+                }
+                Framing::Length(0) => {
+                    self.framing = Framing::Done;
+                    return Err(BodyEnd::Complete);
+                }
+                Framing::Length(left) => {
+                    if self.buffer.is_empty() {
+                        return Ok(None);
+                    }
+                    let n = left.min(self.buffer.len());
+                    self.framing = Framing::Length(left - n);
+                    return Ok(Some(self.buffer.drain(..n).collect()));
+                }
+                Framing::Close => {
+                    if self.buffer.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(std::mem::take(&mut self.buffer)));
+                }
+                Framing::Chunked { left: 0, crlf } => {
+                    if crlf {
+                        if self.buffer.len() < 2 {
+                            return Ok(None);
+                        }
+                        if &self.buffer[..2] != b"\r\n" {
+                            self.framing = Framing::Done;
+                            return Err(BodyEnd::Truncated);
+                        }
+                        self.buffer.drain(..2);
+                        self.framing = Framing::Chunked {
+                            left: 0,
+                            crlf: false,
+                        };
+                        continue;
+                    }
+                    let Some(line_end) = self.buffer.windows(2).position(|w| w == b"\r\n") else {
+                        if self.buffer.len() > 4096 {
+                            self.framing = Framing::Done;
+                            return Err(BodyEnd::Truncated);
+                        }
+                        return Ok(None);
+                    };
+                    let size = std::str::from_utf8(&self.buffer[..line_end])
+                        .ok()
+                        .and_then(|t| {
+                            usize::from_str_radix(t.split(';').next().unwrap_or("").trim(), 16).ok()
+                        });
+                    self.buffer.drain(..line_end + 2);
+                    match size {
+                        Some(0) => {
+                            self.framing = Framing::Done;
+                            return Err(BodyEnd::Complete);
+                        }
+                        Some(size) => {
+                            self.framing = Framing::Chunked {
+                                left: size,
+                                crlf: true,
+                            }
+                        }
+                        None => {
+                            self.framing = Framing::Done;
+                            return Err(BodyEnd::Truncated);
+                        }
+                    }
+                }
+                Framing::Chunked { left, crlf } => {
+                    if self.buffer.is_empty() {
+                        return Ok(None);
+                    }
+                    let n = left.min(self.buffer.len());
+                    self.framing = Framing::Chunked {
+                        left: left - n,
+                        crlf,
+                    };
+                    return Ok(Some(self.buffer.drain(..n).collect()));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_framing_from_headers() {
+        let f = |head: &str, method: &str| upstream_framing(head, method).unwrap();
+        assert_eq!(
+            f("HTTP/1.1 200 OK\r\nContent-Length: 5", "POST"),
+            (200, Framing::Length(5))
+        );
+        assert_eq!(
+            f("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked", "POST"),
+            (
+                200,
+                Framing::Chunked {
+                    left: 0,
+                    crlf: false
+                }
+            )
+        );
+        assert_eq!(f("HTTP/1.0 500 X", "POST"), (500, Framing::Close));
+        assert_eq!(
+            f("HTTP/1.1 200 OK\r\nContent-Length: 5", "HEAD").1,
+            Framing::Empty
+        );
+        assert_eq!(f("HTTP/1.1 204 No Content", "GET").1, Framing::Empty);
+        assert!(upstream_framing("garbage", "GET").is_err());
+    }
 
     #[test]
     fn url_parsing() {

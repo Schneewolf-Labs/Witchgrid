@@ -76,7 +76,7 @@ pub fn fetch_profile_by_name(db: &Connection, name: &Value) -> HResult<Option<HV
     }
 }
 
-fn all_profiles_map(db: &Connection) -> HResult<HValue> {
+pub(crate) fn all_profiles_map(db: &Connection) -> HResult<HValue> {
     let mut statement =
         db.prepare("select name, profile_json, version from profiles order by name asc")?;
     let rows: Vec<(Sql, String, Sql)> = statement

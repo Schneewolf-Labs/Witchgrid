@@ -576,6 +576,7 @@ name = "witchgrid-rust-cp"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "http-body",
  "rusqlite",
  "serde_json",
  "sha2",

@@ -244,7 +244,7 @@ pub async fn stop_service(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 }
 
 /// `resolve_profile_name`: alias target, or the name unchanged.
-fn resolve_profile_name(db: &Connection, name: &str) -> HResult<String> {
+pub(crate) fn resolve_profile_name(db: &Connection, name: &str) -> HResult<String> {
     let target = db
         .query_row(
             "select target_profile from profile_aliases where alias_name = ?",
@@ -346,14 +346,17 @@ pub fn health_path_for_profile(db: &Connection, profile: Option<&Value>) -> HRes
     Ok(health_path_for(opt(profile, "binary")?).to_owned())
 }
 
-struct Target {
-    host: String,
-    port: Value,
+pub(crate) struct Target {
+    pub(crate) host: String,
+    pub(crate) port: Value,
 }
 
 /// `find_service_for_profile`: the first live (`alive == true`) service
 /// with this profile, asking agents one at a time in registry order.
-async fn find_service_for_profile(app: &Arc<App>, profile_name: &str) -> HResult<Option<Target>> {
+pub(crate) async fn find_service_for_profile(
+    app: &Arc<App>,
+    profile_name: &str,
+) -> HResult<Option<Target>> {
     let agents = list_all_agents(&app.db(), app.config.stale_node_seconds)?;
     for (_, agent_url) in agents {
         let Ok(response) = agent_get(app, &format!("{agent_url}/services")).await else {

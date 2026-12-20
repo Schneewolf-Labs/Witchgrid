@@ -1,0 +1,679 @@
+//! The inference proxy `/v1/llama/{profile}/{suffix}` with auto-spawn and
+//! cold-start readiness, following v0.9.7 `cp/cp.hml` (`LLAMA_PREFIX`,
+//! `handle_llama_proxy`, `auto_spawn`, `auto_spawn_pinned`,
+//! `auto_spawn_local`, `wait_for_service_ready`, `known_sources_for`) and
+//! the streaming branch of `cp/http_server.hml::write_response`.
+//!
+//! Upstream timing reproduces what the release binary does, which is not
+//! what its source comments say (measured against the pinned binary): both
+//! modes give up with a 502 when the workload has not sent response
+//! headers within 20 s, whatever the "600 s" budget passed in the source.
+//! After the headers, a buffered body may take its time (bounded here by
+//! the nominal 600 s), and an established stream ends after 60 s without a
+//! chunk (`read_binary(60000)`). See PARITY.md.
+
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use http_body::Frame;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::App;
+use crate::client::{self, BodyEnd, Upstream};
+use crate::hjson::{self, HValue};
+use crate::http::{Reply, Req};
+use crate::hval::{HResult, Internal, bind, concat, opt, req as field};
+use crate::lora_share;
+use crate::placement::{
+    self, apply_device, find_shared_join, pick_placement, pick_placement_local,
+    pick_placement_via_alias, pick_port, resolve_device,
+};
+use crate::profiles::{all_profiles_map, fetch_profile_by_name};
+use crate::registry::{extract_host, lookup_agent};
+use crate::rpc;
+use crate::services::{
+    Target, find_service_for_profile, health_path_for, health_path_for_profile,
+    resolve_profile_name,
+};
+
+pub const LLAMA_PREFIX: &str = "/v1/llama/";
+/// `AUTOSPAWN_READY_TIMEOUT_SECONDS`.
+pub const AUTOSPAWN_READY_TIMEOUT_SECONDS: i64 = 60;
+/// Measured release behavior: an upstream request (buffered or streamed)
+/// fails when its response headers have not arrived within 20 s.
+pub const UPSTREAM_HEADERS: Duration = Duration::from_secs(20);
+/// The release's nominal whole-request budget (`http_request_timeout`,
+/// 600 000 ms), kept as the outer bound for buffered requests.
+pub const BUFFERED_TOTAL: Duration = Duration::from_secs(600);
+/// `upstream.read_binary(60000)`: an established stream ends after 60 s
+/// without a chunk.
+pub const STREAM_IDLE: Duration = Duration::from_secs(60);
+/// Upper bound on a buffered upstream body. The release has none.
+pub const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
+/// Pause between readiness probes (`sleep(1.0)`).
+const READY_POLL: Duration = Duration::from_secs(1);
+
+const PROFILE_REQUIRED: &str = r#"{"error":"profile required: /v1/llama/{profile}/{path}"}"#;
+const BUFFERED_FAILURE: &str = "HTTP request failed or timed out";
+const STREAM_FAILURE: &str = "Streaming HTTP connection failed or timed out";
+
+/// Split the raw target after the prefix into `(profile, suffix)`. The
+/// profile is everything up to the first `/` (a query string with no
+/// slash stays part of it); the suffix keeps its leading `/` and query.
+pub fn split_target(path: &str) -> (String, String) {
+    let after = path.get(LLAMA_PREFIX.len()..).unwrap_or("");
+    match after.find('/') {
+        None => (after.to_owned(), "/".to_owned()),
+        Some(slash) => (after[..slash].to_owned(), after[slash..].to_owned()),
+    }
+}
+
+/// Hemlock strings are NUL-terminated: request and buffered response
+/// bodies end at the first NUL byte.
+pub fn c_string(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().position(|&b| b == 0) {
+        Some(nul) => &bytes[..nul],
+        None => bytes,
+    }
+}
+
+/// `payload?.stream == true` for a body that parses as a JSON object.
+pub fn wants_stream(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    match hjson::parse(body) {
+        Ok(value @ HValue::Obj(_)) => value.get("stream") == Some(&HValue::Bool(true)),
+        _ => false,
+    }
+}
+
+/// The libwebsockets request head the release sends upstream, in wire
+/// order. Streams add `User-Agent` and `Accept`. `Host` carries no port.
+pub fn upstream_head(
+    method: &str,
+    suffix: &str,
+    host: &str,
+    body_len: usize,
+    stream: bool,
+) -> String {
+    let mut head = format!(
+        "{method} {suffix} HTTP/1.1\r\nPragma: no-cache\r\nCache-Control: no-cache\r\n\
+         Host: {host}\r\nOrigin: http://{host}\r\nconnection: close\r\n"
+    );
+    if stream {
+        head.push_str(
+            "User-Agent: hemlock/1.0\r\nAccept: text/event-stream, application/json, */*\r\n",
+        );
+    }
+    head.push_str("Content-Type: application/json\r\n");
+    if body_len > 0 {
+        head.push_str(&format!("Content-Length: {body_len}\r\n"));
+    }
+    head
+}
+
+fn error_reply(status: u16, message: String) -> Reply {
+    Reply::value(status, &json!({"error": message}))
+}
+
+pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let (alias, suffix) = split_target(&req.path);
+    if alias.is_empty() {
+        return Ok(Reply::json(400, PROFILE_REQUIRED));
+    }
+    let profile_name = resolve_profile_name(&app.db(), &alias)?;
+    let target = match find_service_for_profile(app, &profile_name).await? {
+        Some(target) => target,
+        None => match auto_spawn(app, &profile_name).await? {
+            Ok(target) => target,
+            Err(reply) => return Ok(reply),
+        },
+    };
+    let url = format!("http://{}:{}{}", target.host, concat(&target.port), suffix);
+    let body = c_string(&req.raw);
+    if wants_stream(body) {
+        let head = upstream_head(&req.method, &suffix, &target.host, body.len(), true);
+        return Ok(
+            match client::open_upstream(&url, &head, body, &req.method, UPSTREAM_HEADERS).await {
+                Ok(upstream) => Reply::stream(upstream.status, SseBody::pump(upstream)),
+                Err(_) => unreachable_reply(&url, STREAM_FAILURE),
+            },
+        );
+    }
+    let head = upstream_head(&req.method, &suffix, &target.host, body.len(), false);
+    let buffered = tokio::time::timeout(
+        BUFFERED_TOTAL,
+        buffered_exchange(&url, &head, body, &req.method),
+    )
+    .await;
+    Ok(match buffered {
+        Ok(Some((status, bytes))) => Reply::bytes(status, c_string(&bytes).to_vec()),
+        _ => unreachable_reply(&url, BUFFERED_FAILURE),
+    })
+}
+
+fn unreachable_reply(url: &str, failure: &str) -> Reply {
+    error_reply(502, format!("llama-server unreachable at {url}: {failure}"))
+}
+
+/// The whole upstream answer, or `None` for the release's 502. A body cut
+/// short by the upstream is returned as received, as the release does.
+async fn buffered_exchange(
+    url: &str,
+    head: &str,
+    body: &[u8],
+    method: &str,
+) -> Option<(u16, Vec<u8>)> {
+    let mut upstream = client::open_upstream(url, head, body, method, UPSTREAM_HEADERS)
+        .await
+        .ok()?;
+    let mut out = Vec::new();
+    loop {
+        // BUFFERED_TOTAL (the caller's outer bound) also bounds the body.
+        match upstream.next_chunk(BUFFERED_TOTAL).await {
+            Ok(piece) => {
+                if out.len() + piece.len() > MAX_BUFFERED_BYTES {
+                    return None;
+                }
+                out.extend_from_slice(&piece);
+            }
+            Err(BodyEnd::Complete | BodyEnd::Truncated) => return Some((upstream.status, out)),
+            Err(BodyEnd::Idle) => return None,
+        }
+    }
+}
+
+// ── streaming body ────────────────────────────────────────────────────
+
+/// A response body fed chunk by chunk from an upstream. The upstream is
+/// read by a task that stops, and closes the upstream connection, when
+/// the client goes away; the one-slot channel gives backpressure.
+pub struct SseBody {
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl std::fmt::Debug for SseBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SseBody")
+    }
+}
+
+impl SseBody {
+    pub fn pump(mut upstream: Upstream) -> Self {
+        let (tx, rx) = mpsc::channel::<Bytes>(1);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    next = upstream.next_chunk(STREAM_IDLE) => match next {
+                        Ok(piece) => {
+                            if tx.send(Bytes::from(piece)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                }
+            }
+            // Dropping `upstream` closes the connection to the workload.
+        });
+        SseBody { rx }
+    }
+}
+
+impl http_body::Body for SseBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.rx
+            .poll_recv(cx)
+            .map(|piece| piece.map(|data| Ok(Frame::data(data))))
+    }
+}
+
+// ── auto-spawn ────────────────────────────────────────────────────────
+
+/// `wait_for_service_ready`: probe once per iteration, sleep a second, and
+/// give up after `timeout_seconds` iterations. HTTP 200 is ready.
+pub async fn wait_for_service_ready(
+    host: &str,
+    port: &Value,
+    health_path: &str,
+    timeout_seconds: i64,
+) -> bool {
+    let url = format!("http://{host}:{}{health_path}", concat(port));
+    let mut waited = 0;
+    while waited < timeout_seconds {
+        if let Ok(response) = client::request("GET", &url, &[], None, client::PROBE).await
+            && response.status == 200
+        {
+            return true;
+        }
+        tokio::time::sleep(READY_POLL).await;
+        waited += 1;
+    }
+    false
+}
+
+type Spawned = Result<Target, Reply>;
+
+/// `auto_spawn(profile_name)`.
+async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
+    let name = Value::String(profile_name.to_owned());
+    let stored = fetch_profile_by_name(&app.db(), &name)?;
+    let Some(mut profile_h) = stored else {
+        return Ok(Err(error_reply(
+            503,
+            format!("no agent advertises profile: {profile_name}"),
+        )));
+    };
+    let device = resolve_device(None, &profile_h.to_serde())?;
+    apply_device(&mut profile_h, &device)?;
+    let profile = profile_h.to_serde();
+
+    if opt(&profile, "pin")?.is_some() {
+        return auto_spawn_pinned(app, profile_name, &profile).await;
+    }
+    if opt(&profile, "binary")?.and_then(Value::as_str) == Some("local") {
+        return auto_spawn_local(app, profile_name, profile_h, &profile).await;
+    }
+
+    let mut pick = None;
+    let mut resolved_model = None;
+    if lora_share::is_sharing_profile(&profile)? {
+        pick = find_shared_join(app, &name, &profile, None).await?;
+        if let Some(p) = &pick {
+            resolved_model = Some(p.model_path.clone());
+        }
+    }
+    if pick.is_none()
+        && let Some(alias) = opt(&profile, "model_alias")?
+    {
+        pick = pick_placement_via_alias(app, alias, &profile)?;
+        if let Some(p) = &pick {
+            resolved_model = Some(p.model_path.clone());
+        }
+    }
+    if pick.is_none() {
+        let Some(default_model) = opt(&profile, "default_model")?.cloned() else {
+            return Ok(Err(no_model_reply(app, profile_name, &profile)?));
+        };
+        resolved_model = Some(default_model.clone());
+        match pick_placement(app, &default_model, &profile)? {
+            Err((status, message)) => return Ok(Err(error_reply(status, message))),
+            Ok(found) => pick = found,
+        }
+    }
+    let Some(pick) = pick else {
+        return Ok(Err(error_reply(
+            503,
+            format!(
+                "auto-spawn declined: no GPU has free VRAM for {profile_name} at context {}",
+                concat(field(&profile, "context")?)
+            ),
+        )));
+    };
+    let default_port = field(&profile, "default_port")?.clone();
+    let port = pick_port(app, &pick.agent_url, &default_port).await?;
+    let payload = spawn_payload(
+        profile_name,
+        profile_h,
+        resolved_model.as_ref(),
+        &port,
+        &pick.gpu_indices,
+        &pick.tensor_split,
+    );
+    println!(
+        "[autospawn] {profile_name} on {} gpus={} port={}",
+        concat(&pick.node_id),
+        gpu_csv(&pick.gpu_indices),
+        concat(&port)
+    );
+    if let Err(reply) = post_spawn(app, &pick.agent_url, &payload).await {
+        return Ok(Err(reply));
+    }
+    let host = extract_host(&pick.agent_url).to_owned();
+    let binary = opt(&profile, "binary")?;
+    if !wait_for_service_ready(
+        &host,
+        &port,
+        health_path_for(binary),
+        AUTOSPAWN_READY_TIMEOUT_SECONDS,
+    )
+    .await
+    {
+        return Ok(Err(error_reply(
+            503,
+            format!(
+                "auto-spawned service did not become ready in {AUTOSPAWN_READY_TIMEOUT_SECONDS}s"
+            ),
+        )));
+    }
+    println!(
+        "[autospawn] {profile_name} ready on {host}:{}",
+        concat(&port)
+    );
+    Ok(Ok(Target { host, port }))
+}
+
+/// The 503 for a profile with neither a placeable `model_alias` nor a
+/// `default_model`, with the release's hunt hints when an alias is set.
+fn no_model_reply(app: &App, profile_name: &str, profile: &Value) -> HResult<Reply> {
+    let alias = opt(profile, "model_alias")?;
+    let shown = alias.map_or_else(|| "<none>".to_owned(), concat);
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "error".into(),
+        Value::String(format!(
+            "no running service for profile {profile_name} and no model resolvable (alias \
+             '{shown}' not in any node's catalog and no default_model)"
+        )),
+    );
+    if let Some(alias) = alias {
+        body.insert("alias".into(), alias.clone());
+        body.insert(
+            "known_sources".into(),
+            known_sources_for(app, &app.db(), alias)?,
+        );
+        body.insert(
+            "hint".into(),
+            Value::String(
+                "POST /models/distribute {alias, target_node, source_kind?} to fetch it".into(),
+            ),
+        );
+    }
+    Ok(Reply::value(503, &Value::Object(body)))
+}
+
+/// `known_sources_for(alias, null)`: fresh peers that have the alias on
+/// disk (no operator-state filter, unordered as in the release), and every
+/// profile naming the alias with an `hf_source`.
+pub fn known_sources_for(app: &App, db: &Connection, alias: &Value) -> HResult<Value> {
+    let Value::String(alias_text) = alias else {
+        return Err(Internal("known_sources_for: alias must be a string".into()));
+    };
+    let mut statement = db.prepare(
+        "select nm.node_id as node_id, nm.path as path, n.agent_url as agent_url \
+         from node_models nm join nodes n on nm.node_id = n.node_id \
+         where nm.alias = ? and n.agent_url is not null \
+         and n.last_seen_at > datetime('now', ?)",
+    )?;
+    let rows: Vec<(rusqlite::types::Value, rusqlite::types::Value)> = statement
+        .query_map(
+            (
+                bind(alias)?,
+                format!("-{} seconds", app.config.stale_node_seconds),
+            ),
+            |r| Ok((r.get(0)?, r.get(2)?)),
+        )?
+        .collect::<Result<_, _>>()?;
+    let mut peer = Vec::new();
+    for (node_id, agent_url) in rows {
+        let agent_url = concat(&crate::hval::from_sql(agent_url));
+        peer.push(json!({
+            "node_id": crate::hval::from_sql(node_id),
+            "agent_url": agent_url,
+            "blob_url": format!("{agent_url}/models/{alias_text}/blob"),
+        }));
+    }
+    let mut hf = Vec::new();
+    if let HValue::Obj(profiles) = all_profiles_map(db)? {
+        for (name, p) in profiles {
+            let p = p.to_serde();
+            if opt(&p, "model_alias")?.and_then(Value::as_str) == Some(alias_text.as_str())
+                && let Some(source) = opt(&p, "hf_source")?
+            {
+                hf.push(json!({
+                    "profile": name,
+                    "repo": field(source, "repo")?,
+                    "file": field(source, "file")?,
+                }));
+            }
+        }
+    }
+    Ok(json!({"peer": peer, "hf": hf}))
+}
+
+fn gpu_csv(gpus: &Value) -> String {
+    match gpus {
+        Value::Array(items) => items.iter().map(concat).collect::<Vec<_>>().join(","),
+        other => concat(other),
+    }
+}
+
+fn spawn_payload(
+    profile_name: &str,
+    profile: HValue,
+    model: Option<&Value>,
+    port: &Value,
+    gpus: &Value,
+    tensor_split: &Value,
+) -> HValue {
+    HValue::Obj(vec![
+        ("profile_name".into(), HValue::Str(profile_name.to_owned())),
+        ("profile".into(), profile),
+        (
+            "model".into(),
+            model.map_or(HValue::Null, HValue::from_serde),
+        ),
+        ("port".into(), HValue::from_serde(port)),
+        ("gpus".into(), HValue::from_serde(gpus)),
+        ("tensor_split".into(), HValue::from_serde(tensor_split)),
+    ])
+}
+
+/// `cp_post_json(<agent>/services, payload)`: transport failure is a 502,
+/// a non-2xx answer is passed through.
+async fn post_spawn(app: &Arc<App>, agent_url: &str, payload: &HValue) -> Result<(), Reply> {
+    match rpc::post_json(app, &format!("{agent_url}/services"), payload).await {
+        Err(error) => Err(error_reply(
+            502,
+            format!("auto-spawn: agent unreachable: {error}"),
+        )),
+        Ok(response) if !rpc::is_2xx(&response) => Err(Reply::json(response.status, response.body)),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// `auto_spawn_pinned`: `POST /services {profile}` semantics, then wait on
+/// the pinned node.
+async fn auto_spawn_pinned(
+    app: &Arc<App>,
+    profile_name: &str,
+    profile: &Value,
+) -> HResult<Spawned> {
+    let request = Req {
+        method: "POST".into(),
+        path: "/services".into(),
+        authorization: None,
+        body: json!({"profile": profile_name}).to_string(),
+        raw: Vec::new(),
+    };
+    let reply = placement::spawn(app, &request).await?;
+    if !(200..300).contains(&reply.status) {
+        return Ok(Err(reply));
+    }
+    let svc = hjson::parse_str(&reply.body).map_err(Internal)?.to_serde();
+    let node_id = field(&svc, "node_id")?.clone();
+    let agent_url = lookup_agent(&app.db(), &bind(&node_id)?)?;
+    let host = extract_host(agent_url.as_deref().unwrap_or("")).to_owned();
+    let mut timeout = AUTOSPAWN_READY_TIMEOUT_SECONDS;
+    let health_path = {
+        let db = app.db();
+        if opt(profile, "binary")?.and_then(Value::as_str) == Some("local") {
+            let decl =
+                placement::local_decl_on_node(&db, &node_id, opt(profile, "local_service")?)?;
+            if let Some(t) = decl
+                .as_ref()
+                .map(|d| opt(d, "startup_timeout_s"))
+                .transpose()?
+                .flatten()
+            {
+                timeout = crate::hval::to_i64(t)?;
+            }
+        }
+        health_path_for_profile(&db, Some(profile))?
+    };
+    let port = field(&svc, "port")?.clone();
+    println!(
+        "[autospawn] {profile_name} (pinned) on {} port={}",
+        concat(&node_id),
+        concat(&port)
+    );
+    if !wait_for_service_ready(&host, &port, &health_path, timeout).await {
+        return Ok(Err(error_reply(
+            503,
+            format!("auto-spawned (pinned) service did not become ready in {timeout}s"),
+        )));
+    }
+    Ok(Ok(Target { host, port }))
+}
+
+/// `auto_spawn_local`: declaration-driven placement, then wait on the
+/// declared health path for the declared startup timeout.
+async fn auto_spawn_local(
+    app: &Arc<App>,
+    profile_name: &str,
+    profile_h: HValue,
+    profile: &Value,
+) -> HResult<Spawned> {
+    let lp = match pick_placement_local(app, profile)? {
+        Ok(lp) => lp,
+        Err((status, message)) => return Ok(Err(error_reply(status, message))),
+    };
+    let default_port = match opt(profile, "default_port")? {
+        Some(port) => port.clone(),
+        None => field(&lp.decl, "port")?.clone(),
+    };
+    let port = pick_port(app, &lp.agent_url, &default_port).await?;
+    println!(
+        "[autospawn] local {profile_name} ({}) on {} gpus={} port={}",
+        concat(field(profile, "local_service")?),
+        concat(&lp.node_id),
+        gpu_csv(&lp.gpu_indices),
+        concat(&port)
+    );
+    let payload = spawn_payload(
+        profile_name,
+        profile_h,
+        Some(&lp.model_path),
+        &port,
+        &lp.gpu_indices,
+        &Value::Null,
+    );
+    if let Err(reply) = post_spawn(app, &lp.agent_url, &payload).await {
+        return Ok(Err(reply));
+    }
+    let host = extract_host(&lp.agent_url).to_owned();
+    let timeout = match opt(&lp.decl, "startup_timeout_s")? {
+        Some(t) => crate::hval::to_i64(t)?,
+        None => AUTOSPAWN_READY_TIMEOUT_SECONDS,
+    };
+    let health_path = opt(&lp.decl, "health_path")?.map_or_else(|| "/health".to_owned(), concat);
+    if !wait_for_service_ready(&host, &port, &health_path, timeout).await {
+        return Ok(Err(error_reply(
+            503,
+            format!("auto-spawned local service did not become ready in {timeout}s"),
+        )));
+    }
+    println!(
+        "[autospawn] {profile_name} ready on {host}:{}",
+        concat(&port)
+    );
+    Ok(Ok(Target { host, port }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_split_keeps_raw_query() {
+        let s = |p: &str| split_target(p);
+        assert_eq!(
+            s("/v1/llama/chat/v1/x?a=1"),
+            ("chat".into(), "/v1/x?a=1".into())
+        );
+        assert_eq!(s("/v1/llama/chat"), ("chat".into(), "/".into()));
+        assert_eq!(s("/v1/llama/chat/"), ("chat".into(), "/".into()));
+        assert_eq!(s("/v1/llama/chat?x=1"), ("chat?x=1".into(), "/".into()));
+        assert_eq!(s("/v1/llama/"), (String::new(), "/".into()));
+        assert_eq!(s("/v1/llama//x"), (String::new(), "/x".into()));
+    }
+
+    #[test]
+    fn stream_flag_follows_release_parse() {
+        assert!(wants_stream(br#"{"stream":true}"#));
+        assert!(wants_stream(br#"{"stream":true,"stream":false}"#));
+        assert!(!wants_stream(br#"{"stream":false,"stream":true}"#));
+        assert!(!wants_stream(br#"{"stream":1}"#));
+        assert!(!wants_stream(br#"{"stream":"true"}"#));
+        assert!(!wants_stream(br#"[{"stream":true}]"#));
+        assert!(!wants_stream(br#"{"stream":true} x"#));
+        assert!(!wants_stream(b""));
+        assert!(wants_stream(b"{\"stream\":true,\"a\":\"\xff\"}"));
+    }
+
+    #[test]
+    fn bodies_end_at_the_first_nul() {
+        assert_eq!(c_string(b"abc\0def"), b"abc");
+        assert_eq!(c_string(b"\xff\xfe"), b"\xff\xfe");
+        assert_eq!(c_string(b"\0"), b"");
+    }
+
+    #[test]
+    fn upstream_heads_match_the_release() {
+        assert_eq!(
+            upstream_head("POST", "/x?a=1", "10.0.0.5", 7, false),
+            "POST /x?a=1 HTTP/1.1\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nHost: 10.0.0.5\r\n\
+             Origin: http://10.0.0.5\r\nconnection: close\r\nContent-Type: application/json\r\n\
+             Content-Length: 7\r\n"
+        );
+        let get = upstream_head("GET", "/", "h", 0, false);
+        assert!(!get.contains("Content-Length"));
+        let stream = upstream_head("POST", "/c", "h", 15, true);
+        assert!(stream.contains(
+            "connection: close\r\nUser-Agent: hemlock/1.0\r\nAccept: text/event-stream, application/json, */*\r\nContent-Type"
+        ));
+    }
+
+    #[tokio::test]
+    async fn readiness_gives_up_after_the_iteration_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = json!(listener.local_addr().unwrap().port());
+        let probes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&probes);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 503 X\r\nContent-Length: 7\r\n\r\nloading")
+                    .await;
+            }
+        });
+        let started = std::time::Instant::now();
+        assert!(!wait_for_service_ready("127.0.0.1", &port, "/health", 2).await);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(4));
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert!(!wait_for_service_ready("127.0.0.1", &port, "/health", 0).await);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+}

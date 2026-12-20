@@ -20,11 +20,15 @@ use crate::hval::Internal;
 /// any Content-Length; agents' register payloads are far below this.
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Reply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// Raw bytes sent instead of `body` (inference passthrough).
+    pub raw: Option<Vec<u8>>,
+    /// A streamed body (`write_response`'s `stream_upstream` branch).
+    pub stream: Option<crate::llama::SseBody>,
 }
 
 impl Reply {
@@ -33,6 +37,25 @@ impl Reply {
             status,
             headers: Vec::new(),
             body: body.into(),
+            raw: None,
+            stream: None,
+        }
+    }
+
+    /// A buffered passthrough body, sent byte for byte.
+    pub fn bytes(status: u16, body: Vec<u8>) -> Self {
+        Reply {
+            raw: Some(body),
+            ..Self::json(status, "")
+        }
+    }
+
+    /// A close-terminated stream: `content-type: text/event-stream`,
+    /// `connection: close`, `cache-control: no-cache`, no length.
+    pub fn stream(status: u16, body: crate::llama::SseBody) -> Self {
+        Reply {
+            stream: Some(body),
+            ..Self::json(status, "")
         }
     }
 
@@ -59,7 +82,10 @@ pub struct Req {
     /// Raw request target, including any query string, as the release sees it.
     pub path: String,
     pub authorization: Option<String>,
+    /// The body as text (invalid UTF-8 replaced), for the JSON routes.
     pub body: String,
+    /// The body bytes as received, for the inference passthrough.
+    pub raw: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +113,7 @@ pub enum Handler {
     ModelDelete,
     ScanDirs,
     PlacementPreview,
+    Llama,
     /// A v0.9.7 route that a later Rust slice owns.
     NotInSlice,
 }
@@ -192,7 +219,7 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/ui/transfers", Read, NotInSlice),
     route("GET", "/ui/missing", Read, NotInSlice),
     route("GET", "/ui/stats", Read, NotInSlice),
-    prefix("*", "/v1/llama/", Inference, NotInSlice),
+    prefix("*", crate::llama::LLAMA_PREFIX, Inference, Llama),
 ];
 
 /// Exact routes first, then prefix routes, each in table order.
@@ -244,6 +271,7 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         ModelDelete => crate::proxies::model_delete(app, req).await,
         ScanDirs => crate::proxies::scan_dirs(app, req).await,
         PlacementPreview => crate::placement::preview(app, req),
+        Llama => crate::llama::handle(app, req).await,
         NotInSlice => Ok(not_in_slice(route)),
     };
     result.unwrap_or_else(|Internal(error)| {
@@ -280,6 +308,7 @@ pub async fn entry(app: Arc<App>, request: Request<Body>) -> Response<Body> {
                 path,
                 authorization,
                 body: String::from_utf8_lossy(&bytes).into_owned(),
+                raw: bytes.to_vec(),
             };
             dispatch(&app, &req).await
         }
@@ -291,8 +320,27 @@ pub async fn entry(app: Arc<App>, request: Request<Body>) -> Response<Body> {
 /// `write_response`: JSON content type for non-empty bodies unless the
 /// handler set one, explicit length, and `connection: close`.
 pub fn into_response(reply: Reply) -> Response<Body> {
-    let mut builder = Response::builder()
-        .status(StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if let Some(stream) = reply.stream {
+        let built = Response::builder()
+            .status(status)
+            .header("content-type", "text/event-stream")
+            .header("connection", "close")
+            .header("cache-control", "no-cache")
+            .body(Body::new(stream));
+        return built.unwrap_or_else(|_| internal_response());
+    }
+    if let Some(raw) = reply.raw {
+        let mut builder = Response::builder().status(status);
+        if !raw.is_empty() {
+            builder = builder.header("content-type", "application/json");
+        }
+        return builder
+            .header("connection", "close")
+            .body(Body::from(raw))
+            .unwrap_or_else(|_| internal_response());
+    }
+    let mut builder = Response::builder().status(status);
     let has_type = reply
         .headers
         .iter()
@@ -306,14 +354,15 @@ pub fn into_response(reply: Reply) -> Response<Body> {
         }
     }
     let builder = builder.header("connection", "close");
-    match builder.body(Body::from(reply.body)) {
-        Ok(response) => response,
-        Err(_) => {
-            let mut response = Response::new(Body::from(r#"{"error":"internal"}"#));
-            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            response
-        }
-    }
+    builder
+        .body(Body::from(reply.body))
+        .unwrap_or_else(|_| internal_response())
+}
+
+fn internal_response() -> Response<Body> {
+    let mut response = Response::new(Body::from(r#"{"error":"internal"}"#));
+    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    response
 }
 
 #[cfg(test)]

@@ -437,7 +437,7 @@ const CATALOG_COLUMNS: &str = "select node_id, path, size_mb, architecture, n_la
      n_kv_heads, embedding_length, claimed_context from node_models";
 
 /// `find_shared_join(profile_name, profile, explicit_model)`.
-async fn find_shared_join(
+pub(crate) async fn find_shared_join(
     app: &Arc<App>,
     profile_name: &Value,
     profile: &Value,
@@ -582,7 +582,10 @@ pub fn local_decl_on_node(
 }
 
 /// `pick_placement_local(profile)`.
-fn pick_placement_local(app: &App, profile: &Value) -> HResult<Result<Pick, (u16, String)>> {
+pub(crate) fn pick_placement_local(
+    app: &App,
+    profile: &Value,
+) -> HResult<Result<Pick, (u16, String)>> {
     let name = opt(profile, "local_service")?;
     let label = concat_or_null(name);
     let db = app.db();
@@ -702,7 +705,11 @@ fn next_port(port: &Value) -> HResult<Value> {
 }
 
 /// `pick_port(agent_url, default_port)`.
-async fn pick_port(app: &Arc<App>, agent_url: &str, default_port: &Value) -> HResult<Value> {
+pub(crate) async fn pick_port(
+    app: &Arc<App>,
+    agent_url: &str,
+    default_port: &Value,
+) -> HResult<Value> {
     let mut used = HashSet::new();
     let agent_port = extract_port(agent_url)?;
     if agent_port > 0 {
@@ -742,7 +749,7 @@ fn blank(d: Option<&Value>) -> bool {
 }
 
 /// `resolve_device(req_device, profile)`.
-fn resolve_device(req_device: Option<&Value>, profile: &Value) -> HResult<Value> {
+pub(crate) fn resolve_device(req_device: Option<&Value>, profile: &Value) -> HResult<Value> {
     let mut d = req_device.cloned();
     if blank(d.as_ref()) {
         d = opt(profile, "default_device")?.cloned();
@@ -754,7 +761,7 @@ fn resolve_device(req_device: Option<&Value>, profile: &Value) -> HResult<Value>
 }
 
 /// `apply_device(profile, device)` on the ordered profile.
-fn apply_device(profile: &mut HValue, device: &Value) -> HResult<()> {
+pub(crate) fn apply_device(profile: &mut HValue, device: &Value) -> HResult<()> {
     if device.as_str() == Some("auto") || device.is_null() {
         return Ok(());
     }

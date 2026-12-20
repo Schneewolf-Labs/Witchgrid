@@ -3,7 +3,8 @@
 //! Reproduces the v0.9.7 Hemlock CP (`cp/cp.hml`) for startup/config/auth,
 //! the node registry, the `/services` fan-out, the stop proxy, profile
 //! resolution and readiness, profile and alias CRUD, spawn and placement,
-//! the placement preview and the owner-agent proxies. See `PARITY.md` for
+//! the placement preview, the owner-agent proxies and the `/v1/llama`
+//! inference proxy with auto-spawn. See `PARITY.md` for
 //! scope and evidence.
 
 pub mod auth;
@@ -14,6 +15,7 @@ pub mod gguf;
 pub mod hjson;
 pub mod http;
 pub mod hval;
+pub mod llama;
 pub mod lora_share;
 pub mod placement;
 pub mod profiles;
