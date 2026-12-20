@@ -467,6 +467,10 @@ async fn loading_response(stream: &mut TcpStream, why: &str) -> io::Result<()> {
     simple_response(stream, 503, "Service Unavailable", &body).await
 }
 
+/// The 400 for a generation body the proxy cannot pin to the member.
+pub(crate) const UNPINNABLE_BODY: &str = "witchgrid: generation request body must be a UTF-8 JSON \
+     object this proxy can parse; refusing to forward it without this member's adapter selection";
+
 fn error_body(message: &str) -> String {
     format!("{{\"error\":{}}}", Value::String(message.to_owned()))
 }
@@ -629,10 +633,24 @@ async fn handle_one(mut client: TcpStream, member: &Arc<Member>) -> io::Result<(
     // goes through as the exact bytes received.
     let injectable = is_injectable(&request.method, &request.target);
     let body_out = if request.has_body && !request.body.is_empty() {
-        let injected = injectable
-            .then(|| inject_lora(&request.body, &selection))
-            .flatten();
-        Some(injected.unwrap_or_else(|| request.body.clone()))
+        if injectable {
+            // Hardening (PARITY "Observed mismatches"): v0.9.7 forwards a
+            // generation body it cannot pin unchanged, so the request runs
+            // with whatever adapter selection it carries, possibly another
+            // member's. Refuse it instead; nothing goes upstream.
+            let Some(injected) = inject_lora(&request.body, &selection) else {
+                return simple_response(
+                    &mut client,
+                    400,
+                    "Bad Request",
+                    &error_body(UNPINNABLE_BODY),
+                )
+                .await;
+            };
+            Some(injected)
+        } else {
+            Some(request.body.clone())
+        }
     } else if injectable {
         // Still pin the adapter so it never falls back to global scales.
         Some(format!("{{\"lora\":{selection}}}").into_bytes())

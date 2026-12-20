@@ -413,3 +413,44 @@ async fn unreachable_upstream_reports_loading() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn unpinnable_generation_bodies_fail_closed() {
+    let r = running(MEMBER).await;
+    let expected = format!(
+        "{{\"error\":{}}}",
+        serde_json::Value::String(UNPINNABLE_BODY.to_owned())
+    );
+    for body in [
+        &b"[1,2]"[..],
+        b"\"text\"",
+        b"   ",
+        b"{\"prompt\":\"\xff\"}",
+        b"{\"s\":\"\\ud800\"}",
+        b"{\"prompt\":",
+    ] {
+        for target in ["/completion", "/v1/chat/completions", "/infill"] {
+            let request = format!(
+                "POST {target} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let response = send(r.port, &[request.as_bytes(), body].concat()).await;
+            assert!(
+                response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+                "{target} {body:?}"
+            );
+            assert_eq!(body_of(&response), expected);
+        }
+    }
+    // Nothing reached the upstream; a pinnable body still does.
+    assert!(r.seen.lock().unwrap().is_empty());
+    let request = b"POST /completion HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
+    assert_eq!(body_of(&send(r.port, request).await), "ok");
+    // Non-generation targets keep raw passthrough.
+    let request = b"POST /tokenize HTTP/1.1\r\nContent-Length: 5\r\n\r\n[1,2]";
+    assert_eq!(body_of(&send(r.port, request).await), "ok");
+    let seen = r.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].1, b"[1,2]");
+    r.task.abort();
+}
