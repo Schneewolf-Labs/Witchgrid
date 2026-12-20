@@ -1480,3 +1480,80 @@ fn boot_and_heartbeat_payloads_carry_probed_inventory_and_measurements() {
     squatter.kill().unwrap();
     squatter.wait().unwrap();
 }
+
+#[test]
+fn stop_payload_coerces_like_v097() {
+    for (text, expected) in [
+        (" 5", Some(5.0)),
+        ("0x10", Some(16.0)),
+        ("1e1", Some(10.0)),
+        ("-2", Some(-2.0)),
+    ] {
+        assert_eq!(strtod_exact(text), expected, "{text:?}");
+    }
+    for text in ["", "5abc", "5 ", "inf", "nan", "1e400", "5\0"] {
+        assert_eq!(strtod_exact(text), None, "{text:?}");
+    }
+    let parsed = Stop::from_value(&json!({"id": "x", "grace_s": true, "report": "true"})).unwrap();
+    assert_eq!((parsed.grace_s, parsed.report), (Some(1.0), false));
+    let parsed = Stop::from_value(&json!({"id": 5, "grace_s": "0x10", "report": true})).unwrap();
+    assert_eq!(
+        (parsed.id.as_str(), parsed.grace_s, parsed.report),
+        ("5", Some(16.0), true)
+    );
+    for (body, status) in [
+        (json!(null), StatusCode::BAD_REQUEST),
+        (json!({"id": null}), StatusCode::BAD_REQUEST),
+        (json!([]), StatusCode::INTERNAL_SERVER_ERROR),
+        (
+            json!({"id": "x", "grace_s": "abc"}),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            json!({"id": "x", "grace_s": [1]}),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        assert_eq!(
+            Stop::from_value(&body).err().unwrap().status,
+            status,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn stop_report_uses_v097_key_order() {
+    let mut report = StopReport {
+        id: "i".into(),
+        pid: Some(7),
+        found: true,
+        gone: true,
+        killed: false,
+        sigterm_unreceivable: false,
+        waited_s: 0.5,
+        error: None,
+        role: None,
+        server_stopped: None,
+        server_id: None,
+    };
+    let text = |r: &StopReport| serde_json::to_string(r).unwrap();
+    assert_eq!(
+        text(&report),
+        r#"{"pid":7,"gone":true,"killed":false,"sigterm_unreceivable":false,"waited_s":0.5,"found":true,"id":"i"}"#
+    );
+    report.pid = None;
+    report.role = Some("member");
+    report.server_stopped = Some(false);
+    assert_eq!(
+        text(&report),
+        r#"{"gone":true,"killed":false,"sigterm_unreceivable":false,"waited_s":0.5,"server_stopped":false,"found":true,"id":"i","role":"member"}"#
+    );
+    report.pid = Some(7);
+    report.server_stopped = Some(true);
+    report.server_id = Some("s".into());
+    assert_eq!(
+        text(&report),
+        r#"{"pid":7,"gone":true,"killed":false,"sigterm_unreceivable":false,"waited_s":0.5,"found":true,"id":"i","server_stopped":true,"server_id":"s","role":"member"}"#
+    );
+}

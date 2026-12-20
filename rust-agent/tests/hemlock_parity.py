@@ -4678,6 +4678,191 @@ class ServiceCreateListRelease(unittest.TestCase):
                                   ("fake-prof", "running", True, "cpu", [])])
 
 
+class StopIntentRelease(unittest.TestCase):
+    """POST /services/stop payloads, reports, repeats and the watchdog's
+    escalation of lingering stopped rows, both runtimes."""
+
+    GRACES = (
+        ("omit", {}), ("null", {"grace_s": None}), ("neg", {"grace_s": -1}),
+        ("str5", {"grace_s": "5"}), ("str-space", {"grace_s": " 5"}), ("str-hex", {"grace_s": "0x10"}),
+        ("str-abc", {"grace_s": "abc"}), ("str-empty", {"grace_s": ""}), ("str-inf", {"grace_s": "inf"}),
+        ("bool", {"grace_s": True}), ("list", {"grace_s": [1]}), ("object", {"grace_s": {"a": 1}}),
+        ("half-report", {"grace_s": 0.5, "report": True}), ("report-false", {"report": False}),
+        ("report-string", {"report": "true"}), ("huge", {"grace_s": 1e300, "report": True}),
+    )
+    BODIES = (
+        ("unknown", b'{"id":"nope","report":true}'), ("no-id", b"{}"), ("null-id", b'{"id":null}'),
+        ("null", b"null"), ("array", b"[]"), ("string", b'"x"'), ("number", b"5"),
+        ("number-id", b'{"id":5}'), ("empty-id", b'{"id":""}'),
+    )
+
+    def stage(self, lab):
+        work = lab.root / "work"
+        (work / "ignore.sh").write_text(f"#!/bin/sh\ntrap '' TERM\nexec {DUMP}\n")
+        (work / "orphan.sh").write_text(f"#!/bin/sh\n{DUMP} &\n/bin/sleep 3\nexit 0\n")
+        for script in ("ignore.sh", "orphan.sh"):
+            (work / script).chmod(0o700)
+        for name, argv in (("plain", [str(DUMP)]), ("ignore", [str(work / "ignore.sh")]),
+                           ("orphan", [str(work / "orphan.sh")])):
+            path = lab.root / "declarations" / f"{name}.json"
+            path.write_text(json.dumps({"name": name, "argv": argv, "port": 19300, "cwd": str(work),
+                                        "env": {"DUMP_DIR": str(work), "DUMP_LABEL": name}}))
+            path.chmod(0o600)
+
+    def start(self, lab, name):
+        status, body = request(lab.agent_port, "POST", "/services", {
+            "profile_name": name, "port": available_port(),
+            "profile": {"binary": "local", "local_service": name}}, timeout=10)
+        self.assertEqual(status, 201, body)
+        path = lab.root / f"work/dump-{name}.json"
+        dump = deadline(lambda: json.loads(path.read_text()))
+        path.unlink()
+        # Our own fake: watch it by pidfd, never by number.
+        return body, dump, os.pidfd_open(dump["pid"])
+
+    def stop(self, lab, payload, *, timeout=40):
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        started = time.monotonic()
+        response, raw = exchange(lab.agent_port, "POST", "/services/stop", data, timeout=timeout)
+        elapsed = time.monotonic() - started
+        body = json.loads(raw) if raw else None
+        if body is not None:
+            # The release's key order is part of the wire.
+            self.assertEqual(json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode(), raw)
+            if "waited_s" in body:
+                body["waited_s"] = "<waited>"
+            body = {k: ("<pid>" if k == "pid" else "<id>" if k == "id" else v) for k, v in body.items()}
+        return response.status, body, elapsed
+
+    @staticmethod
+    def exited(pidfd, wait=0.0):
+        return bool(select.select([pidfd], [], [], wait)[0])
+
+    def run_engine(self, engine):
+        out, timing = {}, {}
+        pidfds = []
+        with fixture() as lab:
+            self.stage(lab)
+            lab.agent(engine, heartbeat_seconds=120)
+            try:
+                for label, extra in self.GRACES:
+                    svc, _, pidfd = self.start(lab, "plain")
+                    pidfds.append(pidfd)
+                    out[label] = self.stop(lab, {"id": svc["id"]} | extra)[:2]
+                    out[label + "/repeat"] = self.stop(lab, {"id": svc["id"]})[:2]
+                    if out[label][0] >= 400:
+                        out[label + "/cleanup"] = self.stop(lab, {"id": svc["id"], "grace_s": 0})[:2]
+                    out[label + "/exited"] = self.exited(pidfd, 5)
+                for label, body in self.BODIES:
+                    out[label] = self.stop(lab, body)[:2]
+
+                # A TERM-ignoring leader, and a repeat while its stop drains.
+                svc, _, pidfd = self.start(lab, "ignore")
+                pidfds.append(pidfd)
+                first = {}
+                worker = threading.Thread(target=lambda: first.update(
+                    result=self.stop(lab, {"id": svc["id"], "grace_s": 3, "report": True})))
+                worker.start()
+                time.sleep(0.4)
+                out["ignore/concurrent-repeat"] = self.stop(lab, {"id": svc["id"]})[:2]
+                worker.join()
+                status, body, timing["ignore"] = first["result"]
+                out["ignore"] = (status, body)
+                out["ignore/exited"] = self.exited(pidfd, 1)
+
+                # A group whose leader exited, leaving a member running. With
+                # auto-restart off neither runtime respawns it.
+                self.assertEqual(request(lab.agent_port, "PUT", "/settings", {"auto_restart": False})[0], 200)
+                svc, _, pidfd = self.start(lab, "orphan")
+                pidfds.append(pidfd)
+                time.sleep(4)
+                status, rows = request(lab.agent_port, "GET", "/services")
+                out["orphan/listed"] = [(r["state"], r["alive"]) for r in rows if r["id"] == svc["id"]]
+                out["orphan"] = self.stop(lab, {"id": svc["id"], "grace_s": 2, "report": True})[:2]
+                out["orphan/member-exited"] = self.exited(pidfd, 1)
+                self.assertEqual(request(lab.agent_port, "PUT", "/settings", {"auto_restart": True})[0], 200)
+
+                # A stopped (SIGSTOP) leader: SIGTERM stays pending, SIGKILL lands.
+                svc, _, pidfd = self.start(lab, "plain")
+                pidfds.append(pidfd)
+                signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+                out["sigstop"] = self.stop(lab, {"id": svc["id"], "grace_s": 1, "report": True})[:2]
+                out["sigstop/exited"] = self.exited(pidfd, 1)
+
+                # Lingering stopped rows across a handoff: a repeat stop is 404
+                # and the watchdog SIGKILLs only rows 15 s..1 h past stopped_at.
+                lingering = {}
+                for label in ("recent", "due", "expired"):
+                    svc, _, pidfd = self.start(lab, "plain")
+                    pidfds.append(pidfd)
+                    lingering[label] = (svc, pidfd)
+                lab.handoff()
+                with contextlib.closing(sqlite3.connect(lab.root / "state/witchgrid-agent.db", timeout=10,
+                                                        isolation_level=None)) as db:
+                    for label, offset in (("recent", "-0 seconds"), ("due", "-20 seconds"),
+                                          ("expired", "-2 hours")):
+                        db.execute("update services set state = 'stopped', stopped_at = datetime('now', ?)"
+                                   " where id = ?", (offset, lingering[label][0]["id"]))
+                lab.agent(engine, heartbeat_seconds=1)
+                status, rows = request(lab.agent_port, "GET", "/services")
+                ids = {svc["id"]: label for label, (svc, _) in lingering.items()}
+                out["lingering/listed"] = sorted((ids[r["id"]], r["state"], r["alive"])
+                                                 for r in rows if r["id"] in ids)
+                for label, (svc, pidfd) in lingering.items():
+                    out[f"lingering/{label}/repeat"] = self.stop(lab, {"id": svc["id"], "report": True})[:2]
+                out["lingering/due/exited"] = self.exited(lingering["due"][1], 12)
+                time.sleep(3)
+                for label in ("recent", "expired"):
+                    out[f"lingering/{label}/exited"] = self.exited(lingering[label][1])
+            finally:
+                kill_marked_fakes(lab)
+                for pidfd in pidfds:
+                    os.close(pidfd)
+        return out, timing
+
+    def test_stop_payloads_reports_repeats_and_escalation(self):
+        self.maxDiff = None
+        (hemlock, h_time), (rust, r_time) = (self.run_engine(engine) for engine in ("hemlock", "rust"))
+        # Decided: a grace no Duration holds is refused before any intent
+        # (v0.9.7 accepts it and would wait on a TERM-ignoring group forever).
+        self.assertEqual(hemlock.pop("huge")[0], 200)
+        self.assertEqual(rust.pop("huge"), (400, {"error": "grace_s must be a finite, representable duration"}))
+        self.assertEqual(hemlock.pop("huge/repeat"), (404, {"error": "not found"}))
+        self.assertEqual(rust.pop("huge/repeat"), (204, None))
+        self.assertEqual(rust.pop("huge/cleanup"), (404, {"error": "not found"}))
+        # Decided: Rust waits the requested grace for a leader that ignores
+        # SIGTERM; v0.9.7 cuts it to 1 s. Both then SIGKILL the group.
+        self.assertLess(h_time["ignore"], 2.5)
+        self.assertGreaterEqual(r_time["ignore"], 2.9)
+        # Decided: Rust's 1 s supervisor tick SIGKILLs a group whose leader
+        # exited and reaps the row; v0.9.7 keeps listing it (not alive) until
+        # its heartbeat reconcile, and a stop then signals the group.
+        self.assertEqual(hemlock.pop("orphan/listed"), [("running", False)])
+        self.assertEqual(rust.pop("orphan/listed"), [])
+        self.assertEqual(hemlock.pop("orphan")[1]["gone"], True)
+        self.assertEqual(rust.pop("orphan"), (404, {"error": "not found"}))
+        # Decided: a stopped row whose verified group is still present stays
+        # listed as "stopping" past v0.9.7's 1 h window (its VRAM is in use).
+        for runtime, expected in ((hemlock, ["due", "recent"]), (rust, ["due", "expired", "recent"])):
+            listed = runtime.pop("lingering/listed")
+            self.assertEqual([label for label, _, _ in listed], expected)
+            self.assertTrue(all(state == "stopping" and not alive for _, state, alive in listed), listed)
+        self.assertEqual(hemlock, rust)
+        self.assertEqual(rust["str5"], (204, None))
+        self.assertEqual(rust["str-abc"], (500, {"error": "internal"}))
+        self.assertEqual(rust["no-id"], (400, {"error": "id required"}))
+        self.assertEqual(rust["half-report"][1], {"pid": "<pid>", "gone": True, "killed": False,
+                                                  "sigterm_unreceivable": False, "waited_s": "<waited>",
+                                                  "found": True, "id": "<id>"})
+        self.assertEqual(rust["ignore"][1]["killed"], True)
+        self.assertEqual(rust["ignore/concurrent-repeat"], (404, {"error": "not found"}))
+        for label in ("recent", "due", "expired"):
+            self.assertEqual(rust[f"lingering/{label}/repeat"], (404, {"error": "not found"}))
+        self.assertTrue(rust["lingering/due/exited"])
+        self.assertFalse(rust["lingering/recent/exited"])
+        self.assertFalse(rust["lingering/expired/exited"])
+
+
 class EngineLaunchRelease(unittest.TestCase):
     def run_engine(self, engine):
         with fixture() as lab:

@@ -387,6 +387,19 @@ impl Store {
             .optional()
     }
 
+    /// Seconds since `stopped_at` (v0.9.7 `finish_stops`' `since_s`).
+    pub fn stopped_since(&self, id: &str) -> rusqlite::Result<Option<i64>> {
+        self.0
+            .query_row(
+                "select cast(strftime('%s','now') - strftime('%s', stopped_at) as integer)
+                from services where id = ?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+    }
+
     pub fn forget_identity(&self, id: &str) -> rusqlite::Result<()> {
         self.0
             .execute("delete from rust_local_identity where service_id = ?", [id])?;

@@ -80,34 +80,110 @@ pub struct Start {
     tensor_split: Option<Profile>,
 }
 
-#[derive(Deserialize)]
 pub struct Stop {
     id: String,
     grace_s: Option<f64>,
-    #[serde(default)]
     pub report: bool,
 }
 
-#[derive(Serialize)]
+impl Stop {
+    /// v0.9.7 `svc.stop`: `id` must be non-null, `grace_s` goes through
+    /// `f64()` (numbers, bools and numeric strings), `report` is `== true`.
+    pub fn from_value(payload: &Value) -> Result<Self> {
+        let fields = match payload {
+            Value::Null => return Err(ApiError::bad("id required")),
+            Value::Object(fields) => fields,
+            _ => return Err(ApiError::internal("stop body is not an object")),
+        };
+        let id = match fields.get("id") {
+            None | Some(Value::Null) => return Err(ApiError::bad("id required")),
+            Some(Value::String(id)) => id.clone(),
+            // A non-string ID can never match a row; v0.9.7 answers 404.
+            Some(other) => other.to_string(),
+        };
+        let grace_s = match fields.get("grace_s") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => n.as_f64(),
+            Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+            Some(Value::String(text)) => Some(
+                strtod_exact(text).ok_or_else(|| ApiError::internal("grace_s is not numeric"))?,
+            ),
+            Some(_) => return Err(ApiError::internal("grace_s is not numeric")),
+        };
+        let report = fields.get("report") == Some(&Value::Bool(true));
+        Ok(Self {
+            id,
+            grace_s,
+            report,
+        })
+    }
+}
+
+/// Hemlock's `f64(string)`: C `strtod` that must consume the whole
+/// string (leading whitespace and hex floats are accepted) to a finite value.
+fn strtod_exact(text: &str) -> Option<f64> {
+    let c = std::ffi::CString::new(text).ok()?;
+    let mut end: *mut libc::c_char = std::ptr::null_mut();
+    // SAFETY: `c` is a NUL-terminated buffer that outlives the call; strtod
+    // only reads it and stores a pointer into it in `end`.
+    let value = unsafe { libc::strtod(c.as_ptr(), &mut end) };
+    // SAFETY: strtod sets `end` within `c`'s buffer (or to its start).
+    let consumed = unsafe { end.offset_from(c.as_ptr()) } as usize;
+    (!text.is_empty() && consumed == text.len() && value.is_finite()).then_some(value)
+}
+
 pub struct StopReport {
     id: String,
     /// Absent for a shared-LoRA member that stopped without its server.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pid: Option<i32>,
     found: bool,
     pub gone: bool,
     killed: bool,
     sigterm_unreceivable: bool,
     waited_s: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Rust-only: why the wait itself failed.
     error: Option<String>,
     /// v0.9.7 `stop_service_report` for shared-LoRA rows.
-    #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     server_stopped: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     server_id: Option<String>,
+}
+
+impl Serialize for StopReport {
+    /// v0.9.7 key order: the terminate report, then (member-only fields
+    /// set before) `found`, `id`, (fields set after), `role`.
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(pid) = self.pid {
+            map.serialize_entry("pid", &pid)?;
+        }
+        map.serialize_entry("gone", &self.gone)?;
+        map.serialize_entry("killed", &self.killed)?;
+        map.serialize_entry("sigterm_unreceivable", &self.sigterm_unreceivable)?;
+        map.serialize_entry("waited_s", &self.waited_s)?;
+        if self.server_id.is_none()
+            && let Some(stopped) = self.server_stopped
+        {
+            map.serialize_entry("server_stopped", &stopped)?;
+        }
+        map.serialize_entry("found", &self.found)?;
+        map.serialize_entry("id", &self.id)?;
+        if let Some(server_id) = &self.server_id {
+            map.serialize_entry("server_stopped", &self.server_stopped.unwrap_or(true))?;
+            map.serialize_entry("server_id", server_id)?;
+        }
+        if let Some(role) = self.role {
+            map.serialize_entry("role", role)?;
+        }
+        if let Some(error) = &self.error {
+            map.serialize_entry("error", error)?;
+        }
+        map.end()
+    }
 }
 
 /// `profile.pin`, applied by recovery (v0.9.7 `reconcile_services`).
@@ -188,6 +264,9 @@ pub struct Supervisor {
     /// Running rows this reconcile pass verified gone. Placement ignores
     /// them, as v0.9.7's respawn does: the duplicate-row guard retires them.
     verified_gone: HashSet<String>,
+    /// False until the first (boot) reconcile has run: v0.9.7 runs
+    /// `finish_stops` on heartbeat ticks only, never at boot.
+    ticking: bool,
     /// Native procfs/sysfs roots and command lookup for live inventory.
     roots: witchgrid_rust_agent::inventory::linux::NativeRoots,
 }
@@ -195,6 +274,9 @@ pub struct Supervisor {
 const MAX_RAPID_RESTARTS: u32 = 5;
 const STABLE_SECONDS: i64 = 120;
 const KILL_WAIT: Duration = Duration::from_secs(2);
+/// v0.9.7 `STOP_GRACE_SECONDS`: the watchdog leaves a stopped row alone
+/// this long before escalating.
+const STOP_ESCALATE_AFTER_SECONDS: i64 = 15;
 const SPAWN_CHECK: Duration = Duration::from_secs(2);
 
 impl Supervisor {
@@ -237,6 +319,7 @@ impl Supervisor {
             proxy_host: IpAddr::from([127, 0, 0, 1]),
             clock: None,
             verified_gone: HashSet::new(),
+            ticking: false,
             roots: witchgrid_rust_agent::inventory::linux::NativeRoots::production(),
         })
     }
@@ -815,7 +898,9 @@ impl Supervisor {
 
     pub fn begin_stop(&mut self, payload: Stop) -> Result<PendingStop> {
         let requested = payload.grace_s.unwrap_or(-1.0);
-        // v0.9.7 treats negative grace as the default. Validate before recording intent.
+        // v0.9.7 treats negative grace as the default. Validate before
+        // recording intent. Decided: a grace no Duration can hold (v0.9.7
+        // waits on it without end) is refused instead.
         let grace = if requested.is_finite() && requested < 0.0 {
             Duration::from_secs(10)
         } else {
@@ -825,18 +910,19 @@ impl Supervisor {
         if self.stopping.contains(&payload.id) {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "not found"));
         }
-        // v0.9.7 answers an unknown ID with the route-miss body.
+        // v0.9.7 `stop_service_report` only looks at running rows: a
+        // repeat stop of a lingering ("stopping") row is 404, and the
+        // watchdog owns its escalation (`escalate_stopped`).
         let missing = || ApiError::new(StatusCode::NOT_FOUND, "not found");
         let row = self
             .db
             .rows()?
             .into_iter()
-            .find(|row| row.id == payload.id && row.state != "failed")
+            .find(|row| row.id == payload.id && row.state == "running")
             .ok_or_else(missing)?;
         match row.shared.as_deref() {
-            Some("member") if row.state == "running" => return self.stop_member(row, grace),
-            Some("member") => return Err(missing()),
-            Some("server") if row.state == "running" => {
+            Some("member") => return self.stop_member(row, grace),
+            Some("server") => {
                 let key = row.share_key.clone();
                 let mut stop = self.begin_stop_row(row, grace)?;
                 stop.report.role = Some("server");
@@ -850,7 +936,6 @@ impl Supervisor {
 
     /// Record stop intent for one process-backed row and take its group.
     fn begin_stop_row(&mut self, row: Row, grace: Duration) -> Result<PendingStop> {
-        let missing = || ApiError::new(StatusCode::NOT_FOUND, "not found");
         let (kind, profile) = row
             .supported_profile()
             .ok_or_else(|| ApiError::bad("unsupported stored engine or profile"))?;
@@ -859,9 +944,6 @@ impl Supervisor {
             return Err(ApiError::conflict(format!(
                 "refusing to signal an unverified group: {reason}"
             )));
-        }
-        if row.state == "stopped" && matches!(observed, Observed::Gone) {
-            return Err(missing());
         }
         self.db.stop_intent(&row.id)?;
         self.stopping.insert(row.id.clone());
@@ -895,7 +977,7 @@ impl Supervisor {
             if report.gone {
                 self.db.forget_identity(&target)?;
             } else if let Some(managed) = stop.managed {
-                // Retain the same group for an explicit retry after a 202.
+                // Retain the same group for the watchdog's escalation.
                 self.managed.insert(target, managed);
             }
         }
@@ -962,6 +1044,7 @@ impl Supervisor {
         self.rollback
             .retain_mut(|(_, managed)| !force_gone(managed).unwrap_or(false));
         let auto_restart = self.db.auto_restart()?;
+        let escalate = std::mem::replace(&mut self.ticking, true);
         let mut rows = self.db.rows()?;
         rows.sort_by_key(|row| row.rowid);
         let mut live_ports = HashSet::new();
@@ -984,13 +1067,7 @@ impl Supervisor {
                 continue;
             };
             if row.state == "stopped" {
-                // Keep known in-flight groups available for an explicit retry,
-                // and reap any child leader that finished after the HTTP wait.
-                if self.managed.contains_key(&row.id)
-                    && matches!(self.observe(&row, kind, &profile)?, Observed::Gone)
-                {
-                    self.db.forget_identity(&row.id)?;
-                }
+                self.escalate_stopped(&row, kind, &profile, escalate)?;
                 continue;
             }
             if row.state != "running" {
@@ -1033,6 +1110,52 @@ impl Supervisor {
             self.reap_foreign_members()?;
         }
         self.prune_history()?;
+        Ok(())
+    }
+
+    /// v0.9.7 `finish_stops`: SIGKILL a stopped row's group that is still
+    /// present 15 s to 1 h after `stopped_at`, and reap leaders that exited
+    /// after the HTTP wait. Only groups this agent verified (an owned pidfd
+    /// or a matching boot + start-time identity) are signaled; v0.9.7's
+    /// bare-PGID fallback for unverified rows is not ported.
+    fn escalate_stopped(
+        &mut self,
+        row: &Row,
+        kind: RowKind,
+        profile: &Value,
+        escalate: bool,
+    ) -> Result<()> {
+        if self.stopping.contains(&row.id)
+            || (!self.managed.contains_key(&row.id) && self.db.identity(&row.id)?.is_none())
+        {
+            return Ok(());
+        }
+        let since = self.db.stopped_since(&row.id)?;
+        let due = escalate
+            && since.is_some_and(|since| {
+                (STOP_ESCALATE_AFTER_SECONDS..=crate::orphans::STOP_ESCALATE_WINDOW_SECONDS)
+                    .contains(&since)
+            });
+        match self.observe(row, kind, profile)? {
+            Observed::Gone => self.db.forget_identity(&row.id)?,
+            Observed::Live | Observed::Lingering if due => {
+                let Some(managed) = self.managed.get_mut(&row.id) else {
+                    return Ok(());
+                };
+                eprintln!(
+                    "[watchdog] service {} (pgid {}) still running {}s after SIGTERM; \
+                     sending SIGKILL to the group",
+                    row.id,
+                    row.pid,
+                    since.unwrap_or_default()
+                );
+                if force_gone(managed).unwrap_or(false) {
+                    self.managed.remove(&row.id);
+                    self.db.forget_identity(&row.id)?;
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 

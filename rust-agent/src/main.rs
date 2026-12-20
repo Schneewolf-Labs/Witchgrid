@@ -135,8 +135,11 @@ async fn put_settings(
 
 async fn stop(
     State(state): State<Shared>,
-    WriteJson(payload): WriteJson<Stop>,
+    WriteJson(payload): WriteJson<Box<RawValue>>,
 ) -> std::result::Result<Response, ApiError> {
+    // Admission checks the raw text (non-finite numbers are 422 there).
+    let payload: Value = serde_json::from_str(payload.get()).map_err(ApiError::internal)?;
+    let payload = Stop::from_value(&payload)?;
     let requested = payload.report;
     let mut agent = state.clone().lock_owned().await;
     // A disconnect must not cancel the wait or its cleanup after intent commits.
@@ -569,7 +572,10 @@ mod tests {
                 StatusCode::UNPROCESSABLE_ENTITY
             );
             let body = format!(r#"{{"id":"test","ignored":{nested}}}"#);
-            assert_eq!(status::<Stop>(body).await, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                status::<Box<RawValue>>(body).await,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
             let body = format!(r#"{{"auto_restart":true,"ignored":{nested}}}"#);
             assert_eq!(
                 status::<Settings>(body).await,
