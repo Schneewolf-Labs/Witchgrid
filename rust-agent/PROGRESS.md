@@ -3774,4 +3774,13 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Oracle (pinned packaged v0.9.7, `setsid --wait env -i … python3 -I tests/hemlock_parity.py`): the 4 SharedLora* classes plus 14 regression classes, 30 tests OK in 226 s; `InstallHandoffRelease`, 2 tests OK in 6 s.
 - Covered: join, reuse, restart and loading, conflicts, pinned keys, adapter scales, alias, SSE, isolation (403), leave, last leave, halt, watchdog, proxy rebind, handoff both ways.
 - `EngineLaunchRelease` share assertion now checks v0.9.7's exact `share: sharing profile needs intent.parallel_slots`, which replaces the old Rust refusal.
-- Open: fail-open pin on unparseable bodies (same as v0.9.7), superseded-row pruning, VRAM, GPU qualification.
+- Open: fail-open pin on unparseable bodies (same as v0.9.7), superseded-row pruning, VRAM, GPU qualification. (Pin and pruning closed in "Boot, reap and reconcile".)
+
+## Boot, reap and reconcile
+
+- Commits e849e00 (feat: `orphans.rs`, `supervisor_boot.rs`, prune/reap/park in the supervisor and store), 26d4624 (LoRA proxy fails closed), fafa6a6 (3 differential classes).
+- `cargo fmt --check` OK, `cargo clippy --all-targets -- -D warnings` OK, `cargo test` 273 passed / 0 failed / 60 ignored (baseline 262).
+- Oracle, my run (pinned packaged v0.9.7, `setsid --wait env -i … python3 -I tests/hemlock_parity.py`): BootOrphan, HistoryPrune, ReconcilePolicy, LegacyRecovery, LegacyOperationalKey, EngineRestart, SharedLoraProxy, SharedLoraLifecycle, InstallHandoff: 25 tests OK in 526 s.
+- Covered: llama and sd orphans adopted, ineligible orphans ignored, reap and prune with auto-restart off, respawn rows after a kill, shared-server superseded rows, stopped intent across restart, five-crash park, 120 s reset (injected clock).
+- Changed assertions: EngineRestartRelease now expects v0.9.7's `[]` (the old Rust `["dead"]` gap is closed); SharedLoraProxyRelease asserts the fail-closed 400 for `luna-array-body`.
+- The agent showed the new tests fail on the pre-change source (4/4). Open: macOS `ps` fallback, SHARE_LOCK deferral, log text.
