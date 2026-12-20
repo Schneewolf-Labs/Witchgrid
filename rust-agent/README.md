@@ -54,6 +54,26 @@ env -i HOME="$fixture" PATH=/usr/bin:/bin LANG=C \
 
 Add `--record` to rewrite `tests/inspect_recorded.json`. `cargo test` replays that file without the oracle. To check only the oracle path and checksum handling, run `/usr/bin/python3 -I tests/inspect_parity.py OracleValidation`.
 
+## Install, upgrade and rollback (Linux)
+
+Linux x86-64 only (macOS is not packaged). Build the package with `scripts/package.sh [OUT_DIR]`. It runs a `--locked` release build and writes `witchgrid-rust-agent-<version>-linux-x86_64.tar.gz` and `SHA256SUMS`. The tarball holds both binaries, `install-agent.sh`, `systemd/` units, this README and `DEPENDENCIES.md`. The build is reproducible: build paths are remapped, `SOURCE_DATE_EPOCH` comes from the HEAD commit, and the tar is deterministic. `scripts/check-reproducible.sh` builds it twice and compares the hashes. `scripts/check-glibc-floor.sh` rejects binaries needing glibc newer than 2.35 (Ubuntu 22.04) or linking unexpected libraries.
+
+Runtime needs: glibc ≥ 2.35, `libgcc_s`, the system `libsqlite3.so.0` (`apt install libsqlite3-0`; it is linked, not bundled), and Linux ≥ 6.9 for the process preflight (see [Requirements](#requirements-and-checks)).
+
+```sh
+sha256sum -c SHA256SUMS && tar -xzf witchgrid-rust-agent-*-linux-x86_64.tar.gz && cd witchgrid-rust-agent-*/
+./install-agent.sh                         # -> ~/.local/bin/witchgrid-agent (+ witchgrid-inspect)
+./install-agent.sh --prefix /usr/local     # root must name the target
+./install-agent.sh --dest "$HOME/witchgrid-agent"   # replace an existing Hemlock-layout install
+./install-agent.sh --rollback [--prefix …|--dest …] # put FILE.prev back
+```
+
+- Each replacement writes a temporary file in the target directory, flushes it, and renames it over the target. A crash leaves the old or the new binary, never a mix. The next run removes stale `.NAME.tmp.*` files.
+- The previous binary is kept as `FILE.prev`, which is the rollback source, and as `FILE.bak.<UTC time>`, which is never deleted. `--rollback` uses up `.prev` and keeps the replaced binary as another `.bak`.
+- The script refuses symlinked or non-regular targets, non-x86-64-ELF sources, relative paths, and any target under `~/.witchgrid`. It never touches `~/.witchgrid` or any agent state. It never restarts anything unless you pass `--restart-unit witchgrid-agent [--user]`.
+- Units: `systemd/witchgrid-agent.service` (system; edit `User=`, env in `/etc/witchgrid/agent.env`) and `systemd/witchgrid-agent.user.service` (installed as `~/.config/systemd/user/witchgrid-agent.service`; env in `~/.witchgrid/agent.env`; `loginctl enable-linger`). Both set `KillMode=process`, like the Hemlock guidance. A stop, restart or upgrade signals only the agent. Inference services keep running and the next agent adopts them without a respawn. The unit name matches the Hemlock agent's, so upgrading and rolling back between Hemlock v0.9.7 and Rust is a binary swap plus `systemctl [--user] restart witchgrid-agent`.
+- Evidence: `tests/install_agent_test.py` covers the script edge cases (no oracle needed, runs in CI). `UpgradeRollbackRelease` in `tests/hemlock_parity.py` installs v0.9.7, upgrades to Rust, rolls back, and interrupts an upgrade, all through the script, and checks that the same workload PIDs are adopted.
+
 ## Limits and stop criteria
 
 - Use trusted, private scratch directories for `HOME`, `WITCHGRID_DATA_DIR`, and `WITCHGRID_LOCAL_SERVICES`. Rust requires these absolute paths and a nonempty `WITCHGRID_NODE_ID`. Its file lock excludes a second Rust owner only. Reap the old owner and resolve pending stops before a handoff.

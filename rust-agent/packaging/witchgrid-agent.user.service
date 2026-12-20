@@ -1,0 +1,29 @@
+# Witchgrid agent — systemd USER unit (Rust agent, Linux x86-64).
+#
+# Install: copy to ~/.config/systemd/user/witchgrid-agent.service, then
+#   systemctl --user daemon-reload && systemctl --user enable --now witchgrid-agent
+#   loginctl enable-linger "$USER"   # keep it (and inference) up without a login
+# Binary: `install-agent.sh` (default prefix ~/.local).
+[Unit]
+Description=Witchgrid node agent (user)
+Documentation=https://github.com/Schneewolf-Labs/Witchgrid
+After=network-online.target
+
+[Service]
+Type=simple
+# The env file the Hemlock launcher (witchgrid-agent.sh) sources: KEY=VALUE
+# lines only (WITCHGRID_CP_URL, WITCHGRID_AGENT_URL, WITCHGRID_NODE_ID,
+# WITCHGRID_DATA_DIR, ...); systemd does not run it through a shell.
+EnvironmentFile=%h/.witchgrid/agent.env
+ExecStart=%h/.local/bin/witchgrid-agent
+WorkingDirectory=%h
+
+# Zero-downtime agent restarts: signal only the agent, never the inference
+# services in this unit's cgroup (see the system unit for the full rationale).
+KillMode=process
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

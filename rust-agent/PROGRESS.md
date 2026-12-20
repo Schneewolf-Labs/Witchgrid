@@ -3840,3 +3840,9 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - I (c65f9c7): Rust-only fault injection: uncommitted spawn left alone, publish failure kills the group, racing creates → one 201 + one 409.
 - Decided: none new. v0.9.7 equalities pinned: stuck `building` job + retry 409 after a killed install; garbage DB exits 1 for both without rewriting.
 - Checks: `cargo fmt --check` OK, clippy OK, `cargo test` 326 passed / 0 failed / 60 ignored twice (baseline 321). Closes the previous section's open GGUF trailing-value item.
+
+## Install, upgrade and rollback (Linux x86-64) — 2026-12-20
+- Added scripts/{package,check-reproducible,check-glibc-floor,install-agent,verify-units}.sh, packaging/ systemd system+user units (KillMode=process), DEPENDENCIES.md, deny.toml, CI job `rust-agent` (MSRV 1.94).
+- Verified by Oxana: fmt/clippy -D warnings OK; cargo test --locked 326 passed/0 failed; tests/install_agent_test.py 13 OK; hemlock_parity.py UpgradeRollbackRelease 2 OK (v0.9.7 oracle sha 9dfa5605…, setsid).
+- Code agent reported (not rerun by me): reproducible tarball sha 4e7b56a1… twice; glibc max 2.34 ≤ 2.35; cargo deny licenses/bans/sources OK; TakeoverRelease+InstallHandoffRelease 9 OK.
+- Open: CI cargo test needs kernel ≥6.9 (GH ubuntu-22.04 runners are 6.8); macOS; real systemd stop/reboot; DB backup/restore via Rust agent.

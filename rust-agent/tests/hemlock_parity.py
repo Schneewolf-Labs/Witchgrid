@@ -374,7 +374,11 @@ class Fixture:
                 owner.wait(timeout=4)
         self.owner = None
 
-    def agent(self, engine, *, heartbeat_seconds=1, workload_ports=(), extra_env=None):
+    def agent(self, engine, *, heartbeat_seconds=1, workload_ports=(), extra_env=None,
+              executable=None, new_session=False):
+        """Start `engine` ("hemlock"/"rust"). `executable` runs an installed copy
+        instead of the fixture binary; `new_session` starts it as its own
+        session leader, as systemd does for a unit's main process."""
         assert self.owner is None, "previous agent must be reaped before any handoff"
         if self.server is None and engine != "rust":
             raise ValueError("only the Rust agent can use the external test CP")
@@ -398,8 +402,9 @@ class Fixture:
         self.logs.append(path)
         with path.open("wb") as log:
             self.owner = subprocess.Popen(
-                [self.oracle if engine == "hemlock" else RUST],
+                [executable or (self.oracle if engine == "hemlock" else RUST)],
                 env=env, cwd=self.root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                start_new_session=new_session,
             )
 
         def health():
@@ -8593,6 +8598,173 @@ class HttpEnvelopeRelease(unittest.TestCase):
                 self.assertLess(elapsed, 1.5)
                 self.assertEqual(outcome["stop"][0], 200)
                 self.assertTrue(outcome["stop"][1]["gone"])
+
+
+INSTALL_SCRIPT = CRATE / "scripts/install-agent.sh"
+UPGRADE_RUST_ENV = "WITCHGRID_UPGRADE_RUST_AGENT"
+
+
+def file_sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class UpgradeRollbackRelease(unittest.TestCase):
+    """Install/upgrade/rollback through scripts/install-agent.sh on a scratch
+    PREFIX: v0.9.7 Hemlock -> Rust -> rollback to Hemlock, each followed by a
+    KillMode=process style agent-only restart (SIGTERM to the agent PID only).
+    The same workloads must be adopted with the same PIDs and rows, nothing
+    may be respawned, and the installed bytes and backups must be exactly the
+    expected binaries at each step. The Rust binary is target/debug unless
+    WITCHGRID_UPGRADE_RUST_AGENT names another (e.g. the packaged release)."""
+
+    PAYLOADS = TakeoverRelease.PAYLOADS  # llama-server, sd-server and local paths
+
+    def setUp(self):
+        override = os.environ.get(UPGRADE_RUST_ENV)
+        self.rust = Path(override) if override else RUST
+        if not self.rust.is_absolute() or not self.rust.is_file():
+            self.fail(f"Rust agent under test not found: {self.rust}")
+
+    def run_install(self, lab, *args, fault=None):
+        env = {"HOME": str(lab.root / "home"), "PATH": "/usr/bin:/bin", "LANG": "C"}
+        if fault:
+            env["WITCHGRID_INSTALL_FAULT"] = fault
+        return subprocess.run(["/bin/bash", str(INSTALL_SCRIPT), "--prefix", str(lab.root / "prefix"),
+                               "--no-inspect", *map(str, args)], env=env, capture_output=True,
+                              text=True, stdin=subprocess.DEVNULL, timeout=30)
+
+    def install(self, lab, *args):
+        result = self.run_install(lab, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    @staticmethod
+    def installed(lab):
+        return lab.root / "prefix/bin/witchgrid-agent"
+
+    def assert_files(self, lab, current, previous, backups):
+        dest = self.installed(lab)
+        self.assertEqual(file_sha256(dest), current)
+        prev = dest.with_name("witchgrid-agent.prev")
+        self.assertEqual(file_sha256(prev) if prev.exists() else None, previous)
+        self.assertEqual(sorted(file_sha256(p) for p in dest.parent.glob("witchgrid-agent.bak.*")),
+                         sorted(backups))
+        self.assertEqual([p.name for p in dest.parent.glob(".witchgrid-agent.tmp.*")], [])
+
+    def start(self, lab, engine):
+        lab.agent(engine, heartbeat_seconds=1, executable=self.installed(lab), new_session=True)
+        pid = lab.owner.pid
+        # The running agent is the installed file, as its own session leader
+        # (systemd's main-process setup, which the Rust preflight relies on).
+        self.assertTrue(os.path.samefile(f"/proc/{pid}/exe", self.installed(lab)))
+        self.assertEqual((os.getsid(pid), os.getpgid(pid)), (pid, pid))
+
+    def agent_only_restart(self, lab, created):
+        """KillMode=process: TERM goes to the main PID only. The workloads
+        live in their own sessions, so they are outside the agent's group."""
+        agent = lab.owner.pid
+        for body in created.values():
+            self.assertNotEqual(os.getsid(body["pid"]), agent)
+            self.assertNotEqual(os.getpgid(body["pid"]), agent)
+        os.kill(agent, signal.SIGTERM)
+        lab.owner.wait(timeout=8)
+        lab.owner = None
+
+    def create(self, lab):
+        local_port = available_port()
+        lab.declare(local_port, "installed-hemlock")
+        created = {}
+        for label, build in self.PAYLOADS:
+            port = local_port if label == "local" else available_port()
+            status, body = lab.call("POST", "/services", build(lab.root / "models", port))
+            self.assertEqual(status, 201, (label, body))
+            if label != "local":
+                wait_launch(lab, body["pid"])
+            body["port"] = port
+            created[label] = body
+        return created
+
+    def assert_adopted(self, lab, created, before, rows, spawned, step):
+        time.sleep(2.5)  # several watchdog ticks: nothing may relaunch
+        TakeoverRelease.traffic(self, lab, created)
+        self.assertEqual(TakeoverRelease.snapshot(self, lab, created), before, step)
+        self.assertEqual(all_rows(lab), rows, step)
+        self.assertEqual(TakeoverRelease.spawn_count(self, lab), spawned, step)
+        status, listing = lab.call("GET", "/services")
+        self.assertEqual(status, 200)
+        self.assertEqual(sorted((e["id"], e["pid"], e["alive"]) for e in listing),
+                         sorted((b["id"], b["pid"], True) for b in created.values()), step)
+        self.assertEqual(lab.inspect(created["local"]["port"])["DEVICE"], "installed-hemlock")
+
+    def test_hemlock_to_rust_upgrade_and_rollback_keep_workloads(self):
+        with fixture() as lab:
+            stage_engines(lab)
+            hemlock_sha, rust_sha = SHA256, file_sha256(self.rust)
+            self.assertNotEqual(hemlock_sha, rust_sha)
+
+            self.install(lab, "--agent", lab.oracle)
+            self.assert_files(lab, hemlock_sha, None, [])
+            self.start(lab, "hemlock")
+            created = self.create(lab)
+            TakeoverRelease.traffic(self, lab, created)
+            before = TakeoverRelease.snapshot(self, lab, created)
+            rows = all_rows(lab)
+            spawned = TakeoverRelease.spawn_count(self, lab)
+
+            # Upgrade while the old agent runs (rename over a busy executable).
+            self.install(lab, "--agent", self.rust)
+            self.assert_files(lab, rust_sha, hemlock_sha, [hemlock_sha])
+            self.agent_only_restart(lab, created)
+            TakeoverRelease.traffic(self, lab, created)  # served with no agent at all
+            self.start(lab, "rust")
+            self.assert_adopted(lab, created, before, rows, spawned, "upgrade to rust")
+
+            self.install(lab, "--rollback")
+            self.assert_files(lab, hemlock_sha, None, [hemlock_sha, rust_sha])
+            self.agent_only_restart(lab, created)
+            self.start(lab, "hemlock")
+            self.assert_adopted(lab, created, before, rows, spawned, "rollback to hemlock")
+
+            # The backup was consumed: a second rollback fails and changes nothing.
+            self.assertNotEqual(self.run_install(lab, "--rollback").returncode, 0)
+            self.assert_files(lab, hemlock_sha, None, [hemlock_sha, rust_sha])
+            TakeoverRelease.stop_all(self, lab, created)
+
+    def test_interrupted_upgrade_leaves_old_binary_runnable(self):
+        with fixture() as lab:
+            stage_engines(lab)
+            hemlock_sha, rust_sha = SHA256, file_sha256(self.rust)
+            self.install(lab, "--agent", lab.oracle)
+            self.start(lab, "hemlock")
+            created = self.create(lab)
+            before = TakeoverRelease.snapshot(self, lab, created)
+            rows = all_rows(lab)
+            spawned = TakeoverRelease.spawn_count(self, lab)
+            dest = self.installed(lab)
+
+            for fault in ("after-temp-write", "before-rename"):
+                with self.subTest(fault=fault):
+                    # The installer dies between writing the new bytes and the rename.
+                    result = self.run_install(lab, "--agent", self.rust, fault=fault)
+                    self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+                    self.assertEqual(file_sha256(dest), hemlock_sha)
+                    stale = list(dest.parent.glob(".witchgrid-agent.tmp.*"))
+                    self.assertEqual([file_sha256(p) for p in stale], [rust_sha])
+                    # The agent restarts from the intact old binary and adopts everything.
+                    self.agent_only_restart(lab, created)
+                    self.start(lab, "hemlock")
+                    self.assert_adopted(lab, created, before, rows, spawned, fault)
+                    for path in stale:
+                        path.unlink()  # a rerun would sweep it; keep the next fault isolated
+
+            # A clean rerun completes the upgrade and the workloads survive it.
+            self.install(lab, "--agent", self.rust)
+            self.assertEqual(file_sha256(dest), rust_sha)
+            self.assertEqual(file_sha256(dest.with_name("witchgrid-agent.prev")), hemlock_sha)
+            self.agent_only_restart(lab, created)
+            self.start(lab, "rust")
+            self.assert_adopted(lab, created, before, rows, spawned, "completed upgrade")
+            TakeoverRelease.stop_all(self, lab, created)
 
 
 def enable_child_reaping():

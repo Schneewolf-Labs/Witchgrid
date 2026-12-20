@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Build the Linux x86-64 release package of the Rust agent reproducibly.
+#
+#   scripts/package.sh [OUT_DIR]          (default OUT_DIR: target/package)
+#
+# Env: CARGO_TARGET_DIR (default target/release-package), SOURCE_DATE_EPOCH
+# (default: committer time of HEAD). Produces in OUT_DIR:
+#   witchgrid-rust-agent-<version>-linux-x86_64.tar.gz
+#   SHA256SUMS
+# The tarball holds bin/{witchgrid-rust-agent,witchgrid-inspect},
+# install-agent.sh, systemd/, README.md, DEPENDENCIES.md and an inner
+# SHA256SUMS for the binaries.
+#
+# Reproducibility: the same commit + toolchain gives byte-identical output,
+# whatever the checkout, CARGO_HOME or target directory is. Absolute build
+# paths are remapped out of the binaries (--remap-path-prefix), and the tar
+# stream has sorted names, fixed mtime, root:root numeric owners, normalized
+# modes and no gzip name/timestamp.
+set -euo pipefail
+export LC_ALL=C TZ=UTC
+umask 022
+
+crate=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$crate"
+out=$(realpath -m -- "${1:-$crate/target/package}")
+target_dir=$(realpath -m -- "${CARGO_TARGET_DIR:-$crate/target/release-package}")
+cargo_home=$(realpath -m -- "${CARGO_HOME:-$HOME/.cargo}")
+rustup_home=$(realpath -m -- "${RUSTUP_HOME:-$HOME/.rustup}")
+
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+[[ -n $version ]] || { echo "package.sh: no version in Cargo.toml" >&2; exit 1; }
+if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
+    SOURCE_DATE_EPOCH=$(git -C "$crate" log -1 --format=%ct)
+fi
+export SOURCE_DATE_EPOCH
+
+# rustc applies the LAST matching --remap-path-prefix, so the more specific
+# prefixes (the target dir may sit inside the crate) go later. CARGO_ENCODED_RUSTFLAGS (0x1f-separated) keeps
+# paths with spaces intact and replaces any ambient RUSTFLAGS.
+flags=(
+    "--remap-path-prefix=$cargo_home=/cargo"
+    "--remap-path-prefix=$rustup_home=/rustup"
+    "--remap-path-prefix=$crate=/build/rust-agent"
+    "--remap-path-prefix=$target_dir=/build/target"
+)
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${flags[*]}")
+export CARGO_ENCODED_RUSTFLAGS
+unset RUSTFLAGS
+
+cargo build --release --locked --target-dir "$target_dir" \
+    --bin witchgrid-rust-agent --bin witchgrid-inspect
+
+name=witchgrid-rust-agent-$version-linux-x86_64
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+root=$stage/$name
+mkdir -p "$root/bin" "$root/systemd"
+install -m 0755 "$target_dir/release/witchgrid-rust-agent" "$target_dir/release/witchgrid-inspect" "$root/bin/"
+install -m 0755 scripts/install-agent.sh "$root/install-agent.sh"
+install -m 0644 packaging/witchgrid-agent.service packaging/witchgrid-agent.user.service "$root/systemd/"
+install -m 0644 README.md DEPENDENCIES.md "$root/"
+(cd "$root" && sha256sum bin/witchgrid-inspect bin/witchgrid-rust-agent >SHA256SUMS && chmod 0644 SHA256SUMS)
+find "$root" -type d -exec chmod 0755 {} +
+
+mkdir -p "$out"
+tarball=$out/$name.tar.gz
+tar --sort=name --format=gnu --mtime="@$SOURCE_DATE_EPOCH" \
+    --owner=0 --group=0 --numeric-owner --mode=go-w \
+    -C "$stage" -cf - "$name" | gzip -n -9 >"$tarball.tmp"
+mv -f -- "$tarball.tmp" "$tarball"
+(cd "$out" && sha256sum "$name.tar.gz" >SHA256SUMS)
+echo "package.sh: SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >&2
+cat "$root/SHA256SUMS" >&2
+cat "$out/SHA256SUMS"
