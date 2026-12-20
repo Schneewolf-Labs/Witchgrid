@@ -3803,3 +3803,15 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Changed assertions: `check_wire` expects `401 OK` and StopDispatchRelease `{"error":"not found"}` from both runtimes (widened from Hemlock-only). `preflight.rs` sets the now-required URLs. The registration loopback-only URL unit test was replaced: LAN CP URLs are now accepted, so it checks the configured target, and `config.rs` covers what is rejected.
 - Decided differences: see PARITY "Startup, database and HTTP envelope". Open: interrupted migration, WAL recovery, malformed DB files, TLS CP URLs, the 415 without a JSON content type, and the full suite run in one pass.
 
+
+## Local service lifecycle
+
+- Harness (F a02f25d): test ports from 10000–18000 below the ephemeral range, never 8766/18xxx/20000+. InboundAuthRelease, PortCheckRelease, FixtureRegressions 13/13.
+- Declarations (A fcb2453, `src/declaration.rs`, `src/hjson.rs`): the packaged JSON reader, refusal texts/order, readdir order. LocalDeclarationRelease 2/2, LocalServicesDispatchRelease OK.
+- Create/list (B 94601ac, `src/wire.rs`): pin ignored at create, unique-name refusal dropped, v0.9.7 key order. ServiceCreateListRelease 1/1; ReleaseParity, ServicesDispatchRelease, StartupReadinessRelease, LegacyOperationalKeyRelease 7/7.
+- Launch (C 5630fe8, `tests/fake_dump.py`): LocalLaunchEnvRelease 1/1, no decided differences.
+- Settings/logs (D d5224ef): SettingsLogsRelease, ServiceLogRelease, SettingsDispatchRelease, SettingsHandoffRelease, InboundAuthRelease 14/14.
+- Stop (E 75a665b, 25fe6b7): v0.9.7 payload coercion, report key order, 404 for non-running rows, tick-only escalation of verified stopped groups. StopIntentRelease 1/1 (116 s); unit test fails without the boot guard.
+- Regression (bdcfa21): LongGraceRelease + StopDispatchRelease 6/6 after replacing retired Rust-only 422s with v0.9.7's 500 (1e309 is now admission's 422); SharedLoraJoin/Proxy/Lifecycle/Handoff 5/5. One unreproduced LongGrace listing flake (2/2 green alone).
+- Final: `cargo fmt --check` OK, `cargo clippy --all-targets -- -D warnings` OK, `cargo test` 305 passed / 0 failed / 60 ignored (baseline 299).
+- Open: uninterruptible-sleep stop untested; decided differences are in the PARITY rows; full oracle suite not run.
