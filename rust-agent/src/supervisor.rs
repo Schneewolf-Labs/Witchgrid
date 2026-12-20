@@ -297,9 +297,20 @@ impl Supervisor {
             .open(data.join("rust-agent.lock"))
             .map_err(ApiError::internal)?;
         lock.try_lock().map_err(|error| {
-            ApiError::conflict(format!("cannot acquire Rust state directory lock: {error}"))
+            ApiError::conflict(format!(
+                "another agent owns this state directory (Rust lock): {error}"
+            ))
         })?;
-        let db = Store::open(&data.join("witchgrid-agent.db"))?;
+        let db_path = data.join("witchgrid-agent.db");
+        let holders = process::open_file_holders(&db_path).map_err(ApiError::internal)?;
+        if !holders.is_empty() {
+            return Err(ApiError::conflict(format!(
+                "another agent holds {} open (pid {:?}); refusing to become a second writer",
+                db_path.display(),
+                holders
+            )));
+        }
+        let db = Store::open(&db_path)?;
         db.record_node_id(&node)?;
         Ok(Self {
             _lock: lock,

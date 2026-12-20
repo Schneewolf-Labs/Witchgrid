@@ -427,6 +427,43 @@ fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
     Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
+/// Other processes of this UID with `file` open, found through
+/// `/proc/<pid>/fd`. v0.9.7 takes no owner lock but keeps its database open
+/// for its whole life, so an open descriptor marks a live owner.
+pub fn open_file_holders(file: &Path) -> io::Result<Vec<i32>> {
+    let target = match fs::metadata(file) {
+        Ok(meta) => (meta.dev(), meta.ino()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let me = std::process::id();
+    let mut holders = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let Ok(entry) = entry else { continue };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        // Unreadable (other UID) or vanished processes are not ours to judge.
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        let held = fds
+            .flatten()
+            .any(|fd| fs::metadata(fd.path()).is_ok_and(|meta| (meta.dev(), meta.ino()) == target));
+        if held {
+            holders.push(i32::try_from(pid).map_err(|_| bad_proc())?);
+        }
+    }
+    Ok(holders)
+}
+
 fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;

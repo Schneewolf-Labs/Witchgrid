@@ -5137,6 +5137,224 @@ class EngineHandoffRelease(unittest.TestCase):
         self.check("rust", "hemlock")
 
 
+class TakeoverRelease(unittest.TestCase):
+    """Sequential owner swaps over one data dir/DB/HOME. Workloads must
+    survive agent-only restarts with the same identity in both directions."""
+
+    PAYLOADS = (
+        ("llama", lambda m, p: {"profile_name": "chat", "port": p, "model": str(m / "plain.gguf"),
+                                "profile": {"binary": "llama-server", "intent": {"context": 4096}}}),
+        ("sd", lambda m, p: {"profile_name": "image", "port": p, "gpus": [0], "model": str(m / "plain.gguf"),
+                             "profile": {"binary": "sd-server"}}),
+        ("local", lambda m, p: placement(p, [])),
+    )
+
+    def snapshot(self, lab, created):
+        status, listing = lab.call("GET", "/services")
+        self.assertEqual(status, 200)
+        by_id = {e["id"]: e for e in listing}
+        out = {}
+        for label, body in created.items():
+            entry = by_id.get(body["id"])
+            self.assertIsNotNone(entry, (label, listing))
+            out[label] = {
+                "listing": (entry["alive"], entry["state"], entry["port"], entry["pid"], entry["profile_fp"]),
+                "leader": stat(body["pid"]),
+                "row": row_view(lab.row(body["id"])),
+            }
+        return out
+
+    def traffic(self, lab, created):
+        for label, body in created.items():
+            if label == "local":
+                self.assertEqual(lab.inspect(body["port"])["pgid"], body["pid"])
+            else:
+                self.assertEqual(request(body["port"], "GET", "/health")[0], 200)
+
+    def spawn_count(self, lab):
+        return len(launch_records(lab)), len(list((lab.root / "work").glob("process-*.json")))
+
+    def stop_all(self, lab, created):
+        for label, body in created.items():
+            status, report = lab.call("POST", "/services/stop", {"id": body["id"], "grace_s": 2, "report": True})
+            self.assertEqual(status, 200, (label, report))
+            self.assertTrue(report["gone"], (label, report))
+            self.assertEqual(lab.row(body["id"])["state"], "stopped")
+            with self.assertRaises(OSError):
+                os.killpg(body["pid"], 0)
+            status, _ = request(lab.agent_port, "GET", f"/services/log/{body['id']}", raw_response=True)
+            self.assertEqual(status, 200, label)
+
+    def swap(self, owners, *, hard=False, edit=False):
+        with fixture() as lab:
+            stage_engines(lab)
+            models = lab.root / "models"
+            sentinel_port = available_port()
+            sentinel = lab.start_sentinel(sentinel_port)
+            local_port = available_port()
+            lab.declare(local_port, "first-owner")
+            lab.agent(owners[0], heartbeat_seconds=1)
+            created = {}
+            for label, build in self.PAYLOADS:
+                port = local_port if label == "local" else available_port()
+                status, body = lab.call("POST", "/services", build(models, port))
+                self.assertEqual(status, 201, (label, body))
+                if label != "local":
+                    wait_launch(lab, body["pid"])
+                body["port"] = port
+                created[label] = body
+            self.traffic(lab, created)
+            before = self.snapshot(lab, created)
+            spawned = self.spawn_count(lab)
+            for owner in owners[1:]:
+                if hard:
+                    lab.owner.kill()
+                    lab.owner.wait(timeout=4)
+                    lab.owner = None
+                    wal = lab.root / "state/witchgrid-agent.db-wal"
+                    self.assertTrue(not wal.exists() or wal.stat().st_size >= 0)
+                else:
+                    lab.handoff()
+                self.traffic(lab, created)  # direct traffic with no owner at all
+                if edit:
+                    lab.declare(local_port, f"edited-before-{owner}")
+                lab.agent(owner, heartbeat_seconds=1)
+                time.sleep(2.5)  # several watchdog ticks: nothing may relaunch
+                self.traffic(lab, created)
+                self.assertEqual(self.snapshot(lab, created), before, owner)
+                self.assertEqual(self.spawn_count(lab), spawned, owner)
+                # Adopted as-is: the running worker keeps its launch environment.
+                self.assertEqual(lab.inspect(local_port)["DEVICE"], "first-owner")
+            self.assertEqual(lab.inspect(sentinel_port), sentinel)
+            self.stop_all(lab, created)
+            self.assertEqual(lab.inspect(sentinel_port), sentinel)
+            if edit:
+                # The edit applies on the next start only.
+                status, body = lab.call("POST", "/services", placement(local_port, []))
+                self.assertEqual(status, 201, body)
+                self.assertEqual(lab.inspect(local_port)["DEVICE"], f"edited-before-{owners[-1]}")
+                lab.call("POST", "/services/stop", {"id": body["id"], "grace_s": 2})
+
+    def test_mixed_engines_hemlock_rust_hemlock(self):
+        self.swap(("hemlock", "rust", "hemlock"))
+
+    def test_mixed_engines_rust_hemlock_rust(self):
+        self.swap(("rust", "hemlock", "rust"))
+
+    def test_rust_to_rust(self):
+        self.swap(("rust", "rust"))
+
+    def test_declaration_edited_between_owners(self):
+        self.swap(("hemlock", "rust"), edit=True)
+        self.swap(("rust", "hemlock"), edit=True)
+
+    def test_kill9_owner_with_wal_both_directions(self):
+        self.swap(("hemlock", "rust"), hard=True)
+        self.swap(("rust", "hemlock"), hard=True)
+
+    def second_owner(self, lab, engine):
+        port = available_port()
+        env = lab.env() | {
+            "WITCHGRID_CP_URL": f"http://127.0.0.1:{lab.cp_port}",
+            "WITCHGRID_AGENT_URL": f"http://127.0.0.1:{port}", "WITCHGRID_AGENT_HOST": "127.0.0.1",
+            "WITCHGRID_AGENT_PORT": str(port), "WITCHGRID_NODE_ID": NODE, "WITCHGRID_HEARTBEAT_SECONDS": "1",
+            "WITCHGRID_DATA_DIR": str(lab.root / "state"),
+            "WITCHGRID_LOCAL_SERVICES": str(lab.root / "declarations"),
+            "WITCHGRID_MODEL_DIR": str(lab.root / "models"),
+        }
+        log = lab.root / f"second-{engine}.log"
+        with log.open("wb") as out:
+            proc = subprocess.Popen([lab.oracle if engine == "hemlock" else RUST], env=env, cwd=lab.root,
+                                    stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+        try:
+            def settled():
+                if proc.poll() is not None:
+                    return ("exited", proc.returncode)
+                with contextlib.suppress(OSError):
+                    if request(port, "GET", "/healthz", timeout=1)[0] == 200:
+                        return ("serving", None)
+                return None
+            return deadline(settled), log.read_text(errors="replace")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=4)
+
+    def test_second_writer_while_first_owner_runs(self):
+        results = {}
+        for first in ("hemlock", "rust"):
+            with fixture() as lab:
+                port = available_port()
+                lab.declare(port, "first")
+                lab.agent(first, heartbeat_seconds=1)
+                status, body = lab.call("POST", "/services", placement(port, []))
+                self.assertEqual(status, 201, body)
+                leader = stat(body["pid"])
+                for second in ("hemlock", "rust"):
+                    results[(first, second)] = self.second_owner(lab, second)
+                    self.assertEqual(stat(body["pid"]), leader)
+                self.assertEqual(len(list((lab.root / "work").glob("process-*.json"))), 2)
+                lab.call("POST", "/services/stop", {"id": body["id"], "grace_s": 2})
+        # Rust refuses to be a second writer next to any live owner.
+        for first in ("hemlock", "rust"):
+            outcome, log = results[(first, "rust")]
+            self.assertEqual(outcome[0], "exited", (first, log))
+            self.assertNotEqual(outcome[1], 0)
+            self.assertIn("another agent", log)
+        # Decided: v0.9.7 has no owner lock and serves as a second writer.
+        self.assertEqual(results[("hemlock", "hemlock")][0], ("serving", None))
+        self.assertEqual(results[("rust", "hemlock")][0], ("serving", None))
+
+    def test_backup_restored_over_live_replacement(self):
+        results = {}
+        for engine in ("hemlock", "rust"):
+            with fixture() as lab:
+                port = available_port()
+                lab.declare(port, "original")
+                lab.agent(engine, heartbeat_seconds=1)
+                status, old = lab.call("POST", "/services", placement(port, []))
+                self.assertEqual(status, 201, old)
+                lab.handoff()
+                backup = lab.root / "backup.db"
+                with contextlib.closing(sqlite3.connect(lab.root / "state/witchgrid-agent.db")) as src, \
+                        contextlib.closing(sqlite3.connect(backup)) as dst:
+                    src.backup(dst)
+                lab.agent(engine, heartbeat_seconds=1)
+                self.assertEqual(lab.call("POST", "/services/stop", {"id": old["id"], "grace_s": 2})[0], 204)
+                lab.declare(port, "replacement")
+                status, new = lab.call("POST", "/services", placement(port, []))
+                self.assertEqual(status, 201, new)
+                replacement = stat(new["pid"])
+                lab.handoff()
+                state = lab.root / "state"
+                for suffix in ("-wal", "-shm"):
+                    (state / f"witchgrid-agent.db{suffix}").unlink(missing_ok=True)
+                shutil.copyfile(backup, state / "witchgrid-agent.db")
+                lab.agent(engine, heartbeat_seconds=1)
+                time.sleep(3)  # watchdog ticks against the stale row
+                # The live replacement is never signaled or duplicated.
+                self.assertEqual(stat(new["pid"]), replacement)
+                self.assertEqual(lab.inspect(port)["DEVICE"], "replacement")
+                status, listing = lab.call("GET", "/services")
+                results[engine] = {
+                    "stale_listed": [(e["alive"], e["state"]) for e in listing if e["id"] == old["id"]],
+                    "markers": len(list((lab.root / "work").glob("process-*.json"))),
+                }
+                kill_marked_fakes(lab)
+        # Neither runtime adopts or signals the live replacement. Decided:
+        # v0.9.7 keeps respawning the restored stale row onto the occupied
+        # port (each attempt starts a duplicate wrapper that fails to bind);
+        # Rust starts nothing over a live listener.
+        self.assertEqual(results["rust"]["stale_listed"], results["hemlock"]["stale_listed"])
+        self.assertEqual(results["rust"]["stale_listed"], [(False, "running")])
+        self.assertEqual(results["rust"]["markers"], 4)
+        self.assertGreater(results["hemlock"]["markers"], 4)
+
+
 # ── shared-base LoRA ────────────────────────────────────────────────────────
 
 SHARE_KEY = re.compile(r"\b([a-z0-9._-]+)#[0-9a-f]{12}\b")

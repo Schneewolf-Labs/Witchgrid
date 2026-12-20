@@ -589,6 +589,41 @@ fn rust_reopens_active_service_with_the_same_persisted_identity() {
     assert!(lab.agent().stop(stop(&created, 0.0)).unwrap().gone);
 }
 
+/// A reboot (or PID namespace change) is simulated through the recorded boot
+/// ID, the injectable side of `Boot`: the next owner must neither adopt nor
+/// signal the same PID, and the watchdog must not respawn over it.
+#[test]
+fn changed_boot_id_is_never_adopted_or_signaled() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "before-reboot");
+    let created = lab.service("service", PORT, &[]);
+    let endpoint = lab.read_ready("service");
+    let mut previous = lab.agent.take().unwrap();
+    let mut managed = previous.managed.remove(id(&created)).unwrap();
+    previous
+        .db
+        .0
+        .execute(
+            "update rust_local_identity set boot_id = 'previous-boot' where service_id = ?",
+            [id(&created)],
+        )
+        .unwrap();
+    drop(previous);
+    lab.open();
+    let agent = lab.agent();
+    assert!(!agent.managed.contains_key(id(&created)));
+    let list = agent.list().unwrap();
+    assert_eq!(list[0]["alive"], false);
+    assert_eq!(list[0]["state"], "running");
+    let error = agent.stop(stop(&created, 0.0)).err().unwrap();
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert!(error.message.contains("boot ID"), "{error}");
+    agent.reconcile().unwrap();
+    assert!(managed.group.leader_live().unwrap());
+    assert_eq!(lab.read_ready("service"), endpoint);
+    assert!(force_gone(&mut managed).unwrap());
+}
+
 #[test]
 fn legacy_operational_profiles_list_and_stop_with_recorded_identity() {
     for (stored, _) in LEGACY_OPERATIONAL_PROFILES {
