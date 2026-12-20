@@ -27,7 +27,7 @@ use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json, value::RawValue};
 use std::error::Error;
 use std::net::SocketAddr;
@@ -101,6 +101,38 @@ async fn start(
         .map(|row| (StatusCode::CREATED, Json(wire::service(&row))))
 }
 
+/// v0.9.7 `put_settings`: malformed JSON is `bad json`; a missing or null
+/// `auto_restart` (or a `null` body) is 400; any other value stores
+/// `value == true`, so only JSON `true` enables. A non-object body is the
+/// release's handler failure, `{"error":"internal"}`. The approved write
+/// admission (duplicate or NUL keys → 422) still applies first.
+async fn put_settings(
+    State(state): State<Shared>,
+    body: Bytes,
+) -> std::result::Result<Response, ApiError> {
+    let bad = |message: &str| {
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+    };
+    let Ok(raw) = serde_json::from_slice::<Box<RawValue>>(&body) else {
+        return Ok(bad("bad json"));
+    };
+    if let Err(error) = profile::validate_json(&raw) {
+        return Ok((StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response());
+    }
+    let value: Value = serde_json::from_str(raw.get()).map_err(ApiError::internal)?;
+    let enabled = match &value {
+        Value::Null => None,
+        Value::Object(fields) => fields.get("auto_restart").filter(|v| !v.is_null()),
+        _ => return Err(ApiError::internal("settings body is not an object")),
+    };
+    let Some(enabled) = enabled.map(|v| *v == Value::Bool(true)) else {
+        return Ok(bad("auto_restart (bool) required"));
+    };
+    run(state, move |agent| agent.settings(Some(enabled)))
+        .await
+        .map(|body| Json(body).into_response())
+}
+
 async fn stop(
     State(state): State<Shared>,
     WriteJson(payload): WriteJson<Stop>,
@@ -162,8 +194,11 @@ async fn set_scan_dirs(
     .map(Json)
 }
 
-#[derive(Deserialize)]
+/// A typed write body for the `WriteJson` admission tests.
+#[cfg(test)]
+#[derive(serde::Deserialize)]
 struct Settings {
+    #[allow(dead_code)]
     auto_restart: bool,
 }
 
@@ -459,16 +494,7 @@ async fn run_agent(
                 .get(async |State(state): State<Shared>| {
                     run(state, |agent| agent.settings(None)).await.map(Json)
                 })
-                .put(
-                    async |State(state): State<Shared>,
-                           WriteJson(settings): WriteJson<Settings>| {
-                        run(state, move |agent| {
-                            agent.settings(Some(settings.auto_restart))
-                        })
-                        .await
-                        .map(Json)
-                    },
-                )
+                .put(put_settings)
                 .route_layer(protected)
                 .layer(middleware::from_fn(exact_dispatch)),
         )

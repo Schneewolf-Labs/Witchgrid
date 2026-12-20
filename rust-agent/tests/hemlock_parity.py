@@ -2844,6 +2844,116 @@ class ServiceLogRelease(unittest.TestCase):
                                payload={"_auth_token": secret})
 
 
+class SettingsLogsRelease(unittest.TestCase):
+    """PUT /settings coercions and service-log tail edge cases."""
+
+    BODIES = (b'{"auto_restart":false}', b'{"auto_restart":true}', b'{"auto_restart":"false"}',
+              b'{"auto_restart":"true"}', b'{"auto_restart":"0"}', b'{"auto_restart":""}',
+              b'{"auto_restart":0}', b'{"auto_restart":1}', b'{"auto_restart":1.0}',
+              b'{"auto_restart":null}', b'{}', b'[]', b'[true]', b'5', b'"x"', b'null', b'', b'{',
+              b'{"auto_restart":{}}', b'{"auto_restart":[true]}', b'{"other":1,"auto_restart":true}')
+
+    def settings_transcript(self, engine):
+        out = []
+        with fixture() as lab:
+            lab.agent(engine, heartbeat_seconds=120)
+            for body in self.BODIES:
+                for prime in (b'{"auto_restart":true}', b'{"auto_restart":false}'):
+                    exchange(lab.agent_port, "PUT", "/settings", prime)
+                    response, data = exchange(lab.agent_port, "PUT", "/settings", body)
+                    current = exchange(lab.agent_port, "GET", "/settings")[1]
+                    with lab.read_db() as db:
+                        stored = db.execute(
+                            "select value from agent_settings where key = 'auto_restart'").fetchone()
+                    out.append((body, prime, response.status, data, current, stored))
+        return out
+
+    def test_settings_put_coercions_match(self):
+        hemlock, rust = (self.settings_transcript(engine) for engine in ("hemlock", "rust"))
+        self.assertEqual(hemlock, rust)
+        results = {(body, prime): rest for body, prime, *rest in rust}
+        primed_on = b'{"auto_restart":true}'
+        # Only JSON true enables; any other non-null value stores false.
+        self.assertEqual(results[(b'{"auto_restart":"true"}', primed_on)],
+                         [200, b'{"auto_restart":false}', b'{"auto_restart":false}', ("false",)])
+        self.assertEqual(results[(b'{}', primed_on)][:2], [400, b'{"error":"auto_restart (bool) required"}'])
+        self.assertEqual(results[(b'{', primed_on)][:2], [400, b'{"error":"bad json"}'])
+        self.assertEqual(results[(b'[true]', primed_on)][:2], [500, b'{"error":"internal"}'])
+
+    def test_log_tail_edges(self):
+        insert = ServiceLogRelease.insert_log_row
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                lab.agent(engine, heartbeat_seconds=120)
+                work = lab.root / "work"
+
+                def get(service_id, timeout=4):
+                    response, data = exchange(lab.agent_port, "GET", "/services/log/" + service_id,
+                                              timeout=timeout)
+                    self.assertEqual(response.status, 200)
+                    return data
+
+                # Equal: a symlinked log is followed; directory, unreadable and empty logs are empty.
+                (work / "real.log").write_bytes(b"real\n")
+                (work / "link.log").symlink_to(work / "real.log")
+                (work / "unread.log").write_bytes(b"secret\n")
+                (work / "unread.log").chmod(0)
+                (work / "empty.log").write_bytes(b"")
+                for service_id, path, expected in (("link", "link.log", b"real\n"), ("dir", "", b""),
+                                                   ("unread", "unread.log", b""), ("empty", "empty.log", b"")):
+                    insert(self, lab, service_id, str(work / path) if path else str(work))
+                    self.assertEqual(get(service_id), expected)
+
+                # Decided: offsets past 2 GiB. v0.9.7's i32 offset conversion throws
+                # and returns empty; Rust serves the real last 32 KiB.
+                tail = b"z" * 40_000 + b"END\n"
+                for size in (3 << 30, 5 << 30):
+                    sparse = work / f"sparse-{size}"
+                    with sparse.open("wb") as handle:
+                        handle.truncate(size - len(tail))
+                        handle.seek(size - len(tail))
+                        handle.write(tail)
+                    insert(self, lab, f"sparse-{size}", str(sparse))
+                    self.assertEqual(get(f"sparse-{size}"), b"" if engine == "hemlock" else tail[-32_768:])
+                    sparse.unlink()
+
+                # Decided: a growing log. v0.9.7 reads from its offset to EOF,
+                # past the cap; Rust never returns more than 32 KiB.
+                grow = work / "grow.log"
+                grow.write_bytes(b"x" * 40_000)
+                insert(self, lab, "grow", str(grow))
+                done = threading.Event()
+
+                def writer():
+                    with grow.open("ab") as handle:
+                        while not done.is_set():
+                            handle.write(b"y" * 65_536)
+                            handle.flush()
+                thread = threading.Thread(target=writer)
+                thread.start()
+                try:
+                    sizes = [len(get("grow")) for _ in range(20)]
+                finally:
+                    done.set()
+                    thread.join()
+                if engine == "rust":
+                    self.assertEqual(set(sizes), {32_768})
+                else:
+                    self.assertGreater(max(sizes), 32_768)
+
+                # Decided: a FIFO log path. v0.9.7's open blocks that request;
+                # Rust serves only regular files and returns empty at once.
+                os.mkfifo(work / "fifo.log")
+                insert(self, lab, "fifo", str(work / "fifo.log"))
+                if engine == "hemlock":
+                    with self.assertRaises(TimeoutError):
+                        get("fifo", timeout=3)
+                else:
+                    self.assertEqual(get("fifo"), b"")
+                # Either way the agent keeps serving.
+                self.assertEqual(get("empty"), b"")
+
+
 class SettingsDispatchRelease(JsonDispatchTestCase):
     path = "/settings"
 
