@@ -4213,11 +4213,10 @@ class EngineRestartRelease(unittest.TestCase):
         self.maxDiff = None
         for key in ("llama", "sd"):
             with self.subTest(service=key):
-                # Known gap (PARITY "Boot, reap and reconcile"): v0.9.7's
-                # prune_service_history deletes the superseded dead row in the
-                # same tick; Rust keeps it as 'dead'.
+                # v0.9.7's prune_service_history deletes the superseded dead
+                # row in the same tick; Rust now does too.
                 self.assertEqual(hemlock[key].pop("old"), [])
-                self.assertEqual(rust[key].pop("old"), ["dead"])
+                self.assertEqual(rust[key].pop("old"), [])
                 self.assertEqual(rust[key], hemlock[key])
         self.assertEqual(hemlock["llama"]["row"]["restart_count"], 1)
         self.assertEqual(hemlock["llama"]["argv_env"]["argv"][-2:], ["-ts", "3,1"])
@@ -4733,8 +4732,20 @@ class SharedLoraProxyRelease(unittest.TestCase):
         hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
         self.maxDiff = None
         for key in hemlock:
+            if key == "luna-array-body":
+                continue  # the recorded hardening difference, asserted below
             with self.subTest(case=key):
                 self.assertEqual(rust[key], hemlock[key])
+        # Hardening (PARITY "Observed mismatches and decisions"): v0.9.7 sends
+        # a generation body it cannot pin upstream unchanged, without the
+        # member's adapter; Rust answers 400 and sends nothing upstream.
+        unpinned = hemlock["luna-array-body"]
+        self.assertTrue(unpinned["response"].startswith("HTTP/1.1 200"), unpinned)
+        self.assertEqual([u["body"] for u in unpinned["upstream"]], ["[1,2]"])
+        refused = rust["luna-array-body"]
+        self.assertTrue(refused["response"].startswith("HTTP/1.1 400 Bad Request\r\n"), refused)
+        self.assertIn("refusing to forward it without this member's adapter selection", refused["response"])
+        self.assertEqual(refused["upstream"], [])
         upstream = hemlock["luna-completion-override"]["upstream"][0]["body"]
         self.assertTrue(upstream.endswith(',"lora":[{"id":0,"scale":1.0},{"id":1,"scale":0.0}]}'), upstream)
         self.assertTrue(hemlock["riko-completion-query-header"]["upstream"][0]["body"].endswith(
@@ -5359,6 +5370,423 @@ class InstallHandoffRelease(InstallTestCase):
 
     def test_rust_installs_hemlock_takes_over(self):
         self.check("rust", "hemlock")
+
+
+# ── boot, reap and reconcile ────────────────────────────────────────────────
+
+# Real llama-servers run on these ports on the development host. A fixture
+# row never uses them, so v0.9.7's pgrep-based discovery (which lists every
+# same-UID llama-server) can never match one of them to fixture history.
+HOST_ENGINE_PORTS = frozenset({18571, 18572})
+
+
+def boot_port(norm, label):
+    port = available_port()
+    while port in HOST_ENGINE_PORTS:
+        port = available_port()
+    return norm.port(port, label)
+
+
+def enable_pgrep(lab):
+    """v0.9.7 finds orphans with `pgrep -u <uid> -f <engine>`; the fixture PATH
+    otherwise holds only id/stat/ps, which silently disables its discovery.
+    pgrep only reads the process table. The Rust agent scans /proc itself and
+    matches only the fixture's resolved engine executable."""
+    (lab.root / "bin/pgrep").symlink_to("/usr/bin/pgrep")
+
+
+def write_db(lab):
+    # Only between agents (no owner running), except where noted.
+    return contextlib.closing(sqlite3.connect(lab.root / "state/witchgrid-agent.db", timeout=2))
+
+
+def copy_row(db, source_id, new_id, **changes):
+    columns = [r[1] for r in db.execute("pragma table_info(services)")]
+    row = dict(zip(columns, db.execute("select * from services where id = ?", (source_id,)).fetchone()))
+    row.update(id=new_id, **changes)
+    db.execute(f"insert into services ({', '.join(row)}) values ({', '.join('?' * len(row))})",
+               list(row.values()))
+
+
+def db_rows(lab, norm):
+    """Every services row in insertion order. IDs and PIDs are labelled in
+    that order (not per column order, which differs between a Hemlock- and a
+    Rust-created schema); VRAM observations are excluded as in row_view."""
+    with lab.read_db() as db:
+        db.row_factory = sqlite3.Row
+        rows = [dict(r) for r in db.execute("select * from services order by rowid")]
+    for row in rows:
+        norm.ids.setdefault(row["id"], f"<id:{len(norm.ids)}>")
+        norm.pids.setdefault(row["pid"], f"<pid:{len(norm.pids)}>")
+    return [norm(row_view(row)) for row in rows]
+
+
+def listing(lab, norm):
+    status, entries = lab.call("GET", "/services")
+    assert status == 200, entries
+    # Same-second rows tie on started_at; compare in a stable order.
+    return sorted((norm(listing_view(e)) for e in entries), key=lambda e: json.dumps(e, sort_keys=True))
+
+
+def kill_launched(lab, pid):
+    """SIGKILL a fake engine the fixture's agent launched (its launch record
+    proves it), through a pidfd so a recycled PID is never signalled."""
+    wait_launch(lab, pid)
+    rec = deadline(lambda: {r["pid"]: r for _, r in lab.markers()}.get(pid))
+    pidfd = os.pidfd_open(pid)
+    try:
+        # Checked after the pidfd exists, so PID reuse cannot retarget it.
+        assert stat(pid)[1:] == marker_identity(rec), "not the fixture's engine"
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+    finally:
+        os.close(pidfd)
+    deadline(lambda: process_gone(pid))
+
+
+def engine_payload(models, label):
+    return {
+        "llama": {"profile_name": "chat", "gpus": [1], "model": str(models / "vl/model.gguf"),
+                  "profile": {"binary": "llama-server", "__version": 2, "intent": {"context": 4096}}},
+        "sd": {"profile_name": "image", "gpus": [0], "model": str(models / "plain.gguf"),
+               "profile": {"binary": "sd-server", "extra_flags": ["--offload-to-cpu"]}},
+    }[label]
+
+
+def start_engine(test, lab, norm, label, *, name=None, model=None):
+    payload = engine_payload(lab.root / "models", label)
+    if name is not None:
+        payload["profile_name"] = name
+    if model is not None:
+        payload["model"] = model
+    port = boot_port(norm, name or label)
+    status, body = lab.call("POST", "/services", payload | {"port": port})
+    test.assertEqual(status, 201, body)
+    wait_launch(lab, body["pid"])
+    return body
+
+
+def assert_runs_equal(test, hemlock, rust):
+    test.maxDiff = None
+    test.assertEqual(rust.keys(), hemlock.keys())
+    for key in hemlock:
+        with test.subTest(step=key):
+            test.assertEqual(rust[key], hemlock[key])
+
+
+class BootOrphanRelease(unittest.TestCase):
+    """v0.9.7 `discover_orphan_{llama,sd}_servers`: engine processes that
+    outlived their agent and whose rows were retired are re-attached at boot
+    to the newest dead/stopped row on the same port and model; ineligible
+    processes are left alone. Both runs start from an identical fixture
+    created by the pinned release, then the agent under test boots."""
+
+    def test_orphan_llama_and_sd_adopted(self):
+        assert_runs_equal(self, self.run_adoption("hemlock"), self.run_adoption("rust"))
+
+    def run_adoption(self, engine):
+        with fixture() as lab:
+            stage_engines(lab)
+            enable_pgrep(lab)
+            norm = Normalizer(lab)
+            lab.agent("hemlock", heartbeat_seconds=1)
+            created = {label: start_engine(self, lab, norm, label) for label in ("llama", "sd")}
+            identities = {label: stat(body["pid"]) for label, body in created.items()}
+            lab.handoff()
+            # Retired rows whose processes survived (v0.9.7's adoption case).
+            with write_db(lab) as db, db:
+                db.execute("update services set state = 'dead'")
+            launches = len(launch_records(lab))
+            lab.agent(engine, heartbeat_seconds=1)
+            time.sleep(2.5)  # boot discovery, first reconcile and two ticks
+            out = {
+                "rows": db_rows(lab, norm), "listing": listing(lab, norm),
+                "relaunched": len(launch_records(lab)) - launches,
+                "same_processes": {k: stat(b["pid"]) == identities[k] for k, b in created.items()},
+            }
+            stops = {}
+            for label, body in created.items():
+                status, report = lab.call("POST", "/services/stop",
+                                          {"id": body["id"], "grace_s": 2, "report": True})
+                stops[label] = (status, report.get("gone"), lab.row(body["id"])["state"])
+            out["stops"] = stops
+            out["rows_after_stop"] = db_rows(lab, norm)
+            self.assertEqual(out["relaunched"], 0)
+            self.assertEqual(out["same_processes"], {"llama": True, "sd": True})
+            self.assertEqual([r["state"] for r in out["rows"]], ["running", "running"])
+            self.assertEqual(stops, {"llama": (200, True, "stopped"), "sd": (200, True, "stopped")})
+            return out
+
+    def test_ineligible_orphans_ignored(self):
+        hemlock, rust = self.run_ineligible("hemlock"), self.run_ineligible("rust")
+        # Recorded difference (PARITY "Boot, reap and reconcile"): v0.9.7
+        # adopts any same-UID process whose argv[0] merely contains
+        # "llama-server"; Rust requires the agent's resolved engine binary.
+        self.assertEqual(hemlock["alt"], ("running", True))
+        self.assertEqual(rust["alt"], ("dead", False))
+        for run in (hemlock, rust):
+            run.pop("alt")
+            run["rows"] = [r for r in run["rows"] if r["profile"] != "alt-history"]
+        assert_runs_equal(self, hemlock, rust)
+        states = {r["profile"]: r["state"] for r in hemlock["rows"]}
+        self.assertEqual(states, {"chat": "running", "chat-history": "dead", "other-history": "dead"})
+
+    def run_ineligible(self, engine):
+        with fixture() as lab:
+            stage_engines(lab, sd=False)
+            enable_pgrep(lab)
+            norm = Normalizer(lab)
+            models = lab.root / "models"
+            lab.agent("hemlock", heartbeat_seconds=1)
+            chat = start_engine(self, lab, norm, "llama")
+            lab.handoff()
+            # Two same-UID processes the fixture starts itself: another build
+            # whose path contains "llama-server", and another program whose
+            # command line (not argv[0]) mentions it. Both serve their port.
+            build_fake_engine(lab, lab.root / "alt/llama-server")
+            build_fake_engine(lab, lab.root / "other/witch-engine")
+            ports = {name: boot_port(norm, name) for name in ("alt", "other")}
+            other_model = str(models / "llama-server-weights.gguf")
+            procs = []
+            try:
+                for name, program, model in (("alt", lab.root / "alt/llama-server", chat["model_path"]),
+                                             ("other", lab.root / "other/witch-engine", other_model)):
+                    procs.append(subprocess.Popen(
+                        [program, "-m", model, "--port", str(ports[name]), "--host", "0.0.0.0"],
+                        cwd=lab.root, env=lab.env(), start_new_session=True,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                    self.assertEqual(lab.inspect_health(ports[name]), 200)
+                with write_db(lab) as db, db:
+                    # History rows matching each process's port and model, and
+                    # one matching the still-tracked chat process.
+                    copy_row(db, chat["id"], "alt-row", profile="alt-history", port=ports["alt"],
+                             state="dead", pid=0)
+                    copy_row(db, chat["id"], "other-row", profile="other-history", port=ports["other"],
+                             model_path=other_model, state="dead", pid=0)
+                    copy_row(db, chat["id"], "tracked-row", profile="chat-history", state="dead", pid=0)
+                # Label PIDs by role: the alt row's PID differs by design.
+                norm.pids.update({chat["pid"]: "<pid:chat>", 0: "<pid:none>", procs[0].pid: "<pid:alt>"})
+                launches = len(launch_records(lab))
+                lab.agent(engine, heartbeat_seconds=1)
+                time.sleep(2.5)
+                alt = lab.row("alt-row")
+                out = {
+                    "alt": (alt["state"], alt["pid"] == procs[0].pid),
+                    "rows": db_rows(lab, norm), "listing": [e for e in listing(lab, norm)
+                                                            if e["profile"] != "alt-history"],
+                    "relaunched": len(launch_records(lab)) - launches,
+                    "chat_pid_same": lab.row(chat["id"])["pid"] == chat["pid"],
+                    "others_alive": [p.poll() is None for p in procs],
+                }
+                lab.handoff()
+                return out
+            finally:
+                for proc in procs:
+                    proc.kill()
+                    with contextlib.suppress(ChildProcessError, subprocess.TimeoutExpired):
+                        proc.wait(timeout=4)
+
+
+class HistoryPruneRelease(unittest.TestCase):
+    """v0.9.7 `prune_service_history` after reap, after a watchdog respawn
+    and for a shared server superseded by a restart: the services table is
+    compared row for row (normalized) between the release and Rust."""
+
+    def test_reap_then_prune_with_auto_restart_off(self):
+        assert_runs_equal(self, self.run_reap("hemlock"), self.run_reap("rust"))
+
+    def run_reap(self, engine):
+        with fixture() as lab:
+            stage_engines(lab)
+            norm = Normalizer(lab)
+            lab.agent(engine, heartbeat_seconds=1)
+            self.assertEqual(lab.call("PUT", "/settings", {"auto_restart": False}),
+                             (200, {"auto_restart": False}))
+            chat = start_engine(self, lab, norm, "llama")
+            image = start_engine(self, lab, norm, "sd")
+            # History rows: one past the 7-day window, one recent (kept).
+            # Written while the agent runs, between its ticks (busy timeout).
+            with write_db(lab) as db, db:
+                copy_row(db, chat["id"], "ancient-row", profile="ancient", state="dead", pid=0,
+                         started_at="2000-01-01 00:00:00")
+                copy_row(db, chat["id"], "recent-row", profile="recent", state="dead", pid=0)
+            kill_launched(lab, chat["pid"])
+            deadline(lambda: lab.row(chat["id"])["state"] == "dead")
+            time.sleep(1.5)
+            out = {"after_reap": db_rows(lab, norm)}
+            status, _ = lab.call("POST", "/services/stop", {"id": image["id"], "grace_s": 2})
+            self.assertEqual(status, 204)
+            time.sleep(1.5)
+            out["after_stop"] = db_rows(lab, norm)
+            # Running again supersedes both terminal rows on the next tick.
+            start_engine(self, lab, norm, "llama", name="chat")
+            start_engine(self, lab, norm, "sd", name="image")
+            time.sleep(2.5)
+            out["after_supersede"] = db_rows(lab, norm)
+            out["listing"] = listing(lab, norm)
+            self.assertEqual([r["profile"] for r in out["after_reap"]], ["chat", "image", "recent"])
+            self.assertEqual([r["state"] for r in out["after_supersede"]], ["dead", "running", "running"])
+            return out
+
+    def test_respawn_rows_after_child_killed(self):
+        assert_runs_equal(self, self.run_respawn("hemlock"), self.run_respawn("rust"))
+
+    def run_respawn(self, engine):
+        with fixture() as lab:
+            stage_engines(lab)
+            norm = Normalizer(lab)
+            lab.agent(engine, heartbeat_seconds=1)
+            out = {}
+            for label in ("llama", "sd"):
+                first = start_engine(self, lab, norm, label)
+                kill_launched(lab, first["pid"])
+
+                def respawned():
+                    with lab.read_db() as db:
+                        return db.execute("select count(*) from services where pid <> ? and state = 'running' "
+                                          "and profile = ?", (first["pid"], first["profile"])).fetchone()[0]
+                deadline(respawned, limit=20)
+                time.sleep(1.5)  # the tick after the respawn
+                out[label] = db_rows(lab, norm)
+            out["listing"] = listing(lab, norm)
+            self.assertEqual([(r["profile"], r["restart_count"]) for r in out["sd"]], [("chat", 1), ("image", 1)])
+            return out
+
+    def test_shared_server_superseded_rows_after_restart(self):
+        assert_runs_equal(self, self.run_shared("hemlock"), self.run_shared("rust"))
+
+    def run_shared(self, engine):
+        with fixture() as lab:
+            stage_shared(lab)
+            norm = SharedNormalizer(lab)
+            base = shared_port_base()
+            norm.internal(base)
+            lab.agent(engine, heartbeat_seconds=1, extra_env={"WITCHGRID_SHARED_PORT_BASE": str(base)})
+            out = {}
+            for name in ("luna", "fam"):  # fam is not covered: the server restarts
+                status, body = lab.call("POST", "/services",
+                                        share_payload(lab, name, boot_port(norm, name)))
+                self.assertEqual(status, 201, body)
+                norm.label(name, id=body["id"])
+                if name == "luna":
+                    out["first_join"] = db_rows(lab, norm)
+            # The superseded server row is 'stopped' until the next tick
+            # prunes it (racing the tick, so only the settled table is compared).
+            time.sleep(2.5)
+            out["after_ticks"] = db_rows(lab, norm)
+            self.assertEqual([(r["share_role"], r["state"]) for r in out["after_ticks"]],
+                             [("member", "running"), ("server", "running"), ("member", "running")])
+            return out
+
+
+class ReconcilePolicyRelease(unittest.TestCase):
+    """v0.9.7 `reconcile_services` policy: auto-restart off, stopped intent
+    across an agent restart, the five-rapid-attempt park and the 120 s
+    stability reset (exercised with a backdated `started_at`)."""
+
+    def test_auto_restart_off_reaps_without_respawn(self):
+        assert_runs_equal(self, self.run_off("hemlock"), self.run_off("rust"))
+
+    def run_off(self, engine):
+        with fixture() as lab:
+            stage_engines(lab, sd=False)
+            norm = Normalizer(lab)
+            lab.agent(engine, heartbeat_seconds=1)
+            lab.call("PUT", "/settings", {"auto_restart": False})
+            chat = start_engine(self, lab, norm, "llama")
+            launches = len(launch_records(lab))
+            kill_launched(lab, chat["pid"])
+            deadline(lambda: lab.row(chat["id"])["state"] == "dead")
+            time.sleep(2.5)
+            out = {"rows": db_rows(lab, norm), "listing": listing(lab, norm),
+                   "relaunched": len(launch_records(lab)) - launches}
+            # Still off after an agent restart: boot reconcile only reaps.
+            lab.handoff()
+            lab.agent(engine, heartbeat_seconds=1)
+            time.sleep(2.5)
+            out["after_restart"] = db_rows(lab, norm)
+            out["relaunched_after_restart"] = len(launch_records(lab)) - launches
+            self.assertEqual(out["relaunched_after_restart"], 0)
+            return out
+
+    def test_stopped_intent_survives_agent_restart(self):
+        assert_runs_equal(self, self.run_stopped("hemlock"), self.run_stopped("rust"))
+
+    def run_stopped(self, engine):
+        with fixture() as lab:
+            stage_engines(lab)
+            enable_pgrep(lab)
+            norm = Normalizer(lab)
+            lab.agent(engine, heartbeat_seconds=1)
+            chat = start_engine(self, lab, norm, "llama")
+            image = start_engine(self, lab, norm, "sd")
+            status, _ = lab.call("POST", "/services/stop", {"id": chat["id"], "grace_s": 2})
+            self.assertEqual(status, 204)
+            launches = len(launch_records(lab))
+            identity = stat(image["pid"])
+            lab.handoff()
+            lab.agent(engine, heartbeat_seconds=1)
+            time.sleep(2.5)
+            out = {"rows": db_rows(lab, norm), "listing": listing(lab, norm),
+                   "relaunched": len(launch_records(lab)) - launches,
+                   "image_same": stat(image["pid"]) == identity}
+            self.assertEqual([r["state"] for r in out["rows"]], ["stopped", "running"])
+            self.assertEqual(out["relaunched"], 0)
+            return out
+
+    def test_five_rapid_crashes_park(self):
+        assert_runs_equal(self, self.run_crash_loop("hemlock"), self.run_crash_loop("rust"))
+
+    def run_crash_loop(self, engine):
+        with fixture() as lab:
+            stage_engines(lab, sd=False)
+            (lab.root / "models/crash.gguf").write_bytes(b"not a real gguf")
+            norm = Normalizer(lab)
+            lab.agent(engine, heartbeat_seconds=1)
+            crashy = start_engine(self, lab, norm, "llama", name="crashy",
+                                  model=str(lab.root / "models/crash.gguf"))
+
+            def parked():
+                with lab.read_db() as db:
+                    return db.execute("select count(*) from services where state = 'failed'").fetchone()[0]
+            deadline(parked, limit=90)
+            time.sleep(2.5)  # parked rows stay parked
+            out = {"rows": db_rows(lab, norm), "listing": listing(lab, norm),
+                   "launches": len(launch_records(lab)), "first_pruned": lab_has_no_row(lab, crashy["id"])}
+            self.assertEqual([(r["state"], r["restart_count"]) for r in out["rows"]], [("failed", 5)])
+            self.assertEqual(out["launches"], 6)
+            return out
+
+    def test_stable_uptime_resets_the_count(self):
+        assert_runs_equal(self, self.run_stable("hemlock"), self.run_stable("rust"))
+
+    def run_stable(self, engine):
+        with fixture() as lab:
+            stage_engines(lab, sd=False)
+            norm = Normalizer(lab)
+            lab.agent(engine, heartbeat_seconds=1)
+            stable = start_engine(self, lab, norm, "llama", name="stable")
+            rapid = start_engine(self, lab, norm, "llama", name="rapid")
+            lab.handoff()
+            for body in (stable, rapid):
+                kill_launched(lab, body["pid"])
+            # Five rapid attempts already used; only the stable row ran 120 s+.
+            with write_db(lab) as db, db:
+                db.execute("update services set restart_count = 5, "
+                           "started_at = datetime('now', '-300 seconds') where id = ?", (stable["id"],))
+                db.execute("update services set restart_count = 5, "
+                           "started_at = datetime('now', '-60 seconds') where id = ?", (rapid["id"],))
+            lab.agent(engine, heartbeat_seconds=1)
+            time.sleep(2.5)
+            out = {"rows": db_rows(lab, norm), "listing": listing(lab, norm)}
+            self.assertEqual([(r["profile"], r["state"], r["restart_count"]) for r in out["rows"]],
+                             [("rapid", "failed", 5), ("stable", "running", 1)])
+            return out
+
+
+def lab_has_no_row(lab, service_id):
+    with lab.read_db() as db:
+        return db.execute("select count(*) from services where id = ?", (service_id,)).fetchone()[0] == 0
+
 
 
 def enable_child_reaping():

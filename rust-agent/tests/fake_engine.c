@@ -19,7 +19,9 @@
  * `--help` / `--version` print and exit. Otherwise it records argv, selected
  * env, cwd and session, then serves GET /health on 127.0.0.1:<port> until
  * signalled. A model path ending in "die.gguf" exits 1 after logging, to
- * exercise the release's spawn-died path. Loopback only.
+ * exercise the release's spawn-died path; one ending in "crash.gguf" serves
+ * past the 2 s spawn check, then dies of SIGALRM at 3 s (a crash loop for
+ * the watchdog's park policy). Loopback only.
  */
 #include <arpa/inet.h>
 #include <signal.h>
@@ -334,7 +336,8 @@ int main(int argc, char **argv) {
 		close(c);
 	}
 #endif
-	alarm(120);
+	int crash = model != NULL && strlen(model) >= 10 && !strcmp(model + strlen(model) - 10, "crash.gguf");
+	alarm(crash ? 3 : 120);
 	for (;;) {
 		int c = accept(s, NULL, NULL);
 		if (c < 0) { continue; }
