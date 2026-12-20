@@ -95,10 +95,40 @@ def exchange(port, method, path, payload=None, *, timeout=8, authorization=None)
         connection.close()
 
 
+# Ports are handed out from below the kernel's ephemeral range, so an outbound
+# connection cannot be assigned a port between our probe and the agent's bind.
+# 18000-18999 (llama defaults, production 18571/18572), 8766 (production agent)
+# and shared_port_base's 20000+ runs stay out of the pool.
+_PORT_POOL = (10000, 18000)
+_PORT_LOCK = threading.Lock()
+_PORTS_GIVEN = set()
+_PORT_CURSOR = [None]
+
+
 def available_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    low, high = _PORT_POOL
+    with contextlib.suppress(OSError, ValueError):
+        ephemeral_low = int(Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()[0])
+        high = min(high, ephemeral_low)
+    if high <= low:
+        raise AssertionError(f"no port pool below the ephemeral range ({low}..{high})")
+    with _PORT_LOCK:
+        if _PORT_CURSOR[0] is None:
+            # A per-process random start keeps concurrent runs apart.
+            _PORT_CURSOR[0] = low + secrets.randbelow(high - low)
+        for _ in range(high - low):
+            port = _PORT_CURSOR[0]
+            _PORT_CURSOR[0] = low + (port + 1 - low) % (high - low)
+            if port in _PORTS_GIVEN:
+                continue
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                try:
+                    sock.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+            _PORTS_GIVEN.add(port)
+            return port
+    raise AssertionError("port pool exhausted")
 
 
 def proc_stat(pid_or_path):
