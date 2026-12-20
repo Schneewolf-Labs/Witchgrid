@@ -157,9 +157,10 @@ fn wait_file(path: &Path) -> Vec<u8> {
     }
 }
 
+/// CP-shaped: v0.9.7's CP always sends the resolved port and GPUs.
 fn start_payload(name: &str, port: u16, gpus: &[u32]) -> Value {
     json!({
-        "profile_name": name,
+        "profile_name": name, "port": port, "gpus": gpus,
         "profile": {"binary": "local", "local_service": name, "__version": 3,
             "argv": ["/bin/false"], "pin": {"node_id": "offline-fixture", "port": port, "gpus": gpus}},
     })
@@ -536,13 +537,13 @@ fn boot_recovers_persisted_placement_when_pin_names_another_node() {
     let mut request = start_payload("service", OTHER, &[9]);
     request["profile"]["pin"]["node_id"] = json!("other-node");
     let profile_json = request["profile"].to_string();
+    // Like v0.9.7, create trusts the resolved placement over any pin.
+    let foreign = lab.agent().start(decode_start(&request)).unwrap();
     assert_eq!(
-        lab.agent()
-            .start(decode_start(&request))
-            .unwrap_err()
-            .status,
-        StatusCode::CONFLICT
+        (&foreign["port"], &foreign["pid"].is_i64()),
+        (&json!(OTHER), &true)
     );
+    assert!(lab.agent().stop(stop(&foreign, 0.0)).unwrap().gone);
     // Model a v0.9.7 launch with an explicit placement and a foreign pin.
     lab.agent()
         .db

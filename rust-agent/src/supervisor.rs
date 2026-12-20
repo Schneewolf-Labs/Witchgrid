@@ -71,7 +71,7 @@ impl From<rusqlite::Error> for ApiError {
 #[derive(Deserialize)]
 pub struct Start {
     profile_name: Option<String>,
-    profile: Profile,
+    profile: Option<Profile>,
     port: Option<u16>,
     gpus: Option<Vec<u32>>,
     /// Engine launches only; `local` ignores the request model.
@@ -110,6 +110,7 @@ pub struct StopReport {
     server_id: Option<String>,
 }
 
+/// `profile.pin`, applied by recovery (v0.9.7 `reconcile_services`).
 #[derive(Deserialize)]
 struct Pin {
     node_id: String,
@@ -340,9 +341,16 @@ impl Supervisor {
     }
 
     pub fn start(&mut self, payload: Start) -> Result<Value> {
-        let local = payload.profile.value["binary"] == "local";
+        // v0.9.7 `make_handlers.create`: a missing or null profile is the
+        // same 400 as a missing model.
+        let Some(profile) = payload.profile else {
+            return Err(ApiError::bad(
+                "profile+model required (CP must inline profile object since v0.7)",
+            ));
+        };
+        let local = profile.value["binary"] == "local";
         let declaration = if local {
-            Some(self.declaration(&payload.profile.value)?)
+            Some(self.declaration(&profile.value)?)
         } else {
             // v0.9.7 `make_handlers.create`, before any placement checks.
             if payload.model.is_none() {
@@ -352,27 +360,13 @@ impl Supervisor {
             }
             None
         };
-        let pin = self.pin(&payload.profile.value)?;
-        let pinned_port = pin.as_ref().and_then(|pin| pin.port);
-        let pinned_gpus = pin.and_then(|pin| pin.gpus);
-        if payload
-            .port
-            .zip(pinned_port)
-            .is_some_and(|(port, pinned)| port != pinned)
-            || payload
-                .gpus
-                .as_ref()
-                .zip(pinned_gpus.as_ref())
-                .is_some_and(|(gpus, pinned)| gpus != pinned)
-        {
-            return Err(ApiError::conflict(
-                "request placement conflicts with the profile pin",
-            ));
-        }
-        let port = match (payload.port.or(pinned_port), &declaration) {
+        // v0.9.7 create trusts the resolved placement: request port, then
+        // the profile default, then the declaration; GPUs as requested.
+        // `profile.pin` only steers CP placement and agent recovery.
+        let port = match (payload.port, &declaration) {
             (Some(port), _) => port,
-            (None, _) if !payload.profile.value["default_port"].is_null() => {
-                serde_json::from_value(payload.profile.value["default_port"].clone())
+            (None, _) if !profile.value["default_port"].is_null() => {
+                serde_json::from_value(profile.value["default_port"].clone())
                     .map_err(ApiError::bad)?
             }
             (None, Some(declaration)) => declaration.port,
@@ -383,35 +377,29 @@ impl Supervisor {
         let name = payload
             .profile_name
             .unwrap_or_else(|| "<unnamed>".to_owned());
-        let gpus = payload.gpus.or(pinned_gpus).unwrap_or_default();
-        if declaration.is_none() && crate::lora_share::is_sharing_profile(&payload.profile.value) {
+        let gpus = payload.gpus.unwrap_or_default();
+        if declaration.is_none() && crate::lora_share::is_sharing_profile(&profile.value) {
             // The release refuses a reserved port first; Rust also refuses an
             // occupied one before starting or resizing any shared server.
-            self.check_placement(port, None, None)?;
+            self.check_placement(port, None)?;
             let model = payload.model.expect("checked above");
             let tensor_split = payload.tensor_split.map(|split| split.stored);
-            return self.join_shared(&name, payload.profile, model, port, gpus, tensor_split);
+            return self.join_shared(&name, profile, model, port, gpus, tensor_split);
         }
         let kind = match declaration {
             Some(declaration) => LaunchKind::Local(declaration),
             None => {
                 // The release refuses a reserved port before planning.
-                self.check_placement(port, None, None)?;
+                self.check_placement(port, None)?;
                 let model = payload.model.expect("checked above");
                 let tensor_split = payload.tensor_split.map(|split| split.stored);
-                self.engine_kind(
-                    &payload.profile.value,
-                    &payload.profile.stored,
-                    model,
-                    port,
-                    tensor_split,
-                )?
+                self.engine_kind(&profile.value, &profile.stored, model, port, tensor_split)?
             }
         };
         let launch = Launch {
             name,
-            profile: payload.profile.value,
-            stored_profile: payload.profile.stored,
+            profile: profile.value,
+            stored_profile: profile.stored,
             kind,
             port,
             gpus,
@@ -652,19 +640,16 @@ impl Supervisor {
         Ok(json!(services))
     }
 
-    /// `unique_name`: a `local` profile runs at most once per node. Engine
-    /// profiles may run several instances on distinct ports, as in v0.9.7.
-    fn check_placement(
-        &mut self,
-        port: u16,
-        unique_name: Option<&str>,
-        previous: Option<&Row>,
-    ) -> Result<()> {
+    /// Refuse a port the agent or another of its groups holds. Like v0.9.7,
+    /// one profile may run several instances on distinct ports.
+    fn check_placement(&mut self, port: u16, previous: Option<&Row>) -> Result<()> {
         if port < 1024 {
             return Err(ApiError::bad("service port must be in 1024–65535"));
         }
         if port == self.port {
-            return Err(ApiError::conflict("port is reserved by the agent"));
+            return Err(ApiError::conflict(format!(
+                "port {port} is reserved by the agent itself"
+            )));
         }
         if self.rollback.iter().any(|(held, _)| *held == port) {
             return Err(ApiError::conflict(
@@ -676,10 +661,8 @@ impl Supervisor {
             {
                 continue;
             }
-            if row.state == "running" && (row.port == port || unique_name == Some(&row.name)) {
-                return Err(ApiError::conflict(
-                    "port or profile already has a running row",
-                ));
+            if row.state == "running" && row.port == port {
+                return Err(ApiError::conflict("port already has a running row"));
             }
             if row.port == port
                 && row.state == "stopped"
@@ -703,12 +686,7 @@ impl Supervisor {
 
     fn spawn(&mut self, launch: Launch, recovery: Option<Recovery<'_>>) -> Result<Value> {
         let local = matches!(launch.kind, LaunchKind::Local(_));
-        let unique_name = local.then_some(launch.name.as_str());
-        self.check_placement(
-            launch.port,
-            unique_name,
-            recovery.as_ref().map(|r| r.previous),
-        )?;
+        self.check_placement(launch.port, recovery.as_ref().map(|r| r.previous))?;
         let cpu = cpu_only(&launch.profile);
         let (mut command, argv, model, tensor_split) = match &launch.kind {
             LaunchKind::Local(declaration) => {
@@ -772,11 +750,7 @@ impl Supervisor {
             let until = Instant::now() + SPAWN_CHECK;
             loop {
                 if !managed.group.leader_live().map_err(spawn_failed)? {
-                    let message = if local {
-                        "spawn died immediately; see service log".to_owned()
-                    } else {
-                        died_message(pid, &log_path)
-                    };
+                    let message = died_message(pid, &log_path);
                     return Err(ApiError::new(StatusCode::BAD_GATEWAY, message));
                 }
                 if Instant::now() >= until {
@@ -798,27 +772,34 @@ impl Supervisor {
                 } else {
                     (None, None)
                 };
-            let tx = self.db.0.transaction()?;
-            tx.execute("insert into services (id, profile, model_path, pid, port, log_path, args_json, started_at,
-                profile_version, profile_json, gpus_json, tensor_split_json, restart_count, state, share_key, share_role)
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
-                params![id, launch.name, model, pid, launch.port, log, json!(argv).to_string(), started_at,
-                    version, launch.stored_profile, gpus, tensor_split, restarts, share_key, share_role])?;
-            Store::save_identity(&tx, &id, &self.boot.id, pid, managed.group.ticks)?;
-            if let Some(recovery) = recovery {
-                let row = recovery.previous;
-                let retire = if recovery.prune_previous {
-                    "delete from services where id = ? and state = 'running'"
-                } else {
-                    "update services set state = 'dead' where id = ? and state = 'running'"
-                };
-                tx.execute(retire, [&row.id])?;
-                tx.execute(
-                    "delete from rust_local_identity where service_id = ?",
-                    [&row.id],
-                )?;
-            }
-            tx.commit()?;
+            // v0.9.7 answers a failed publication with its SQL error as a
+            // 400; unlike it, Rust then kills the unpublished group below.
+            let publish =
+                |error: rusqlite::Error| ApiError::bad(format!("SQL execution error: {error}"));
+            let published = (|| {
+                let tx = self.db.0.transaction()?;
+                tx.execute("insert into services (id, profile, model_path, pid, port, log_path, args_json, started_at,
+                    profile_version, profile_json, gpus_json, tensor_split_json, restart_count, state, share_key, share_role)
+                    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
+                    params![id, launch.name, model, pid, launch.port, log, json!(argv).to_string(), started_at,
+                        version, launch.stored_profile, gpus, tensor_split, restarts, share_key, share_role])?;
+                Store::save_identity(&tx, &id, &self.boot.id, pid, managed.group.ticks)?;
+                if let Some(recovery) = recovery {
+                    let row = recovery.previous;
+                    let retire = if recovery.prune_previous {
+                        "delete from services where id = ? and state = 'running'"
+                    } else {
+                        "update services set state = 'dead' where id = ? and state = 'running'"
+                    };
+                    tx.execute(retire, [&row.id])?;
+                    tx.execute(
+                        "delete from rust_local_identity where service_id = ?",
+                        [&row.id],
+                    )?;
+                }
+                tx.commit()
+            })();
+            published.map_err(publish)?;
             Ok(
                 json!({ "id": id, "profile": launch.name, "model_path": model, "pid": pid, "port": launch.port,
                 "log_path": log, "started_at": started_at, "profile_version": version }),

@@ -17,6 +17,7 @@ mod registration;
 mod store;
 mod supervisor;
 mod transfers;
+mod wire;
 
 use axum::Json;
 use axum::Router;
@@ -97,7 +98,7 @@ async fn start(
 ) -> std::result::Result<impl IntoResponse, ApiError> {
     run(state, |agent| agent.start(payload))
         .await
-        .map(|row| (StatusCode::CREATED, Json(row)))
+        .map(|row| (StatusCode::CREATED, Json(wire::service(&row))))
 }
 
 async fn stop(
@@ -370,7 +371,9 @@ async fn run_agent(
             "/services",
             any(route_miss)
                 .get(async |State(state): State<Shared>| {
-                    run(state, Supervisor::list).await.map(Json)
+                    run(state, Supervisor::list)
+                        .await
+                        .map(|list| Json(wire::services(&list)))
                 })
                 .post(start)
                 .route_layer(protected.clone())

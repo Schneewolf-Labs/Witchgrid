@@ -4309,6 +4309,144 @@ ENGINE_ERRORS = (
 )
 
 
+def kill_marked_fakes(lab):
+    """SIGKILL fake-service processes this fixture started, by pidfd and only
+    while /proc still shows the identity each one recorded in its marker."""
+    for _, rec in lab.markers():
+        with contextlib.suppress(ProcessLookupError, FileNotFoundError, OSError):
+            pidfd = os.pidfd_open(rec["pid"])
+            try:
+                if stat(rec["pid"])[1:] == marker_identity(rec):
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            finally:
+                os.close(pidfd)
+
+
+class ServiceCreateListRelease(unittest.TestCase):
+    """POST /services and GET /services for local services, both runtimes."""
+
+    def run_engine(self, engine):
+        out = []
+        with fixture() as lab:
+            norm = Normalizer(lab)
+            lab.agent(engine, heartbeat_seconds=120)
+            norm.port(lab.agent_port, "agent")
+            p1, p2, p3, p4 = (norm.port(available_port(), f"p{i}") for i in range(1, 5))
+            lab.declare(p1, "dev")
+            work, declarations = lab.root / "work", lab.root / "declarations"
+            for name, script in (("die", "echo dying on $PORT\necho err >&2\nexit 3\n"), ("silent", "exit 0\n")):
+                (work / f"{name}.sh").write_text("#!/bin/sh\n" + script)
+                (work / f"{name}.sh").chmod(0o700)
+                (declarations / f"{name}.json").write_text(json.dumps(
+                    {"name": name, "argv": [str(work / f"{name}.sh")], "port": p3}))
+                (declarations / f"{name}.json").chmod(0o600)
+
+            def call(label, payload):
+                response, data = exchange(lab.agent_port, "POST", "/services", json.dumps(payload).encode())
+                body = json.loads(data)
+                # The release's key order is part of the wire.
+                self.assertEqual(json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode(), data)
+                out.append((label, response.status, norm(body)))
+                return response.status, body
+
+            def local(**extra):
+                return {"profile_name": "fake-prof",
+                        "profile": {"binary": "local", "local_service": "fake", "__version": 3}} | extra
+
+            for label, payload in (
+                ("empty", {}), ("null-profile", {"profile": None}),
+                ("no-model", {"profile": {"binary": "llama-server"}}),
+                ("undeclared", {"profile": {"binary": "local", "local_service": "nope"}}),
+                ("name-null", {"profile": {"binary": "local"}}),
+                ("name-number", {"profile": {"binary": "local", "local_service": 5}}),
+                ("name-upper", {"profile": {"binary": "local", "local_service": "UP"}}),
+                ("name-object", {"profile": {"binary": "local", "local_service": {"a": 1}}}),
+                ("reserved", local(port=lab.agent_port)),
+                # The request model is ignored; the declaration port is the default.
+                ("first", local(model="/bin/false")),
+                # The same profile again, on a distinct port, pinned to two GPUs.
+                ("second", local(port=p2, gpus=[1, 0])),
+                ("duplicate-port", local(port=p1)),
+                ("died-with-log", {"profile": {"binary": "local", "local_service": "die"}}),
+                ("died-silent", {"profile_name": "s", "profile": {"binary": "local", "local_service": "silent"}}),
+                ("low-port", local(port=80)),
+            ):
+                call(label, payload)
+            (declarations / "die.json").write_text(json.dumps(
+                {"name": "die", "argv": [str(CRATE / "tests/fake_service.py")], "cwd": str(work), "port": p3}))
+            call("retry-after-failure", {"profile_name": "retry", "profile": {"binary": "local", "local_service": "die"}})
+
+            # Failed publication: the services table is write-locked past both
+            # runtimes' 5 s busy timeout while the start completes.
+            with contextlib.closing(sqlite3.connect(lab.root / "state/witchgrid-agent.db", timeout=10,
+                                                    isolation_level=None, check_same_thread=False)) as db:
+                db.execute("begin exclusive")
+                release = threading.Timer(9.0, db.execute, ("commit",))
+                release.start()
+                try:
+                    call("locked", local(port=p4))
+                finally:
+                    release.join()
+            time.sleep(0.5)
+            # Killed with the other fakes at the end when it survives.
+            out.append(("locked-group-running", not port_closed(p4)))
+
+            status, rows = request(lab.agent_port, "GET", "/services")
+            by_port = {row["port"]: row for row in rows}
+            self.assertEqual(request(lab.agent_port, "POST", "/services/stop", {"id": by_port[p3]["id"]})[0], 204)
+            # Craft a lingering stopped row and a failed row on identical DBs.
+            lab.handoff()
+            with contextlib.closing(sqlite3.connect(lab.root / "state/witchgrid-agent.db", timeout=10,
+                                                    isolation_level=None)) as db:
+                db.execute("update services set state = 'stopped', stopped_at = datetime('now') where id = ?",
+                           (by_port[p2]["id"],))
+                db.execute("update services set state = 'failed' where id = ?", (by_port[p3]["id"],))
+            lab.agent(engine, heartbeat_seconds=120)
+            response, data = exchange(lab.agent_port, "GET", "/services")
+            listing = json.loads(data)
+            self.assertEqual(json.dumps(listing, separators=(",", ":"), ensure_ascii=False).encode(), data)
+            out.append(("listing", [norm(listing_view(entry)) for entry in listing]))
+            for entry in listing:
+                if entry["state"] == "running":
+                    self.assertEqual(request(lab.agent_port, "POST", "/services/stop",
+                                             {"id": entry["id"], "grace_s": 0})[0], 204)
+            kill_marked_fakes(lab)
+        return out
+
+    def test_create_errors_starts_retries_and_listing(self):
+        hemlock, rust = (dict((step[0], step[1:]) for step in self.run_engine(engine))
+                         for engine in ("hemlock", "rust"))
+        # Decided: Rust refuses a port another of its groups holds before
+        # launching (409); v0.9.7 launches a second group whose bind fails (502).
+        # The CP passes any non-2xx through, so both are a failed start.
+        self.assertEqual(hemlock.pop("duplicate-port")[0], 502)
+        self.assertEqual(rust.pop("duplicate-port"), (409, {"error": "port already has a running row"}))
+        # Decided: Rust refuses ports below 1024 (400); v0.9.7 launches and the bind fails.
+        self.assertEqual(hemlock.pop("low-port")[0], 502)
+        self.assertEqual(rust.pop("low-port"), (400, {"error": "service port must be in 1024–65535"}))
+        # Decided: logs stay under the data dir (v0.9.7 /tmp); the text names the stored path.
+        for runtime, prefix in ((hemlock, "/tmp/witchgrid-"), (rust, "<root>/state/witchgrid-")):
+            status, body = runtime.pop("died-silent")
+            self.assertEqual(status, 502)
+            self.assertRegex(body["error"], r"^spawn died immediately \(pid <pid> exited within 2\.0s\) "
+                             r"\(no log output captured at " + re.escape(prefix) + r"[0-9A-F]{32}\.log\)$")
+        # Decided: after a failed publication v0.9.7 leaves the group running
+        # without a row; Rust kills it. Both answer the same 400.
+        self.assertEqual(hemlock.pop("locked-group-running"), (True,))
+        self.assertEqual(rust.pop("locked-group-running"), (False,))
+        self.assertEqual(hemlock, rust)
+        self.assertEqual(rust["locked"], (400, {"error": "SQL execution error: database is locked"}))
+        self.assertEqual(rust["first"][0], 201)
+        self.assertEqual(rust["second"][0], 201)
+        self.assertEqual(rust["died-with-log"],
+                         (502, {"error": "spawn died immediately (pid <pid> exited within 2.0s); log tail:\n"
+                                         "dying on <port:p3>\nerr\n"}))
+        states = [(e["profile"], e["state"], e["alive"], e["device"], e["gpus"]) for e in rust["listing"][0]]
+        self.assertEqual(states, [("retry", "failed", False, "cpu", []),
+                                  ("fake-prof", "stopping", False, "gpu", [1, 0]),
+                                  ("fake-prof", "running", True, "cpu", [])])
+
+
 class EngineLaunchRelease(unittest.TestCase):
     def run_engine(self, engine):
         with fixture() as lab:
