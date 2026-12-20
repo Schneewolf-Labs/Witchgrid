@@ -6,6 +6,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -160,14 +161,16 @@ impl Fake {
                 let body = to_bytes(request.into_body(), 1 << 20).await.unwrap();
                 let mut state = state.lock().unwrap();
                 state.seen.push((
-                    method,
+                    method.clone(),
                     path.clone(),
                     auth,
                     String::from_utf8_lossy(&body).into_owned(),
                 ));
+                // A "METHOD /path" route wins over a bare "/path" one.
                 let (status, body) = state
                     .routes
-                    .get(&path)
+                    .get(&format!("{method} {path}"))
+                    .or_else(|| state.routes.get(&path))
                     .cloned()
                     .unwrap_or((404, "{\"error\":\"not found\"}".into()));
                 Response::builder()
@@ -924,4 +927,719 @@ async fn database_uses_release_pragmas_and_file_location() {
         .query_row("pragma synchronous", [], |r| r.get(0))
         .unwrap();
     assert_eq!(sync, 1);
+}
+
+// ── /v1/llama proxy, auto-spawn and readiness ─────────────────────────
+
+/// What a fake workload does with a request whose path is not a health path.
+#[derive(Clone)]
+enum Act {
+    /// Answer with this status, content type and body.
+    Json(u16, &'static str, String),
+    /// Send SSE headers, then each event after `delay`; with `die_after`,
+    /// close the connection before that event.
+    Sse {
+        events: Vec<String>,
+        delay: Duration,
+        die_after: Option<usize>,
+    },
+    /// Accept and say nothing until the client goes away.
+    Silent,
+}
+
+#[derive(Default)]
+struct WorkloadState {
+    requests: Vec<Vec<u8>>,
+    health_probes: usize,
+    /// When `/health` (and the other engine paths) start answering 200.
+    ready_at: Option<Instant>,
+    /// Set when a streamed write failed because the CP closed the socket.
+    send_failed_after: Option<usize>,
+}
+
+/// A raw-socket fake inference workload on loopback.
+#[derive(Clone)]
+struct Workload {
+    port: u16,
+    act: Arc<Mutex<Act>>,
+    state: Arc<Mutex<WorkloadState>>,
+}
+
+impl Workload {
+    async fn start(act: Act) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let w = Workload {
+            port,
+            act: Arc::new(Mutex::new(act)),
+            state: Arc::new(Mutex::new(WorkloadState::default())),
+        };
+        let server = w.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let w = server.clone();
+                tokio::spawn(async move { w.serve(socket).await });
+            }
+        });
+        w
+    }
+
+    async fn serve(&self, mut socket: TcpStream) {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end;
+            }
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+        let length = head
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
+        while raw.len() < head_end + 4 + length {
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+        if matches!(path.as_str(), "/health" | "/sdapi/v1/options" | "/ready-x") {
+            let ready = {
+                let mut state = self.state.lock().unwrap();
+                state.health_probes += 1;
+                state.ready_at.is_some_and(|at| Instant::now() >= at)
+            };
+            let reply: &[u8] = if ready {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}"
+            } else {
+                b"HTTP/1.1 503 X\r\nContent-Length: 7\r\n\r\nloading"
+            };
+            let _ = socket.write_all(reply).await;
+            return;
+        }
+        self.state.lock().unwrap().requests.push(raw);
+        let act = self.act.lock().unwrap().clone();
+        match act {
+            Act::Json(status, content_type, body) => {
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nX-Upstream: 1\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+            Act::Sse {
+                events,
+                delay,
+                die_after,
+            } => {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                    .await;
+                for (i, event) in events.iter().enumerate() {
+                    if die_after == Some(i) {
+                        return;
+                    }
+                    if socket.write_all(event.as_bytes()).await.is_err() {
+                        self.state.lock().unwrap().send_failed_after = Some(i);
+                        return;
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Act::Silent => {
+                let _ = socket.read(&mut chunk).await;
+            }
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .collect()
+    }
+
+    fn ready_in(&self, delay: Duration) {
+        self.state.lock().unwrap().ready_at = Some(Instant::now() + delay);
+    }
+
+    fn probes(&self) -> usize {
+        self.state.lock().unwrap().health_probes
+    }
+}
+
+/// Send a raw request and return the response head plus every body piece
+/// with its arrival time. The Rust CP streams with chunked framing, which
+/// is decoded here.
+async fn stream_call(port: u16, path: &str, body: &str) -> (String, Vec<(Duration, String)>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let started = Instant::now();
+    let mut raw = Vec::new();
+    let mut arrivals = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                arrivals.push((started.elapsed(), raw.len()));
+            }
+        }
+    }
+    let text = String::from_utf8(raw).unwrap();
+    let (head, mut rest) = text.split_once("\r\n\r\n").unwrap();
+    let head_len = head.len() + 4;
+    let mut pieces = Vec::new();
+    if head.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut offset = head_len;
+        while let Some((size, after)) = rest.split_once("\r\n") {
+            let size = usize::from_str_radix(size.trim(), 16).unwrap();
+            if size == 0 {
+                break;
+            }
+            offset += rest.len() - after.len();
+            let when = arrivals
+                .iter()
+                .find(|(_, len)| *len >= offset + size)
+                .map(|(t, _)| *t)
+                .unwrap();
+            pieces.push((when, after[..size].to_owned()));
+            offset += size + 2;
+            rest = &after[size + 2..];
+        }
+    } else if !rest.is_empty() {
+        pieces.push((arrivals.last().unwrap().0, rest.to_owned()));
+    }
+    (head.to_owned(), pieces)
+}
+
+fn header<'a>(reply: &'a Reply, name: &str) -> Option<&'a str> {
+    reply.headers.get(name).map(String::as_str)
+}
+
+async fn agent_with_listing(cp: &Cp, listing: Value) -> Fake {
+    let agent = Fake::start().await;
+    agent.set("GET /services", 200, listing.to_string());
+    agent.set("/port_check", 200, r#"{"available":true}"#);
+    assert_eq!(register(cp, "box", &agent.url()).await.status, 200);
+    agent
+}
+
+async fn create_profile(cp: &Cp, name: &str, profile: Value) {
+    let r = post(
+        cp.port,
+        "/api/profiles",
+        &json!({"name": name, "profile": profile}),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+}
+
+#[tokio::test]
+async fn llama_proxy_forwards_buffered_requests_to_the_running_service() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let work = Workload::start(Act::Json(201, "text/plain", "plain-text".into())).await;
+    let agent = agent_with_listing(
+        &cp,
+        json!([{"profile": "chat", "alive": false, "port": 1},
+               {"profile": "chat", "alive": true, "port": work.port}]),
+    )
+    .await;
+    exec(
+        &cp,
+        "insert into profile_aliases values ('lily', 'chat', 'x', 'x')",
+    );
+    let r = call(
+        cp.port,
+        "POST",
+        "/v1/llama/lily/v1/chat/completions?a=1&b=2",
+        &[("Authorization", "Bearer zz"), ("X-Custom", "y")],
+        r#"{"x":1}"#,
+    )
+    .await;
+    // Status and body pass through; the upstream content type does not.
+    assert_eq!((r.status, r.body.as_str()), (201, "plain-text"));
+    assert_eq!(header(&r, "content-type"), Some("application/json"));
+    assert_eq!(header(&r, "x-upstream"), None);
+    let seen = work.requests();
+    assert_eq!(
+        seen[0],
+        "POST /v1/chat/completions?a=1&b=2 HTTP/1.1\r\nPragma: no-cache\r\nCache-Control: no-cache\r\n\
+         Host: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nconnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"x\":1}"
+    );
+    // No body, no length; a bare profile maps to "/".
+    let r = call(cp.port, "GET", "/v1/llama/chat", &[], "").await;
+    assert_eq!(r.status, 201);
+    assert!(work.requests()[1].starts_with("GET / HTTP/1.1\r\n"));
+    assert!(!work.requests()[1].contains("Content-Length"));
+    // A query without a slash stays part of the profile name.
+    let r = call(cp.port, "GET", "/v1/llama/chat?x=1", &[], "").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            503,
+            json!({"error": "no agent advertises profile: chat?x=1"})
+        )
+    );
+    for path in ["/v1/llama/", "/v1/llama//x"] {
+        let r = call(cp.port, "DELETE", path, &[], "").await;
+        assert_eq!(
+            (r.status, r.json()),
+            (
+                400,
+                json!({"error": "profile required: /v1/llama/{profile}/{path}"})
+            )
+        );
+    }
+    // Bodies end at the first NUL, as Hemlock strings do.
+    work.act
+        .lock()
+        .unwrap()
+        .clone_from(&Act::Json(200, "application/json", "abc\0def".into()));
+    let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "abc"));
+    // One listing per request that named a profile.
+    assert_eq!(agent.seen("/services").len(), 4);
+}
+
+#[tokio::test]
+async fn upstream_without_response_headers_fails_at_the_deadline() {
+    // The proxy uses a 20 s deadline (measured v0.9.7 behavior); the client
+    // primitive is exercised here with a short one.
+    let work = Workload::start(Act::Silent).await;
+    let url = format!("http://127.0.0.1:{}/c", work.port);
+    let started = Instant::now();
+    let result = witchgrid_rust_cp::client::open_upstream(
+        &url,
+        "POST /c HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+        b"",
+        "POST",
+        Duration::from_millis(300),
+    )
+    .await;
+    assert!(result.is_err());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(3),
+        "{elapsed:?}"
+    );
+    assert_eq!(
+        witchgrid_rust_cp::llama::UPSTREAM_HEADERS,
+        Duration::from_secs(20)
+    );
+    assert_eq!(
+        witchgrid_rust_cp::llama::STREAM_IDLE,
+        Duration::from_secs(60)
+    );
+}
+
+#[tokio::test]
+async fn llama_proxy_reports_unreachable_workloads_and_spawn_errors() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = closed.local_addr().unwrap().port();
+    let agent = agent_with_listing(
+        &cp,
+        json!([{"profile": "chat", "alive": true, "port": dead},
+               {"profile": "odd", "alive": true, "port": "abc"}]),
+    )
+    .await;
+    // Closing the listener leaves the advertised port refusing connections.
+    drop(closed);
+    let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}").await;
+    assert_eq!(r.status, 502);
+    assert_eq!(
+        r.json(),
+        json!({"error": format!(
+            "llama-server unreachable at http://127.0.0.1:{dead}/x: HTTP request failed or timed out")})
+    );
+    let r = call(
+        cp.port,
+        "POST",
+        "/v1/llama/chat/x",
+        &[],
+        r#"{"stream":true}"#,
+    )
+    .await;
+    assert_eq!(
+        (
+            r.status,
+            r.json()["error"]
+                .as_str()
+                .unwrap()
+                .ends_with("Streaming HTTP connection failed or timed out")
+        ),
+        (502, true)
+    );
+    let r = call(cp.port, "POST", "/v1/llama/odd/x", &[], "{}").await;
+    assert_eq!(r.status, 502);
+    assert!(r.body.contains("http://127.0.0.1:abc/x"));
+    // The seeded chat-mahou names a catalog alias nobody has: the 503
+    // carries the release's hunt hints.
+    let r = call(cp.port, "POST", "/v1/llama/chat-mahou/x", &[], "{}").await;
+    assert_eq!(r.status, 503);
+    let body = r.json();
+    assert_eq!(body["alias"], "mahou-1.5-mistral-nemo-12b.q5_k_m");
+    assert_eq!(body["known_sources"]["peer"], json!([]));
+    assert_eq!(body["known_sources"]["hf"][0]["profile"], "chat-mahou");
+    assert!(
+        body["hint"]
+            .as_str()
+            .unwrap()
+            .starts_with("POST /models/distribute")
+    );
+    // An agent refusing the spawn is passed through.
+    create_profile(
+        &cp,
+        "dm",
+        json!({"binary": "llama-server", "intent": {"gpu_layers": 0}, "context": 512,
+               "kv_type": "f16", "default_port": 18080, "default_model": "/nonexistent.gguf"}),
+    )
+    .await;
+    let r = call(cp.port, "POST", "/v1/llama/dm/x", &[], "{}").await;
+    assert_eq!(r.status, 422);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("CP cannot read model file")
+    );
+    assert!(
+        agent
+            .state
+            .lock()
+            .unwrap()
+            .seen
+            .iter()
+            .all(|(m, p, _, _)| m == "GET" && p == "/services")
+    );
+}
+
+#[tokio::test]
+async fn llama_proxy_streams_sse_chunks_as_they_arrive() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let events: Vec<String> = (0..4).map(|i| format!("data: {{\"i\":{i}}}\n\n")).collect();
+    let work = Workload::start(Act::Sse {
+        events: events.clone(),
+        delay: Duration::from_millis(300),
+        die_after: None,
+    })
+    .await;
+    agent_with_listing(
+        &cp,
+        json!([{"profile": "chat", "alive": true, "port": work.port}]),
+    )
+    .await;
+    let (head, pieces) =
+        stream_call(cp.port, "/v1/llama/chat/completion", r#"{"stream":true}"#).await;
+    let head = head.to_lowercase();
+    assert!(head.starts_with("http/1.1 200"));
+    assert!(head.contains("content-type: text/event-stream"));
+    assert!(head.contains("cache-control: no-cache"));
+    assert!(head.contains("connection: close"));
+    assert!(!head.contains("content-length"));
+    let texts: Vec<&str> = pieces.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts.concat(), events.concat());
+    // Flushed as produced: the first event arrives long before the last.
+    let first = pieces.first().unwrap().0;
+    let last = pieces.last().unwrap().0;
+    assert!(first < Duration::from_millis(250), "{first:?}");
+    assert!(last - first >= Duration::from_millis(700), "{pieces:?}");
+    let request = &work.requests()[0];
+    assert!(request.contains(
+        "connection: close\r\nUser-Agent: hemlock/1.0\r\nAccept: text/event-stream, application/json, */*\r\n\
+         Content-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"stream\":true}"
+    ));
+
+    // An upstream that dies mid-stream ends the body after what it sent.
+    work.act.lock().unwrap().clone_from(&Act::Sse {
+        events: events.clone(),
+        delay: Duration::from_millis(100),
+        die_after: Some(2),
+    });
+    let (_, pieces) = stream_call(cp.port, "/v1/llama/chat/completion", r#"{"stream":true}"#).await;
+    let texts: Vec<&str> = pieces.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts.concat(), events[..2].concat());
+
+    // A non-SSE answer to a stream request keeps its status, labelled SSE.
+    work.act.lock().unwrap().clone_from(&Act::Json(
+        400,
+        "application/json",
+        r#"{"error":"bad"}"#.into(),
+    ));
+    let (head, pieces) =
+        stream_call(cp.port, "/v1/llama/chat/completion", r#"{"stream":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 400"));
+    assert!(
+        head.to_lowercase()
+            .contains("content-type: text/event-stream")
+    );
+    assert_eq!(pieces[0].1, r#"{"error":"bad"}"#);
+}
+
+#[tokio::test]
+async fn llama_proxy_closes_the_upstream_when_the_client_disconnects() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let work = Workload::start(Act::Sse {
+        events: (0..80).map(|i| format!("data: {i}\n\n")).collect(),
+        delay: Duration::from_millis(100),
+        die_after: None,
+    })
+    .await;
+    agent_with_listing(
+        &cp,
+        json!([{"profile": "chat", "alive": true, "port": work.port}]),
+    )
+    .await;
+    let mut stream = TcpStream::connect(("127.0.0.1", cp.port)).await.unwrap();
+    let body = r#"{"stream":true}"#;
+    stream
+        .write_all(
+            format!(
+                "POST /v1/llama/chat/c HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut first = [0u8; 1024];
+    assert!(stream.read(&mut first).await.unwrap() > 0);
+    drop(stream);
+    let started = Instant::now();
+    while work.state.lock().unwrap().send_failed_after.is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "upstream kept streaming"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(work.state.lock().unwrap().send_failed_after.unwrap() < 40);
+}
+
+#[tokio::test]
+async fn llama_proxy_auto_spawns_and_waits_for_readiness() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let work = Workload::start(Act::Json(
+        200,
+        "application/json",
+        r#"{"answer":42}"#.into(),
+    ))
+    .await;
+    let agent = Fake::start().await;
+    agent.set("GET /services", 200, "[]");
+    agent.set("/port_check", 200, r#"{"available":true}"#);
+    agent.set(
+        "POST /services",
+        200,
+        format!(r#"{{"id":"svc-1","port":{}}}"#, work.port),
+    );
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": "box", "hostname": "box", "agent_url": agent.url(),
+                "hardware": {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000}]},
+                "models": [{"alias": "m7", "path": "/models/m7.gguf", "size_mb": 5000,
+                            "architecture": "llama", "n_layers": 32, "n_heads": 32,
+                            "n_kv_heads": 8, "embedding_length": 4096}],
+                "local_services": [{"name": "voice", "port": work.port,
+                                    "health_path": "/ready-x", "startup_timeout_s": 2}]}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let base = json!({"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99},
+                      "context": 8192, "kv_type": "f16", "default_port": work.port,
+                      "model_alias": "m7"});
+    create_profile(&cp, "chat", base.clone()).await;
+    let mut pinned = base.clone();
+    pinned["pin"] = json!({"node_id": "box", "gpus": [0], "port": work.port});
+    create_profile(&cp, "pinned", pinned).await;
+    create_profile(
+        &cp,
+        "voice",
+        json!({"binary": "local", "local_service": "voice"}),
+    )
+    .await;
+
+    // Normal placement: spawn, then poll /health once a second until 200.
+    work.ready_in(Duration::from_millis(1500));
+    let started = Instant::now();
+    let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}").await;
+    assert_eq!((r.status, r.json()), (200, json!({"answer": 42})));
+    assert!(started.elapsed() >= Duration::from_millis(1500));
+    assert_eq!(work.probes(), 3);
+    let spawned = agent.seen("/services");
+    let spawn: Value = serde_json::from_str(&spawned.last().unwrap().1).unwrap();
+    assert_eq!(spawn["profile_name"], "chat");
+    assert_eq!(spawn["model"], "/models/m7.gguf");
+    assert_eq!(spawn["port"], work.port);
+    assert_eq!(spawn["gpus"], json!([0]));
+    assert_eq!(spawn["tensor_split"], Value::Null);
+    assert_eq!(spawn["profile"]["__name"], "chat");
+
+    // Pinned: POST /services semantics; the port comes from the agent reply.
+    let r = call(cp.port, "POST", "/v1/llama/pinned/x", &[], "{}").await;
+    assert_eq!(r.status, 200);
+    let spawn: Value = serde_json::from_str(&agent.seen("/services").last().unwrap().1).unwrap();
+    assert_eq!(spawn["profile_name"], "pinned");
+
+    // Local: the declared health path and startup timeout decide.
+    work.state.lock().unwrap().ready_at = None;
+    let before = work.probes();
+    let started = Instant::now();
+    let r = call(cp.port, "POST", "/v1/llama/voice/x", &[], "{}").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            503,
+            json!({"error": "auto-spawned local service did not become ready in 2s"})
+        )
+    );
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert_eq!(work.probes() - before, 2);
+    let spawn: Value = serde_json::from_str(&agent.seen("/services").last().unwrap().1).unwrap();
+    assert_eq!(
+        (spawn["model"].clone(), spawn["gpus"].clone()),
+        (json!("local:voice"), json!([]))
+    );
+
+    // The agent refusing a spawn is passed through untouched.
+    agent.set("POST /services", 409, r#"{"error": "port busy"}"#);
+    let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}").await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (409, r#"{"error": "port busy"}"#)
+    );
+}
+
+#[tokio::test]
+async fn llama_proxy_concurrent_cold_starts_both_spawn() {
+    // v0.9.7 does not coalesce cold starts: two requests that find no
+    // service each place and spawn (reproduced release defect).
+    let cp = start_cp(AuthConfig::default()).await;
+    let work = Workload::start(Act::Json(200, "application/json", "{}".into())).await;
+    let agent = Fake::start().await;
+    agent.set("GET /services", 200, "[]");
+    agent.set("/port_check", 200, r#"{"available":true}"#);
+    agent.set("POST /services", 200, r#"{"id":"svc"}"#);
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": "box", "hostname": "box", "agent_url": agent.url(),
+                "hardware": {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000}]},
+                "models": [{"alias": "m7", "path": "/models/m7.gguf", "size_mb": 5000,
+                            "architecture": "llama", "n_layers": 32, "n_heads": 32,
+                            "n_kv_heads": 8, "embedding_length": 4096}]}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    create_profile(
+        &cp,
+        "chat",
+        json!({"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99},
+               "context": 8192, "kv_type": "f16", "default_port": work.port,
+               "model_alias": "m7"}),
+    )
+    .await;
+    work.ready_in(Duration::from_millis(1200));
+    let (a, b) = tokio::join!(
+        call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}"),
+        call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}"),
+    );
+    assert_eq!((a.status, b.status), (200, 200));
+    let spawns = agent
+        .state
+        .lock()
+        .unwrap()
+        .seen
+        .iter()
+        .filter(|(m, p, _, _)| m == "POST" && p == "/services")
+        .count();
+    assert_eq!(spawns, 2);
+}
+
+#[tokio::test]
+async fn llama_proxy_inference_auth_tier() {
+    let work = Workload::start(Act::Json(200, "application/json", "{}".into())).await;
+    for protect in [false, true] {
+        let cp = start_cp(AuthConfig {
+            shared_secret: "sek".into(),
+            protect_inference: protect,
+            ..AuthConfig::default()
+        })
+        .await;
+        let agent = Fake::start().await;
+        agent.set(
+            "GET /services",
+            200,
+            json!([{"profile": "chat", "alive": true, "port": work.port}]).to_string(),
+        );
+        let r = call(
+            cp.port,
+            "POST",
+            "/register",
+            &[("Authorization", "Bearer sek")],
+            &json!({"node_id": "box", "hostname": "box", "agent_url": agent.url()}).to_string(),
+        )
+        .await;
+        assert_eq!(r.status, 200);
+        let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}").await;
+        assert_eq!(r.status, if protect { 401 } else { 200 });
+        let r = call(
+            cp.port,
+            "POST",
+            "/v1/llama/chat/x",
+            &[("Authorization", "Bearer sek")],
+            "{}",
+        )
+        .await;
+        assert_eq!(r.status, 200);
+        // The body token also passes, and is forwarded upstream as sent.
+        let r = call(
+            cp.port,
+            "POST",
+            "/v1/llama/chat/x",
+            &[],
+            r#"{"_auth_token":"sek"}"#,
+        )
+        .await;
+        assert_eq!(r.status, 200);
+        assert!(
+            work.requests()
+                .last()
+                .unwrap()
+                .ends_with(r#"{"_auth_token":"sek"}"#)
+        );
+        // The CP's own bearer goes to the agent, never to the workload.
+        assert!(
+            agent
+                .seen("/services")
+                .iter()
+                .all(|(auth, _)| auth.as_deref() == Some("Bearer sek"))
+        );
+    }
+    assert!(
+        work.requests()
+            .iter()
+            .all(|r| !r.to_lowercase().contains("authorization"))
+    );
 }

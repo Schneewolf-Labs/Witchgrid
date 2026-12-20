@@ -1345,6 +1345,506 @@ class Database(unittest.TestCase):
         self.check_handoff("hemlock", "rust")
 
 
+class RawWorkload:
+    """A fake inference workload on a raw socket, so the exact upstream
+    request bytes and the response framing and timing are under control.
+    `act(path, request_bytes, conn)` answers non-health requests; health
+    paths answer 200 once `ready_at` (monotonic) has passed, else 503."""
+
+    def __init__(self, name, health=("/health", "/sdapi/v1/options", "/", "/ready-x")):
+        self.name = name
+        self.health = health
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(32)
+        self.port = self.sock.getsockname()[1]
+        self.lock = threading.Lock()
+        self.requests = []
+        self.probes = 0
+        self.ready_at = None
+        self.act = json_act(200, b'{"answer":42}')
+        self.events = []
+        self.closed = False
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.one, args=(conn,), daemon=True).start()
+
+    def one(self, conn):
+        conn.settimeout(30)
+        data = b""
+        try:
+            while b"\r\n\r\n" not in data:
+                piece = conn.recv(65536)
+                if not piece:
+                    return
+                data += piece
+            head, _, rest = data.partition(b"\r\n\r\n")
+            length = 0
+            for line in head.split(b"\r\n")[1:]:
+                key, _, value = line.partition(b":")
+                if key.strip().lower() == b"content-length":
+                    length = int(value)
+            while len(rest) < length:
+                piece = conn.recv(65536)
+                if not piece:
+                    break
+                rest += piece
+            path = head.split(b" ")[1].decode()
+            if path in self.health:
+                with self.lock:
+                    self.probes += 1
+                    ready = self.ready_at is not None and time.monotonic() >= self.ready_at
+                send(conn, 200 if ready else 503, b'{"status":"ok"}' if ready else b'{"error":"Loading model"}')
+                return
+            with self.lock:
+                self.requests.append(head + b"\r\n\r\n" + rest)
+                act = self.act
+            act(self, conn)
+        except OSError as exc:
+            with self.lock:
+                self.events.append(f"socket error: {exc.__class__.__name__}")
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def ready_in(self, seconds):
+        with self.lock:
+            self.ready_at = None if seconds is None else time.monotonic() + seconds
+            self.probes = 0
+
+    def seen(self):
+        with self.lock:
+            return [r.decode("utf-8", "backslashreplace") for r in self.requests]
+
+    def close(self):
+        self.closed = True
+        with contextlib.suppress(OSError):
+            self.sock.close()
+
+
+def send(conn, status, body, content_type=b"application/json", extra=b""):
+    conn.sendall(b"HTTP/1.1 %d X\r\nContent-Type: %s\r\nContent-Length: %d\r\n%sConnection: close\r\n\r\n"
+                 % (status, content_type, len(body), extra) + body)
+
+
+def json_act(status, body, content_type=b"application/json", extra=b""):
+    return lambda w, conn: send(conn, status, body, content_type, extra)
+
+
+def raw_act(data):
+    return lambda w, conn: conn.sendall(data)
+
+
+def sse_act(events, delay, *, chunked=False, die_after=None, record=None):
+    def act(w, conn):
+        te = b"Transfer-Encoding: chunked\r\n" if chunked else b""
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n%s\r\n" % te)
+        sent = 0
+        try:
+            for index, event in enumerate(events):
+                if die_after is not None and index == die_after:
+                    conn.shutdown(socket.SHUT_RDWR)
+                    return
+                frame = b"%x\r\n%s\r\n" % (len(event), event) if chunked else event
+                conn.sendall(frame)
+                sent += 1
+                time.sleep(delay)
+            if chunked:
+                conn.sendall(b"0\r\n\r\n")
+            if record is not None:
+                record.append("upstream drained every event")
+        except OSError:
+            if record is not None:
+                record.append("upstream closed by the CP" if sent < len(events) else "late error")
+    return act
+
+
+def workload(l, name, **options):
+    w = RawWorkload(name, **options)
+    l.fakes.append(w)
+    l.names[w.port] = name
+    return w
+
+
+def raw_exchange(port, method, path, body=b"", headers=b"", *, timeout=120):
+    """Send one request and return (status, headers, framing, pieces): the
+    decoded body as (arrival seconds, bytes) pieces."""
+    sock = socket.create_connection(("127.0.0.1", port))
+    sock.settimeout(timeout)
+    if isinstance(body, str):
+        body = body.encode()
+    sock.sendall(b"%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n"
+                 % (method.encode(), path.encode(), headers, len(body)) + body)
+    started = time.monotonic()
+    raw, arrivals = b"", []
+    while True:
+        piece = sock.recv(65536)
+        if not piece:
+            break
+        raw += piece
+        arrivals.append((time.monotonic() - started, len(raw)))
+    sock.close()
+    head, _, rest = raw.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split(" ")[1])
+    response_headers = {}
+    for line in lines[1:]:
+        key, _, value = line.partition(":")
+        response_headers[key.strip().lower()] = value.strip()
+    offset = len(head) + 4
+
+    def when(end):
+        return next(t for t, total in arrivals if total >= end)
+    pieces = []
+    if "chunked" in response_headers.get("transfer-encoding", ""):
+        framing = "chunked"
+        while rest:
+            size_line, _, after = rest.partition(b"\r\n")
+            size = int(size_line, 16)
+            offset += len(size_line) + 2
+            if size == 0:
+                break
+            pieces.append((when(offset + size), after[:size]))
+            offset += size + 2
+            rest = after[size + 2:]
+    elif "content-length" in response_headers:
+        framing = "length"
+        if rest:
+            pieces.append((when(offset + len(rest)), rest))
+    else:
+        framing = "close"
+        previous = offset
+        for t, total in arrivals:
+            if total > previous:
+                pieces.append((t, raw[previous:total]))
+                previous = total
+    return status, response_headers, framing, pieces
+
+
+LLAMA_HEADERS = ("content-type", "www-authenticate", "connection", "cache-control")
+
+
+def llama_step(l, method, path, body=b"", headers=b""):
+    status, response_headers, framing, pieces = raw_exchange(l.port, method, path, body, headers)
+    data = b"".join(p for _, p in pieces)
+    try:
+        parsed = l.normalize(json.loads(data)) if data else None
+    except ValueError:
+        parsed = {"<raw>": data.decode("utf-8", "backslashreplace")}
+    return {"request": f"{method} {path}", "status": status,
+            "headers": {k: response_headers[k] for k in LLAMA_HEADERS if k in response_headers},
+            "body": parsed}
+
+
+def sse_events(pieces):
+    """Split a streamed body into SSE events with the arrival time of each."""
+    events, buffer = [], b""
+    for t, piece in pieces:
+        buffer += piece
+        while b"\n\n" in buffer:
+            event, _, buffer = buffer.partition(b"\n\n")
+            events.append((t, event.decode("utf-8", "backslashreplace")))
+    if buffer:
+        events.append((pieces[-1][0], buffer.decode("utf-8", "backslashreplace")))
+    return events
+
+
+def upstream_log(l, w):
+    return {"upstream": [l.normalize(r) for r in w.seen()]}
+
+
+def llama_fleet(l, *, env=None, headers=None):
+    """One GPU node whose agent lists no services, with a catalog alias, a
+    local declaration and a shared-LoRA server, and profiles for every
+    auto-spawn branch. The workload `work` is every profile's port."""
+    l.start(**(env or {}))
+    agent = l.fake("agent")
+    work = workload(l, "work")
+    agent.answer("/port_check", port_check)
+    agent.set("/services", 200, [shared_server()], method="GET")
+    agent.set("/services", 200, {"id": "svc-new", "port": work.port}, method="POST")
+    l.call("POST", "/register", register_body(
+        "gpu1", agent.url,
+        hardware={"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000}]},
+        models=[catalog_entry("m7", "/models/m7.gguf", 5000)],
+        local_services=[{"name": "voice", "port": work.port, "health_path": "/ready-x",
+                         "startup_timeout_s": 2}]), headers)
+    base = {"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99}, "context": 8192,
+            "kv_type": "f16", "default_port": work.port, "model_alias": "m7"}
+    profiles = {
+        "chat": base,
+        "img": dict(base, binary="sd-server"),
+        "stt": dict(base, binary="whisper-server"),
+        "devcpu": dict(base, default_device="cpu"),
+        "pinned": dict(base, pin={"node_id": "gpu1", "gpus": [0], "port": work.port}),
+        "pinned-dead": dict(base, pin={"node_id": "ghost", "gpus": [0]}),
+        "voice": {"binary": "local", "local_service": "voice"},
+        "pinvoice": {"binary": "local", "local_service": "voice", "pin": {"node_id": "gpu1", "gpus": []}},
+        "nolocal": {"binary": "local", "local_service": "nothere"},
+        "shared-a": {"binary": "llama-server", "share_group": "grp", "lora": "/l/a.gguf",
+                     "intent": {"context": 8192, "parallel_slots": 1}, "context": 8192, "kv_type": "f16",
+                     "default_port": work.port, "model_alias": "m7"},
+        "nomodel": {"binary": "llama-server", "context": 512, "kv_type": "f16", "default_port": work.port},
+        "elsewhere": dict(base, model_alias="nowhere", hf_source={"repo": "org/r", "file": "f.gguf"}),
+        "missing": {"binary": "llama-server", "intent": {"gpu_layers": 0}, "context": 512, "kv_type": "f16",
+                    "default_port": work.port, "default_model": "/nonexistent/m.gguf"},
+    }
+    for name, profile in profiles.items():
+        l.call("POST", "/api/profiles", {"name": name, "profile": profile}, headers)
+    l.call("PUT", "/api/profile-aliases", {"alias_name": "lily", "target_profile": "chat"}, headers)
+    return agent, work
+
+
+class LlamaProxy(Differential):
+    """`/v1/llama/{profile}/{suffix}`: routing, forwarding, streaming,
+    auto-spawn, readiness and auth against the v0.9.7 binary."""
+
+    def test_existing_service_buffered_forwarding(self):
+        def scenario(l, _):
+            l.start()
+            agent = l.fake("agent")
+            # Nothing is a health path here, so "/" is forwarded like any suffix.
+            work = workload(l, "work", health=())
+            agent.set("/services", 200, [{"profile": "chat", "alive": False, "port": 1},
+                                         {"profile": "chat", "alive": True, "port": work.port}])
+            steps = [l.call("POST", "/register", register_body("box", agent.url))]
+            l.execute("insert into profile_aliases values ('lily', 'chat', 'x', 'x')")
+            work.act = json_act(201, b"plain-text", b"text/plain", b"X-Upstream: 1\r\n")
+            steps.append(llama_step(l, "POST", "/v1/llama/lily/v1/chat/completions?a=1&b=2", b'{"x":1}',
+                                    b"Authorization: Bearer zz\r\nX-Custom: y\r\nAccept: text/foo\r\n"))
+            steps.append(llama_step(l, "GET", "/v1/llama/chat"))
+            steps.append(llama_step(l, "DELETE", "/v1/llama/chat/", b"not json"))
+            steps.append(llama_step(l, "PATCH", "/v1/llama/chat/x", b'{"a":1}'))
+            for path in ("/v1/llama/", "/v1/llama//x", "/v1/llama/chat?x=1", "/v1/llama/ghost/x"):
+                steps.append(llama_step(l, "POST", path, b"{}"))
+            for name, act in (
+                ("204", json_act(204, b"")),
+                ("chunked", raw_act(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                    b"Transfer-Encoding: chunked\r\n\r\n3\r\n{\"a\r\n4\r\n\":1}\r\n0\r\n\r\n")),
+                ("close-delimited", raw_act(b"HTTP/1.1 500 Boom\r\nContent-Type: text/html\r\n\r\n<b>x</b>")),
+                ("truncated", raw_act(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")),
+                ("nul", json_act(200, b"abc\x00def")),
+                ("utf8", json_act(200, "é✓".encode())),
+                ("not-utf8", json_act(200, b"\xff\xfe")),
+            ):
+                work.act = act
+                step = llama_step(l, "POST", "/v1/llama/chat/x", b'{"stream":false,"t":"\xc3\xa9"}')
+                step["case"] = name
+                steps.append(step)
+            # Request bodies end at the first NUL; other bytes pass as sent.
+            work.act = json_act(200, b"{}")
+            steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b'{"a":"b\x00c"}'))
+            steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b'{"a":"\xff\xfe"}'))
+            steps.append(upstream_log(l, work))
+            steps.append(agent_logs(l, agent))
+            return steps
+        self.run_both(scenario)
+
+    def test_unreachable_workloads_and_listing_shapes(self):
+        def scenario(l, _):
+            l.start()
+            agent = l.fake("agent")
+            dead = available_port()
+            l.names[dead] = "dead"
+            silent = workload(l, "silent")
+            silent.act = raw_act(b"")
+            agent.set("/services", 200, [
+                {"profile": "chat", "alive": True, "port": dead},
+                {"profile": "odd", "alive": True, "port": "abc"},
+                {"profile": "nul", "alive": True, "port": None},
+                {"profile": "hangup", "alive": True, "port": silent.port},
+                {"profile": "truthy", "alive": 1, "port": dead},
+            ])
+            steps = [l.call("POST", "/register", register_body("box", agent.url))]
+            for path in ("/v1/llama/chat/x", "/v1/llama/odd/x", "/v1/llama/nul/x", "/v1/llama/hangup/x",
+                         "/v1/llama/truthy/x"):
+                for body in (b"{}", b'{"stream":true}'):
+                    steps.append(llama_step(l, "POST", path, body))
+            steps.append(agent_logs(l, agent))
+            return steps
+        self.run_both(scenario)
+
+    def test_sse_streaming_order_framing_and_disconnect(self):
+        events = [b'data: {"i":%d}\n\n' % i for i in range(4)]
+
+        def scenario(l, extra):
+            l.start()
+            agent = l.fake("agent")
+            work = workload(l, "work")
+            agent.set("/services", 200, [{"profile": "chat", "alive": True, "port": work.port}])
+            steps = [l.call("POST", "/register", register_body("box", agent.url))]
+            framings = []
+            for name, act in (
+                ("close-delimited", sse_act(events, 0.4)),
+                ("chunked", sse_act(events, 0.4, chunked=True)),
+                ("dies", sse_act(events, 0.2, die_after=2)),
+                ("chunked-dies", sse_act(events, 0.2, chunked=True, die_after=2)),
+                ("json-400", json_act(400, b'{"error":"bad"}', extra=b"X-Upstream: 1\r\n")),
+                ("204", json_act(204, b"")),
+                ("binary", raw_act(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                                   b"data: a\x00b\xff\n\n")),
+                ("no-response", raw_act(b"")),
+            ):
+                work.act = act
+                status, response_headers, framing, pieces = raw_exchange(
+                    l.port, "POST", "/v1/llama/chat/completion", b'{"stream":true}')
+                if name in ("close-delimited", "chunked"):
+                    framings.append(framing)
+                received = sse_events(pieces)
+                # Flushed as produced: with 0.4 s between events the last
+                # one arrives at least ~1.2 s after the first.
+                flushed = None
+                if name in ("close-delimited", "chunked"):
+                    flushed = received[-1][0] - received[0][0] >= 1.0 and received[0][0] < 0.3
+                body = b"".join(p for _, p in pieces)
+                if response_headers.get("content-type") == "application/json":
+                    events_out = l.normalize(json.loads(body))
+                else:
+                    events_out = [e for _, e in received]
+                steps.append({"case": name, "status": status,
+                              "headers": {k: response_headers[k] for k in LLAMA_HEADERS
+                                          if k in response_headers},
+                              "events": events_out, "flushed": flushed})
+            steps.append(upstream_log(l, work))
+            extra["framing"] = sorted(set(framings))
+            # Client disconnect mid-stream: what happens to the upstream.
+            record = []
+            work.act = sse_act([b"data: %d\n\n" % i for i in range(40)], 0.1, record=record)
+            sock = socket.create_connection(("127.0.0.1", l.port))
+            sock.sendall(b"POST /v1/llama/chat/c HTTP/1.1\r\nHost: x\r\nContent-Length: 15\r\n\r\n"
+                         b'{"stream":true}')
+            sock.settimeout(10)
+            assert sock.recv(4096)
+            sock.close()
+            deadline(lambda: record, limit=15)
+            extra["disconnect"] = record[0]
+            return steps
+        _, extras = self.run_both(scenario)
+        # Observed difference 15 (framing): the release delimits the stream by
+        # closing the connection; hyper uses chunked transfer coding. Clients
+        # see the same bytes in the same order.
+        self.assertEqual(extras["hemlock"]["framing"], ["close"])
+        self.assertEqual(extras["rust"]["framing"], ["chunked"])
+        # Observed difference 16 (safety): when the client goes away the
+        # release keeps reading the upstream to the end (a workload keeps
+        # generating for nobody); Rust closes the upstream connection.
+        self.assertEqual(extras["hemlock"]["disconnect"], "upstream drained every event")
+        self.assertEqual(extras["rust"]["disconnect"], "upstream closed by the CP")
+
+    def test_auto_spawn_branches_and_readiness(self):
+        def scenario(l, _):
+            agent, work = llama_fleet(l)
+            steps = []
+
+            def timed(path, *, ready_in=None, case=None):
+                work.ready_in(ready_in)
+                started = time.monotonic()
+                step = llama_step(l, "POST", path, b'{"q":1}')
+                elapsed = time.monotonic() - started
+                step.update(case=case or path, probes=work.probes,
+                            waited_s=round(elapsed) if elapsed >= 0.8 else 0)
+                return step
+            # Cold start through an alias: catalog placement, then /health
+            # every second until 200.
+            steps.append(timed("/v1/llama/lily/v1/chat/completions", ready_in=1.5))
+            steps.append(timed("/v1/llama/img/x", ready_in=0.5))
+            steps.append(timed("/v1/llama/stt/x", ready_in=0))
+            steps.append(timed("/v1/llama/devcpu/x", ready_in=0))
+            steps.append(timed("/v1/llama/pinned/x", ready_in=0))
+            steps.append(timed("/v1/llama/pinned-dead/x", ready_in=0))
+            steps.append(timed("/v1/llama/voice/x", ready_in=0))
+            steps.append(timed("/v1/llama/nolocal/x", ready_in=0))
+            steps.append(timed("/v1/llama/shared-a/x", ready_in=0))
+            steps.append(timed("/v1/llama/nomodel/x", ready_in=0))
+            steps.append(timed("/v1/llama/elsewhere/x", ready_in=0))
+            steps.append(timed("/v1/llama/missing/x", ready_in=0))
+            # Never ready: the local declaration's 2 s budget, pinned or not.
+            steps.append(timed("/v1/llama/voice/x", case="voice never ready"))
+            steps.append(timed("/v1/llama/pinvoice/x", case="pinvoice never ready"))
+            # The agent refusing or garbling a spawn.
+            agent.set("/services", 409, {"error": "port busy"}, method="POST")
+            steps.append(timed("/v1/llama/chat/x", ready_in=0, case="refused"))
+            steps.append(timed("/v1/llama/pinned/x", ready_in=0, case="refused pinned"))
+            agent.set("/services", 200, {"id": "svc"}, method="POST")
+            steps.append(timed("/v1/llama/pinned/x", ready_in=0, case="pinned reply without port"))
+            steps.append(upstream_log(l, work))
+            steps.append(agent_logs(l, agent))
+            return steps
+        self.run_both(scenario)
+
+    def test_auto_spawn_never_ready_uses_the_60_second_budget(self):
+        def scenario(l, _):
+            agent, work = llama_fleet(l)
+            work.ready_in(None)
+            started = time.monotonic()
+            step = llama_step(l, "POST", "/v1/llama/chat/x", b"{}")
+            elapsed = time.monotonic() - started
+            step.update(probes=work.probes, waited_60s=59 <= elapsed < 66)
+            return [step, upstream_log(l, work), agent_logs(l, agent)]
+        self.run_both(scenario)
+
+    def test_concurrent_cold_start_spawns_twice(self):
+        """Reproduced release defect: v0.9.7 does not coalesce cold starts."""
+        def scenario(l, _):
+            agent, work = llama_fleet(l)
+            agent.set("/services", 200, [], method="GET")
+            spawned = []
+            both = threading.Event()
+
+            def spawn(body):
+                with agent.server.lock:
+                    spawned.append(json.loads(body))
+                    if len(spawned) >= 2:
+                        both.set()
+                both.wait(5)
+                return 200, {"id": f"svc-{len(spawned)}", "port": work.port}
+            agent.answer("/services", spawn, method="POST")
+            work.ready_in(1.5)
+            results = [None, None]
+
+            def one(i):
+                results[i] = llama_step(l, "POST", "/v1/llama/chat/x", b"{}")
+            threads = [threading.Thread(target=one, args=(i,)) for i in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(60)
+            spawns = [l.normalize(s) for s in spawned]
+            return [results[0], results[1], {"spawn_count": len(spawns), "spawns": spawns}]
+        self.run_both(scenario)
+
+    def test_inference_auth_tier(self):
+        def scenario(l, _):
+            steps = []
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            agent, work = llama_fleet(l, env={"WITCHGRID_SHARED_SECRET": SECRET}, headers=bearer)
+            agent.set("/services", 200, [{"profile": "chat", "alive": True, "port": work.port}], method="GET")
+            for env in ({"WITCHGRID_SHARED_SECRET": SECRET},
+                        {"WITCHGRID_SHARED_SECRET": SECRET, "WITCHGRID_AUTH_PROTECT_INFERENCE": "1"},
+                        {"WITCHGRID_AUTH_PROTECT_INFERENCE": "1"}):
+                l.stop()
+                l.start(**env)
+                l.call("POST", "/register", register_body("gpu1", agent.url), bearer)
+                steps.append({"env": sorted(env)})
+                steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b"{}"))
+                steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b"{}",
+                                        f"Authorization: Bearer {SECRET}\r\n".encode()))
+                steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b"{}", b"Authorization: Bearer wrong\r\n"))
+                steps.append(llama_step(l, "POST", "/v1/llama/chat/x",
+                                        json.dumps({"_auth_token": SECRET}).encode()))
+                steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b'{"stream":true}'))
+            steps.append(upstream_log(l, work))
+            steps.append(agent_logs(l, agent))
+            return steps
+        self.run_both(scenario)
+
+
 class KnownDifferences(Differential):
     @unittest.expectedFailure
     def test_status_reason_phrases(self):
