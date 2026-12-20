@@ -3793,3 +3793,13 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Covered: boot + two heartbeats, `/vram`, listing VRAM for llama/sd/local/shared server+member, kill statuses/auth/signals, four survivable collector failures, the release's crash on malformed nvidia-smi.
 - Changed assertions: the boot/heartbeat envelope checks expect the inventory keys from Rust too (previously Hemlock-only).
 - Open: macOS/Metal, real GPU and live AMD qualification, RAM-read failure only unit-tested (no oracle hook).
+
+## Startup, database and HTTP envelope
+
+- Feat: `src/config.rs` (v0.9.7 env names/defaults, relative paths resolved once against the CWD, `hostname` detection), `store.rs::migrate` (release CREATE/ALTER chain, WAL, synchronous NORMAL, 5 s busy timeout, `node_id` setting), `401 OK`, unknown-ID stop `{"error":"not found"}`, uncaught 500 `{"error":"internal"}`.
+- `cargo fmt --check` OK, `cargo clippy --all-targets -- -D warnings` OK, `cargo test` 299 passed / 0 failed / 60 ignored (baseline 288).
+- Oracle (pinned v0.9.7, `setsid --wait env -i … python3 -I tests/hemlock_parity.py`): HttpEnvelopeRelease 6/6; StartupConfigRelease, AgentDatabaseRelease plus the 7 dispatch classes sharing `check_wire` 19/19.
+- Fixtures: `tests/fixtures/agent_schema_history.json`, boot-order SQL of v0.1.0, v0.5.0, v0.7.0, v0.8.0, v0.9.4, v0.9.7 (extracted with `git show`) and the previous Rust prototype (synthetic).
+- Changed assertions: `check_wire` expects `401 OK` and StopDispatchRelease `{"error":"not found"}` from both runtimes (widened from Hemlock-only). `preflight.rs` sets the now-required URLs. The registration loopback-only URL unit test was replaced: LAN CP URLs are now accepted, so it checks the configured target, and `config.rs` covers what is rejected.
+- Decided differences: see PARITY "Startup, database and HTTP envelope". Open: interrupted migration, WAL recovery, malformed DB files, TLS CP URLs, the 415 without a JSON content type, and the full suite run in one pass.
+
