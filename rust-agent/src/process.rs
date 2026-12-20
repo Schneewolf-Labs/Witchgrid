@@ -281,12 +281,30 @@ impl Group {
         port: u16,
         expected_env: &[(&str, &str)],
     ) -> io::Result<()> {
-        let path = proc_path(&self.proc_dir);
         let start = boot.start_epoch(self.ticks)?;
         if !self.leader_live()? || !(start - 1..=start + 15).contains(&started_epoch) {
             return Err(refused(
                 "legacy leader start time does not match the persisted launch",
             ));
+        }
+        self.validate_launch(boot, program, argv, port, expected_env)
+    }
+
+    /// Every `validate_legacy` check except the start time: same UID,
+    /// executable and argv, environment and a group-owned listener. Boot
+    /// orphan adoption uses this: the adopted row's `started_at` may predate
+    /// the surviving process (v0.9.7 picks the newest matching history row).
+    pub fn validate_launch(
+        &self,
+        boot: &Boot,
+        program: &Path,
+        argv: &[String],
+        port: u16,
+        expected_env: &[(&str, &str)],
+    ) -> io::Result<()> {
+        let path = proc_path(&self.proc_dir);
+        if !self.leader_live()? {
+            return Err(refused("leader is not live"));
         }
         let uid = fs::read_to_string(path.join("status"))?
             .lines()
@@ -420,6 +438,23 @@ fn members(pgid: i32) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(out)
+}
+
+/// Whether any live process is in session/process group `pgid` (v0.9.7
+/// `group_alive`, read from procfs instead of probing with a signal).
+pub fn group_has_members(pgid: i32) -> io::Result<bool> {
+    if pgid <= 1 {
+        return Ok(false);
+    }
+    for path in members(pgid)? {
+        match stat(&path) {
+            Ok(status) if status.live() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if absent(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 pub fn number_available(pid: i32) -> io::Result<bool> {

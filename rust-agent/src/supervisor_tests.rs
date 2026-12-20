@@ -508,17 +508,10 @@ fn boot_recovers_pin_and_watchdog_parks_repeated_failed_launches() {
     assert_eq!(new["port"], first["port"]);
     assert_eq!(new["gpus"], json!([3]));
     assert_eq!(lab.read_ready("service")["device"], "boot-reload");
-    let previous_state: String = lab
-        .agent()
-        .db
-        .0
-        .query_row(
-            "select state from services where id = ?",
-            [id(&first)],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(previous_state, "dead");
+    // v0.9.7 `prune_service_history`: the superseded row is retired and then
+    // deleted in the same tick, because the profile is running again.
+    assert!(lab.agent().db.row(id(&first)).unwrap().is_none());
+    assert!(lab.agent().db.identity(id(&first)).unwrap().is_none());
     lab.hard_stop(&new);
     lab.declare("service", PORT, "crash", "crash");
     for _ in 0..6 {
@@ -931,4 +924,257 @@ fn legacy_profile_hashes_and_bytes_survive_supervisor_reopen() {
         }
     }
     assert!(lab.agent().stop(stop(&created, 0.0)).unwrap().gone);
+}
+
+fn insert_row(agent: &Supervisor, id: &str, profile: &str, state: &str, pid: i32, extra: &str) {
+    agent
+        .db
+        .0
+        .execute(
+            "insert into services (id, profile, model_path, pid, port, log_path, args_json,
+            started_at, state, profile_json) values (?, ?, 'm', ?, 1, '', '[]',
+            datetime('now'), ?, '{\"binary\":\"whisper-server\"}')",
+            params![id, profile, pid, state],
+        )
+        .unwrap();
+    if !extra.is_empty() {
+        agent
+            .db
+            .0
+            .execute(&format!("update services set {extra} where id = ?"), [id])
+            .unwrap();
+    }
+}
+
+fn ids(agent: &Supervisor) -> Vec<String> {
+    agent
+        .db
+        .0
+        .prepare("select id from services order by id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn prune_selects_superseded_and_expired_history() {
+    let mut lab = Lab::new();
+    // A process this test started stands in for a still-running stopped row.
+    let mut sleeper = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let live = sleeper.id() as i32;
+    let agent = lab.agent();
+    let gone = 0x7fff_fff0;
+    insert_row(agent, "a-running", "p", "running", gone, "");
+    insert_row(agent, "b-dead", "p", "dead", gone, "");
+    insert_row(agent, "c-failed", "p", "failed", gone, "");
+    insert_row(
+        agent,
+        "d-stopped-gone",
+        "p",
+        "stopped",
+        gone,
+        "stopped_at = datetime('now')",
+    );
+    insert_row(
+        agent,
+        "e-stopped-live",
+        "p",
+        "stopped",
+        live,
+        "stopped_at = datetime('now')",
+    );
+    insert_row(
+        agent,
+        "f-stopped-old",
+        "p",
+        "stopped",
+        live,
+        "stopped_at = datetime('now', '-2 hours')",
+    );
+    insert_row(
+        agent,
+        "g-member",
+        "p",
+        "stopped",
+        live,
+        "share_role = 'member'",
+    );
+    insert_row(agent, "h-dead-recent", "q", "dead", gone, "");
+    insert_row(
+        agent,
+        "i-dead-expired",
+        "q",
+        "dead",
+        gone,
+        "started_at = datetime('now', '-8 days')",
+    );
+    insert_row(agent, "j-failed-recent", "r", "failed", gone, "");
+    Store::save_identity(&agent.db.0, "b-dead", &agent.boot.id.clone(), gone, 1).unwrap();
+    assert_eq!(agent.prune_history().unwrap(), 6);
+    assert_eq!(
+        ids(agent),
+        [
+            "a-running",
+            "e-stopped-live",
+            "h-dead-recent",
+            "j-failed-recent"
+        ]
+    );
+    assert!(agent.db.identity("b-dead").unwrap().is_none());
+    // Once the process is gone, its stopped row goes too.
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+    assert_eq!(agent.prune_history().unwrap(), 1);
+    assert_eq!(
+        ids(agent),
+        ["a-running", "h-dead-recent", "j-failed-recent"]
+    );
+}
+
+#[test]
+fn prune_keeps_a_stopped_row_whose_recorded_process_survives_the_window() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "x");
+    let first = lab.service("service", PORT, &[]);
+    lab.read_ready("service");
+    let agent = lab.agent();
+    // Rust-recorded identity for the same live group, stopped long ago and
+    // superseded by a running row of the same profile: Rust keeps it.
+    agent
+        .db
+        .0
+        .execute(
+            "update services set state = 'stopped', stopped_at = datetime('now', '-2 hours') where id = ?",
+            [id(&first)],
+        )
+        .unwrap();
+    insert_row(agent, "z-running", "service", "running", 0x7fff_fff0, "");
+    let managed = agent.managed.remove(id(&first)).unwrap();
+    assert_eq!(agent.prune_history().unwrap(), 0);
+    assert!(agent.db.row(id(&first)).unwrap().is_some());
+    agent.managed.insert(id(&first).to_owned(), managed);
+    lab.hard_stop(&first);
+    assert_eq!(lab.agent().prune_history().unwrap(), 1);
+    assert!(lab.agent().db.row(id(&first)).unwrap().is_none());
+}
+
+#[test]
+fn crash_loop_policy_parks_after_five_rapid_attempts_and_resets_when_stable() {
+    assert_eq!(next_attempt(None, 0), Some(1));
+    assert_eq!(next_attempt(Some(5), 4), Some(5));
+    assert_eq!(next_attempt(Some(5), 5), None);
+    assert_eq!(next_attempt(Some(119), 5), None);
+    assert_eq!(next_attempt(Some(120), 5), Some(1));
+    assert_eq!(next_attempt(Some(86_400), u32::MAX), Some(1));
+    assert_eq!(next_attempt(None, u32::MAX), None);
+}
+
+#[test]
+fn injected_clock_decides_park_or_reset_on_the_watchdog() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "x");
+    for (age, expected) in [(119, None), (120, Some(1))] {
+        let first = lab.service("service", PORT, &[]);
+        lab.read_ready("service");
+        fs::remove_file(lab.root.join("service/ready")).unwrap();
+        lab.hard_stop(&first);
+        let agent = lab.agent();
+        agent
+            .db
+            .0
+            .execute(
+                "update services set restart_count = 5 where id = ?",
+                [id(&first)],
+            )
+            .unwrap();
+        let started = agent
+            .db
+            .row(id(&first))
+            .unwrap()
+            .unwrap()
+            .started_epoch
+            .unwrap();
+        agent.set_clock(Some(started + age));
+        agent.reconcile().unwrap();
+        agent.set_clock(None);
+        let rows = agent.db.rows().unwrap();
+        match expected {
+            None => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    (rows[0].id.as_str(), rows[0].state.as_str()),
+                    (id(&first), "failed")
+                );
+                assert_eq!(rows[0].restarts, 5);
+                // A parked row is history: a fresh start supersedes it.
+            }
+            Some(count) => {
+                assert_eq!(rows.len(), 1);
+                assert_ne!(rows[0].id, id(&first));
+                assert_eq!(
+                    (rows[0].state.as_str(), rows[0].restarts),
+                    ("running", count)
+                );
+                lab.read_ready("service");
+                let new = json!({"id": rows[0].id});
+                lab.hard_stop(&new);
+            }
+        }
+    }
+}
+
+#[test]
+fn duplicate_dead_rows_on_one_port_respawn_once_and_retire_the_rest() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "x");
+    let first = lab.service("service", PORT, &[]);
+    lab.read_ready("service");
+    fs::remove_file(lab.root.join("service/ready")).unwrap();
+    lab.hard_stop(&first);
+    let agent = lab.agent();
+    // A second stale running row for the same port and profile, inserted later.
+    let row = agent.db.row(id(&first)).unwrap().unwrap();
+    agent
+        .db
+        .0
+        .execute(
+            "insert into services (id, profile, model_path, pid, port, log_path, args_json,
+            started_at, state, profile_json, profile_version)
+            select 'ZZ-duplicate', profile, model_path, pid, port, log_path, args_json,
+            started_at, 'running', profile_json, profile_version from services where id = ?",
+            [&row.id],
+        )
+        .unwrap();
+    agent.reconcile().unwrap();
+    let rows = agent.db.rows().unwrap();
+    // The first row (rowid order) respawned; the duplicate was retired as
+    // dead and then pruned because the profile is running again.
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "running");
+    assert_eq!(rows[0].restarts, 1);
+    assert!(agent.db.row("ZZ-duplicate").unwrap().is_none());
+    assert!(agent.db.row(id(&first)).unwrap().is_none());
+    lab.read_ready("service");
+}
+
+#[test]
+fn running_rows_without_profile_metadata_are_retired() {
+    let mut lab = Lab::new();
+    let agent = lab.agent();
+    agent
+        .db
+        .0
+        .execute(
+            "insert into services (id, profile, model_path, pid, port, log_path, args_json,
+            started_at) values ('legacy', 'old', 'm', 2147483600, 4242, '', '[]', datetime('now'))",
+            [],
+        )
+        .unwrap();
+    agent.reconcile().unwrap();
+    assert_eq!(agent.db.row("legacy").unwrap().unwrap().state, "dead");
 }

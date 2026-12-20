@@ -3,11 +3,39 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::Path;
 
+const COLUMNS: &str = "select id, profile, model_path, pid, port, log_path, args_json, started_at,
+    profile_version, profile_json, gpus_json, state, restart_count, stopped_at, share_role,
+    cast(strftime('%s', started_at) as integer),
+    cast(strftime('%s','now') - strftime('%s', started_at) as integer), tensor_split_json, share_key,
+    rowid from services";
 const ROWS: &str = "select id, profile, model_path, pid, port, log_path, args_json, started_at,
     profile_version, profile_json, gpus_json, state, restart_count, stopped_at, share_role,
     cast(strftime('%s', started_at) as integer),
-    cast(strftime('%s','now') - strftime('%s', started_at) as integer), tensor_split_json, share_key
-    from services where state in ('running', 'failed', 'stopped') order by started_at desc, rowid desc";
+    cast(strftime('%s','now') - strftime('%s', started_at) as integer), tensor_split_json, share_key,
+    rowid from services where state in ('running', 'failed', 'stopped') order by started_at desc, rowid desc";
+
+/// v0.9.7 `ADOPTION_HISTORY_DAYS`: terminal rows older than this are pruned.
+pub const ADOPTION_HISTORY_DAYS: u32 = 7;
+
+/// v0.9.7 `prune_service_history` candidates: terminal rows superseded by a
+/// running row of the same profile name, or older than the history window.
+const PRUNE_CANDIDATES: &str = "select id, pid, state, profile_json, share_role,
+    (strftime('%s','now') - strftime('%s', coalesce(stopped_at, started_at)))
+    from services where state in ('dead', 'stopped', 'failed')
+    and (profile in (select profile from services where state = 'running')
+    or started_at < datetime('now', ?)) order by rowid";
+
+/// One `prune_service_history` candidate.
+#[derive(Debug)]
+pub struct PruneCandidate {
+    pub id: String,
+    pub pid: i32,
+    pub state: String,
+    pub profile: Option<String>,
+    pub shared: Option<String>,
+    /// Seconds since `coalesce(stopped_at, started_at)`.
+    pub since: Option<i64>,
+}
 
 #[derive(Debug)]
 pub struct Row {
@@ -30,6 +58,8 @@ pub struct Row {
     pub uptime: Option<i64>,
     pub tensor_split: Option<String>,
     pub share_key: Option<String>,
+    /// SQLite insertion order; v0.9.7's reconcile scans rows in this order.
+    pub rowid: i64,
 }
 
 /// What a supported row runs.
@@ -151,33 +181,95 @@ impl Store {
 
     pub fn rows(&self) -> rusqlite::Result<Vec<Row>> {
         let mut statement = self.0.prepare(ROWS)?;
+        statement.query_map([], read_row)?.collect()
+    }
+
+    /// One row in any state, including `dead`.
+    pub fn row(&self, id: &str) -> rusqlite::Result<Option<Row>> {
+        self.0
+            .query_row(&format!("{COLUMNS} where id = ?"), [id], read_row)
+            .optional()
+    }
+
+    pub fn prune_candidates(&self) -> rusqlite::Result<Vec<PruneCandidate>> {
+        let window = format!("-{ADOPTION_HISTORY_DAYS} days");
+        let mut statement = self.0.prepare(PRUNE_CANDIDATES)?;
         statement
-            .query_map([], |r| {
-                Ok(Row {
+            .query_map([window], |r| {
+                Ok(PruneCandidate {
                     id: r.get(0)?,
-                    name: r.get(1)?,
-                    model: r.get(2)?,
-                    pid: r.get(3)?,
-                    port: r.get(4)?,
-                    log: r.get(5)?,
-                    argv: r.get(6)?,
-                    started_at: r.get(7)?,
-                    version: r.get(8)?,
-                    profile: r.get(9)?,
-                    gpus: r.get(10)?,
-                    state: r.get(11)?,
-                    restarts: r.get(12)?,
-                    stopped_at: r.get(13)?,
-                    shared: r.get(14)?,
-                    started_epoch: r.get(15)?,
-                    uptime: r.get(16)?,
-                    tensor_split: r.get(17)?,
-                    share_key: r.get(18)?,
+                    pid: r.get(1)?,
+                    state: r.get(2)?,
+                    profile: r.get(3)?,
+                    shared: r.get(4)?,
+                    since: r.get(5)?,
                 })
             })?
             .collect()
     }
 
+    /// Delete a history row and any Rust identity recorded for it.
+    pub fn prune(&self, id: &str) -> rusqlite::Result<()> {
+        self.0.execute("delete from services where id = ?", [id])?;
+        self.forget_identity(id)
+    }
+
+    /// The PIDs of every running row (v0.9.7 orphan discovery's "known").
+    pub fn running_pids(&self) -> rusqlite::Result<Vec<i32>> {
+        let mut statement = self
+            .0
+            .prepare("select pid from services where state = 'running'")?;
+        statement.query_map([], |r| r.get(0))?.collect()
+    }
+
+    /// The PIDs with a recorded Rust identity.
+    pub fn identity_pids(&self) -> rusqlite::Result<Vec<i32>> {
+        let mut statement = self.0.prepare("select pid from rust_local_identity")?;
+        statement.query_map([], |r| r.get(0))?.collect()
+    }
+
+    /// v0.9.7 orphan discovery's history match: the newest dead or stopped
+    /// non-member row on `port` whose model is `model` or null.
+    pub fn orphan_candidate(&self, port: u16, model: &str) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "select id from services where state in ('dead', 'stopped') and port = ?
+                and (model_path = ? or model_path is null)
+                and (share_role is null or share_role <> 'member')
+                order by started_at desc limit 1",
+                params![port, model],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+}
+
+fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    Ok(Row {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        model: r.get(2)?,
+        pid: r.get(3)?,
+        port: r.get(4)?,
+        log: r.get(5)?,
+        argv: r.get(6)?,
+        started_at: r.get(7)?,
+        version: r.get(8)?,
+        profile: r.get(9)?,
+        gpus: r.get(10)?,
+        state: r.get(11)?,
+        restarts: r.get(12)?,
+        stopped_at: r.get(13)?,
+        shared: r.get(14)?,
+        started_epoch: r.get(15)?,
+        uptime: r.get(16)?,
+        tensor_split: r.get(17)?,
+        share_key: r.get(18)?,
+        rowid: r.get(19)?,
+    })
+}
+
+impl Store {
     pub fn service_log_path(&self, id: &str) -> rusqlite::Result<Option<String>> {
         self.0
             .query_row(

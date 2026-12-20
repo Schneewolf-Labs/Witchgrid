@@ -174,6 +174,12 @@ pub struct Supervisor {
     proxies: HashMap<String, (u16, tokio::task::JoinHandle<()>)>,
     runtime: Option<tokio::runtime::Handle>,
     proxy_host: IpAddr,
+    /// Fixed epoch seconds for the crash-loop clock (tests only); None
+    /// reads the system clock.
+    clock: Option<i64>,
+    /// Running rows this reconcile pass verified gone. Placement ignores
+    /// them, as v0.9.7's respawn does: the duplicate-row guard retires them.
+    verified_gone: HashSet<String>,
 }
 
 const MAX_RAPID_RESTARTS: u32 = 5;
@@ -218,6 +224,8 @@ impl Supervisor {
             proxies: HashMap::new(),
             runtime: tokio::runtime::Handle::try_current().ok(),
             proxy_host: IpAddr::from([127, 0, 0, 1]),
+            clock: None,
+            verified_gone: HashSet::new(),
         })
     }
 
@@ -476,58 +484,7 @@ impl Supervisor {
             if process::number_available(row.pid).unwrap_or(false) {
                 return Ok(Observed::Gone);
             }
-            let verified = (|| {
-                let argv: Vec<String> = serde_json::from_str(&row.argv).map_err(ApiError::bad)?;
-                let gpus = row.placement_gpus().map_err(ApiError::bad)?;
-                let (hides_gpus, cwd, program, mut env) = match kind {
-                    RowKind::Local => {
-                        let decl = self.declaration(profile)?;
-                        let program = PathBuf::from(argv.first().cloned().unwrap_or_default());
-                        let port = vec![("PORT", row.port.to_string())];
-                        (decl.hides_gpus(), decl.cwd, program, port)
-                    }
-                    RowKind::Member => unreachable!("members return early"),
-                    RowKind::Engine => {
-                        // The release spawns engines in its own working
-                        // directory, so a handoff peer shares the agent's.
-                        let cwd = std::env::current_dir().map_err(ApiError::conflict)?;
-                        let program = argv
-                            .first()
-                            .and_then(|program| engine::resolve_program(program))
-                            .ok_or_else(|| {
-                                ApiError::conflict("legacy engine binary cannot be resolved")
-                            })?;
-                        let mut env = Vec::new();
-                        if profile["binary"] == "sd-server" {
-                            let library = argv[0].rfind('/').map_or_else(
-                                || ".".to_owned(),
-                                |slash| argv[0][..slash].to_owned(),
-                            );
-                            env.push(("LD_LIBRARY_PATH", library));
-                        }
-                        (false, cwd, program, env)
-                    }
-                };
-                if !gpus.is_empty() {
-                    env.push(("CUDA_VISIBLE_DEVICES", gpu_csv(&gpus)));
-                } else if cpu_only(profile) || hides_gpus {
-                    env.push(("CUDA_VISIBLE_DEVICES", String::new()));
-                }
-                let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                let timestamp = row
-                    .started_epoch
-                    .ok_or_else(|| ApiError::bad("legacy started_at is missing or malformed"))?;
-                capture
-                    .validate_legacy(&self.boot, timestamp, &program, &argv, row.port, &env)
-                    .map_err(ApiError::conflict)?;
-                if !capture.cwd_matches(&cwd).map_err(ApiError::conflict)? {
-                    return Err(ApiError::conflict(
-                        "legacy leader working directory differs from the launch",
-                    ));
-                }
-                capture.signal(0).map_err(ApiError::conflict)?;
-                Ok(())
-            })();
+            let verified = self.verify_launch(row, kind, profile, &capture, true);
             if let Err(error) = verified {
                 return Ok(unverified(error));
             }
@@ -543,6 +500,77 @@ impl Supervisor {
             self.managed.insert(row.id.clone(), managed);
         }
         Ok(observed)
+    }
+
+    /// The launch evidence a process must match before Rust records its
+    /// identity: UID, executable and argv, environment, working directory and
+    /// a group-owned listener on the row's port (plus, for a handoff, a start
+    /// time matching `started_at`). Boot orphan adoption skips the time.
+    fn verify_launch(
+        &self,
+        row: &Row,
+        kind: RowKind,
+        profile: &Value,
+        capture: &Group,
+        check_start: bool,
+    ) -> Result<()> {
+        let argv: Vec<String> = serde_json::from_str(&row.argv).map_err(ApiError::bad)?;
+        let gpus = row.placement_gpus().map_err(ApiError::bad)?;
+        let (hides_gpus, cwd, program, mut env) = match kind {
+            RowKind::Local => {
+                let decl = self.declaration(profile)?;
+                let program = PathBuf::from(argv.first().cloned().unwrap_or_default());
+                let port = vec![("PORT", row.port.to_string())];
+                (decl.hides_gpus(), decl.cwd, program, port)
+            }
+            RowKind::Member => {
+                return Err(ApiError::conflict(
+                    "shared-LoRA members have no process of their own",
+                ));
+            }
+            RowKind::Engine => {
+                // The release spawns engines in its own working
+                // directory, so a handoff peer shares the agent's.
+                let cwd = std::env::current_dir().map_err(ApiError::conflict)?;
+                let program = argv
+                    .first()
+                    .and_then(|program| engine::resolve_program(program))
+                    .ok_or_else(|| ApiError::conflict("legacy engine binary cannot be resolved"))?;
+                let mut env = Vec::new();
+                if profile["binary"] == "sd-server" {
+                    let library = argv[0]
+                        .rfind('/')
+                        .map_or_else(|| ".".to_owned(), |slash| argv[0][..slash].to_owned());
+                    env.push(("LD_LIBRARY_PATH", library));
+                }
+                (false, cwd, program, env)
+            }
+        };
+        if !gpus.is_empty() {
+            env.push(("CUDA_VISIBLE_DEVICES", gpu_csv(&gpus)));
+        } else if cpu_only(profile) || hides_gpus {
+            env.push(("CUDA_VISIBLE_DEVICES", String::new()));
+        }
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        if check_start {
+            let timestamp = row
+                .started_epoch
+                .ok_or_else(|| ApiError::bad("legacy started_at is missing or malformed"))?;
+            capture
+                .validate_legacy(&self.boot, timestamp, &program, &argv, row.port, &env)
+                .map_err(ApiError::conflict)?;
+        } else {
+            capture
+                .validate_launch(&self.boot, &program, &argv, row.port, &env)
+                .map_err(ApiError::conflict)?;
+        }
+        if !capture.cwd_matches(&cwd).map_err(ApiError::conflict)? {
+            return Err(ApiError::conflict(
+                "legacy leader working directory differs from the launch",
+            ));
+        }
+        capture.signal(0).map_err(ApiError::conflict)?;
+        Ok(())
     }
 
     pub fn list(&mut self) -> Result<Value> {
@@ -631,7 +659,8 @@ impl Supervisor {
             ));
         }
         for row in self.db.rows()? {
-            if previous.is_some_and(|old| old.id == row.id) {
+            if previous.is_some_and(|old| old.id == row.id) || self.verified_gone.contains(&row.id)
+            {
                 continue;
             }
             if row.state == "running" && (row.port == port || unique_name == Some(&row.name)) {
@@ -918,18 +947,47 @@ impl PendingStop {
     }
 }
 
+/// A running row whose process is gone, classified in reconcile's first
+/// phase (v0.9.7 `reconcile_services_locked` phase 1).
+struct DeadRow {
+    row: Row,
+    /// None: a row without stored profile metadata to respawn from.
+    supported: Option<(RowKind, Value)>,
+}
+
 impl Supervisor {
+    /// v0.9.7 `reconcile_services`, the boot and per-tick supervisor pass.
+    ///
+    /// Phase 1 classifies running rows without writing; phase 2 retires
+    /// duplicates (a port already served by a live row, or respawned this
+    /// tick), parks crash loops, respawns, and finally prunes history.
+    /// Rows Rust cannot supervise (whisper/piper and other unknown
+    /// profiles) are left as they are and keep their port reserved.
     pub fn reconcile(&mut self) -> Result<()> {
         self.rollback
             .retain_mut(|(_, managed)| !force_gone(managed).unwrap_or(false));
         let auto_restart = self.db.auto_restart()?;
-        for row in self.db.rows()? {
-            let Some((kind, profile)) = row.supported_profile() else {
-                continue;
-            };
-            if kind == RowKind::Member {
+        let mut rows = self.db.rows()?;
+        rows.sort_by_key(|row| row.rowid);
+        let mut live_ports = HashSet::new();
+        let mut dead = Vec::new();
+        for row in rows {
+            if row.shared.as_deref() == Some("member") {
                 continue;
             }
+            let Some((kind, profile)) = row.supported_profile() else {
+                if row.state == "running" {
+                    if row.profile.is_none() && self.legacy_gone(&row) {
+                        dead.push(DeadRow {
+                            row,
+                            supported: None,
+                        });
+                    } else {
+                        live_ports.insert(row.port);
+                    }
+                }
+                continue;
+            };
             if row.state == "stopped" {
                 // Keep known in-flight groups available for an explicit retry,
                 // and reap any child leader that finished after the HTTP wait.
@@ -943,83 +1001,34 @@ impl Supervisor {
             if row.state != "running" {
                 continue;
             }
-            let observed = self.observe(&row, kind, &profile)?;
-            if matches!(observed, Observed::Live | Observed::Unverified(_)) {
-                continue;
-            }
-            if matches!(observed, Observed::Lingering) {
-                let Some(managed) = self.managed.get_mut(&row.id) else {
-                    continue;
-                };
-                if !force_gone(managed).unwrap_or(false) {
+            match self.observe(&row, kind, &profile)? {
+                Observed::Live | Observed::Unverified(_) => {
+                    live_ports.insert(row.port);
                     continue;
                 }
-                self.managed.remove(&row.id);
-            }
-            if !auto_restart {
-                self.db.mark(&row.id, "dead")?;
-                continue;
-            }
-            let next = if row.uptime.is_some_and(|s| s >= STABLE_SECONDS) {
-                1
-            } else {
-                row.restarts.saturating_add(1)
-            };
-            if next > MAX_RAPID_RESTARTS {
-                self.db.mark(&row.id, "failed")?;
-                continue;
-            }
-            let result = (|| {
-                // Stored decoding selects the first pin. It overrides the
-                // persisted placement only when it names this node.
-                let pin = if profile["pin"]["node_id"] == self.node {
-                    self.pin(&profile)?
-                } else {
-                    None
-                };
-                let gpus = row.placement_gpus().map_err(ApiError::bad)?;
-                // A respawn writes a new row, so serialize the reloaded profile
-                // again. The existing row's bytes stay visible across handoffs.
-                let stored = row.profile.as_deref().expect("supported profile has JSON");
-                let (stored_profile, prune_previous) =
-                    recovery_profile(stored).map_err(ApiError::bad)?;
-                let port = pin.as_ref().and_then(|p| p.port).unwrap_or(row.port);
-                let pinned_gpus = pin.and_then(|p| p.gpus);
-                let kind = match kind {
-                    RowKind::Member => unreachable!("members are skipped above"),
-                    RowKind::Local => LaunchKind::Local(self.declaration(&profile)?),
-                    RowKind::Engine => {
-                        // v0.9.7 drops the split weights when the pin moves
-                        // the service to a different GPU set.
-                        let split = match &pinned_gpus {
-                            Some(pinned) if *pinned != gpus => None,
-                            _ => row.tensor_split.clone(),
-                        };
-                        self.engine_kind(&profile, &stored_profile, row.model.clone(), port, split)?
+                Observed::Lingering => {
+                    let Some(managed) = self.managed.get_mut(&row.id) else {
+                        live_ports.insert(row.port);
+                        continue;
+                    };
+                    if !force_gone(managed).unwrap_or(false) {
+                        live_ports.insert(row.port);
+                        continue;
                     }
-                };
-                let launch = Launch {
-                    name: row.name.clone(),
-                    port,
-                    gpus: pinned_gpus.unwrap_or(gpus),
-                    stored_profile,
-                    profile,
-                    kind,
-                };
-                self.spawn(
-                    launch,
-                    Some(Recovery {
-                        previous: &row,
-                        restarts: next,
-                        prune_previous,
-                    }),
-                )
-            })();
-            if let Err(error) = result {
-                eprintln!("[watchdog] {} attempt {next}: {error}", row.name);
-                self.db.record_failed_attempt(&row.id, next)?;
+                    self.managed.remove(&row.id);
+                }
+                Observed::Gone => {}
             }
+            dead.push(DeadRow {
+                row,
+                supported: Some((kind, profile)),
+            });
         }
+
+        self.verified_gone = dead.iter().map(|dead| dead.row.id.clone()).collect();
+        let result = self.reconcile_dead(dead, auto_restart, &live_ports);
+        self.verified_gone.clear();
+        result?;
         // v0.9.7 `reconcile_services`: with the watchdog on, members are
         // re-checked each tick; with it off, a plain reap drops members
         // whose proxy is not this process's.
@@ -1028,9 +1037,131 @@ impl Supervisor {
         } else {
             self.reap_foreign_members()?;
         }
+        self.prune_history()?;
+        Ok(())
+    }
+
+    /// Reconcile phase 2 (writes only, no longer scanning the table).
+    fn reconcile_dead(
+        &mut self,
+        dead: Vec<DeadRow>,
+        auto_restart: bool,
+        live_ports: &HashSet<u16>,
+    ) -> Result<()> {
+        let mut handled_ports = HashSet::new();
+        for DeadRow { row, supported } in dead {
+            if !auto_restart {
+                // v0.9.7 `reap_zombie_services`. The identity record stays
+                // until `prune_history` deletes the row (as before this pass).
+                self.db.mark(&row.id, "dead")?;
+                continue;
+            }
+            // Duplicate-row guard: never stack a second server on a port a
+            // live row serves or that was respawned this tick.
+            if live_ports.contains(&row.port) || handled_ports.contains(&row.port) {
+                self.retire(&row.id)?;
+                continue;
+            }
+            let Some((kind, profile)) = supported else {
+                self.retire(&row.id)?;
+                eprintln!(
+                    "[watchdog] {} down but no profile metadata to respawn \u{2014} marked dead",
+                    row.name
+                );
+                continue;
+            };
+            let uptime = row.started_epoch.map(|started| self.now() - started);
+            let Some(next) = next_attempt(uptime, row.restarts) else {
+                self.db.mark(&row.id, "failed")?;
+                eprintln!(
+                    "[watchdog] {} crash-looping ({} rapid restarts) \u{2014} parked in 'failed'. \
+                     Fix the underlying cause and re-spawn it manually.",
+                    row.name, row.restarts
+                );
+                continue;
+            };
+            match self.respawn(&row, kind, profile, next) {
+                Ok(()) => {
+                    handled_ports.insert(row.port);
+                }
+                Err(error) => {
+                    eprintln!("[watchdog] {} attempt {next}: {error}", row.name);
+                    self.db.record_failed_attempt(&row.id, next)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Soft-delete a running row whose process is gone.
+    fn retire(&mut self, id: &str) -> Result<()> {
+        self.db.mark(id, "dead")?;
+        self.db.forget_identity(id)?;
+        Ok(())
+    }
+
+    fn respawn(&mut self, row: &Row, kind: RowKind, profile: Value, next: u32) -> Result<()> {
+        // Stored decoding selects the first pin. It overrides the
+        // persisted placement only when it names this node.
+        let pin = if profile["pin"]["node_id"] == self.node {
+            self.pin(&profile)?
+        } else {
+            None
+        };
+        let gpus = row.placement_gpus().map_err(ApiError::bad)?;
+        // A respawn writes a new row, so serialize the reloaded profile
+        // again. The existing row's bytes stay visible across handoffs.
+        let stored = row.profile.as_deref().expect("supported profile has JSON");
+        let (stored_profile, prune_previous) = recovery_profile(stored).map_err(ApiError::bad)?;
+        let port = pin.as_ref().and_then(|p| p.port).unwrap_or(row.port);
+        let pinned_gpus = pin.and_then(|p| p.gpus);
+        let kind = match kind {
+            RowKind::Member => unreachable!("members are skipped above"),
+            RowKind::Local => LaunchKind::Local(self.declaration(&profile)?),
+            RowKind::Engine => {
+                // v0.9.7 drops the split weights when the pin moves
+                // the service to a different GPU set.
+                let split = match &pinned_gpus {
+                    Some(pinned) if *pinned != gpus => None,
+                    _ => row.tensor_split.clone(),
+                };
+                self.engine_kind(&profile, &stored_profile, row.model.clone(), port, split)?
+            }
+        };
+        let launch = Launch {
+            name: row.name.clone(),
+            port,
+            gpus: pinned_gpus.unwrap_or(gpus),
+            stored_profile,
+            profile,
+            kind,
+        };
+        self.spawn(
+            launch,
+            Some(Recovery {
+                previous: row,
+                restarts: next,
+                prune_previous,
+            }),
+        )?;
         Ok(())
     }
 }
+
+/// v0.9.7 crash-loop accounting. A row that ran at least `STABLE_SECONDS`
+/// restarts as attempt 1; otherwise the count climbs, and past
+/// `MAX_RAPID_RESTARTS` the row is parked (None).
+fn next_attempt(uptime: Option<i64>, restarts: u32) -> Option<u32> {
+    let next = if uptime.is_some_and(|seconds| seconds >= STABLE_SECONDS) {
+        1
+    } else {
+        restarts.saturating_add(1)
+    };
+    (next <= MAX_RAPID_RESTARTS).then_some(next)
+}
+
+#[path = "supervisor_boot.rs"]
+mod boot;
 
 #[path = "supervisor_shared.rs"]
 mod shared;

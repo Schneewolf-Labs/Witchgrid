@@ -6,6 +6,7 @@ mod intent;
 mod lora_proxy;
 mod lora_share;
 mod models;
+mod orphans;
 mod port_check;
 mod process;
 mod profile;
@@ -241,6 +242,13 @@ async fn run_agent(
     agent.boot_catalog(engines, canonical, extra_dirs)?;
     if let Some(registration) = &mut registration {
         registration.send(agent.registration().ok()).await;
+    }
+    // v0.9.7 boot recovery order: re-adopt surviving llama/sd orphans into
+    // their history rows, then the first reconcile (respawn or reap).
+    match agent.discover_orphans() {
+        Ok(0) => {}
+        Ok(adopted) => eprintln!("[agent] re-adopted {adopted} orphaned engine process(es)"),
+        Err(error) => eprintln!("[agent] orphan discovery error: {}", error.message),
     }
     agent.reconcile()?;
     let state = Shared::new(Mutex::new(agent));
