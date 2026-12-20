@@ -1794,3 +1794,125 @@ fn reconcile_tick_during_a_server_swap_neither_respawns_nor_duplicates() {
     assert_eq!(lab.read_ready("server-old")["device"], "old");
     assert_ne!(new["pid"], old["pid"]);
 }
+
+/// Fault injection: the agent dies after the launch but before the row
+/// commit. Rust records the row and its identity in one transaction, so a
+/// crash before the commit leaves neither. The next owner (boot discovery
+/// and reconcile ticks) must not adopt the unrecorded group into any row
+/// nor signal it, and must refuse to stack a second service on its port.
+/// (v0.9.7 by source: `spawn_service` inserts after `posix_spawn`, not
+/// atomically with retiring a respawned row; boot discovery adopts only
+/// llama/sd orphans that match a dead/stopped row on port and model, so an
+/// unrecorded local group is likewise left alone.)
+#[test]
+fn crash_between_spawn_and_commit_leaves_a_foreign_group_alone() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "uncommitted");
+    let created = lab.service("service", PORT, &[]);
+    let endpoint = lab.read_ready("service");
+    let mut crashed = lab.agent.take().unwrap();
+    let managed = crashed.managed.remove(id(&created)).unwrap();
+    // Roll the publication back: as if the transaction never committed.
+    crashed
+        .db
+        .0
+        .execute("delete from services where id = ?", [id(&created)])
+        .unwrap();
+    crashed.db.forget_identity(id(&created)).unwrap();
+    drop(crashed);
+    let watch_fd = watch(managed.group.pid);
+
+    lab.open();
+    assert_eq!(lab.agent().discover_orphans().unwrap(), 0);
+    for _ in 0..3 {
+        lab.agent().reconcile().unwrap();
+    }
+    assert_eq!(lab.agent().list().unwrap(), json!([]));
+    assert!(lab.agent().managed.is_empty());
+    assert!(!exited(&watch_fd), "the unrecorded group was signalled");
+    assert_eq!(lab.read_ready("service"), endpoint);
+    // (A foreign group that listens on the port gets the create-time
+    // "port already has a TCP listener" 409; this fixture does not listen.)
+    // A fresh create is its own supervised service; the foreign group is
+    // still never touched, by the create or by later ticks.
+    fs::remove_file(lab.root.join("service/ready")).unwrap();
+    let fresh = lab.service("service", PORT, &[]);
+    lab.agent().reconcile().unwrap();
+    assert_ne!(fresh["pid"], created["pid"]);
+    assert_eq!(lab.agent().list().unwrap().as_array().unwrap().len(), 1);
+    assert!(!exited(&watch_fd), "the unrecorded group was signalled");
+    let mut managed = managed;
+    assert!(force_gone(&mut managed).unwrap());
+}
+
+/// Fault injection: the row insert fails during publication. Rust answers
+/// v0.9.7's 400 `SQL execution error: …` and, unlike v0.9.7 (which leaves
+/// the unpublished process running), kills the launched group: nothing is
+/// listed, held or listening afterwards.
+#[test]
+fn db_write_failure_during_publish_kills_the_launched_group() {
+    let mut lab = Lab::new();
+    lab.declare("service", PORT, "ignore", "unpublished");
+    lab.agent()
+        .db
+        .0
+        .execute_batch(
+            "create temp trigger fail_publish before insert on main.services
+             begin select raise(abort, 'injected publish failure'); end",
+        )
+        .unwrap();
+    let error = lab.agent().start(start("service", PORT, &[])).unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        "SQL execution error: injected publish failure"
+    );
+    assert_eq!(lab.agent().list().unwrap(), json!([]));
+    assert!(lab.agent().managed.is_empty());
+    assert!(lab.agent().rollback.is_empty());
+    let pid = lab.read_ready("service")["pid"].as_i64().unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(
+            Instant::now() < until,
+            "unpublished group {pid} still present"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Fault injection: two creates race for one port. Every supervisor
+/// operation runs behind the one `Shared` mutex, so exactly one launches
+/// and the other gets a 409 for the occupied port.
+#[test]
+fn concurrent_creates_on_one_port_one_wins_the_other_409() {
+    let mut lab = Lab::new();
+    for name in ["first", "second"] {
+        fs::create_dir(lab.root.join(name)).unwrap();
+        lab.declare(name, PORT, "ignore", name);
+    }
+    let state: crate::Shared =
+        std::sync::Arc::new(tokio::sync::Mutex::new(lab.agent.take().unwrap()));
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let racers: Vec<_> = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            let state = state.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                state.blocking_lock().start(start(name, PORT, &[]))
+            })
+        })
+        .collect();
+    let results: Vec<_> = racers.into_iter().map(|r| r.join().unwrap()).collect();
+    lab.agent = Some(std::sync::Arc::try_unwrap(state).ok().unwrap().into_inner());
+    let won: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    let lost: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert_eq!((won.len(), lost.len()), (1, 1));
+    assert_eq!(lost[0].status, StatusCode::CONFLICT);
+    let list = lab.agent().list().unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], won[0]["id"]);
+    assert_eq!(lab.agent().managed.len(), 1);
+}
