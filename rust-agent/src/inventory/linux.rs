@@ -10,13 +10,14 @@ mod gpu_command;
 mod gpus;
 mod hardware;
 mod metadata;
+mod native;
 mod nvidia;
 mod owner;
 mod ports;
 mod unmanaged_batch;
 
 pub use acquisition::{
-    InventoryAcquisitionError, acquire_unmanaged_inventory,
+    InventoryAcquisitionError, acquire_unmanaged_inventory, acquire_unmanaged_inventory_degraded,
     acquire_unmanaged_inventory_from_proc_root,
 };
 pub use amd::{AmdCommandOutput, run_rocm_smi};
@@ -27,9 +28,14 @@ pub use df::run_df;
 pub use gpu_command::GpuCaptureError;
 pub use gpus::{Gpu, GpuCommandOutput, GpuParseError, run_gpu_commands};
 pub use hardware::{
-    HardwareError, HardwareInputs, HardwareSample, sample_hardware, sample_hardware_with,
+    DegradedSample, HardwareError, HardwareInputs, HardwareSample, sample_gpus_degraded,
+    sample_hardware, sample_hardware_degraded, sample_hardware_with,
 };
 pub use metadata::{ProcessMetadataError, read_process_metadata};
+pub use native::{
+    InventoryProbe, NativeRoots, compute_apps, gpu_uuids, group_member_pids, probe_inventory,
+    probe_vram, read_proc_table,
+};
 pub use nvidia::{
     ComputeAppsError, NvidiaCommandOutput, UnmanagedCommandOutput, run_nvidia_compute_apps,
     run_nvidia_smi, run_nvidia_unmanaged_procs,

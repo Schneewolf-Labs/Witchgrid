@@ -157,6 +157,12 @@ fn owner(result: Option<&OwnerOutput>) -> (&str, i32) {
     ("", -1)
 }
 
+/// Hemlock's `i32(string)`: signed base-zero integers, leading whitespace,
+/// truncated decimal floats; None where the conversion throws.
+pub fn hemlock_i32(text: &str) -> Option<i32> {
+    number(text).ok()
+}
+
 // Hemlock's i32 accepts signed base-zero integers and truncates decimal floats.
 fn number(text: &str) -> Result<i32, UnmanagedErrorKind> {
     use UnmanagedErrorKind::{InvalidNumber, OutOfRange};

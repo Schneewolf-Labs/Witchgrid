@@ -2,17 +2,18 @@ use crate::profile::{fingerprint, read_stored_operational};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::Path;
+use witchgrid_rust_agent::inventory::vram_storage::read_vram;
 
 const COLUMNS: &str = "select id, profile, model_path, pid, port, log_path, args_json, started_at,
     profile_version, profile_json, gpus_json, state, restart_count, stopped_at, share_role,
     cast(strftime('%s', started_at) as integer),
     cast(strftime('%s','now') - strftime('%s', started_at) as integer), tensor_split_json, share_key,
-    rowid from services";
+    rowid, vram_json, vram_measured_at from services";
 const ROWS: &str = "select id, profile, model_path, pid, port, log_path, args_json, started_at,
     profile_version, profile_json, gpus_json, state, restart_count, stopped_at, share_role,
     cast(strftime('%s', started_at) as integer),
     cast(strftime('%s','now') - strftime('%s', started_at) as integer), tensor_split_json, share_key,
-    rowid from services where state in ('running', 'failed', 'stopped') order by started_at desc, rowid desc";
+    rowid, vram_json, vram_measured_at from services where state in ('running', 'failed', 'stopped') order by started_at desc, rowid desc";
 
 /// v0.9.7 `ADOPTION_HISTORY_DAYS`: terminal rows older than this are pruned.
 pub const ADOPTION_HISTORY_DAYS: u32 = 7;
@@ -60,6 +61,10 @@ pub struct Row {
     pub share_key: Option<String>,
     /// SQLite insertion order; v0.9.7's reconcile scans rows in this order.
     pub rowid: i64,
+    /// Last `measure_services` result for this row (`vram_json`,
+    /// `vram_measured_at`); a value of another storage class reads as NULL.
+    pub vram: Option<String>,
+    pub vram_measured_at: Option<String>,
 }
 
 /// What a supported row runs.
@@ -129,9 +134,14 @@ impl Row {
             .and_then(|profile| fingerprint(profile).ok())
             .unwrap_or_default();
         value["profile_fp"] = json!(profile_fp);
-        value["vram_mb"] = json!({});
-        value["vram_total_mb"] = json!(0);
-        value["vram_measured_at"] = Value::Null;
+        // v0.9.7 `list_services`: the persisted measurement, `{}`/0 when
+        // never measured or unreadable (`parse_or_null(vram_json) ?? {}`).
+        let persisted = read_vram(self.vram.as_deref(), self.vram_measured_at.as_deref())
+            .map(|vram| (json!(vram.vram_mb), vram.vram_total_mb))
+            .unwrap_or_else(|_| (json!({}), 0));
+        value["vram_mb"] = persisted.0;
+        value["vram_total_mb"] = json!(persisted.1);
+        value["vram_measured_at"] = json!(self.vram_measured_at);
         if state == "stopping" {
             value["stopped_at"] = json!(self.stopped_at);
         }
@@ -266,6 +276,8 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         tensor_split: r.get(17)?,
         share_key: r.get(18)?,
         rowid: r.get(19)?,
+        vram: r.get(20).unwrap_or(None),
+        vram_measured_at: r.get(21).unwrap_or(None),
     })
 }
 

@@ -204,6 +204,80 @@ fn send_group_signal(pidfd: &OwnedFd, signal: i32) -> io::Result<()> {
     }
 }
 
+/// What `terminate_unmanaged` did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnmanagedTerm {
+    Signaled,
+    /// No such process (or it exited while being pinned): nothing signaled.
+    Gone,
+    /// The process does not run entirely as the agent's effective UID.
+    OtherUser,
+}
+
+/// SIGTERM one process the agent did not spawn, pinned by a pidfd so a
+/// recycled PID can never be signaled: the `/proc/<pid>` directory opened
+/// first must still describe the same process (start ticks) after
+/// `pidfd_open`, and all four UIDs must be the agent's effective UID.
+pub fn terminate_unmanaged(pid: i32) -> io::Result<UnmanagedTerm> {
+    if pid <= 1 || u32::try_from(pid).ok() == Some(std::process::id()) {
+        return Err(refused("unsafe PID"));
+    }
+    let gone = |error: io::Error| {
+        if absent(&error) || error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(UnmanagedTerm::Gone)
+        } else {
+            Err(error)
+        }
+    };
+    let proc_dir = match File::open(format!("/proc/{pid}")) {
+        Ok(dir) => dir,
+        Err(error) => return gone(error),
+    };
+    let path = proc_path(&proc_dir);
+    let initial = match stat(&path) {
+        Ok(initial) => initial,
+        Err(error) => return gone(error),
+    };
+    let pidfd = match open_pidfd(pid) {
+        Ok(pidfd) => pidfd,
+        Err(error) => return gone(error),
+    };
+    match stat(&path) {
+        Ok(current) if current.ticks == initial.ticks => {}
+        Ok(_) => return Ok(UnmanagedTerm::Gone),
+        Err(error) => return gone(error),
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let status = match fs::read_to_string(path.join("status")) {
+        Ok(status) => status,
+        Err(error) => return gone(error),
+    };
+    let uids: Vec<&str> = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .map(|uids| uids.split_ascii_whitespace().collect())
+        .unwrap_or_default();
+    if uids.len() != 4 || !uids.iter().all(|uid| uid.parse() == Ok(euid)) {
+        return Ok(UnmanagedTerm::OtherUser);
+    }
+    // SAFETY: an owned pidfd for the verified process; null siginfo, no flags.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if result == 0 {
+        Ok(UnmanagedTerm::Signaled)
+    } else {
+        gone(io::Error::last_os_error())
+    }
+}
+
 impl Group {
     pub fn capture(pid: i32) -> io::Result<Self> {
         if pid <= 1 || u32::try_from(pid).ok() == Some(std::process::id()) {

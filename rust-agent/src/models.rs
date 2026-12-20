@@ -254,6 +254,11 @@ impl Catalog {
         &self.canonical
     }
 
+    /// The current extra scan directories (v0.9.7 `live:scan_dirs`).
+    pub fn extra_dirs(&self) -> &[String] {
+        &self.extra
+    }
+
     /// The first catalog entry's path for `alias` (v0.9.7 blob lookup).
     pub fn path_of(&self, alias: &str) -> Option<String> {
         self.entries

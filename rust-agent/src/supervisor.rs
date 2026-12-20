@@ -180,6 +180,8 @@ pub struct Supervisor {
     /// Running rows this reconcile pass verified gone. Placement ignores
     /// them, as v0.9.7's respawn does: the duplicate-row guard retires them.
     verified_gone: HashSet<String>,
+    /// Native procfs/sysfs roots and command lookup for live inventory.
+    roots: witchgrid_rust_agent::inventory::linux::NativeRoots,
 }
 
 const MAX_RAPID_RESTARTS: u32 = 5;
@@ -226,6 +228,7 @@ impl Supervisor {
             proxy_host: IpAddr::from([127, 0, 0, 1]),
             clock: None,
             verified_gone: HashSet::new(),
+            roots: witchgrid_rust_agent::inventory::linux::NativeRoots::production(),
         })
     }
 
@@ -1165,6 +1168,10 @@ mod boot;
 
 #[path = "supervisor_shared.rs"]
 mod shared;
+
+#[path = "supervisor_inventory.rs"]
+mod inventory;
+pub use inventory::failed_measurement;
 
 #[cfg(test)]
 #[path = "supervisor_tests.rs"]

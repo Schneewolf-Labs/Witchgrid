@@ -60,7 +60,10 @@ impl Registration<Infallible> {
         loop {
             // The release sleeps before each heartbeat, including after failures.
             sleep(interval).await;
-            let payload = run(state.clone(), |agent| agent.registration()).await.ok();
+            let payload = match run(state.clone(), |agent| agent.registration()).await {
+                Ok(payload) => Some(crate::live::heartbeat(&state, payload).await),
+                Err(_) => None,
+            };
             self.send(payload).await;
         }
     }

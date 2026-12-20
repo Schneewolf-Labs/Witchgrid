@@ -4,11 +4,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{
-    Gpu, GpuCaptureError, GpuParseError, InventoryError, SysinfoSample, cpu_count,
-    disk_path_exists, gpus::parse_amd_and_merge, online_cpus, read_cpu_temp, read_sysinfo, run_df,
-    run_nvidia_smi, run_rocm_smi, sample_disks, sample_memory,
+    Gpu, GpuCaptureError, GpuParseError, InventoryError, MemoryField, SysinfoSample, cpu_count,
+    disk_path_exists, gpus::parse_amd_and_merge, memory_to_mib, online_cpus, read_cpu_temp,
+    read_sysinfo, run_df, run_nvidia_smi, run_rocm_smi, sample_disks, sample_memory,
 };
-use crate::inventory::{DiskField, DiskParseErrorKind, Inventory};
+use crate::inventory::{DiskField, DiskParseErrorKind, DiskRole, Inventory, parse_disk};
 
 /// Caller-resolved inventory paths. Command paths must be trusted and absolute,
 /// including when a command is absent. The sysfs root must be trusted.
@@ -133,6 +133,158 @@ fn sample(
     Ok(HardwareSample { role, hardware })
 }
 
+/// Every step of a production sample that failed and was degraded, in
+/// collection order. v0.9.7 either reports an unavailable vendor/disk as
+/// absent or (for malformed numbers and failed RAM reads) throws out of the
+/// whole probe; Rust keeps registering and records why a field degraded.
+#[derive(Debug)]
+pub struct DegradedSample {
+    pub sample: HardwareSample,
+    pub errors: Vec<HardwareError>,
+}
+
+#[derive(Serialize)]
+struct DegradedHardware<'a> {
+    role: &'static str,
+    #[serde(flatten)]
+    inventory: Inventory<'a>,
+    gpus: Vec<Value>,
+}
+
+/// The production probe: the same adapters and order as [`sample_hardware`]
+/// (RAM, NVIDIA, AMD, disks, CPU, temperature), but a failed step never
+/// fails the sample. A RAM read reports 0 MB for that field, a failed or
+/// malformed GPU vendor reports no cards from that vendor (AMD numbering
+/// still continues after the NVIDIA rows that did parse), and a malformed
+/// `df` row skips that disk. Blocking: call it on a blocking worker.
+pub fn sample_hardware_degraded(inputs: &HardwareInputs) -> DegradedSample {
+    sample_degraded_with(inputs, online_cpus, read_sysinfo)
+}
+
+pub(super) fn sample_degraded_with(
+    inputs: &HardwareInputs,
+    online_cpus: impl FnOnce() -> libc::c_long,
+    mut sysinfo: impl FnMut() -> io::Result<SysinfoSample>,
+) -> DegradedSample {
+    let mut errors = Vec::new();
+    // Hemlock reads sysinfo separately for total and free memory.
+    let total = sysinfo()
+        .map_err(|err| InventoryError::MemoryUnavailable(MemoryField::Total, err))
+        .and_then(|info| {
+            memory_to_mib(u128::from(info.totalram), info.mem_unit)
+                .ok_or(InventoryError::MemoryOutOfRange(MemoryField::Total))
+        });
+    let free = sysinfo()
+        .map_err(|err| InventoryError::MemoryUnavailable(MemoryField::Free, err))
+        .and_then(|info| {
+            memory_to_mib(
+                u128::from(info.freeram) + u128::from(info.bufferram),
+                info.mem_unit,
+            )
+            .ok_or(InventoryError::MemoryOutOfRange(MemoryField::Free))
+        });
+    let mut mib = |result: Result<i32, InventoryError<'static>>| {
+        result.unwrap_or_else(|error| {
+            errors.push(HardwareError::Memory(error));
+            0
+        })
+    };
+    let (ram_total_mb, ram_free_mb) = (mib(total), mib(free));
+
+    let gpus = sample_gpus_degraded(&inputs.nvidia_smi, &inputs.rocm_smi, &mut errors);
+
+    let mut disks = Vec::new();
+    if inputs.df.is_absolute() {
+        let paths = inputs
+            .canonical
+            .as_deref()
+            .map(|path| (path, DiskRole::Canonical))
+            .into_iter()
+            .chain(
+                inputs
+                    .scan_dirs
+                    .iter()
+                    .map(|path| (path.as_str(), DiskRole::Scan)),
+            );
+        for (path, role) in paths {
+            if !disk_path_exists(path) {
+                continue;
+            }
+            let output = run_df(&inputs.df, ["df", "-B1", "--", path]);
+            match parse_disk(path, output.as_deref(), role) {
+                Ok(Some(disk)) => disks.push(disk),
+                Ok(None) => {}
+                Err(error) => errors.push(HardwareError::Disk {
+                    path: error.path.to_owned(),
+                    field: error.field,
+                    kind: error.kind,
+                }),
+            }
+        }
+    } else {
+        errors.push(HardwareError::RelativeDfExecutable);
+    }
+
+    let role = if gpus.is_empty() { "cpu" } else { "gpu" };
+    let hardware = serde_json::to_value(DegradedHardware {
+        role,
+        inventory: Inventory {
+            cpu_cores: cpu_count(online_cpus()),
+            cpu_temp_c: read_cpu_temp(&inputs.sysfs_root),
+            ram_total_mb,
+            ram_free_mb,
+            disks,
+        },
+        gpus,
+    })
+    .unwrap_or_else(|error| {
+        errors.push(HardwareError::Serialize(error));
+        Value::Null
+    });
+    DegradedSample {
+        sample: HardwareSample { role, hardware },
+        errors,
+    }
+}
+
+/// v0.9.7 `probe_gpus` on Linux (NVIDIA rows, then AMD numbered after them)
+/// as JSON values, degrading each vendor independently to no cards.
+pub fn sample_gpus_degraded(
+    nvidia_smi: &std::path::Path,
+    rocm_smi: &std::path::Path,
+    errors: &mut Vec<HardwareError>,
+) -> Vec<Value> {
+    let nvidia_output = run_nvidia_smi(nvidia_smi);
+    let nvidia = match nvidia_output.check_capture() {
+        Err(error) => {
+            errors.push(HardwareError::NvidiaCapture(error));
+            Vec::new()
+        }
+        Ok(()) => nvidia_output.parse().unwrap_or_else(|error| {
+            errors.push(HardwareError::Gpu(GpuParseError::Nvidia(error)));
+            Vec::new()
+        }),
+    };
+    let amd_output = run_rocm_smi(rocm_smi);
+    let start_index = i32::try_from(nvidia.len()).expect("NVIDIA stdout is bounded to 64 KiB");
+    let amd = match amd_output.check_capture() {
+        Err(error) => {
+            errors.push(HardwareError::AmdCapture(error));
+            Vec::new()
+        }
+        Ok(()) => amd_output.parse(start_index).unwrap_or_else(|error| {
+            errors.push(HardwareError::Gpu(GpuParseError::Amd(error)));
+            Vec::new()
+        }),
+    };
+    nvidia
+        .into_iter()
+        .map(Gpu::Nvidia)
+        .chain(amd.into_iter().map(Gpu::Amd))
+        .filter_map(|gpu| serde_json::to_value(gpu).ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +399,201 @@ mod tests {
                 (case, other) => panic!("{} {case}: {other:?}", observation.phase),
             }
         }
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let root = std::env::temp_dir().join(format!("wg-degraded-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        Scratch(root)
+    }
+
+    fn command(root: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("bin").join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn degraded_inputs(root: &std::path::Path, scans: Vec<String>) -> HardwareInputs {
+        HardwareInputs {
+            canonical: Some(root.join("models").to_str().unwrap().to_owned()),
+            scan_dirs: scans,
+            df: root.join("bin/df"),
+            nvidia_smi: root.join("bin/nvidia-smi"),
+            rocm_smi: root.join("bin/rocm-smi"),
+            sysfs_root: root.join("sys"),
+        }
+    }
+
+    fn ram() -> io::Result<SysinfoSample> {
+        Ok(SysinfoSample {
+            totalram: 4096,
+            freeram: 1024,
+            bufferram: 1024,
+            mem_unit: 1048576,
+        })
+    }
+
+    const AMD: &str = r#"{"card0": {"Card series": "Navi", "VRAM Total Memory (B)": "2147483648", "VRAM Total Used Memory (B)": "1073741824"}}"#;
+    const DF: &str = "echo 'Filesystem 1B-blocks Used Available Use% Mounted'; echo '/dev/x 2097152 0 1048576 50% /'";
+
+    #[test]
+    fn degraded_sample_without_failures_equals_the_strict_sample() {
+        let lab = scratch("clean");
+        command(
+            &lab.0,
+            "nvidia-smi",
+            "echo '0, Fake, 1000, 400, GPU-0, 1.5, 2.5, 40'",
+        );
+        command(&lab.0, "rocm-smi", &format!("echo '{AMD}'"));
+        command(&lab.0, "df", DF);
+        let inputs = degraded_inputs(&lab.0, vec![]);
+        let degraded = sample_degraded_with(&inputs, || 4, ram);
+        assert!(degraded.errors.is_empty(), "{:?}", degraded.errors);
+        let strict = sample(&inputs, || 4, ram).unwrap();
+        assert_eq!(degraded.sample.hardware(), strict.hardware());
+        assert_eq!(degraded.sample.role(), "gpu");
+        let gpus = degraded.sample.hardware()["gpus"].as_array().unwrap();
+        assert_eq!(
+            (gpus[0]["index"].as_i64(), gpus[1]["index"].as_i64()),
+            (Some(0), Some(1))
+        );
+    }
+
+    #[test]
+    fn missing_or_failing_commands_are_absent_without_errors() {
+        let lab = scratch("absent");
+        command(&lab.0, "rocm-smi", "exit 3");
+        command(&lab.0, "df", "exit 1");
+        let degraded = sample_degraded_with(&degraded_inputs(&lab.0, vec![]), || 2, ram);
+        assert!(degraded.errors.is_empty(), "{:?}", degraded.errors);
+        let hardware = degraded.sample.hardware();
+        assert_eq!(degraded.sample.role(), "cpu");
+        assert_eq!(hardware["role"], "cpu");
+        assert_eq!(hardware["gpus"], serde_json::json!([]));
+        assert_eq!(hardware["disks"], serde_json::json!([]));
+        assert_eq!(
+            (
+                hardware["ram_total_mb"].as_i64(),
+                hardware["ram_free_mb"].as_i64()
+            ),
+            (Some(4096), Some(2048))
+        );
+    }
+
+    #[test]
+    fn malformed_vendor_output_drops_only_that_vendor_and_keeps_numbering() {
+        let lab = scratch("garbage");
+        command(&lab.0, "nvidia-smi", "echo '0, Fake, lots, 400, GPU-0'");
+        command(&lab.0, "rocm-smi", &format!("echo '{AMD}'"));
+        command(&lab.0, "df", DF);
+        let degraded = sample_degraded_with(&degraded_inputs(&lab.0, vec![]), || 2, ram);
+        assert!(matches!(
+            degraded.errors.as_slice(),
+            [HardwareError::Gpu(GpuParseError::Nvidia(
+                NvidiaParseError {
+                    field: NvidiaField::TotalMb,
+                    ..
+                }
+            ))]
+        ));
+        let gpus = degraded.sample.hardware()["gpus"].as_array().unwrap();
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0]["uuid"], "card0");
+        assert_eq!(gpus[0]["index"], 0);
+        assert_eq!(degraded.sample.role(), "gpu");
+        // Non-JSON rocm-smi output is no AMD cards, as in v0.9.7, not an error.
+        command(&lab.0, "nvidia-smi", "exit 0");
+        command(&lab.0, "rocm-smi", "echo 'not json at all'");
+        let degraded = sample_degraded_with(&degraded_inputs(&lab.0, vec![]), || 2, ram);
+        assert!(degraded.errors.is_empty(), "{:?}", degraded.errors);
+        assert_eq!(degraded.sample.role(), "cpu");
+        // A card field v0.9.7 cannot convert throws there; Rust drops AMD.
+        command(
+            &lab.0,
+            "rocm-smi",
+            r#"echo '{"card0": {"VRAM Total Memory (B)": "lots"}}'"#,
+        );
+        let degraded = sample_degraded_with(&degraded_inputs(&lab.0, vec![]), || 2, ram);
+        assert!(matches!(
+            degraded.errors.as_slice(),
+            [HardwareError::Gpu(GpuParseError::Amd(_))]
+        ));
+        assert_eq!(degraded.sample.hardware()["gpus"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn malformed_disk_rows_skip_that_disk_and_ram_failures_report_zero() {
+        let lab = scratch("disk-ram");
+        let scan = lab.0.join("scan");
+        std::fs::create_dir(&scan).unwrap();
+        command(
+            &lab.0,
+            "df",
+            &format!(
+                "echo 'Filesystem 1B-blocks Used Available Use% Mounted'\n\
+                 if [ \"$3\" = '{}' ]; then echo '/dev/x bad 0 1 1% /'; else echo '/dev/x 2097152 0 1048576 50% /'; fi",
+                scan.display()
+            ),
+        );
+        let inputs = degraded_inputs(
+            &lab.0,
+            vec![scan.to_str().unwrap().into(), "missing-scan".into()],
+        );
+        let mut reads = [
+            Err(io::Error::other("injected total failure")),
+            Ok(SysinfoSample {
+                totalram: 0,
+                freeram: 3,
+                bufferram: 1,
+                mem_unit: 1048576,
+            }),
+        ]
+        .into_iter();
+        let degraded = sample_degraded_with(&inputs, || 0, move || reads.next().unwrap());
+        assert!(
+            matches!(
+                degraded.errors.as_slice(),
+                [
+                    HardwareError::Memory(InventoryError::MemoryUnavailable(MemoryField::Total, _)),
+                    HardwareError::Disk {
+                        field: DiskField::Total,
+                        kind: DiskParseErrorKind::InvalidNumber,
+                        ..
+                    },
+                ]
+            ),
+            "{:?}",
+            degraded.errors
+        );
+        let hardware = degraded.sample.hardware();
+        assert_eq!(
+            (
+                hardware["ram_total_mb"].as_i64(),
+                hardware["ram_free_mb"].as_i64()
+            ),
+            (Some(0), Some(4))
+        );
+        assert_eq!(hardware["cpu_cores"], 1);
+        let disks = hardware["disks"].as_array().unwrap();
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0]["role"], "canonical");
+        // The strict sample refuses the same inputs outright.
+        let mut reads = [ram(), ram()].into_iter();
+        assert!(matches!(
+            sample(&inputs, || 0, move || reads.next().unwrap()),
+            Err(HardwareError::Disk { .. })
+        ));
     }
 }

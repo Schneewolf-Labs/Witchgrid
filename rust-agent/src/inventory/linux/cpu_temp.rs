@@ -63,11 +63,15 @@ fn sensor_dir(root: &Path, entry: &fs::DirEntry, prefix: &[u8]) -> Option<PathBu
     if metadata.is_dir() {
         return Some(path);
     }
-    // Ordinary, immutable fixture links report their byte length before read_link.
-    if !metadata.is_symlink() || !(1..=MAX_LINK_BYTES).contains(&metadata.len()) {
+    // Ordinary fixture links report their byte length before read_link; live
+    // sysfs links report zero. Either way the target itself is bounded.
+    if !metadata.is_symlink() || metadata.len() > MAX_LINK_BYTES {
         return None;
     }
     let target = fs::read_link(path).ok()?;
+    if !(1..=MAX_LINK_BYTES).contains(&(target.as_os_str().len() as u64)) {
+        return None;
+    }
     let relative = target.strip_prefix("../../devices").ok()?;
     let mut dir = root.join("devices");
     if relative.as_os_str().is_empty() || !is_dir(&dir) {

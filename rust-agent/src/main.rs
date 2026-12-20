@@ -3,6 +3,7 @@ mod declaration;
 mod engine;
 mod installs;
 mod intent;
+mod live;
 mod lora_proxy;
 mod lora_share;
 mod models;
@@ -239,9 +240,16 @@ async fn run_agent(
     }
     // v0.9.7 probes engines and scans models before its first /register.
     let engines = witchgrid_rust_agent::capabilities::Capabilities::probe(&home.to_string_lossy());
+    let env_extra = extra_dirs.clone();
     agent.boot_catalog(engines, canonical, extra_dirs)?;
     if let Some(registration) = &mut registration {
-        registration.send(agent.registration().ok()).await;
+        // v0.9.7 probes hardware with the environment's extras, then
+        // measures VRAM and lists unmanaged GPU processes, before /register.
+        let payload = match agent.registration() {
+            Ok(payload) => Some(live::boot(&mut agent, payload, env_extra).await),
+            Err(_) => None,
+        };
+        registration.send(payload).await;
     }
     // v0.9.7 boot recovery order: re-adopt surviving llama/sd orphans into
     // their history rows, then the first reconcile (respawn or reap).
@@ -347,6 +355,20 @@ async fn run_agent(
                         .await
                         .map(Json)
                 })
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
+        )
+        .route(
+            "/vram",
+            any(route_miss)
+                .get(live::vram)
+                .route_layer(protected.clone())
+                .layer(middleware::from_fn(exact_dispatch)),
+        )
+        .route(
+            "/unmanaged/kill",
+            any(route_miss)
+                .post(live::kill)
                 .route_layer(protected.clone())
                 .layer(middleware::from_fn(exact_dispatch)),
         )

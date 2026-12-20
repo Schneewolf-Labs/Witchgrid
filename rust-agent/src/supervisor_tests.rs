@@ -1178,3 +1178,304 @@ fn running_rows_without_profile_metadata_are_retired() {
     agent.reconcile().unwrap();
     assert_eq!(agent.db.row("legacy").unwrap().unwrap().state, "dead");
 }
+
+// ---- Live inventory: managed_pids, measure_services, kill_unmanaged ----
+
+fn sleeper() -> std::process::Child {
+    std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap()
+}
+
+fn running_local(lab: &mut Lab) -> (Value, i32, i32) {
+    lab.declare("service", PORT, "drain", "cpu");
+    let created = lab.service("service", PORT, &[]);
+    let worker = lab.read_ready("service")["pid"].as_i64().unwrap() as i32;
+    let leader = created["pid"].as_i64().unwrap() as i32;
+    assert_ne!(worker, leader);
+    (created, leader, worker)
+}
+
+fn fake_gpu() -> Value {
+    json!({"index": 0, "name": "Fake", "total_mb": 1000, "free_mb": 400, "used_mb": 600, "uuid": "GPU-0"})
+}
+
+fn app(
+    pid: i32,
+    gpu_index: i32,
+    used_mb: i32,
+) -> witchgrid_rust_agent::inventory::compute_apps::ComputeApp {
+    witchgrid_rust_agent::inventory::compute_apps::ComputeApp {
+        pid,
+        gpu_index,
+        used_mb,
+    }
+}
+
+#[test]
+fn known_pids_cover_every_row_and_running_local_groups() {
+    let mut lab = Lab::new();
+    let (_, leader, worker) = running_local(&mut lab);
+    insert_row(lab.agent(), "history", "old", "dead", 777_777, "");
+    let mut known = lab.agent().known_pids().unwrap();
+    known.sort_unstable();
+    let mut expected = vec![leader, worker, 777_777];
+    expected.sort_unstable();
+    assert_eq!(known, expected);
+}
+
+#[test]
+fn measurement_persists_attributed_vram_and_the_listing_reports_it() {
+    let mut lab = Lab::new();
+    let (created, _, worker) = running_local(&mut lab);
+    let listed = lab.agent().list().unwrap();
+    assert_eq!(listed[0]["vram_mb"], json!({}));
+    assert_eq!(listed[0]["vram_total_mb"], 0);
+    assert_eq!(listed[0]["vram_measured_at"], Value::Null);
+
+    let apps = Ok(vec![
+        app(worker, 0, 300),
+        app(worker, -1, 5),
+        app(2_000_000_000, 0, 100),
+    ]);
+    let measured = lab.agent().measure(&[fake_gpu()], &apps);
+    let at = measured["measured_at"].as_str().unwrap().to_owned();
+    assert_eq!(measured["services"].as_array().unwrap().len(), 1);
+    let service = &measured["services"][0];
+    assert_eq!(service["id"], created["id"]);
+    assert_eq!(service["vram_mb"], json!({"0": 300}));
+    assert_eq!(service["vram_total_mb"], 300);
+    assert_eq!(service["state"], "running");
+    assert_eq!(
+        measured["gpus"],
+        json!([{"index": 0, "name": "Fake", "total_mb": 1000, "used_mb": 600, "free_mb": 400,
+                "services_mb": 300, "other_mb": 300}])
+    );
+    // A negative GPU index is never claimed; unclaimed apps stay in order.
+    assert_eq!(
+        measured["other"],
+        json!([{"pid": worker, "gpu_index": -1, "used_mb": 5},
+               {"pid": 2_000_000_000, "gpu_index": 0, "used_mb": 100}])
+    );
+    let listed = lab.agent().list().unwrap();
+    assert_eq!(listed[0]["vram_mb"], json!({"0": 300}));
+    assert_eq!(listed[0]["vram_total_mb"], 300);
+    assert_eq!(listed[0]["vram_measured_at"], json!(at));
+
+    // A failed compute-app query is the empty measurement and writes nothing.
+    let failed = lab.agent().measure(&[fake_gpu()], &Err("deadline".into()));
+    assert_eq!(failed, failed_measurement());
+    // A GPU row without memory fields cannot be measured either.
+    let failed = lab.agent().measure(&[json!({"index": 0})], &Ok(vec![]));
+    assert_eq!(failed, failed_measurement());
+    assert_eq!(lab.agent().list().unwrap()[0]["vram_total_mb"], 300);
+}
+
+fn kill(agent: &Supervisor, body: &str) -> (StatusCode, Value) {
+    agent.kill_unmanaged(body.as_bytes())
+}
+
+fn exited_by_term(child: &mut std::process::Child) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.signal() == Some(libc::SIGTERM);
+        }
+        assert!(Instant::now() < until, "sleeper did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn kill_unmanaged_keeps_release_statuses_and_refuses_managed_and_foreign_pids() {
+    let mut lab = Lab::new();
+    let (_, leader, worker) = running_local(&mut lab);
+    let mut dead_row = sleeper();
+    insert_row(
+        lab.agent(),
+        "history",
+        "old",
+        "dead",
+        dead_row.id() as i32,
+        "",
+    );
+    let agent = lab.agent();
+    let internal = (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({"error": "internal"}),
+    );
+    for body in [
+        "{bad",
+        "",
+        "[]",
+        "5",
+        "\"x\"",
+        r#"{"pid":"abc"}"#,
+        r#"{"pid":2147483648}"#,
+        r#"{"pid":{}}"#,
+    ] {
+        assert_eq!(kill(agent, body), internal, "{body}");
+    }
+    for body in ["{}", "null", r#"{"pid":null}"#] {
+        assert_eq!(
+            kill(agent, body),
+            (StatusCode::BAD_REQUEST, json!({"error": "pid required"}))
+        );
+    }
+    let small = (
+        StatusCode::BAD_REQUEST,
+        json!({"error": "pid must be >= 2 (group/broadcast kills refused)"}),
+    );
+    for body in [
+        r#"{"pid":1}"#,
+        r#"{"pid":0}"#,
+        r#"{"pid":-1}"#,
+        r#"{"pid":true}"#,
+        r#"{"pid":1.9}"#,
+    ] {
+        assert_eq!(kill(agent, body), small, "{body}");
+    }
+    let me = std::process::id();
+    assert_eq!(
+        kill(agent, &format!(r#"{{"pid":"{me}"}}"#)),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "refusing to kill the agent itself"})
+        )
+    );
+    let managed = (
+        StatusCode::CONFLICT,
+        json!({"error": "that pid is a managed witchgrid service \u{2014} use stop"}),
+    );
+    // The running row (as v0.9.7), its group member and a history row's PID
+    // (both of which v0.9.7 would signal) are refused.
+    for pid in [leader, worker, dead_row.id() as i32] {
+        assert_eq!(
+            kill(agent, &format!(r#"{{"pid":{pid}}}"#)),
+            managed,
+            "{pid}"
+        );
+    }
+    assert!(
+        dead_row.try_wait().unwrap().is_none(),
+        "history PID must not be signaled"
+    );
+    // A PID above pid_max never exists: nothing to signal, the release's 200.
+    let pid_max: i64 = fs::read_to_string("/proc/sys/kernel/pid_max")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        kill(agent, &format!(r#"{{"pid":{}}}"#, pid_max + 1)),
+        (StatusCode::OK, json!({"ok": true}))
+    );
+    // Another user's process is refused before any signal is attempted.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 && crate::orphans::uid_matches(Path::new("/proc"), 2, 0) {
+        assert_eq!(
+            kill(agent, r#"{"pid":2}"#),
+            (
+                StatusCode::FORBIDDEN,
+                json!({"error": "refusing to signal another user's process"})
+            )
+        );
+    }
+    // An unmanaged process of ours gets SIGTERM, with string coercion.
+    let mut target = sleeper();
+    assert_eq!(
+        kill(agent, &format!(r#"{{"pid":" {}"}}"#, target.id())),
+        (StatusCode::OK, json!({"ok": true}))
+    );
+    assert!(exited_by_term(&mut target));
+    dead_row.kill().unwrap();
+    dead_row.wait().unwrap();
+}
+
+#[test]
+fn boot_and_heartbeat_payloads_carry_probed_inventory_and_measurements() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut lab = Lab::new();
+    let (created, leader, worker) = running_local(&mut lab);
+    let mut squatter = sleeper();
+    let bin = lab.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let script = |name: &str, body: String| {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let squat = squatter.id();
+    script(
+        "nvidia-smi",
+        format!(
+            "case \"$1\" in\n\
+         --query-gpu=*) echo '0, Fake, 1000, 400, GPU-0, [N/A], [N/A], 41';;\n\
+         --query-compute-apps=pid,used_memory,gpu_uuid) echo '{worker}, 300, GPU-0'; echo '{squat}, 100, GPU-0';;\n\
+         *) echo '{worker}, w, 300, GPU-0'; echo '{squat}, sleep, 100, GPU-0';;\n\
+         esac"
+        ),
+    );
+    script(
+        "ss",
+        format!("echo 'LISTEN 0 1 127.0.0.1:41000 0.0.0.0:* users:((\"sleep\",pid={squat},fd=3))'"),
+    );
+    script("stat", "echo 'fixture 4242'".into());
+    // Only the private fakes: host GPU tools must never run in tests.
+    let search = std::ffi::OsString::from(&bin);
+    let roots = witchgrid_rust_agent::inventory::linux::NativeRoots::with_roots(
+        "/proc",
+        lab.root.join("no-sysfs"),
+        Some(search),
+    );
+    lab.agent().set_native_roots(roots);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let boot = runtime.block_on(crate::live::boot(
+        lab.agent(),
+        json!({"node_id": "n"}),
+        vec![],
+    ));
+    assert_eq!(boot["node_id"], "n");
+    assert_eq!(boot["role"], "gpu");
+    assert_eq!(boot["hardware"]["role"], "gpu");
+    assert_eq!(boot["hardware"]["gpus"][0]["uuid"], "GPU-0");
+    assert_eq!(boot["hardware"]["gpus"][0]["power_draw_w"], Value::Null);
+    assert_eq!(
+        boot["unmanaged_processes"],
+        json!([{"pid": squat, "process_name": "sleep", "vram_mb": 100, "gpu_index": 0,
+                "owner_name": "fixture", "owner_uid": 4242, "ports": [41000], "cmdline": "/bin/sleep 30"}])
+    );
+    assert_eq!(boot["service_vram"].as_array().unwrap().len(), 1);
+    assert_eq!(boot["service_vram"][0]["id"], created["id"]);
+    assert_eq!(boot["service_vram"][0]["pid"], leader);
+    assert_eq!(boot["service_vram"][0]["vram_mb"], json!({"0": 300}));
+    assert_eq!(boot["gpu_usage"][0]["services_mb"], 300);
+    assert_eq!(boot["gpu_usage"][0]["other_mb"], 300);
+
+    // The heartbeat runs the same collection through the shared supervisor,
+    // and a later failing nvidia-smi still produces a registration.
+    let agent = lab.agent.take().unwrap();
+    let state: crate::Shared = std::sync::Arc::new(tokio::sync::Mutex::new(agent));
+    let beat = runtime.block_on(crate::live::heartbeat(&state, json!({"node_id": "n"})));
+    for key in ["role", "unmanaged_processes", "service_vram", "gpu_usage"] {
+        assert_eq!(beat[key], boot[key], "{key}");
+    }
+    script("nvidia-smi", "exit 9".into());
+    let failed = runtime.block_on(crate::live::heartbeat(&state, json!({"node_id": "n"})));
+    assert_eq!(failed["role"], "cpu");
+    assert_eq!(failed["hardware"]["gpus"], json!([]));
+    assert_eq!(failed["unmanaged_processes"], json!([]));
+    assert_eq!(failed["gpu_usage"], json!([]));
+    // The service is still measured (no GPU apps now) and persisted.
+    assert_eq!(failed["service_vram"][0]["vram_mb"], json!({}));
+    let agent = std::sync::Arc::try_unwrap(state).ok().unwrap().into_inner();
+    lab.agent = Some(agent);
+    assert_eq!(lab.agent().list().unwrap()[0]["vram_total_mb"], 0);
+    squatter.kill().unwrap();
+    squatter.wait().unwrap();
+}
