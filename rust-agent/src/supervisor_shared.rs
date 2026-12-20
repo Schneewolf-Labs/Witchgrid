@@ -316,7 +316,8 @@ impl Supervisor {
                 .query_row("select hex(randomblob(16)), datetime('now')", [], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })?;
-        let version = prof["__version"].as_i64();
+        let version = crate::store::version_param(&prof["__version"]);
+        let echoed = crate::store::version_echo(&prof["__version"]);
         self.db.0.execute(
             "insert into services (id, profile, model_path, pid, port, log_path, args_json, \
              started_at, profile_version, profile_json, gpus_json, tensor_split_json, state, \
@@ -338,7 +339,7 @@ impl Supervisor {
         }
         Ok(json!({
             "id": id, "profile": name, "model_path": model, "pid": agent_pid(), "port": port,
-            "log_path": server.log, "started_at": now, "profile_version": version,
+            "log_path": server.log, "started_at": now, "profile_version": echoed,
             "shared": {
                 "role": "member", "group": group, "key": key, "server_id": server.id,
                 "server_port": server.port, "restarted": restarted,

@@ -6,6 +6,7 @@ use super::{ApiError, Managed, Result, Supervisor};
 use crate::orphans::{self, STOP_ESCALATE_WINDOW_SECONDS, Target};
 use crate::process::{self, Group};
 use crate::store::{PruneCandidate, Row, RowKind, Store};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::path::Path;
 use witchgrid_rust_agent::capabilities::Engine;
@@ -146,12 +147,15 @@ impl Supervisor {
                     continue;
                 };
                 match self.adopt(&id, orphan.pid, engine) {
-                    Ok(()) => {
+                    Ok((profile, version)) => {
                         adopted += 1;
+                        // v0.9.7: `" v" + cand.profile_version` (null → "null").
                         eprintln!(
-                            "[adopt] {label}pid {} port={} \u{2014} re-attached to historical row {}\u{2026}",
+                            "[adopt] {label}pid {} port={} profile={profile} v{} \u{2014} re-attached \
+                             to historical row {}\u{2026}",
                             orphan.pid,
                             orphan.port,
+                            crate::store::version_text(&version),
                             id.get(..8).unwrap_or(&id)
                         );
                     }
@@ -167,7 +171,9 @@ impl Supervisor {
         Ok(adopted)
     }
 
-    fn adopt(&mut self, id: &str, pid: i32, engine: Engine) -> Result<()> {
+    /// Adopt `pid` into history row `id`; returns the row's profile name and
+    /// `profile_version` for the `[adopt]` line.
+    fn adopt(&mut self, id: &str, pid: i32, engine: Engine) -> Result<(String, Value)> {
         let mut row = self
             .db
             .row(id)?
@@ -200,6 +206,6 @@ impl Supervisor {
                 child: None,
             },
         );
-        Ok(())
+        Ok((row.name, row.version))
     }
 }

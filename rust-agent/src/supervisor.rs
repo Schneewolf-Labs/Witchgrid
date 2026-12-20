@@ -879,7 +879,8 @@ impl Supervisor {
             let log = log_path
                 .to_str()
                 .ok_or_else(|| ApiError::bad("log path must be UTF-8"))?;
-            let version = launch.profile["__version"].as_i64();
+            let version = crate::store::version_param(&launch.profile["__version"]);
+            let echoed = crate::store::version_echo(&launch.profile["__version"]);
             let gpus = (!launch.gpus.is_empty()).then(|| json!(launch.gpus).to_string());
             let restarts = recovery.as_ref().map_or(0, |r| r.restarts);
             // v0.9.7 `finish_spawn` marks a shared-LoRA server's row.
@@ -920,7 +921,7 @@ impl Supervisor {
             published.map_err(publish)?;
             Ok(
                 json!({ "id": id, "profile": launch.name, "model_path": model, "pid": pid, "port": launch.port,
-                "log_path": log, "started_at": started_at, "profile_version": version }),
+                "log_path": log, "started_at": started_at, "profile_version": echoed }),
             )
         })();
         if result.is_ok() {
@@ -1177,19 +1178,21 @@ impl Supervisor {
                 let Some(managed) = self.managed.get_mut(&row.id) else {
                     return Ok(());
                 };
-                // v0.9.7 names local rows "local service" in this line.
-                let label = if matches!(kind, RowKind::Local) {
-                    "local service"
+                // v0.9.7 `finish_stops` wording per kind (Rust signals the
+                // verified group in both cases).
+                let since = since.unwrap_or_default();
+                if matches!(kind, RowKind::Local) {
+                    eprintln!(
+                        "[watchdog] local service {} (pgid {}) still running {since}s after SIGTERM; \
+                         sending SIGKILL to the group",
+                        row.id, row.pid
+                    );
                 } else {
-                    "service"
-                };
-                eprintln!(
-                    "[watchdog] {label} {} (pgid {}) still running {}s after SIGTERM; \
-                     sending SIGKILL to the group",
-                    row.id,
-                    row.pid,
-                    since.unwrap_or_default()
-                );
+                    eprintln!(
+                        "[watchdog] service {} (pid {}) ignored SIGTERM for {since}s; sending SIGKILL",
+                        row.id, row.pid
+                    );
+                }
                 if force_gone(managed).unwrap_or(false) {
                     self.managed.remove(&row.id);
                     self.db.forget_identity(&row.id)?;
@@ -1240,11 +1243,19 @@ impl Supervisor {
                 continue;
             };
             match self.respawn(&row, kind, profile, next) {
-                Ok(()) => {
+                Ok(pid) => {
                     handled_ports.insert(row.port);
+                    // v0.9.7 prints the old row's port, even when a pin moved it.
+                    eprintln!(
+                        "[watchdog] restarted {} on port {} (pid {pid}, attempt {next})",
+                        row.name, row.port
+                    );
                 }
                 Err(error) => {
-                    eprintln!("[watchdog] {} attempt {next}: {error}", row.name);
+                    eprintln!(
+                        "[watchdog] failed to restart {} (attempt {next}): {error}",
+                        row.name
+                    );
                     self.db.record_failed_attempt(&row.id, next)?;
                 }
             }
@@ -1259,7 +1270,8 @@ impl Supervisor {
         Ok(())
     }
 
-    fn respawn(&mut self, row: &Row, kind: RowKind, profile: Value, next: u32) -> Result<()> {
+    /// Respawn a dead row; returns the new process ID.
+    fn respawn(&mut self, row: &Row, kind: RowKind, profile: Value, next: u32) -> Result<Value> {
         // Stored decoding selects the first pin. It overrides the
         // persisted placement only when it names this node.
         let pin = if profile["pin"]["node_id"] == self.node {
@@ -1295,7 +1307,7 @@ impl Supervisor {
             profile,
             kind,
         };
-        self.spawn(
+        let created = self.spawn(
             launch,
             Some(Recovery {
                 previous: row,
@@ -1303,7 +1315,7 @@ impl Supervisor {
                 prune_previous,
             }),
         )?;
-        Ok(())
+        Ok(created["pid"].clone())
     }
 }
 

@@ -3,7 +3,11 @@
 //!
 //! Release semantics kept here, all confirmed against the packaged agent:
 //! - only version 3 is accepted; magic must be `GGUF`;
-//! - every read past EOF is an error (the file is skipped by the catalog);
+//! - a read past EOF is an error (the file is skipped by the catalog) only
+//!   when a missing byte is indexed: keys, string values and integer scalars.
+//!   Discarded reads (f32/f64 values, skipped array bodies and array string
+//!   bodies) that run short at EOF are accepted, so such a trailing value is
+//!   listed;
 //! - lengths and counts use the release caps and must not exceed the file size;
 //! - u8/i8/bool, u16/i16 and u32/i32 are zero-extended, u64/i64 wrap to i64,
 //!   f32/f64 values read as null, unknown types are errors;
@@ -169,14 +173,17 @@ impl Reader {
         Ok(u64::from_le_bytes(self.array()?))
     }
 
+    /// A discarded `read_bytes(count)`: the release never indexes the
+    /// result, so a short read at EOF is accepted and only the next indexed
+    /// read fails. Past the end, park at EOF so that next read is short.
     fn skip(&mut self, count: u64) -> Result<()> {
-        // Reading past the end fails in the release; seeking would not.
-        match self.position.checked_add(count) {
-            Some(end) if end <= self.file_size => {}
-            _ => return Err(GgufError::Truncated),
-        }
-        self.inner.seek_relative(count as i64)?;
-        self.position += count;
+        let end = self
+            .position
+            .checked_add(count)
+            .map_or(self.file_size, |end| end.min(self.file_size));
+        // end >= position and both are <= file_size (an i64 file length).
+        self.inner.seek_relative((end - self.position) as i64)?;
+        self.position = end;
         Ok(())
     }
 
@@ -566,15 +573,40 @@ pub(crate) mod tests {
                 Err(GgufError::ArrayCount(n)) if n == count
             ));
         }
-        // A plausible count whose elements run past the end is truncation.
-        assert!(matches!(
-            parse(&dir, &array(UINT32, 40, &[0; 8])),
-            Err(GgufError::Truncated)
-        ));
+        // v0.9.7 discards a scalar array body without indexing it, so a
+        // trailing one that runs past the end is accepted (CatalogRelease)...
+        assert!(parse(&dir, &array(UINT32, 40, &[0; 8])).is_ok());
+        // ...but the next element's string length is indexed: truncation.
         assert!(matches!(
             parse(&dir, &array(STRING, 3, &string(b"a"))),
             Err(GgufError::Truncated)
         ));
+        // A short array string body at EOF is discarded too.
+        assert!(
+            parse(
+                &dir,
+                &array(STRING, 1, &[&9u64.to_le_bytes()[..], b"ab"].concat())
+            )
+            .is_ok()
+        );
+        // Trailing f32/f64 values short at EOF read as null and are listed.
+        for (t, have) in [(FLOAT32, 0), (FLOAT32, 3), (FLOAT64, 0), (FLOAT64, 5)] {
+            let mut kvs = llama_kvs("llama");
+            kvs.push(kv(b"llama.rope.freq_base", t, &vec![0; have]));
+            let meta = parse(&dir, &gguf(3, &kvs).bytes).unwrap();
+            assert_eq!(meta.get("llama.rope.freq_base"), Some(&Value::Null));
+        }
+        // A short trailing integer scalar is indexed: truncation.
+        let mut kvs = llama_kvs("llama");
+        kvs.push(kv(b"llama.x", UINT32, &[1, 2]));
+        assert!(matches!(
+            parse(&dir, &gguf(3, &kvs).bytes),
+            Err(GgufError::Truncated)
+        ));
+        // Anything indexed after a short discard is truncation.
+        let mut bytes = array(UINT32, 40, &[0; 8]);
+        bytes.splice(16..24, 9u64.to_le_bytes());
+        assert!(matches!(parse(&dir, &bytes), Err(GgufError::Truncated)));
         // Unknown element types fail only when an element is read.
         assert!(parse(&dir, &array(13, 0, &[])).is_ok());
         assert!(matches!(

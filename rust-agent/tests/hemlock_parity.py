@@ -996,6 +996,70 @@ class FingerprintGeneratedRelease(unittest.TestCase):
         print(f"generated corpus: {len(cases)} cases, {accepted} accepted, {len(bind)} bind errors", flush=True)
 
 
+def typed_json(data):
+    """JSON with number spellings and kinds kept, so 3, 3.0 and true differ."""
+    return json.loads(data, parse_int=lambda s: ("int", s), parse_float=lambda s: ("float", s))
+
+
+class VersionScalarRelease(unittest.TestCase):
+    """Every scalar `__version` (and a missing one): create status and body
+    `profile_version`, the stored column (type and quoted bytes) and the
+    listing `profile_version` must equal v0.9.7's."""
+
+    CASES = {
+        "string-digits": '"7"', "string-word": '"abc"', "string-empty": '""',
+        "int": "3", "int-negative": "-2", "int-large": "1234567890123",
+        "float": "2.5", "float-integral": "3.0", "float-exponent": "1e3",
+        "true": "true", "false": "false", "null": "null", "missing": None,
+    }
+
+    def run_engine(self, engine):
+        out = {}
+        with fixture() as lab:
+            lab.agent(engine, heartbeat_seconds=120)
+            created = {}
+            for name, version in self.CASES.items():
+                port = available_port()
+                lab.declare(port, "version")
+                profile = '{"binary":"local","local_service":"fake"'
+                profile += "}" if version is None else ',"__version":' + version + "}"
+                envelope = json.dumps({"profile_name": name, "port": port, "gpus": []})
+                raw = (envelope[:-1] + ',"profile":' + profile + "}").encode("utf-8")
+                status, body = request(lab.agent_port, "POST", "/services", raw, timeout=10, raw_response=True)
+                out[name] = {"status": status}
+                if status != 201:
+                    out[name]["error_body"] = body.decode("utf-8", "replace")
+                    continue
+                record = typed_json(body)
+                created[name] = record["id"]
+                out[name]["created"] = record.get("profile_version", "<absent>")
+            status, listing = request(lab.agent_port, "GET", "/services", raw_response=True)
+            self.assertEqual(status, 200, listing)
+            by_id = {e["id"]: e for e in typed_json(listing)}
+            with lab.read_db() as db:
+                for name, service_id in created.items():
+                    out[name]["column"] = db.execute(
+                        "select typeof(profile_version), quote(profile_version) from services where id = ?",
+                        (service_id,)).fetchone()
+                    out[name]["listed"] = by_id[service_id].get("profile_version", "<absent>")
+            for service_id in created.values():
+                status, _ = lab.call("POST", "/services/stop", {"id": service_id, "grace_s": 1})
+                self.assertEqual(status, 204, service_id)
+        return out
+
+    def test_scalar_versions_match_v097(self):
+        hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
+        self.maxDiff = None
+        self.assertEqual(rust, hemlock)
+        for name in self.CASES:
+            self.assertEqual(hemlock[name]["status"], 201, name)
+        self.assertEqual(hemlock["string-digits"]["column"], ("integer", 7))
+        self.assertEqual(hemlock["string-word"]["listed"], "abc")
+        self.assertEqual(hemlock["float"]["column"], ("real", "2.5"))
+        self.assertEqual(hemlock["true"]["created"], True)
+        self.assertEqual(hemlock["true"]["listed"], ("int", "1"))
+
+
 ZOMBIE_GROUP = CRATE / "tests/fake_zombie_group.py"
 WATCHDOG_KILL = re.compile(r"\[watchdog\] local service (\S+) \(pgid (\d+)\) still running (\d+)s after SIGTERM; "
                            r"sending SIGKILL to the group")
@@ -3613,6 +3677,24 @@ class CatalogTestCase(unittest.TestCase):
                 gguf_kv("tokenizer.ggml.tokens", GGUF_ARR,
                         struct.pack("<IQ", GGUF_STR, 2) + gguf_string("a") + gguf_string("bb")),
             ]),
+            # A discarded value cut short at EOF is listed: v0.9.7 fails only
+            # when a missing byte is indexed (f32/f64 values, array bodies and
+            # array string bodies are read and discarded).
+            "models/trailing-f32.gguf": gguf_file(llama_kvs("tf32", extra=[
+                gguf_kv("llama.rope.freq_base", GGUF_F32, b"\0\0")])),
+            "models/trailing-f64.gguf": gguf_file(llama_kvs("tf64", extra=[
+                gguf_kv("llama.rope.freq_base", GGUF_F64, b"")])),
+            "models/trailing-array.gguf": gguf_file(llama_kvs("tarr", extra=[gguf_kv(
+                "tokenizer.ggml.scores", GGUF_ARR, struct.pack("<IQ", GGUF_U32, 40) + b"\0" * 8)])),
+            "models/trailing-array-string.gguf": gguf_file(llama_kvs("tstr", extra=[gguf_kv(
+                "tokenizer.ggml.tokens", GGUF_ARR, struct.pack("<IQQ", GGUF_STR, 1, 9) + b"ab")])),
+            # ...but an indexed short read is not: an integer scalar, or any
+            # key after a short discard.
+            "models/trailing-u32.gguf": gguf_file(llama_kvs(extra=[
+                gguf_kv("llama.x", GGUF_U32, b"\1\2")])),
+            "models/after-short.gguf": gguf_file(llama_kvs(extra=[gguf_kv(
+                "tokenizer.ggml.scores", GGUF_ARR, struct.pack("<IQ", GGUF_U32, 40) + b"\0" * 8)]),
+                count=9),
             # Latin-1 decoding, dropped NULs, and the 256-character rule.
             "models/latin1.gguf": gguf_file(llama_kvs(b"Caf\xc3\xa9\0 \xff", extra=[
                 gguf_str("general.source.url", "u" * 257), gguf_str("general.source_url", "fallback")])),
@@ -3684,8 +3766,10 @@ class CatalogRelease(CatalogTestCase):
                     {"n_layers": 32, "n_heads": 255, "n_kv_heads": 255, "embedding_length": "4096",
                      "claimed_context": 0, "general_name": 1, "source_url": -1})
                 self.assertEqual(sorted(models), sorted([
-                    "mahou-1.5.q5_k_m", "shared", "only-extra", "scalars", "latin1", "sparse", "linked"]))
-                self.assertEqual(steps[1], (200, ("object", [("count", 8)])))
+                    "mahou-1.5.q5_k_m", "shared", "only-extra", "scalars", "latin1", "sparse", "linked",
+                    "trailing-f32", "trailing-f64", "trailing-array", "trailing-array-string"]))
+                self.assertEqual(models["trailing-array-string"]["general_name"], "tstr")
+                self.assertEqual(steps[1], (200, ("object", [("count", 12)])))
             self.assertEqual(seen["rust"], seen["hemlock"])
 
 
@@ -4527,6 +4611,18 @@ def row_view(row):
     return durable_fields(row)
 
 
+def all_rows(lab):
+    """Every services row (any state), in insertion order, as row_view."""
+    with lab.read_db() as db:
+        db.row_factory = sqlite3.Row
+        return [row_view(dict(r)) for r in db.execute("select * from services order by rowid")]
+
+
+def superseded_gone(lab, service_id):
+    with lab.read_db() as db:
+        return db.execute("select count(*) from services where id = ?", (service_id,)).fetchone()[0] == 0
+
+
 def listing_view(entry):
     # Same exclusion as row_view, for the listing's measurement timestamp.
     return {k: v for k, v in entry.items() if k not in ("vram_measured_at",)}
@@ -5238,8 +5334,10 @@ class EngineRestartRelease(unittest.TestCase):
                 self.assertEqual(after, before)
                 with lab.read_db() as db:
                     states = db.execute("select state from services where id = ?", (first["id"],)).fetchall()
+                # The full row set once the tick has pruned the superseded row.
+                deadline(lambda: superseded_gone(lab, first["id"]))
                 out[label] = norm({"argv_env": after, "row": row_view(lab.row(second["id"])),
-                                   "old": [s for (s,) in states]})
+                                   "old": [s for (s,) in states], "rows": all_rows(lab)})
             return out
 
     def test_watchdog_respawns_with_the_same_argv_and_env(self):
@@ -5254,6 +5352,8 @@ class EngineRestartRelease(unittest.TestCase):
                 self.assertEqual(rust[key], hemlock[key])
         self.assertEqual(hemlock["llama"]["row"]["restart_count"], 1)
         self.assertEqual(hemlock["llama"]["argv_env"]["argv"][-2:], ["-ts", "3,1"])
+        # Only the respawned rows remain (llama, then llama + sd).
+        self.assertEqual([r["profile"] for r in hemlock["sd"]["rows"]], ["chat", "image"])
 
 
 class EngineHandoffRelease(unittest.TestCase):
@@ -6044,10 +6144,12 @@ class SharedLoraLifecycleRelease(unittest.TestCase):
             fresh = deadline(respawned, limit=20)
             completion = deadline(lambda: (r := traffic(ports["luna"], post("/completion", {"prompt": "x"})))
                                   ["response"].startswith("HTTP/1.1 200") and r)
+            # v0.9.7 deletes the superseded server row once the respawn is up.
+            deadline(lambda: superseded_gone(lab, server["id"]))
             out["watchdog"] = norm({
                 "same_launch": launch_view(wait_launch(lab, fresh["pid"])) == before,
                 "row": row_view(lab.row(fresh["id"])), "listing": shared_listing(lab, norm),
-                "completion": completion})
+                "completion": completion, "rows": all_rows(lab)})
 
             launches = len(launch_records(lab))
             identity = stat(fresh["pid"])
@@ -6082,6 +6184,9 @@ class SharedLoraLifecycleRelease(unittest.TestCase):
                 self.assertEqual(rust[key], hemlock[key])
         self.assertTrue(hemlock["watchdog"]["same_launch"])
         self.assertEqual(hemlock["watchdog"]["row"]["restart_count"], 1)
+        # Two members plus the one respawned server: no superseded row left.
+        self.assertEqual(sorted(r["share_role"] for r in hemlock["watchdog"]["rows"]),
+                         ["member", "member", "server"])
         self.assertEqual(hemlock["ports_closed_with_agent"], [True, True])
         self.assertTrue(hemlock["restart"]["server_pid_same"])
         self.assertEqual(hemlock["restart"]["relaunched"], 0)
@@ -6171,6 +6276,21 @@ def fail(step, code=7):
         sys.exit(code)
 
 
+def block(step):
+    """With <lab>/block-<step> present, park until it is removed (bounded),
+    then exit 5 without producing anything: an install the agent died in."""
+    gate = LAB / f"block-{step}"
+    if not gate.exists():
+        return
+    import time
+    (LAB / f"blocked-{step}").write_text(str(os.getpid()))
+    limit = time.monotonic() + 120
+    while gate.exists() and time.monotonic() < limit:
+        time.sleep(0.05)
+    (LAB / f"released-{step}").write_text("")
+    sys.exit(5)
+
+
 def materialize(manifest, dest):
     for rel, content in json.loads(Path(manifest).read_text()).items():
         path = Path(dest) / rel
@@ -6213,6 +6333,7 @@ elif tool == "cmake":
         fail("configure", 1)
         Path(args[3]).mkdir(parents=True, exist_ok=True)
     else:
+        block("build")
         fail("build", 2)
         if not (LAB / "nobin-build").exists():
             build, target = Path(args[1]), args[-1]
@@ -6624,6 +6745,87 @@ class InstallHandoffRelease(InstallTestCase):
         self.check("rust", "hemlock")
 
 
+class InstallInterruptRelease(InstallTestCase):
+    """(1) The agent is SIGKILLed while a source build blocks in the fake
+    cmake, then restarted: job row, /installed, /flavor and a retry of the
+    same install. (2) The first heartbeat after /llama_cpp/activate carries
+    the activated runtime."""
+
+    def interrupted(self, lab, norm, engine):
+        gate, blocked, released = (lab.root / f"{n}-build" for n in ("block", "blocked", "released"))
+        gate.write_text("")
+        try:
+            status, reply = lab.call("POST", "/llama_cpp/install", {"tag": "b300", "flavor": "source"})
+            self.assertEqual(status, 202, reply)
+            install_id = reply["install_id"]
+            deadline(blocked.exists, limit=30)
+            out = {"reply": reply, "row_before": self.job_row(lab, "llama_cpp", install_id)}
+            lab.owner.kill()
+            lab.owner.wait(timeout=4)
+            lab.owner = None
+            lab.agent(engine, heartbeat_seconds=120)
+            out["row_after_restart"] = self.job_row(lab, "llama_cpp", install_id)
+            out["installed"] = self.installed(lab, norm, "llama_cpp")
+            out["flavor"] = lab.call("GET", "/llama_cpp/flavor")
+            out["tree_while_blocked"] = install_tree(lab, "llama-server")
+        finally:
+            # Let the orphaned build tool exit (it writes nothing more).
+            gate.unlink(missing_ok=True)
+        deadline(released.exists, limit=10)
+        tool_records(lab)
+        status, retry = lab.call("POST", "/llama_cpp/install", {"tag": "b300", "flavor": "source"})
+        out["retry"] = (status, retry)
+        if status == 202:
+            out["retry_row"] = self.settle(lab, "llama_cpp", retry["install_id"])
+        out["retry_tools"] = tool_records(lab)
+        out["row_final"] = self.job_row(lab, "llama_cpp", install_id)
+        out["installed_final"] = self.installed(lab, norm, "llama_cpp")
+        out["tree_final"] = install_tree(lab, "llama-server")
+        return norm(out)
+
+    def test_agent_killed_mid_install(self):
+        seen = self.compare(lambda lab, norm, engine: {"interrupted": self.interrupted(lab, norm, engine)})
+        run = seen["interrupted"]
+        self.assertEqual(run["row_before"]["status"], "building")
+        # Both runtimes leave the dead job 'building' after the restart and
+        # refuse a retry of the tag because its target dir exists.
+        self.assertEqual(run["row_after_restart"]["status"], "building")
+        self.assertEqual(run["row_final"]["status"], "building")
+        self.assertEqual(run["retry"][0], 409)
+        self.assertTrue(run["retry"][1]["error"].startswith("target dir already exists: "))
+
+    def test_next_heartbeat_runtime_after_activate(self):
+        seen = {}
+        for engine in ("hemlock", "rust"):
+            with fixture() as lab:
+                stage_install_tools(lab)
+                manifest(lab, "llama-b100-bin-ubuntu-x64.tar.gz", {"llama-b100/llama-server": "@engine"})
+                lab.server.raw_capture = captured = []
+                lab.agent(engine, heartbeat_seconds=1)
+                deadline(lambda: len(captured) >= 2)
+                out = {"boot": captured[0]["runtime"]}
+                status, reply = lab.call("POST", "/llama_cpp/install", {"tag": "b100", "flavor": "ubuntu-x64"})
+                self.assertEqual(status, 202, reply)
+                self.assertEqual(self.settle(lab, "llama_cpp", reply["install_id"])["status"], "complete")
+                after_install = len(captured)
+                deadline(lambda: len(captured) > after_install)
+                # Installed but not active: the heartbeat runtime is unchanged.
+                out["installed_not_active"] = captured[-1]["runtime"]
+                status, _ = lab.call("POST", "/llama_cpp/activate", {"tag": "b100"})
+                self.assertEqual(status, 200)
+                after = len(captured)
+                deadline(lambda: len(captured) > after + 1)
+                out["next"] = captured[after]["runtime"]
+                out["following"] = captured[after + 1]["runtime"]
+                out["live"] = CatalogTestCase.live(lab, "live:runtime")
+                seen[engine] = InstallNormalizer(lab)(out)
+        self.maxDiff = None
+        self.assertEqual(seen["rust"], seen["hemlock"])
+        runtime = seen["hemlock"]["next"]["llama_server"]
+        self.assertEqual(runtime["version"], "4242")
+        self.assertTrue(runtime["binary"].endswith("/current/llama-b100/llama-server"))
+
+
 # ── boot, reap and reconcile ────────────────────────────────────────────────
 
 # Real llama-servers run on these ports on the development host. A fixture
@@ -6717,6 +6919,41 @@ def start_engine(test, lab, norm, label, *, name=None, model=None):
     return body
 
 
+AGENT_LOG_TAGS = re.compile(r"^\[(orphan|adopt|reconcile|watchdog)\] ")
+
+
+# v0.9.7's pgrep discovery also reports the development host's own
+# llama-servers (HOST_ENGINE_PORTS); Rust only scans for the fixture's
+# resolved engine (recorded difference), so those lines are host noise.
+HOST_ORPHAN_LINE = re.compile(r"^\[orphan\] .*port=(%s)\b" % "|".join(map(str, sorted(HOST_ENGINE_PORTS))))
+# v0.9.7 skips a tick while SHARE_LOCK is held (a boot member-proxy pass can
+# overlap the first tick); the skipped work runs next tick. Timing, see
+# PARITY "Boot, reap and reconcile" (reconcile deferral).
+DEFERRED_TICK = "[watchdog] shared-server change in progress; reconcile deferred to next tick"
+
+
+def agent_log_lines(lab, norm, first=0):
+    """Distinct [orphan]/[adopt]/[reconcile]/[watchdog] lines the agents
+    from lab.logs[first:] wrote, normalized, in first-seen order. Repeats
+    are collapsed: how many ticks fit in a sleep is timing, not contract.
+    An 8-hex row-ID prefix (`row ABCD1234…`) becomes that row's label."""
+    with lab.read_db() as db:
+        ids = [service_id for (service_id,) in db.execute("select id from services order by rowid")]
+
+    def row_label(match):
+        full = [i for i in ids + list(norm.ids) if i.startswith(match.group(1))]
+        return "row " + (norm.ids.setdefault(full[0], f"<id:{len(norm.ids)}>") if full else "<gone>") + "…"
+    seen = []
+    for path in lab.logs[first:]:
+        for line in path.read_text(errors="replace").splitlines():
+            if not AGENT_LOG_TAGS.match(line) or HOST_ORPHAN_LINE.match(line) or line == DEFERRED_TICK:
+                continue
+            line = re.sub(r"row ([0-9A-F]{8})…", row_label, norm(line))
+            if line not in seen:
+                seen.append(line)
+    return seen
+
+
 def assert_runs_equal(test, hemlock, rust):
     test.maxDiff = None
     test.assertEqual(rust.keys(), hemlock.keys())
@@ -6748,9 +6985,11 @@ class BootOrphanRelease(unittest.TestCase):
             with write_db(lab) as db, db:
                 db.execute("update services set state = 'dead'")
             launches = len(launch_records(lab))
+            first_log = len(lab.logs)
             lab.agent(engine, heartbeat_seconds=1)
             time.sleep(2.5)  # boot discovery, first reconcile and two ticks
             out = {
+                "log": agent_log_lines(lab, norm, first_log),
                 "rows": db_rows(lab, norm), "listing": listing(lab, norm),
                 "relaunched": len(launch_records(lab)) - launches,
                 "same_processes": {k: stat(b["pid"]) == identities[k] for k, b in created.items()},
@@ -6766,6 +7005,9 @@ class BootOrphanRelease(unittest.TestCase):
             self.assertEqual(out["same_processes"], {"llama": True, "sd": True})
             self.assertEqual([r["state"] for r in out["rows"]], ["running", "running"])
             self.assertEqual(stops, {"llama": (200, True, "stopped"), "sd": (200, True, "stopped")})
+            self.assertEqual([line.split(" — ")[0] for line in out["log"]],
+                             ["[adopt] pid <pid> port=<port:llama> profile=chat v2",
+                              "[adopt] sd pid <pid> port=<port:sd> profile=image vnull"])
             return out
 
     def test_ineligible_orphans_ignored(self):
@@ -6775,6 +7017,11 @@ class BootOrphanRelease(unittest.TestCase):
         # "llama-server"; Rust requires the agent's resolved engine binary.
         self.assertEqual(hemlock["alt"], ("running", True))
         self.assertEqual(rust["alt"], ("dead", False))
+        alt_adopt = [line for line in hemlock["log"] if line.startswith("[adopt] ")
+                     and "profile=alt-history " in line]
+        self.assertEqual(len(alt_adopt), 1)
+        self.assertNotIn(alt_adopt[0], rust["log"])
+        hemlock["log"].remove(alt_adopt[0])
         for run in (hemlock, rust):
             run.pop("alt")
             run["rows"] = [r for r in run["rows"] if r["profile"] != "alt-history"]
@@ -6818,10 +7065,12 @@ class BootOrphanRelease(unittest.TestCase):
                 # Label PIDs by role: the alt row's PID differs by design.
                 norm.pids.update({chat["pid"]: "<pid:chat>", 0: "<pid:none>", procs[0].pid: "<pid:alt>"})
                 launches = len(launch_records(lab))
+                first_log = len(lab.logs)
                 lab.agent(engine, heartbeat_seconds=1)
                 time.sleep(2.5)
                 alt = lab.row("alt-row")
                 out = {
+                    "log": agent_log_lines(lab, norm, first_log),
                     "alt": (alt["state"], alt["pid"] == procs[0].pid),
                     "rows": db_rows(lab, norm), "listing": [e for e in listing(lab, norm)
                                                             if e["profile"] != "alt-history"],
@@ -6957,6 +7206,7 @@ class ReconcilePolicyRelease(unittest.TestCase):
             time.sleep(2.5)
             out["after_restart"] = db_rows(lab, norm)
             out["relaunched_after_restart"] = len(launch_records(lab)) - launches
+            out["log"] = agent_log_lines(lab, norm)
             self.assertEqual(out["relaunched_after_restart"], 0)
             return out
 
@@ -6980,7 +7230,7 @@ class ReconcilePolicyRelease(unittest.TestCase):
             time.sleep(2.5)
             out = {"rows": db_rows(lab, norm), "listing": listing(lab, norm),
                    "relaunched": len(launch_records(lab)) - launches,
-                   "image_same": stat(image["pid"]) == identity}
+                   "image_same": stat(image["pid"]) == identity, "log": agent_log_lines(lab, norm)}
             self.assertEqual([r["state"] for r in out["rows"]], ["stopped", "running"])
             self.assertEqual(out["relaunched"], 0)
             return out
@@ -7003,9 +7253,12 @@ class ReconcilePolicyRelease(unittest.TestCase):
             deadline(parked, limit=90)
             time.sleep(2.5)  # parked rows stay parked
             out = {"rows": db_rows(lab, norm), "listing": listing(lab, norm),
-                   "launches": len(launch_records(lab)), "first_pruned": lab_has_no_row(lab, crashy["id"])}
+                   "launches": len(launch_records(lab)), "first_pruned": lab_has_no_row(lab, crashy["id"]),
+                   "log": agent_log_lines(lab, norm)}
             self.assertEqual([(r["state"], r["restart_count"]) for r in out["rows"]], [("failed", 5)])
             self.assertEqual(out["launches"], 6)
+            self.assertEqual(out["log"][:5], [f"[watchdog] restarted crashy on port <port:crashy> (pid <pid>, "
+                                              f"attempt {n})" for n in range(1, 6)])
             return out
 
     def test_stable_uptime_resets_the_count(self):
@@ -7029,7 +7282,7 @@ class ReconcilePolicyRelease(unittest.TestCase):
                            "started_at = datetime('now', '-60 seconds') where id = ?", (rapid["id"],))
             lab.agent(engine, heartbeat_seconds=1)
             time.sleep(2.5)
-            out = {"rows": db_rows(lab, norm), "listing": listing(lab, norm)}
+            out = {"rows": db_rows(lab, norm), "listing": listing(lab, norm), "log": agent_log_lines(lab, norm)}
             self.assertEqual([(r["profile"], r["state"], r["restart_count"]) for r in out["rows"]],
                              [("rapid", "failed", 5), ("stable", "running", 1)])
             return out
@@ -7997,6 +8250,119 @@ class AgentDatabaseRelease(unittest.TestCase):
                 out[engine] = (before, self.normalize(self.boot_once(lab, engine), lab))
         self.assertEqual(out["hemlock"][1]["master"], out["rust"][1]["master"])
         self.assertEqual(out["hemlock"][1]["rows"], out["rust"][1]["rows"])
+
+
+class AgentDatabaseRobustnessRelease(unittest.TestCase):
+    """A pre-existing DB file that is garbage, zero-length, valid but missing
+    `services`, or half-migrated, and a WAL left by kill -9: exit status,
+    startup, resulting schema and rows for both runtimes."""
+
+    maxDiff = None
+    DB = "state/witchgrid-agent.db"
+
+    def boot(self, lab, engine):
+        path = lab.root / self.DB
+        before = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+        out = {}
+        try:
+            lab.agent(engine, heartbeat_seconds=120)
+            out["started"] = True
+            out["services"] = lab.call("GET", "/services")
+            lab.handoff()
+        except AssertionError:
+            out["started"] = False
+            out["exit"] = lab.owner.wait(timeout=4)
+            lab.owner = None
+        out["file_unchanged"] = hashlib.sha256(path.read_bytes()).hexdigest() == before
+        try:
+            dump = sqlite_dump(path)
+        except sqlite3.DatabaseError as exc:
+            out["dump"] = f"unreadable: {exc}"
+        else:
+            dump.pop("columns")
+            rows = json.loads(json.dumps(dump["rows"]).replace(str(lab.root), "<root>"))
+            rows["agent_settings"] = [[k, "<live>" if k.startswith("live:") else v]
+                                      for k, v in rows.get("agent_settings", [])]
+            rows.pop("rust_local_identity", None)
+            out["dump"] = {"master": [list(m) for m in dump["master"]
+                                      if "rust_local_identity" not in m[2]], "rows": rows}
+        return out
+
+    def run_case(self, prepare):
+        out = {}
+        for engine in ("hemlock", "rust"):
+            with fixture() as lab:
+                prepare(lab)
+                out[engine] = self.boot(lab, engine)
+        return out
+
+    def write(self, data):
+        return lambda lab: (lab.root / self.DB).write_bytes(data)
+
+    def statements(self, sql):
+        def prepare(lab):
+            with contextlib.closing(sqlite3.connect(lab.root / self.DB)) as db:
+                for statement in sql:
+                    db.execute(statement).fetchall()
+                db.commit()
+        return prepare
+
+    def test_garbage_and_zero_length_files(self):
+        garbage = self.run_case(self.write(b"this is not an sqlite database\n" * 200))
+        # Neither runtime serves on a file that is not a database, and
+        # neither rewrites it.
+        for engine in ("hemlock", "rust"):
+            self.assertFalse(garbage[engine]["started"], engine)
+            self.assertTrue(garbage[engine]["file_unchanged"], engine)
+        self.assertEqual(garbage["hemlock"]["exit"], 1)
+        self.assertEqual(garbage["hemlock"]["dump"], "unreadable: file is not a database")
+        self.assertEqual(garbage["rust"], garbage["hemlock"])
+        empty = self.run_case(self.write(b""))
+        self.assertTrue(empty["hemlock"]["started"])
+        self.assertEqual(empty["rust"], empty["hemlock"])
+
+    def test_missing_services_table_and_interrupted_migration(self):
+        v097 = schema_history()["v0.9.7"]
+        create_services = next(i for i, sql in enumerate(v097) if sql.startswith("create table if not exists services"))
+        without_services = [sql for i, sql in enumerate(v097)
+                            if i != create_services and not sql.startswith("alter table services")]
+        missing = self.run_case(self.statements(without_services))
+        self.assertTrue(missing["hemlock"]["started"])
+        self.assertEqual(missing["rust"], missing["hemlock"])
+        # The services CREATE plus the first four of the eleven ALTERs, and no
+        # later table: an upgrade that died part-way through the migration.
+        half = v097[:create_services + 1 + 4]
+        # One timestamp for both runs (inside the history window).
+        hour_ago = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 3600))
+        interrupted = self.run_case(self.statements(half + [
+            "insert into services (id, profile, model_path, pid, port, log_path, args_json, started_at, "
+            "state) values ('half-history', 'audio', '/fixture/w.bin', 2147483000, 1, '/fixture/w.log', "
+            f"'[\"whisper-server\"]', '{hour_ago}', 'dead')"]))
+        self.assertTrue(interrupted["hemlock"]["started"])
+        self.assertEqual(interrupted["rust"], interrupted["hemlock"])
+        self.assertEqual([r[0] for r in interrupted["hemlock"]["dump"]["rows"]["services"]], ["half-history"])
+
+    def test_wal_left_by_kill_9(self):
+        out = {}
+        for writer, reader in (("hemlock", "hemlock"), ("hemlock", "rust"), ("rust", "rust"), ("rust", "hemlock")):
+            with fixture() as lab:
+                lab.agent(writer, heartbeat_seconds=120)
+                self.assertEqual(lab.call("PUT", "/settings", {"auto_restart": False})[0], 200)
+                wal = lab.root / (self.DB + "-wal")
+                self.assertGreater(wal.stat().st_size, 0)
+                lab.owner.kill()
+                lab.owner.wait(timeout=4)
+                lab.owner = None
+                self.assertGreater(wal.stat().st_size, 0)
+                result = self.boot(lab, reader)
+                result.pop("file_unchanged")
+                out[(writer, reader)] = result
+        for writer in ("hemlock", "rust"):
+            with self.subTest(writer=writer):
+                self.assertEqual(out[(writer, "rust")], out[(writer, "hemlock")])
+                self.assertTrue(out[(writer, "rust")]["started"])
+                settings = dict(out[(writer, "rust")]["dump"]["rows"]["agent_settings"])
+                self.assertEqual(settings["auto_restart"], "false")
 
 
 def raw_exchange(port, data, *, half_close=False, timeout=6, settle=0.0):

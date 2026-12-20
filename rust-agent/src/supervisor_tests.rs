@@ -1719,3 +1719,78 @@ fn watchdog_escalates_lingering_stopped_groups_on_ticks_not_at_boot() {
         .collect();
     assert_eq!(states, ["stopped", "stopped"]);
 }
+
+/// v0.9.7 defers a reconcile tick while `SHARE_LOCK` is held so a respawn
+/// cannot interleave with a shared-server join/restart. Rust serializes
+/// every supervisor operation (join included) behind the one `Shared`
+/// mutex, so the tick waits instead: it can never observe the transient
+/// "old server gone, replacement not yet recorded" state of a restart. Here
+/// a holder swaps a server under the lock (hard-kills it, retires its row,
+/// starts the replacement on the same port); the tick queued meanwhile runs
+/// only after the release and neither respawns the retired server nor
+/// starts a second process on the port.
+#[test]
+fn reconcile_tick_during_a_server_swap_neither_respawns_nor_duplicates() {
+    let mut lab = Lab::new();
+    for name in ["server-old", "server-new"] {
+        fs::create_dir(lab.root.join(name)).unwrap();
+    }
+    lab.declare("server-old", PORT, "ignore", "old");
+    lab.declare("server-new", PORT, "ignore", "new");
+    let old = lab.service("server-old", PORT, &[]);
+    lab.read_ready("server-old");
+    let state: crate::Shared =
+        std::sync::Arc::new(tokio::sync::Mutex::new(lab.agent.take().unwrap()));
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let state = state.clone();
+        let old_id = id(&old).to_owned();
+        std::thread::spawn(move || {
+            let mut agent = state.blocking_lock();
+            // Mid-restart: the old server is gone while its row still says running.
+            assert!(force_gone(agent.managed.get_mut(&old_id).unwrap()).unwrap());
+            agent.managed.remove(&old_id);
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            // Finish the swap before letting go.
+            agent.db.mark(&old_id, "dead").unwrap();
+            agent.db.forget_identity(&old_id).unwrap();
+            agent.start(start("server-new", PORT, &[])).unwrap()
+        })
+    };
+    locked_rx.recv().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let tick = runtime.spawn(crate::run(state.clone(), Supervisor::reconcile));
+    // The tick cannot run while the swap holds the supervisor.
+    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
+    assert!(!tick.is_finished());
+    release_tx.send(()).unwrap();
+    let new = holder.join().unwrap();
+    runtime.block_on(tick).unwrap().unwrap();
+    // A further tick is just as quiet.
+    runtime
+        .block_on(crate::run(state.clone(), Supervisor::reconcile))
+        .unwrap();
+
+    lab.agent = Some(std::sync::Arc::try_unwrap(state).ok().unwrap().into_inner());
+    let list = lab.agent().list().unwrap();
+    let running: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["state"] == "running")
+        .collect();
+    assert_eq!(running.len(), 1, "{list}");
+    assert_eq!(running[0]["id"], new["id"]);
+    assert_eq!(running[0]["alive"], true);
+    assert_eq!(lab.agent().managed.len(), 1);
+    assert_eq!(lab.read_ready("server-new")["device"], "new");
+    // The retired server was not respawned: its only launch was the first.
+    assert_eq!(lab.read_ready("server-old")["device"], "old");
+    assert_ne!(new["pid"], old["pid"]);
+}

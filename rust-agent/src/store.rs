@@ -38,6 +38,74 @@ pub struct PruneCandidate {
     pub since: Option<i64>,
 }
 
+/// v0.9.7 binds `profile.__version` as-is: an integer or bool as INTEGER,
+/// a float as REAL, a string as TEXT, null (or absent) as NULL; the column's
+/// INTEGER affinity then turns `"7"`, `3.0` and `1e3` into integers.
+/// Objects and arrays are refused before launch (see the create path).
+pub fn version_param(version: &Value) -> rusqlite::types::Value {
+    use rusqlite::types::Value as Sql;
+    match version {
+        Value::Bool(flag) => Sql::Integer(i64::from(*flag)),
+        Value::Number(number) => match number.as_i64() {
+            Some(integer) => Sql::Integer(integer),
+            None => number.as_f64().map_or(Sql::Null, Sql::Real),
+        },
+        Value::String(text) => Sql::Text(text.clone()),
+        Value::Null | Value::Array(_) | Value::Object(_) => Sql::Null,
+    }
+}
+
+/// A float the way v0.9.7 writes it in JSON: an integral value within i64
+/// prints without a point (`3.0` → `3`, `1e3` → `1000`).
+fn hemlock_float(value: f64) -> Value {
+    // i64::MIN..=i64::MAX as f64 rounds the upper bound up, so it is exclusive.
+    if value.fract() == 0.0
+        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value)
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        return json!(value as i64);
+    }
+    json!(value)
+}
+
+/// The create response's `profile_version`: v0.9.7 echoes the profile value
+/// (bools and strings unchanged, floats in its number spelling).
+pub fn version_echo(version: &Value) -> Value {
+    match version {
+        Value::Number(number) if number.as_i64().is_none() => {
+            number.as_f64().map_or(Value::Null, hemlock_float)
+        }
+        Value::Array(_) | Value::Object(_) => Value::Null,
+        other => other.clone(),
+    }
+}
+
+/// `"" + profile_version` in v0.9.7 log lines: `null`, the integer, the
+/// text, or a REAL in Hemlock's `%.15g` string spelling.
+pub fn version_text(version: &Value) -> String {
+    match version {
+        Value::Null => "null".to_owned(),
+        Value::String(text) => text.clone(),
+        Value::Number(number) => match (number.as_i64(), number.as_f64()) {
+            (Some(integer), _) => integer.to_string(),
+            (None, Some(real)) => crate::hjson::concat_float(real),
+            (None, None) => number.to_string(),
+        },
+        other => other.to_string(),
+    }
+}
+
+/// The listing's `profile_version`: whatever the column holds.
+fn version_from_column(column: rusqlite::types::ValueRef<'_>) -> Value {
+    use rusqlite::types::ValueRef;
+    match column {
+        ValueRef::Integer(integer) => json!(integer),
+        ValueRef::Real(real) => hemlock_float(real),
+        ValueRef::Text(text) => json!(String::from_utf8_lossy(text)),
+        ValueRef::Null | ValueRef::Blob(_) => Value::Null,
+    }
+}
+
 #[derive(Debug)]
 pub struct Row {
     pub id: String,
@@ -48,7 +116,8 @@ pub struct Row {
     pub log: String,
     pub argv: String,
     pub started_at: String,
-    pub version: Option<i64>,
+    /// `profile_version` as read back (column storage class kept).
+    pub version: Value,
     pub profile: Option<String>,
     pub gpus: Option<String>,
     pub state: String,
@@ -308,7 +377,7 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         log: r.get(5)?,
         argv: r.get(6)?,
         started_at: r.get(7)?,
-        version: r.get(8)?,
+        version: version_from_column(r.get_ref(8)?),
         profile: r.get(9)?,
         gpus: r.get(10)?,
         state: r.get(11)?,
@@ -452,6 +521,38 @@ impl Store {
 mod tests {
     use super::*;
     use rusqlite::types::Value as Sql;
+
+    /// `__version` as v0.9.7 binds, echoes and lists it (VersionScalarRelease).
+    #[test]
+    fn version_scalars_store_echo_and_list_like_the_release() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute("create table t (v integer)", []).unwrap();
+        let cases = [
+            (r#""7""#, json!("7"), json!(7)),
+            (r#""abc""#, json!("abc"), json!("abc")),
+            ("3", json!(3), json!(3)),
+            ("2.5", json!(2.5), json!(2.5)),
+            ("3.0", json!(3), json!(3)),
+            ("1e3", json!(1000), json!(1000)),
+            ("true", json!(true), json!(1)),
+            ("false", json!(false), json!(0)),
+            ("null", Value::Null, Value::Null),
+        ];
+        for (text, echoed, listed) in cases {
+            let version: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(version_echo(&version), echoed, "{text}");
+            db.execute("delete from t", []).unwrap();
+            db.execute("insert into t values (?)", [version_param(&version)])
+                .unwrap();
+            let read = db
+                .query_row("select v from t", [], |r| {
+                    Ok(version_from_column(r.get_ref(0)?))
+                })
+                .unwrap();
+            assert_eq!(read, listed, "{text}");
+            assert_eq!(read.to_string(), listed.to_string(), "{text}");
+        }
+    }
 
     /// Statements each release ran at boot, extracted with `git show` from
     /// its Hemlock source (the fixture names the file and function).
