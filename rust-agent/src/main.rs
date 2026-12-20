@@ -2,6 +2,7 @@ mod auth;
 mod config;
 mod declaration;
 mod engine;
+mod hjson;
 mod installs;
 mod intent;
 mod live;
@@ -358,7 +359,9 @@ async fn run_agent(
             "/local-services",
             any(route_miss)
                 .get(async |State(state): State<Shared>| {
-                    run(state, |agent| Ok(agent.declarations())).await.map(Json)
+                    run(state, |agent| Ok(agent.declarations_listing()))
+                        .await
+                        .map(Json)
                 })
                 .route_layer(protected.clone())
                 .layer(middleware::from_fn(exact_dispatch)),

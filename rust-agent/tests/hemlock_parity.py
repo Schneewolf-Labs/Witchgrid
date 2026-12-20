@@ -2099,8 +2099,8 @@ class LocalServicesDispatchRelease(JsonDispatchTestCase):
                         "health_path": "/ready-test", "vram_mb": 0, "startup_timeout_s": 60,
                     }
                     listing = {"dir": str(lab.root / "declarations"), "services": [public], "errors": []}
-                    # Hemlock preserves field order. Rust's serde_json::Value sorts object keys.
-                    listed = json.dumps(listing, separators=(",", ":"), sort_keys=engine == "rust").encode()
+                    # Both runtimes keep the release's field order.
+                    listed = json.dumps(listing, separators=(",", ":")).encode()
                     for label, cred, body in (
                         ("missing", None, b""),
                         ("wrong", wrong, b""),
@@ -2129,6 +2129,273 @@ class LocalServicesDispatchRelease(JsonDispatchTestCase):
                         for cred in (None, bearer):
                             with self.subTest(method=method, valid_bearer=cred == bearer):
                                 self.check_wire(lab, engine, method, 404, missing, auth=cred)
+
+
+def declaration_cases(exe, noexec, work):
+    """Fixture declaration files: (file name, bytes or kind, mode)."""
+    def base(name, **extra):
+        return {"name": name, "argv": [exe], "port": 19300, **extra}
+
+    def js(value):
+        return json.dumps(value).encode()
+
+    cases = [
+        ("ok-min.json", js(base("ok-min"))),
+        # Secrets in argv/env values never reach the view; env_keys keep document order.
+        ("ok-full.json", js({"_comment": [1], "port": 19301, "name": "ok-full", "description": "d",
+                             "argv": [exe, "{port}", "argv-secret"], "cwd": work,
+                             "env": {"Z": "env-secret", "A": "2", "WITCHGRID_SHARED_SECRET": "x"},
+                             "inherit_env": ["HF_HOME"], "health_path": "/h", "vram_mb": 5,
+                             "startup_timeout_s": 7})),
+        ("unknown.json", js(base("unknown", zeta=1, alpha=2))),
+        ("nullkeys.json", js(base("nullkeys", cwd=None, env=None, inherit_env=None, health_path=None,
+                                  vram_mb=None, startup_timeout_s=None, description=None))),
+        # Duplicate keys: the first one wins, every one counts as a key.
+        ("dup.json", b'{"name":"dup","argv":["%s"],"port":19300,"port":70000}' % exe.encode()),
+        ("dup2.json", b'{"name":"dup2","argv":["%s"],"port":70000,"port":19302}' % exe.encode()),
+        ("dupenv.json", b'{"name":"dupenv","argv":["%s"],"port":19300,"env":{"B":"1","A":"x","B":5}}'
+         % exe.encode()),
+        ("dupkey.json", b'{"name":"dupkey","zz":1,"argv":["%s"],"port":19300,"name":"x"}' % exe.encode()),
+        ("mismatch.json", js(base("other"))),
+        # Code-point limits and non-ASCII names.
+        ("café.json", js(base("café"))),
+        ("UP.json", js(base("UP"))),
+        ("desc512.json", js(base("desc512", description="é" * 512))),
+        ("desc513.json", js(base("desc513", description="é" * 513))),
+        ("arglong.json", js(base("arglong", argv=[exe, "é" * 4096]))),
+        ("arglong2.json", js(base("arglong2", argv=[exe, "a" * 4097]))),
+        ("argv65.json", js(base("argv65", argv=[exe] * 65))),
+        ("argvctl.json", js(base("argvctl", argv=[exe, "a\nb"]))),
+        ("argnul.json", js(base("argnul", argv=[exe, "a\u0000b"]))),
+        ("argvnum.json", js(base("argvnum", argv=[exe, 5]))),
+        ("argvempty.json", js(base("argvempty", argv=[]))),
+        ("rel.json", js(base("rel", argv=["run.sh"]))),
+        ("tilde.json", js(base("tilde", argv=["~/bin/h.sh"], cwd="~/"))),
+        ("tilde2.json", js(base("tilde2", argv=["~/bin/h.sh"], cwd="~"))),
+        ("noexec.json", js(base("noexec", argv=[noexec]))),
+        ("missingexe.json", js(base("missingexe", argv=[work + "/nope"]))),
+        ("direxe.json", js(base("direxe", argv=[work]))),
+        ("cwdmiss.json", js(base("cwdmiss", cwd=work + "/nope"))),
+        ("cwdrel.json", js(base("cwdrel", cwd="work"))),
+        ("cwdempty.json", js(base("cwdempty", cwd=""))),
+        ("cwdnum.json", js(base("cwdnum", cwd=5))),
+        ("envarr.json", js(base("envarr", env=["A"]))),
+        ("envbad.json", js(base("envbad", env={"1A": "x"}))),
+        ("envport.json", js(base("envport", env={"PORT": "x"}))),
+        ("envnum.json", js(base("envnum", env={"A": 1}))),
+        ("env129.json", js(base("env129", env={f"K{i}": "v" for i in range(129)}))),
+        ("envvlong.json", js(base("envvlong", env={"A": "é" * 4097}))),
+        ("inhsecret.json", js(base("inhsecret", inherit_env=["WITCHGRID_SHARED_SECRET"]))),
+        ("inhcvd.json", js(base("inhcvd", inherit_env=["CUDA_VISIBLE_DEVICES"]))),
+        ("inhstr.json", js(base("inhstr", inherit_env="A"))),
+        ("port1023.json", js(base("port1023", port=1023))),
+        ("port65536.json", js(base("port65536", port=65536))),
+        ("portf.json", b'{"name":"portf","argv":["%s"],"port":19300.0}' % exe.encode()),
+        ("porte.json", b'{"name":"porte","argv":["%s"],"port":2e4}' % exe.encode()),
+        ("porthuge.json", b'{"name":"porthuge","argv":["%s"],"port":99999999999999999999}' % exe.encode()),
+        ("portstr.json", js(base("portstr", port="19300"))),
+        ("portmiss.json", js({"name": "portmiss", "argv": [exe]})),
+        ("health.json", js(base("health", health_path="nope"))),
+        ("healthsp.json", js(base("healthsp", health_path="/a b"))),
+        ("healthlong.json", js(base("healthlong", health_path="/" + "é" * 255))),
+        ("vramneg.json", js(base("vramneg", vram_mb=-1))),
+        ("vrambig.json", js(base("vrambig", vram_mb=1048577))),
+        ("tmo0.json", js(base("tmo0", startup_timeout_s=0))),
+        ("descnum.json", js(base("descnum", description=5))),
+        ("namenull.json", js(base(None))),
+        ("ctl.json", b'{"name":"ctl","argv":["%s"],"port":19300,"description":"a\tb\x01"}' % exe.encode()),
+        ("nulesc.json", js(base("nulesc", description="a\u0000b"))),
+        ("arr.json", b"[1]"),
+        ("null.json", b"null"),
+        ("empty.json", b""),
+        ("big2.json", js(base("big2")).ljust(65536)),
+        ("big3.json", js(base("big3")).ljust(65537)),
+        ("world.json", js(base("world")), 0o666),
+        ("group.json", js(base("group")), 0o620),
+        ("adir.json", "dir"),
+        ("fifo.json", "fifo"),
+        (".json", js(base("x"))),
+        ("notjson.txt", js(base("x"))),
+        # Decided differences (see test_decided_differences).
+        ("link.json", "symlink"),
+        ("dangle.json", "dangling"),
+        ("nul.json", js(base("nul")) + b"\x00garbage"),
+        ("nonutf.json", js(base("nonutf", description="@")).replace(b'"@"', b'"\xff"')),
+    ]
+    entries = [(case[0], case[1], case[2] if len(case) > 2 else 0o600) for case in cases]
+    # Every inherit_env entry type is rendered with `"" + value` in the refusal.
+    for i, entry in enumerate([5, None, {"a": 1, "b": 'x"y', "c": [None, 0.1]}, 1.5, True, [1, "a"],
+                               1e20, -0.0, 1e-7, 123456789.125, 3000000000, "bad key", "é", [], {}]):
+        entries.append((f"inh{i}.json", js(base(f"inh{i}", inherit_env=[entry])), 0o600))
+    for i, text in enumerate(['{"name" 1}', '{"name":1,}', '[1,]', '{"name":"x"', '{"a":tru}', '{"a":01}',
+                              '{"a":"\\x"}', '{"a":"\\ud800"}', '{"a":"abc', '{"a":1 "b":2}', '[1 2]', '[1',
+                              '[' * 1001 + ']' * 1001, '{a:1}', '{"a":-}', '{"a":1.}', '{"a":"\\u12"}',
+                              '"str"', '{"a":[}', '{,}', '{"a":1,,"b":2}', '{"a":"\\uDC00"}',
+                              '{"a":Infinity}', '{"a":"x"}garbage', '{"a":1e}', '{"a":{',
+                              ' \n\t{"name":"x"} \n', '{"a":"\\u00e9\\ud83d\\ude00"}']):
+        entries.append((f"bad{i}.json", text.encode(), 0o600))
+    return entries
+
+
+class LocalDeclarationRelease(unittest.TestCase):
+    """GET /local-services and /capabilities over identical declaration fixtures."""
+
+    def stage(self, lab):
+        work = lab.root / "work"
+        exe, noexec = work / "run.sh", work / "noexec"
+        exe.write_text("#!/bin/sh\nexec sleep 30\n")
+        exe.chmod(0o700)
+        noexec.write_text("")
+        noexec.chmod(0o600)
+        (lab.root / "home/bin").mkdir()
+        (lab.root / "home/bin/h.sh").write_text("#!/bin/sh\n")
+        (lab.root / "home/bin/h.sh").chmod(0o700)
+        target = lab.root / "link-target.json"
+        target.write_text(json.dumps({"name": "link", "argv": [str(exe)], "port": 19300}))
+        target.chmod(0o600)
+        directory = lab.root / "declarations"
+        for name, content, mode in declaration_cases(str(exe), str(noexec), str(work)):
+            path = directory / name
+            if content == "dir":
+                path.mkdir()
+            elif content == "fifo":
+                os.mkfifo(path)
+            elif content == "symlink":
+                path.symlink_to(target)
+            elif content == "dangling":
+                path.symlink_to(lab.root / "nowhere")
+            else:
+                path.write_bytes(content)
+                path.chmod(mode)
+
+    def fetch(self, lab, path):
+        response, data = exchange(lab.agent_port, "GET", path)
+        self.assertEqual(response.status, 200, (path, data))
+        # Normalize only the per-fixture temp root.
+        data = data.replace(str(lab.root).encode(), b"@ROOT@")
+        text = data.decode("utf-8", "surrogateescape")
+        body = json.loads(text)
+        # The body is compact JSON with raw non-ASCII and the release's key order.
+        if b"\xff" not in data:
+            self.assertEqual(json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode(), data)
+        return body
+
+    def collect(self, engine):
+        with fixture() as lab:
+            # Stage after boot: the boot registration must not carry the fixtures.
+            lab.agent(engine, heartbeat_seconds=120)
+            self.stage(lab)
+            order = [name for name in os.listdir(lab.root / "declarations")
+                     if len(name) > 5 and name.endswith(".json")]
+            listing = self.fetch(lab, "/local-services")
+            caps = self.fetch(lab, "/capabilities")["local"]
+            states = self.directory_states(lab)
+            return order, listing, caps, states
+
+    def directory_states(self, lab):
+        directory = lab.root / "declarations"
+        for path in list(directory.iterdir()):
+            if path.is_dir() and not path.is_symlink():
+                path.rmdir()
+            else:
+                path.unlink()
+        ok = {"name": "ok", "argv": [str(lab.root / "work/run.sh")], "port": 19300}
+        (directory / "ok.json").write_text(json.dumps(ok))
+        (directory / "ok.json").chmod(0o600)
+        states = {"base": self.fetch(lab, "/local-services")}
+        for label, mode in (("group-writable", 0o770), ("world-writable", 0o702)):
+            directory.chmod(mode)
+            states[label] = self.fetch(lab, "/local-services")
+        directory.chmod(0o700)
+        moved = lab.root / "moved"
+        directory.rename(moved)
+        states["missing"] = self.fetch(lab, "/local-services")
+        directory.write_text("x")
+        states["file"] = self.fetch(lab, "/local-services")
+        directory.unlink()
+        directory.symlink_to(moved)
+        states["symlinked"] = self.fetch(lab, "/local-services")
+        directory.unlink()
+        directory.symlink_to(lab.root / "nowhere")
+        states["dangling"] = self.fetch(lab, "/local-services")
+        directory.unlink()
+        moved.rename(directory)
+        return states
+
+    def test_listing_capabilities_and_directory_states(self):
+        results = {engine: self.collect(engine) for engine in ("hemlock", "rust")}
+        for engine, (order, listing, caps, _) in results.items():
+            with self.subTest(engine=engine):
+                self.assertEqual(listing["dir"], "@ROOT@/declarations")
+                # Both list in directory (readdir) order, unsorted.
+                files = [name for name in order if name != ".json"]
+                listed = [service["name"] + ".json" for service in listing["services"]]
+                refused = [error["file"] for error in listing["errors"]]
+                self.assertEqual(sorted(listed + refused), sorted(files))
+                self.assertEqual(listed, [name for name in files if name in listed])
+                self.assertEqual(refused, [name for name in files if name in refused])
+                self.assertEqual(list(caps), [s["name"] for s in listing["services"]])
+                self.assertEqual(list(caps.values()), listing["services"])
+                self.assertNotIn("argv-secret", json.dumps(listing))
+                self.assertNotIn("env-secret", json.dumps(listing))
+        hemlock, rust = results["hemlock"][1], results["rust"][1]
+        services = {s["name"]: s for s in hemlock["services"]}
+        errors = {e["file"]: e["error"] for e in hemlock["errors"]}
+        self.assert_decided(services, errors, rust)
+        self.assertEqual(results["hemlock"][3], results["rust"][3])
+        self.assertEqual(results["hemlock"][3]["dangling"], {"dir": "@ROOT@/declarations", "services": [],
+                                                             "errors": []})
+
+    def assert_decided(self, services, errors, rust):
+        # Hemlock follows a declaration symlink; Rust refuses it as a trust escape.
+        self.assertEqual(services.pop("link")["program"], "@ROOT@/work/run.sh")
+        self.assertEqual(errors.pop("dangle.json"),
+                         "Failed to stat '@ROOT@/declarations/dangle.json': No such file or directory")
+        # Hemlock's C reader stops at a raw NUL; Rust refuses the trailing bytes.
+        self.assertEqual(services.pop("nul")["name"], "nul")
+        # Invalid UTF-8 reaches Hemlock's wire raw; Rust sends U+FFFD.
+        self.assertEqual(services.pop("nonutf")["description"], "\udcff")
+        rust_services = {s["name"]: s for s in rust["services"]}
+        rust_errors = {e["file"]: e["error"] for e in rust["errors"]}
+        self.assertEqual(rust_services.pop("nonutf")["description"], "�")
+        self.assertEqual(rust_errors.pop("link.json"), "not a regular file")
+        self.assertEqual(rust_errors.pop("dangle.json"), "not a regular file")
+        self.assertEqual(rust_errors.pop("nul.json"), "invalid JSON: Unexpected trailing characters in JSON")
+        self.assertEqual(rust_services, services)
+        self.assertEqual(rust_errors, errors)
+        self.assertIn("ok-full", services)
+        self.assertEqual(services["ok-full"]["env_keys"], ["Z", "A", "WITCHGRID_SHARED_SECRET"])
+        self.assertEqual(errors["inh2.json"],
+                         """inherit_env entry '{"a":1,"b":"x\\"y","c":[null,0.1]}' is not a valid variable name""")
+
+    def test_unreadable_files_crash_hemlock_and_are_reported_by_rust(self):
+        for engine in ("hemlock", "rust"):
+            for label in ("file", "directory"):
+                with self.subTest(engine=engine, unreadable=label), fixture() as lab:
+                    directory = lab.root / "declarations"
+                    path = directory / "unread.json"
+                    path.write_text(json.dumps({"name": "unread", "argv": ["/bin/sh"], "port": 19300}))
+                    lab.agent(engine, heartbeat_seconds=120)
+                    (path if label == "file" else directory).chmod(0o200 if label == "file" else 0o300)
+                    try:
+                        if engine == "hemlock":
+                            # v0.9.7's uncaught open error takes the agent down.
+                            with self.assertRaises((OSError, http.client.HTTPException)):
+                                exchange(lab.agent_port, "GET", "/local-services")
+                            self.assertIsNotNone(lab.owner.wait(timeout=4))
+                            continue
+                        body = self.fetch(lab, "/local-services")
+                        shown = "@ROOT@/declarations"
+                        if label == "file":
+                            expected = {"file": "unread.json", "error":
+                                        f"invalid JSON: Failed to open '{shown}/unread.json': Permission denied"}
+                        else:
+                            expected = {"file": shown, "error":
+                                        f"cannot list: Failed to open directory '{shown}': Permission denied"}
+                        self.assertEqual(body, {"dir": shown, "services": [], "errors": [expected]})
+                    finally:
+                        directory.chmod(0o700)
+                        path.chmod(0o600)
 
 
 class EmptyServicesDispatchTestCase(JsonDispatchTestCase):

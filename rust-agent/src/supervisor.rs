@@ -264,8 +264,13 @@ impl Supervisor {
         Ok(read_log_tail(&path).unwrap_or_default())
     }
 
-    pub fn declarations(&self) -> Value {
+    /// `GET /local-services`, in the release's key and directory order.
+    pub fn declarations_listing(&self) -> declaration::Loaded {
         declaration::list(&self.declarations_dir, &self.home)
+    }
+
+    pub fn declarations(&self) -> Value {
+        serde_json::to_value(self.declarations_listing()).expect("declarations serialize")
     }
 
     pub fn registration(&self) -> Result<Value> {
@@ -315,15 +320,12 @@ impl Supervisor {
                 "unsupported engine; only binary 'local' is implemented",
             ));
         }
-        let name = profile["local_service"]
-            .as_str()
-            .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "local service is not declared"))?;
-        declaration::load(&self.declarations_dir, &self.home, name).map_err(|error| {
-            ApiError::new(
-                StatusCode::FORBIDDEN,
-                format!("local service '{name}' is not declared: {error}"),
-            )
-        })
+        declaration::find(
+            &self.declarations_dir,
+            &self.home,
+            &profile["local_service"],
+        )
+        .map_err(|error| ApiError::new(StatusCode::FORBIDDEN, error))
     }
 
     fn pin(&self, profile: &Value) -> Result<Option<Pin>> {
