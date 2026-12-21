@@ -207,9 +207,9 @@ class Lab:
         self.names[fake.port] = name
         return fake
 
-    def start(self, **env):
+    def start(self, port=None, **env):
         assert self.proc is None
-        self.port = available_port()
+        self.port = port or available_port()
         self.names[self.port] = "cp"
         environment = {
             "HOME": str(self.root / "home"), "PATH": "/usr/bin:/bin", "LANG": "C",
@@ -3996,6 +3996,786 @@ HOSTILE_RENDERINGS = [
      '<select id="tgt-mahou">',
      '<td><span class="empty">—</span></td><td><div class="distribute-row"><select id="tgt-mahou">'),
 ]
+
+# ── persistence, rollback and CP-only swaps ──────────────────────────
+#
+# Engine A writes a database through its API, stops (or is killed), and
+# engine B boots on a byte copy. Every read and the full table dump must
+# equal what A itself shows on another copy ("A→B" == "A→A"). Fake agents
+# and workloads keep running across the hand-off.
+
+# Nodes stay fresh across the stages (a stage can take a minute), and
+# heartbeats count as measurements after 10 s of uptime.
+PERSIST_ENV = {"WITCHGRID_STALE_NODE_SECONDS": "86400", "WITCHGRID_MEASURE_MIN_UPTIME_S": "10"}
+DB_FILES = ("witchgrid.db", "witchgrid.db-wal", "witchgrid.db-shm")
+# Rows a CP must carry over byte for byte (timestamps included) when it
+# only boots and serves reads. bench_runs (the reaper) and
+# node_services_cache (refreshed by fan-out reads) are compared normalized.
+PRESERVED = ("nodes", "node_models", "node_samples", "node_unmanaged_procs", "profiles", "profile_aliases",
+             "cp_settings", "hf_card_cache", "profile_vram", "layout_runs")
+AGENT_WRITES = {("POST", "/services"), ("POST", "/services/stop"), ("POST", "/unmanaged/kill"),
+                ("POST", "/models/pull"), ("POST", "/models/delete")}
+LEGACY = json.loads((CRATE / "tests/legacy_schemas.json").read_text())
+
+
+def dump_db(data_dir, scratch, files=DB_FILES):
+    """sqlite_master, columns and every row (rowid order) of a CP database,
+    read from a private copy so sqlite's close-time checkpoint never changes
+    the files under test."""
+    scratch.mkdir(mode=0o700)
+    try:
+        for name in files:
+            if (data_dir / name).exists():
+                shutil.copy2(data_dir / name, scratch / name)
+        with contextlib.closing(sqlite3.connect(scratch / "witchgrid.db")) as db:
+            master = [list(r) for r in db.execute(
+                "select type, name, tbl_name, sql from sqlite_master order by rowid")]
+            out = {"master": master, "journal_mode": db.execute("pragma journal_mode").fetchone()[0],
+                   "integrity": db.execute("pragma integrity_check").fetchone()[0], "columns": {}, "rows": {}}
+            for kind, name, _, _ in master:
+                if kind == "table":
+                    out["columns"][name] = [list(r) for r in db.execute(f'pragma table_info("{name}")')]
+                    out["rows"][name] = [list(r) for r in db.execute(f'select * from "{name}" order by rowid')]
+        return out
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+class Chain:
+    """Labs handing one database along: each boots an engine on a byte copy
+    of an earlier lab's files under its own private root. Fakes belong to
+    whichever lab created them; the port names are shared."""
+
+    def __init__(self, root):
+        self.root = root
+        self.labs = []
+        self.names = {}
+        self.dumps = 0
+
+    def lab(self, name, engine, source=None, files=DB_FILES):
+        root = self.root / name
+        root.mkdir(mode=0o700)
+        instance = Lab(root, engine)
+        instance.names = self.names
+        self.labs.append(instance)
+        if source is not None:
+            for file in files:
+                if (source.root / "data" / file).exists():
+                    shutil.copy2(source.root / "data" / file, root / "data" / file)
+        return instance
+
+    def dump(self, l, files=DB_FILES):
+        self.dumps += 1
+        return dump_db(l.root / "data", self.root / f"dump-{self.dumps}", files)
+
+    def close(self):
+        for instance in reversed(self.labs):
+            with contextlib.suppress(Exception):
+                instance.close()
+
+
+@contextlib.contextmanager
+def chain():
+    with tempfile.TemporaryDirectory(prefix="witchgrid-cp-persist-", dir="/tmp") as directory:
+        c = Chain(Path(directory))
+        try:
+            yield c
+        except Exception:
+            for instance in c.labs:
+                if instance.log is not None and instance.log.exists():
+                    print(f"--- {instance.root.name} ({instance.engine}) log ---\n"
+                          f"{instance.log.read_text(errors='replace')[-3000:]}", flush=True)
+            raise
+        finally:
+            c.close()
+
+
+class LoopbackCurl(FakeCurl):
+    """FakeCurl that hands loopback URLs to the real /usr/bin/curl: the
+    release's agent fan-out (`cp_get_fast`) and agent POSTs shell out to
+    curl, and they must reach the fake agents on 127.0.0.1 while HF
+    fetches stay fake. Only fake answers are logged."""
+
+    def __init__(self, l):
+        super().__init__(l)
+        script = self.dir / "curl"
+        script.write_text(FAKE_CURL.replace(
+            "args = sys.argv[1:]\n",
+            "args = sys.argv[1:]\n"
+            "import os\n"
+            "if args and args[-1].startswith('http://127.0.0.1:'):\n"
+            "    os.execv('/usr/bin/curl', ['curl'] + args)\n", 1))
+        if "os.execv" not in script.read_text():
+            raise AssertionError("loopback pass-through missing from the fake curl")
+
+
+def agent_traffic(l, fakes, marks):
+    """Requests each fake received since `marks` (normalized)."""
+    return {f.name: l.normalize(f.log()[m:]) for f, m in zip(fakes, marks)}
+
+
+def writes_in(traffic):
+    return [(name, e["method"], e["path"]) for name, log in traffic.items() for e in log
+            if (e["method"], e["path"]) in AGENT_WRITES]
+
+
+def boot_quietly(l, fakes, **env):
+    """Start `l` and return what the fakes received while it booted (plus a
+    1.5 s settle): a CP-only restart must not call the agents."""
+    marks = [len(f.log()) for f in fakes]
+    l.start(**env)
+    time.sleep(1.5)
+    return agent_traffic(l, fakes, marks)
+
+
+class Comparing(unittest.TestCase):
+    maxDiff = None
+
+    def same(self, label, got, want):
+        """Equal transcripts; on a mismatch print each differing step."""
+        got, want = strip_reason(got), strip_reason(want)
+        if got != want:
+            for index in range(max(len(got), len(want))):
+                g = got[index] if index < len(got) else None
+                w = want[index] if index < len(want) else None
+                if g != w:
+                    print(json.dumps({"compare": label, "step": index, "got": g, "want": w}, sort_keys=True),
+                          flush=True)
+        self.assertEqual(got, want, label)
+
+    def same_dump(self, label, l, got, want):
+        self.assertEqual(got["integrity"], "ok", label)
+        self.assertEqual(want["integrity"], "ok", label)
+        for key in ("master", "columns", "journal_mode"):
+            self.assertEqual(got[key], want[key], f"{label}: {key}")
+        for table in want["rows"]:
+            self.same(f"{label}: rows of {table}", l.normalize(got["rows"][table]),
+                      l.normalize(want["rows"][table]))
+
+
+def wait_bench_status(l, bench_id, status, limit=30):
+    def reached():
+        with l.db() as db:
+            row = db.execute("select status from bench_runs where id = ?", (bench_id,)).fetchone()
+        return row is not None and row[0] == status
+    deadline(reached, limit=limit)
+
+
+def persist_populate(l):
+    """Write every kind of persistent CP state through `l`'s API: nodes
+    (hardware, samples, catalog, runtime, local and unmanaged processes,
+    measured VRAM, operator state), profiles with version bumps, pins and a
+    delete, an edited seeded profile, aliases, settings, HF cards, a finished
+    layout apply (pins, startup_s) and a finished bench. Then leave two
+    bench runs `running`, one `spawning` and a layout apply mid-run, and
+    stop. In-flight bench rows started 11 minutes earlier than recorded
+    except `bslow2`, as if the CP had been down that long."""
+    curl = LoopbackCurl(l)
+    a, b, work, sick, profiles = layout_fleet(l, PATH=curl.path, **PERSIST_ENV)
+    curl.routes(HfDiscovery.routes(None))
+    steps = []
+    hw = {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 16500, "power_draw_w": 70, "temp_c": 40},
+                   {"index": 1, "total_mb": 24000, "free_mb": 23600}], "ram_free_mb": 9000, "cpu_temp_c": 50}
+    svram = [{"id": "a-chat-1", "profile": "chat", "port": work["chat"].port, "state": "running", "gpus": [0],
+              "vram_mb": {"0": 7000}, "vram_total_mb": 7000, "uptime_s": 100,
+              "profile_fp": fingerprint(profiles["chat"])}]
+    steps.append(l.call("POST", "/register", register_body(
+        "a", a.url, hardware=hw, models=[catalog_entry("m7", "/models/m7.gguf", 5000)], service_vram=svram,
+        gpu_usage=[{"index": 0, "total_mb": 24000, "used_mb": 7500, "services_mb": 7000, "other_mb": 500}],
+        agent_version="0.9.7", auto_restart=True, runtime={"llama_server": {"build_hash": 7}},
+        local_services=[{"name": "v", "port": 9}],
+        unmanaged_processes=[{"pid": 4242, "process_name": "jupyter", "vram_mb": 300, "gpu_index": 0,
+                              "owner_uid": 1000, "owner_name": "u", "ports": [8888], "cmdline": "jupyter lab"}])))
+    steps.append(l.call("POST", "/register", register_body("c", None, hardware={})))
+    steps.append(l.call("PATCH", "/api/nodes/c", {"state": "disabled"}))
+    extra = {"binary": "llama-server", "intent": {"context": 2048}, "model_alias": "m7", "vram_mb": 100}
+    for method, path, body in (
+        ("POST", "/api/profiles", {"name": "extra", "profile": extra}),
+        ("PUT", "/api/profiles/extra", dict(extra, description="v2")),
+        ("PUT", "/api/profiles/extra", dict(extra, description="v3")),
+        ("POST", "/api/profiles", {"name": "pinned", "profile": {
+            "binary": "llama-server", "pin": {"node_id": "b", "gpus": [0], "port": 18080}, "vram_mb": 0}}),
+        ("POST", "/api/profiles", {"name": "gone", "profile": {}}),
+        ("DELETE", "/api/profiles/gone", None),
+        ("PUT", "/api/profiles/chat-mahou", {"binary": "llama-server", "intent": {"context": 2048},
+                                             "context": 2048, "kv_type": "f16", "model_alias": "edited"}),
+        ("PUT", "/api/profile-aliases", {"alias_name": "lily", "target_profile": "chat"}),
+        ("PUT", "/api/profile-aliases", {"alias_name": "rose", "target_profile": "embed"}),
+        ("PUT", "/api/profile-aliases", {"alias_name": "tmp", "target_profile": "img"}),
+        ("PUT", "/api/profile-aliases", {"alias_name": "lily", "target_profile": "img"}),
+        ("DELETE", "/api/profile-aliases/tmp", None),
+        ("PUT", "/api/settings", {"db_backup_keep": "5", "hf_trusted_authors": "x,y"}),
+        ("POST", "/api/hf/card", {"repo": "o/n"}),
+        ("POST", "/api/hf/card", {"repo": "o/m"}),
+    ):
+        steps.append(l.call(method, path, body))
+    target = [entry("chat", "a", [1]), entry("embed", "b", [0])]
+    steps.append(layout_call(l, "POST", "/api/layout/apply",
+                             {"desired": target, "confirm": True, "health_timeout_s": 5, "wait_s": 60}))
+    # Bench: one finished run, two left running, one left spawning.
+    bench = l.fake("bench")
+    quick, slow, never = workload(l, "w-bench"), workload(l, "w-slow"), workload(l, "w-never")
+    quick.ready_in(0)
+    slow.ready_in(0)
+    never.ready_in(None)
+    quick.act = json_act(200, b'{"content":"hi","tokens_predicted":10,"timings":{"prompt_ms":12,'
+                              b'"predicted_ms":500}}')
+    release = threading.Event()
+
+    def hang(_w, conn):
+        release.wait(120)
+    slow.act = hang
+    bench.set("/services", 200, [], method="GET")
+    bench.answer("/port_check", lambda _b: (200, {"available": True}))
+    bench.answer("/services", lambda text: (201, {"id": f"svc-{json.loads(text)['port']}",
+                                                  "port": json.loads(text)["port"]}), method="POST")
+    bench.set("/services/stop", 200, {"ok": True})
+    steps.append(l.call("POST", "/register", register_body(
+        "bn", bench.url, hardware={"gpus": [{"index": 0, "free_mb": 20000, "total_mb": 24000}]},
+        runtime={"llama_server": {"build_hash": 7}}, models=[catalog_entry("m7", "/m/m7.gguf", 5000)])))
+    base = {"binary": "llama-server", "intent": {"gpu_layers": 99}, "context": 4096, "kv_type": "f16",
+            "model_alias": "m7"}
+    for name, w in (("bquick", quick), ("bslow", slow), ("bslow2", slow), ("bnever", never)):
+        steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": dict(base, default_port=w.port)}))
+    ids = {}
+    for name, status in (("bquick", "complete"), ("bslow", "running"), ("bslow2", "running"),
+                         ("bnever", "spawning")):
+        r = l.call("POST", "/api/bench", {"target_node": "bn", "profile_name": name, "prompt": "p",
+                                          "n_predict": 4, "repetitions": 2})
+        steps.append(scrub_bench(r))
+        ids[name] = r["body"]["bench_id"]
+        wait_bench_status(l, ids[name], status)
+    # A layout apply waiting (up to 120 s) for a service that never answers.
+    steps.append(l.call("POST", "/api/profiles", {"name": "hang", "profile": {
+        "binary": "llama-server", "model_alias": "m7", "vram_mb": 1000, "default_port": sick.port}}))
+    marks = len(a.fake.log())
+    steps.append(layout_call(l, "POST", "/api/layout/apply", {
+        "desired": target + [entry("hang", "a", [0])], "confirm": True, "health_timeout_s": 120, "wait_s": 0,
+        "pin": False}))
+    try:
+        deadline(lambda: any(e["method"] == "POST" and e["path"] == "/services"
+                             and (e["body"] or {}).get("profile_name") == "hang" for e in a.fake.log()[marks:]))
+    except AssertionError as exc:
+        raise AssertionError(f"the hanging apply never spawned: {json.dumps(run_rows(l)[-1])[:3000]}") from exc
+    time.sleep(1)
+    l.stop()
+    release.set()
+    l.execute("update bench_runs set started_at = datetime(started_at, '-11 minutes') "
+              "where status in ('running', 'spawning') and id != ?", (ids["bslow2"],))
+    with l.db() as db:
+        runs = [r[0] for r in db.execute("select id from layout_runs order by rowid")]
+        states = dict(db.execute("select profile_name, status from bench_runs"))
+    assert [r for r in runs], runs
+    assert states == {"bquick": "complete", "bslow": "running", "bslow2": "running", "bnever": "spawning"}, states
+    return {"curl": curl, "fakes": [a.fake, b.fake, bench], "runs": runs, "bench": ids, "steps": steps,
+            "workloads": {"chat": work["chat"], "embed": work["embed"]}}
+
+
+def persist_reads(l, ctx, *, writes=False):
+    """Boot `l` on its copy, read every persistent surface, optionally write
+    more state, and stop. The fakes' traffic during boot and reads is part
+    of the transcript."""
+    argv_before = len(ctx["curl"].argv())
+    boot = boot_quietly(l, ctx["fakes"], PATH=ctx["curl"].path, **PERSIST_ENV)
+    marks = [len(f.log()) for f in ctx["fakes"]]
+    steps = [{"agent_requests_at_boot": boot}]
+    for path in ("/nodes", "/api/profiles", "/api/profiles/chat", "/api/profiles/extra", "/api/profiles/pinned",
+                 "/api/profiles/chat-mahou", "/api/profiles/gone", "/api/profile-aliases", "/api/settings",
+                 "/api/config", "/resolve/lily", "/resolve/rose", "/api/layout/runs/", "/api/catalog",
+                 "/api/capabilities", "/api/transfers", "/services", "/api/state", "/api/layout"):
+        steps.append(l.call("GET", path))
+    for run_id in ctx["runs"]:
+        steps.append(l.call("GET", f"/api/layout/runs/{run_id}"))
+    steps.append(l.call("GET", "/api/bench"))
+    for name, bench_id in sorted(ctx["bench"].items()):
+        steps.append(l.call("GET", f"/api/bench/{bench_id}"))
+    steps.append(tables(l, BENCH_ROWS))
+    steps.append({"runs": run_rows(l)})
+    steps.append(l.call("POST", "/api/layout/plan", {"desired": [entry("chat", "a", [1]),
+                                                                 entry("embed", "b", [0])]}))
+    steps.append(l.call("POST", "/api/placement_preview", {"profile_name": "chat"}))
+    # A card younger than 14 days comes from the cache, without curl.
+    steps.append(l.call("POST", "/api/hf/card", {"repo": "o/n"}))
+    steps.append({"curl_calls": len(ctx["curl"].argv()) - argv_before})
+    # The apply left running at shutdown still holds the layout lock.
+    steps.append(l.call("POST", "/api/layout/apply", {"desired": [], "confirm": True, "wait_s": 0}))
+    # Inference reaches the running workload through the new CP.
+    steps.append(l.call("GET", "/v1/llama/chat/health"))
+    steps.append(l.call("GET", "/v1/llama/lily/health"))
+    if writes:
+        steps += [
+            l.call("POST", "/register", register_body("c", None, hardware={"ram_free_mb": 5})),
+            l.call("PATCH", "/api/nodes/c", {"state": "active"}),
+            l.call("PATCH", "/api/nodes/b", {"state": "draining"}),
+            l.call("PUT", "/api/profiles/extra", {"binary": "llama-server", "vram_mb": 200}),
+            l.call("POST", "/api/profiles", {"name": "added", "profile": {"binary": "piper"}}),
+            l.call("DELETE", "/api/profiles/pinned"),
+            l.call("PUT", "/api/profile-aliases", {"alias_name": "lily", "target_profile": "added"}),
+            l.call("DELETE", "/api/profile-aliases/rose"),
+            l.call("PUT", "/api/settings", {"db_backup_keep": "7"}),
+            l.call("POST", "/api/hf/card", {"repo": "o/f"}),
+        ]
+    traffic = agent_traffic(l, ctx["fakes"], marks)
+    steps.append({"agent_requests_during_reads": traffic})
+    l.stop()
+    return steps, traffic
+
+
+class Handoff(Comparing):
+    """CP persistence and rollback: a database populated by one engine,
+    with work in flight at shutdown, opened by the other."""
+
+    def boot_both(self, c, source, ctx, engines, **options):
+        out = {}
+        for engine in engines:
+            l = c.lab(f"{source.root.name}-{engine}", engine, source)
+            steps, traffic = persist_reads(l, ctx, **options)
+            out[engine] = (l, steps, traffic, c.dump(l))
+        return out
+
+    def check_pair(self, label, source_dump, other, same):
+        """`other` (A→B) against `same` (A→A): reads, the dump, and the
+        preserved tables byte for byte against the source."""
+        l = other[0]
+        print(json.dumps({"pair": label, "reads": [(s.get("request"), s.get("status")) if "request" in s
+                                                   else sorted(s)[0] for s in other[1]],
+                          "rows": {t: len(r) for t, r in other[3]["rows"].items()}}), flush=True)
+        self.same(f"{label} reads", other[1], same[1])
+        self.same_dump(f"{label} dump", l, other[3], same[3])
+        for result in (other, same):
+            self.assertEqual(result[1][0], {"agent_requests_at_boot": {f: [] for f in result[1][0][
+                "agent_requests_at_boot"]}}, label)
+            self.assertEqual(writes_in(result[2]), [], label)
+            if source_dump is not None:
+                for table in PRESERVED:
+                    self.assertEqual(result[3]["rows"][table], source_dump["rows"][table],
+                                     f"{label}: {result[0].engine} changed {table}")
+            self.assertEqual(result[3]["journal_mode"], "wal", label)
+
+    def check_pending(self, label, result):
+        """What every engine does with the work in flight at shutdown."""
+        bench =next(s for s in result[1] if isinstance(s, dict) and "bench_runs" in s)["bench_runs"]
+        by_name = {r["profile_name"]: (r["status"], r["error"]) for r in bench}
+        self.assertEqual(by_name, {
+            "bquick": ("complete", None),
+            # running for 11 minutes: reaped at boot.
+            "bslow": ("error", "crashed mid-run during CP restart"),
+            # running, but younger than 10 minutes: left alone.
+            "bslow2": ("running", None),
+            # spawning is never reaped, however old.
+            "bnever": ("spawning", None),
+        }, label)
+        busy = next(s for s in result[1] if isinstance(s, dict) and s.get("request") == "POST /api/layout/apply")
+        self.assertEqual(busy["status"], 409, label)
+
+    def handoff(self, first, second):
+        with chain() as c:
+            source = c.lab("populate", first)
+            ctx = persist_populate(source)
+            source_dump = c.dump(source)
+            result = self.boot_both(c, source, ctx, (second, first))
+        label = f"{first}->{second} vs {first}->{first}"
+        self.check_pair(label, source_dump, result[second], result[first])
+        for engine in (second, first):
+            self.check_pending(f"{label} ({engine})", result[engine])
+
+    def test_hemlock_db_opens_in_rust(self):
+        self.handoff("hemlock", "rust")
+
+    def test_rust_db_opens_in_hemlock(self):
+        self.handoff("rust", "hemlock")
+
+    def test_hemlock_rust_hemlock_round_trip(self):
+        """Upgrade to Rust, keep writing, roll back to the release: the
+        release then sees exactly what it would have after writing the same
+        things itself (hemlock→rust→hemlock == hemlock→hemlock→hemlock)."""
+        with chain() as c:
+            source = c.lab("populate", "hemlock")
+            ctx = persist_populate(source)
+            middle = self.boot_both(c, source, ctx, ("rust", "hemlock"), writes=True)
+            self.same("hemlock->rust vs hemlock->hemlock (with writes)", middle["rust"][1], middle["hemlock"][1])
+            self.same_dump("middle dump", middle["rust"][0], middle["rust"][3], middle["hemlock"][3])
+            final = {}
+            for engine in ("rust", "hemlock"):
+                back = c.lab(f"back-from-{engine}", "hemlock", middle[engine][0])
+                steps, traffic = persist_reads(back, ctx)
+                final[engine] = (back, steps, traffic, c.dump(back))
+        self.check_pair("hemlock->rust->hemlock vs hemlock->hemlock->hemlock", None, final["rust"],
+                        final["hemlock"])
+        # What was written under Rust is there after the rollback.
+        listing = next(s for s in final["rust"][1] if s.get("request") == "GET /api/profiles")
+        self.assertIn('"added"', json.dumps(listing["body"]))
+        self.assertNotIn('"pinned"', json.dumps(listing["body"]))
+
+
+def small_fleet(l):
+    """One fake agent listing a running `x` on a healthy workload."""
+    agent = l.fake("agent")
+    w = healthy_workload(l, "w-x")
+    agent.set("/services", 200, [{"id": "s1", "profile": "x", "alive": True, "state": "running", "port": w.port,
+                                  "gpus": [0]}], method="GET")
+    return agent
+
+
+def small_writes(l, agent):
+    """Synchronous writes of each kind, no background work."""
+    hw = {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000}], "ram_free_mb": 9000}
+    steps = [l.call("POST", "/register", register_body(
+        "n1", agent.url, hardware=hw, agent_version="0.9.7", models=[catalog_entry("m7", "/m/m7.gguf", 5000)],
+        runtime={"llama_server": {"build_hash": 3}}))]
+    steps.append(l.call("POST", "/register", register_body("n2", None, hardware={})))
+    for method, path, body in (
+        ("PATCH", "/api/nodes/n2", {"state": "draining"}),
+        ("POST", "/api/profiles", {"name": "x", "profile": {"binary": "llama-server", "model_alias": "m7",
+                                                            "vram_mb": 10}}),
+        ("PUT", "/api/profiles/x", {"binary": "llama-server", "model_alias": "m7", "vram_mb": 20,
+                                    "pin": {"node_id": "n1", "gpus": [0]}}),
+        ("PUT", "/api/profiles/chat-mahou", {"binary": "llama-server", "model_alias": "m7"}),
+        ("PUT", "/api/profile-aliases", {"alias_name": "lily", "target_profile": "x"}),
+        ("PUT", "/api/settings", {"db_backup_keep": "4", "hf_trusted_authors": "q"}),
+        # The last write: the WAL test checks it is only in the WAL.
+        ("POST", "/api/profiles", {"name": "last", "profile": {"binary": "piper"}}),
+    ):
+        steps.append(l.call(method, path, body))
+    return steps
+
+
+SMALL_READS = ("/nodes", "/api/profiles", "/api/profiles/x", "/api/profiles/last", "/api/profiles/chat-mahou",
+               "/api/profile-aliases", "/api/settings", "/api/config", "/resolve/lily", "/resolve/x", "/services",
+               "/api/catalog", "/api/state", "/api/bench", "/api/layout/runs/", "/api/layout",
+               "/v1/llama/x/health")
+
+
+def small_reads(l, fakes, paths=SMALL_READS):
+    boot = boot_quietly(l, fakes, **PERSIST_ENV)
+    marks = [len(f.log()) for f in fakes]
+    steps = [{"agent_requests_at_boot": boot}] + [l.call("GET", path) for path in paths]
+    steps.append(l.call("POST", "/api/layout/plan", {"desired": []}))
+    traffic = agent_traffic(l, fakes, marks)
+    steps.append({"agent_requests_during_reads": traffic})
+    l.stop()
+    return steps, traffic
+
+
+class Recovered(Comparing):
+    def check_recovered(self, label, results, other, same):
+        self.same(f"{label} reads", results[other][1], results[same][1])
+        self.same_dump(f"{label} dump", results[other][0], results[other][3], results[same][3])
+        for engine in (other, same):
+            boot = results[engine][1][0]["agent_requests_at_boot"]
+            self.assertEqual(boot, {name: [] for name in boot}, label)
+            self.assertEqual(writes_in(results[engine][2]), [], label)
+            self.assertEqual(results[engine][3]["journal_mode"], "wal", label)
+            names = [r[0] for r in results[engine][3]["rows"]["profiles"]]
+            self.assertIn("last", names, f"{label}: {engine} lost the last write")
+
+
+class WalRecovery(Recovered):
+    """The CP is SIGKILLed right after its writes, leaving -wal and -shm;
+    the other engine opens the three files and replays the WAL."""
+
+    def check(self, first, second):
+        with chain() as c:
+            source = c.lab("killed", first)
+            agent = small_fleet(source)
+            source.start(**PERSIST_ENV)
+            small_writes(source, agent)
+            source.proc.kill()
+            source.proc.wait(timeout=10)
+            source.proc = None
+            data = source.root / "data"
+            sizes = {name: (data / name).stat().st_size for name in DB_FILES if (data / name).exists()}
+            main_only = c.dump(source, files=("witchgrid.db",))
+            results = {}
+            for engine in (second, first):
+                l = c.lab(f"recover-{engine}", engine, source)
+                steps, traffic = small_reads(l, [agent])
+                results[engine] = (l, steps, traffic, c.dump(l))
+        self.assertGreater(sizes.get("witchgrid.db-wal", 0), 0, sizes)
+        self.assertIn("witchgrid.db-shm", sizes)
+        # Without the WAL the last write is lost, so the replay is what counts.
+        self.assertNotIn("last", [r[0] for r in main_only["rows"].get("profiles", [])])
+        self.check_recovered(f"killed {first}: {first}->{second} vs {first}->{first}", results, second, first)
+
+    def test_killed_hemlock_wal_replays_in_rust(self):
+        self.check("hemlock", "rust")
+
+    def test_killed_rust_wal_replays_in_hemlock(self):
+        self.check("rust", "hemlock")
+
+
+BACKUP_STAMP = re.compile(r"^witchgrid\.db\.bak\.\d{13}$")
+
+
+class BackupRestore(Recovered):
+    """A backup written by one engine's backup loop (one-minute interval, as
+    in `Backup`) restored as the primary database of the other."""
+
+    def check(self, first, second):
+        with chain() as c:
+            source = c.lab("backup", first)
+            agent = small_fleet(source)
+            source.start(**PERSIST_ENV)
+            small_writes(source, agent)
+            source.call("PUT", "/api/settings", {"db_backup_interval_min": "1", "db_backup_keep": "2",
+                                                 "db_backup_dir": "./bk"})
+            # As in `Backup`: restart so the loop's first pass is a minute out.
+            source.stop()
+            bk = source.root / "cwd/bk"
+            bk.mkdir()
+            source.start(**PERSIST_ENV)
+
+            def made():
+                return bk.is_dir() and sorted(n for n in os.listdir(bk) if BACKUP_STAMP.match(n))
+            backups = deadline(made, limit=100)
+            time.sleep(2)
+            source.stop()
+            backup = bk / backups[0]
+            results = {}
+            for engine in (second, first):
+                l = c.lab(f"restore-{engine}", engine)
+                shutil.copy2(backup, l.root / "data/witchgrid.db")
+                steps, traffic = small_reads(l, [agent])
+                results[engine] = (l, steps, traffic, c.dump(l))
+        self.check_recovered(f"{first} backup: restored in {second} vs {first}", results, second, first)
+
+    def test_hemlock_backup_restores_in_rust(self):
+        self.check("hemlock", "rust")
+
+    def test_rust_backup_restores_in_hemlock(self):
+        self.check("rust", "hemlock")
+
+
+def legacy_variants():
+    schemas = dict(LEGACY["schemas"])
+    # Between v0.9.5 and v0.9.6 profile_vram briefly existed without est_mb
+    # (v0.9.6+ keep an `add column est_mb` migration for it).
+    schemas["v0.9.6-pre-est_mb"] = [
+        s.replace("est_mb real,", "") for s in schemas["v0.9.6"] if s != "alter table profile_vram add column est_mb real"]
+    return schemas
+
+
+def legacy_rows(agent_url, now):
+    old = "2025-01-02 03:04:05"
+    return {
+        "nodes": [
+            {"node_id": "old", "hostname": "old-host", "role": "worker", "agent_url": agent_url,
+             "hardware_json": json.dumps({"gpus": [{"index": 0, "name": "RTX", "total_mb": 24000, "free_mb": 20000}]}),
+             "registered_at": old, "last_seen_at": now, "state": "draining",
+             "runtime_json": json.dumps({"llama_server": {"build_hash": 5}}), "auto_restart": 1,
+             "agent_version": "0.9.5", "local_services_json": json.dumps([{"name": "v", "port": 9}]),
+             "service_vram_json": "[]", "gpu_usage_json": "[]"},
+            {"node_id": "gone", "hostname": "gone-host", "role": "worker", "hardware_json": "{}", "agent_url": None,
+             "registered_at": "2025-01-01 00:00:00", "last_seen_at": "2025-01-01 00:00:00"},
+        ],
+        "node_models": [{"node_id": "old", "alias": "m7", "path": "/m/m7.gguf", "size_mb": 5000,
+                         "architecture": "llama", "n_layers": 32, "n_heads": 32, "n_kv_heads": 8,
+                         "embedding_length": 4096, "claimed_context": 8192, "general_name": "M7",
+                         "source_url": "https://huggingface.co/o/n"}],
+        "node_samples": [{"node_id": "old", "metric": "gpu_free_mb", "series": "0", "value": 20000, "sampled_at": now},
+                         {"node_id": "old", "metric": "ram_free_mb", "series": None, "value": 9000, "sampled_at": now}],
+        "node_unmanaged_procs": [{"node_id": "old", "pid": 77, "process_name": "jupyter", "vram_mb": 300,
+                                  "gpu_index": 0, "owner_uid": 1000, "owner_name": "u", "ports": "[8888]",
+                                  "cmdline": "jupyter lab", "observed_at": now}],
+        "bench_runs": [
+            {"id": "00000000000000A1", "node_id": "old", "profile_name": "legacy-chat", "build_hash": "5",
+             "prompt": "p", "n_predict": 8, "repetitions": 2, "ttft_ms_median": 12.5, "tok_per_sec_median": 20.0,
+             "total_ms_median": 400.0, "tokens_predicted_median": 8, "output_excerpt": "hi", "status": "complete",
+             "error": None, "started_at": old, "completed_at": old},
+            {"id": "00000000000000A2", "node_id": "old", "profile_name": "legacy-chat", "prompt": "p",
+             "n_predict": 8, "repetitions": 1, "status": "running", "started_at": old},
+            {"id": "00000000000000A3", "node_id": "old", "profile_name": "legacy-chat", "prompt": "p",
+             "n_predict": 8, "repetitions": 1, "status": "queued", "started_at": old},
+        ],
+        "profiles": [
+            {"name": "legacy-chat", "profile_json": json.dumps({"binary": "llama-server", "intent": {"context": 4096},
+                                                                "model_alias": "m7", "default_port": 18080}),
+             "version": 3, "created_at": old, "updated_at": "2025-02-03 04:05:06"},
+            {"name": "chat-mahou", "profile_json": json.dumps({"binary": "llama-server", "model_alias": "old"}),
+             "version": 4, "created_at": old, "updated_at": old},
+        ],
+        "profile_aliases": [{"alias_name": "lily", "target_profile": "legacy-chat", "created_at": old,
+                             "updated_at": old}],
+        "cp_settings": [{"key": "db_backup_keep", "value": "3", "updated_at": old}],
+        "hf_card_cache": [{"repo": "o/n", "card_json": json.dumps({"id": "o/n", "summary": "cached"}),
+                           "fetched_at": old}],
+        "profile_vram": [{"key": "legacy-chat", "fp": "abc", "node_id": "old", "gpus_json": "[0]",
+                          "vram_json": json.dumps({"0": 6000}), "total_mb": 6000, "startup_s": 12.5, "est_mb": 5500.0,
+                          "measured_at": old}],
+        "node_services_cache": [{"node_id": "old", "fetched_at": old, "body": json.dumps(
+            [{"id": "s0", "profile": "legacy-chat", "port": 18080, "alive": True}])}],
+        "layout_runs": [
+            {"id": "0123456789abcdef", "status": "done", "request_json": json.dumps({"desired": []}),
+             "plan_json": json.dumps({"ok": True, "noop": True}), "log_json": "[]",
+             "result_json": json.dumps({"ok": True}), "started_at": old, "finished_at": old},
+            {"id": "fedcba9876543210", "status": "running", "request_json": json.dumps({"desired": []}),
+             "started_at": old},
+        ],
+    }
+
+
+def synthesize_legacy(path, ddl, rows):
+    """Run a release's init_db DDL (alters that find their column already
+    there fail harmlessly, as in the release) and insert rows into whatever
+    columns that schema has."""
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        for statement in ddl:
+            try:
+                db.execute(statement)
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc):
+                    raise
+        for table, entries in rows.items():
+            columns = [r[1] for r in db.execute(f'pragma table_info("{table}")')]
+            for e in entries if columns else []:
+                keys = [k for k in e if k in columns]
+                db.execute(f'insert into "{table}" ({", ".join(keys)}) values ({", ".join("?" * len(keys))})',
+                           [e[k] for k in keys])
+        db.commit()
+
+
+LEGACY_READS = ("/nodes", "/api/profiles", "/api/profiles/legacy-chat", "/api/profiles/chat-mahou",
+                "/api/profiles/chat-phoenix", "/api/profile-aliases", "/api/settings", "/api/config",
+                "/resolve/lily", "/services", "/api/catalog", "/api/state", "/api/bench",
+                "/api/bench/00000000000000A1", "/api/bench/00000000000000A2", "/api/bench/00000000000000A3",
+                "/api/layout/runs/", "/api/layout/runs/fedcba9876543210", "/api/layout")
+
+
+class LegacySchema(Comparing):
+    """Databases in the schema of every older CP release whose init_db
+    differs, with rows in every table that release had, opened by each
+    engine: identical migrations (sqlite_master, columns and defaults,
+    seeded rows), identical reads, and a second boot changes nothing."""
+
+    def migrate(self, tag):
+        ddl = legacy_variants()[tag]
+        with chain() as c:
+            source = c.lab("legacy", "rust")
+            agent = source.fake("agent")
+            w = healthy_workload(source, "w-legacy")
+            agent.set("/services", 200, [{"id": "s1", "profile": "legacy-chat", "alive": True, "state": "running",
+                                          "port": w.port, "gpus": [0]}], method="GET")
+            now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+            synthesize_legacy(source.root / "data/witchgrid.db", ddl, legacy_rows(agent.url, now))
+            before = c.dump(source)
+            results = {}
+            for engine in ("rust", "hemlock"):
+                l = c.lab(f"migrated-{engine}", engine, source)
+                steps, traffic = small_reads(l, [agent], LEGACY_READS)
+                first_boot = c.dump(l)
+                l.start(**PERSIST_ENV)
+                l.stop()
+                results[engine] = (l, steps, traffic, first_boot, c.dump(l))
+        self.assertEqual(before["journal_mode"], "delete")
+        rust, hemlock = results["rust"], results["hemlock"]
+        print(json.dumps({"legacy": tag, "tables_before": sorted(before["rows"]),
+                          "rows_after": {t: len(r) for t, r in rust[3]["rows"].items()}}), flush=True)
+        self.same(f"{tag} reads", rust[1], hemlock[1])
+        self.same_dump(f"{tag} migrated dump", rust[0], rust[3], hemlock[3])
+        for engine, result in results.items():
+            self.assertEqual(writes_in(result[2]), [], engine)
+            boot = result[1][0]["agent_requests_at_boot"]
+            self.assertEqual(boot, {name: [] for name in boot}, engine)
+            # Idempotent: a second boot leaves every row and the schema as is.
+            self.assertEqual({k: v for k, v in result[4].items() if k != "rows"},
+                             {k: v for k, v in result[3].items() if k != "rows"}, engine)
+            for table, rows in result[3]["rows"].items():
+                if table != "node_services_cache":
+                    self.assertEqual(result[4]["rows"][table], rows, f"{engine}: second boot changed {table}")
+            # Legacy rows survive with their timestamps.
+            for table, rows in before["rows"].items():
+                if table not in ("bench_runs", "node_services_cache"):
+                    width = len(before["columns"][table])
+                    after = [r[:width] for r in result[3]["rows"][table]]
+                    for row in rows:
+                        self.assertIn(row, after, f"{engine}: {table} lost {row}")
+
+    def test_fixture_matches_the_release_tags(self):
+        """legacy_schemas.json is what each tag's init_db runs."""
+        repo = CRATE.parent
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        tags = subprocess.run(["git", "-C", str(repo), "tag", "--list", "v0.*"], capture_output=True, text=True)
+        wanted = set(LEGACY["schemas"]) | set(LEGACY["identical_to"])
+        if tags.returncode != 0 or not wanted <= set(tags.stdout.split()):
+            self.skipTest("release tags not available in this checkout")
+        for tag in sorted(wanted):
+            source = subprocess.run(["git", "-C", str(repo), "show", f"{tag}:cp/cp.hml"], capture_output=True,
+                                    text=True, check=True).stdout
+            body = re.search(r"^fn init_db\(db\): null \{\n(.*?)^\}", source, re.S | re.M).group(1)
+            body = re.sub(r"//[^\n]*", "", body)
+            ddl = ["".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))) for m in re.finditer(
+                r'exec\(db,\s*((?:"(?:[^"\\]|\\.)*"\s*\+?\s*)+),\s*\[\]\)', body)]
+            expected = LEGACY["schemas"][LEGACY["identical_to"].get(tag, tag)]
+            self.assertEqual(ddl, expected, tag)
+        # The current release is v0.9.7: its init_db is the v0.9.6 one.
+        self.assertEqual(LEGACY["identical_to"].get("v0.9.7"), "v0.9.6")
+
+
+for _tag in legacy_variants():
+    setattr(LegacySchema, "test_" + re.sub(r"[^0-9a-z]+", "_", _tag),
+            lambda self, tag=_tag: self.migrate(tag))
+
+
+class CpSwap(Comparing):
+    """Workload continuity during a CP-only upgrade or rollback: the old CP
+    stops, its workloads keep answering directly, the new CP starts on the
+    same database and port, makes no agent calls while booting and no spawn
+    or stop while serving, and routes to the same running services."""
+
+    def swap(self, first, second):
+        with tempfile.TemporaryDirectory(prefix="witchgrid-cp-swap-", dir="/tmp") as directory:
+            root = Path(directory)
+            old, new = Lab(root, first), Lab(root, second)
+            new.names = old.names
+            try:
+                port = available_port()
+                a, b, work, sick, profiles = layout_fleet(old, port=port, **PERSIST_ENV)
+                a.run("img", profiles["img"], work["img"].port, [1])
+                b.run("embed", profiles["embed"], work["embed"].port, [0])
+                fakes = [a.fake, b.fake]
+                reads = (("GET", "/v1/llama/chat/health"), ("GET", "/resolve/embed"), ("GET", "/resolve/chat"),
+                         ("GET", "/services"), ("GET", "/v1/llama/embed/health"))
+                steps = [old.call(m, p) for m, p in reads]
+                marks = [len(f.log()) for f in fakes]
+                old.stop()
+                gap = {name: request(w.port, "GET", "/health")[0] for name, w in sorted(work.items())}
+                try:
+                    request(port, "GET", "/healthz", timeout=2)
+                    cp = "answering"
+                except OSError:
+                    cp = "down"
+                new.start(port=port, **PERSIST_ENV)
+                time.sleep(1.5)
+                steps.append({"workloads_during_gap": gap, "cp_during_gap": cp,
+                              "agent_requests_at_boot": agent_traffic(new, fakes, marks)})
+                steps += [new.call(m, p) for m, p in reads]
+                steps.append(new.call("GET", "/api/layout"))
+                traffic = agent_traffic(new, fakes, marks)
+                steps.append({"agent_requests": traffic, "same_port": new.port == port})
+            finally:
+                new.close()
+                old.close()
+        return steps, traffic
+
+    def check(self, first, second):
+        other, other_traffic = self.swap(first, second)
+        same, same_traffic = self.swap(first, first)
+        self.same(f"{first}->{second} vs {first}->{first} swap", other, same)
+        for steps, traffic in ((other, other_traffic), (same, same_traffic)):
+            gap = next(s for s in steps if "workloads_during_gap" in s)
+            self.assertEqual(gap["cp_during_gap"], "down")
+            self.assertEqual(set(gap["workloads_during_gap"].values()), {200})
+            self.assertEqual(gap["agent_requests_at_boot"], {"a": [], "b": []})
+            self.assertEqual(writes_in(traffic), [])
+            self.assertEqual([s["status"] for s in steps if s.get("request", "").startswith("GET /v1/llama/")],
+                             [200, 200, 200, 200])
+
+    def test_upgrade_hemlock_to_rust(self):
+        self.check("hemlock", "rust")
+
+    def test_rollback_rust_to_hemlock(self):
+        self.check("rust", "hemlock")
 
 
 if __name__ == "__main__":
