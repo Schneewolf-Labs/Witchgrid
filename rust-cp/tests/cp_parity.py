@@ -3253,11 +3253,12 @@ class KnownDifferences(Differential):
         self.assertEqual(transcripts["rust"], transcripts["hemlock"])
 
 
-def raw_http(port, data, *, timeout=60):
+def raw_http(port, data, *, timeout=60, keep_raw=False):
     """Send raw bytes and return what came back: the status code, the
     response header names (hyper's `date` dropped) and the raw body (any
-    framing kept). A reset after the response (the release closes with
-    unread request bytes) ends the read."""
+    framing kept), plus every received byte as `raw` with keep_raw. A reset
+    after the response (the release closes with unread request bytes) ends
+    the read."""
     sock = socket.create_connection(("127.0.0.1", port))
     sock.settimeout(timeout)
     out = b""
@@ -3279,7 +3280,10 @@ def raw_http(port, data, *, timeout=60):
     lines = head.decode("latin-1").split("\r\n")
     status = int(lines[0].split(" ")[1]) if lines[0].startswith("HTTP/") else None
     names = sorted({line.split(":", 1)[0].strip().lower() for line in lines[1:] if ":" in line} - {"date"})
-    return {"status": status, "headers": names, "body": body.decode("latin-1")}
+    result = {"status": status, "headers": names, "body": body.decode("latin-1")}
+    if keep_raw:
+        result["raw"] = out
+    return result
 
 
 def put_settings_raw(head, body=b""):
@@ -3405,6 +3409,24 @@ DIFF_04_HEMLOCK = {'1 MiB body': {'body': '{"error":"internal"}',
                  'status': 400},
  'nodes': [],
  'stored': {'db_backup_keep': 2, 'hf_trusted_authors': 71}}
+
+
+def release_answer_writes(status, reason, body):
+    """The write() calls of v0.9.7 cp/http_server.hml write_response for a
+    buffered answer, in order: status line, one per header, blank line,
+    body."""
+    return [b"HTTP/1.1 %d %s\r\n" % (status, reason), b"content-type: application/json\r\n",
+            b"content-length: %d\r\n" % len(body), b"connection: close\r\n", b"\r\n", body]
+
+
+# The answers to the difference-4 requests the release closes on with
+# request bytes unread (observed byte for byte on the v0.9.7 binary).
+DIFF_04_HEMLOCK_WRITES = {
+    "garbage request line": release_answer_writes(400, b"Bad Request", b'{"error":"bad request"}'),
+    "method only": release_answer_writes(400, b"Bad Request", b'{"error":"bad request"}'),
+    "chunked body": release_answer_writes(500, b"Internal Server Error", b'{"error":"internal"}'),
+    "1 MiB body": release_answer_writes(500, b"Internal Server Error", b'{"error":"internal"}'),
+}
 
 DIFF_04_RUST = {'1 MiB body': {'body': '{"updated":["hf_trusted_authors"]}',
                 'headers': ['connection', 'content-length', 'content-type'],
@@ -3716,7 +3738,7 @@ class RcDifferences(Differential):
         def scenario(l, extra):
             l.start()
             for name, data in cases:
-                extra[name] = raw_http(l.port, data)
+                extra[name] = raw_http(l.port, data, keep_raw=True)
                 extra[name]["body"] = extra[name]["body"][:200]
             with l.db() as db:
                 extra["stored"] = dict(db.execute(
@@ -3724,17 +3746,29 @@ class RcDifferences(Differential):
             extra["nodes"] = [n["node_id"] for n in l.call("GET", "/nodes")["body"]]
             return [l.call("GET", "/healthz")]
         _, extras = self.run_both(scenario)
+        raw = {engine: {name: extras[engine][name].pop("raw") for name, _ in cases} for engine in extras}
         print(json.dumps({"diff_04": extras}, sort_keys=True), flush=True)
+        print(json.dumps({"diff_04_raw_hemlock": {name: raw["hemlock"][name].decode("latin-1")
+                                                  for name in DIFF_04_HEMLOCK_WRITES}}, sort_keys=True), flush=True)
         # The release answers a 33 MiB body after its first read and closes
         # with the rest unread, so the reset can overtake the 500.
         huge = extras["hemlock"].pop("33 MiB body")
         self.assertIn(huge["status"], (500, None), huge)
-        # Where the release closes with request bytes unread, its reset can
-        # discard the body it wrote before the client reads it; the status
-        # line and headers arrive first. Compare the body only when present.
-        for name in ("garbage request line", "method only", "chunked body", "1 MiB body"):
-            if extras["hemlock"][name]["body"] == "":
-                extras["hemlock"][name]["body"] = DIFF_04_HEMLOCK[name]["body"]
+        # These four leave request bytes unread when the release closes
+        # (cp/http_server.hml: the request line or body is not consumed, then
+        # stream.close()), so the kernel resets the connection and drops
+        # whatever of the answer it has not sent yet. The release writes
+        # the answer with one write() per line (write_response), and Nagle
+        # holds each small write until the one before it is acknowledged,
+        # so a loaded host can lose anything after the status line. What
+        # arrives must be exactly the release's answer cut at one of its
+        # write boundaries, status line included; only a complete answer is
+        # compared field by field.
+        for name, writes in DIFF_04_HEMLOCK_WRITES.items():
+            prefixes = [b"".join(writes[:end]) for end in range(1, len(writes) + 1)]
+            self.assertIn(raw["hemlock"][name], prefixes, name)
+            if raw["hemlock"][name] != prefixes[-1]:
+                extras["hemlock"][name] = DIFF_04_HEMLOCK[name]
         self.assertEqual(extras["hemlock"], DIFF_04_HEMLOCK)
         self.assertEqual(extras["rust"], DIFF_04_RUST)
 
