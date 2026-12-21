@@ -2800,6 +2800,146 @@ class PullHf(Differential):
         self.run_both(scenario)
 
 
+# ── A17: the two GGUF VRAM estimators ────────────────────────────────────
+
+# (alias, catalog ingredients) for estimate_vram_from_ingredients. The
+# ingredients are what an agent ships in its catalog; None drops the key.
+EST_INGREDIENTS = [
+    ("gqa", {"size_mb": 5000, "n_layers": 32, "n_heads": 32, "n_kv_heads": 8, "embedding_length": 4096}),
+    ("mha-no-kv", {"size_mb": 4000, "n_layers": 28, "n_heads": 16, "n_kv_heads": None, "embedding_length": 2048}),
+    ("odd-width", {"size_mb": 7, "n_layers": 3, "n_heads": 7, "n_kv_heads": 3, "embedding_length": 1000}),
+    ("big", {"size_mb": 140000, "n_layers": 80, "n_heads": 64, "n_kv_heads": 8, "embedding_length": 8192}),
+    ("heads-zero", {"size_mb": 100, "n_layers": 4, "n_heads": 0, "n_kv_heads": 0, "embedding_length": 512}),
+    ("heads-missing", {"size_mb": 100, "n_layers": 4, "n_heads": None, "n_kv_heads": None,
+                       "embedding_length": 512}),
+    ("layers-missing", {"size_mb": 100, "n_layers": None, "n_heads": 8, "n_kv_heads": 8, "embedding_length": 512}),
+]
+# (context, kv_type) per profile. kv_type is the profile's top-level
+# field (what placement reads); "q2_k" is not a KV type the CP knows.
+EST_SHAPES = [(8192, "f16"), (131072, "q8_0"), (1, "q4_0"), (0, "q5_0"), (4096, "f32"), (2048, "fp16"),
+              (100000000, "q4_0"), (4096, "q2_k")]
+
+
+def est_gguf(path, *, arch="llama", layers=32, heads=32, kv_heads=8, width=4096, size=None, kinds=None):
+    """A GGUF v3 header for estimate_vram_mb (file size = weights). A None
+    shape value drops the key; `kinds` overrides a key's GGUF value type."""
+    import struct
+
+    def s(text):
+        raw = text.encode()
+        return struct.pack("<Q", len(raw)) + raw
+    kvs = []
+    if arch is not None:
+        kvs.append(s("general.architecture") + struct.pack("<I", 8) + s(arch))
+    a = arch or "llama"
+    for suffix, value in (("block_count", layers), ("attention.head_count", heads),
+                          ("attention.head_count_kv", kv_heads), ("embedding_length", width)):
+        if value is None:
+            continue
+        kind = (kinds or {}).get(suffix, "u32")
+        if kind == "u32":
+            kvs.append(s(f"{a}.{suffix}") + struct.pack("<I", 4) + struct.pack("<I", value))
+        else:  # u64
+            kvs.append(s(f"{a}.{suffix}") + struct.pack("<I", 10) + struct.pack("<Q", value))
+    out = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 0) + struct.pack("<Q", len(kvs)) + b"".join(kvs)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        f.write(out)
+        if size is not None:
+            f.truncate(size)  # sparse
+
+
+EST_FILES = [
+    ("gqa", {}),
+    ("mha-no-kv", {"kv_heads": None, "heads": 16, "width": 2048, "layers": 28}),
+    ("odd-width", {"layers": 3, "heads": 7, "kv_heads": 3, "width": 1000, "size": 7 * 1048576 + 12345}),
+    ("sparse-70g", {"layers": 80, "heads": 64, "width": 8192, "size": 70 * 1024 ** 3 + 1}),
+    ("qwen2-u64", {"arch": "qwen2", "layers": 24, "heads": 14, "kv_heads": 2, "width": 896,
+                   "kinds": {"block_count": "u64", "embedding_length": "u64"}}),
+    ("heads-zero", {"heads": 0, "kv_heads": 0}),
+    ("no-layers", {"layers": None}),
+    ("no-arch", {"arch": None}),
+]
+EST_FILE_SHAPES = [(8192, "f16"), (131072, "q8_0"), (1000, "q4_0"), (4096, "q2_k")]
+
+
+class VramEstimates(Differential):
+    """A17. estimate_vram_from_ingredients is observable at full precision
+    through POST /api/placement_preview: a catalog alias on a node with no
+    GPUs answers ok:false with est_mb = total_mb, and a gpu_layers:0
+    profile answers ok:true with the same est_mb. estimate_vram_mb (the
+    GGUF-path variant) has no full-precision output in v0.9.7: preview
+    covers only the alias path, and path placement (spawn) exposes only
+    the fit decision. Its observable output is POST /api/layout/plan's
+    estimate for a profile whose default_model the CP can read and no
+    catalog row names: i32(total_mb) (times 1 + the multi-GPU overhead
+    for several GPUs) spread over the GPUs, or source "unknown" with 0 MB
+    when the estimator throws."""
+
+    def test_ingredients_through_placement_preview(self):
+        def scenario(l, _):
+            l.start()
+            a = l.fake("a")
+            models = []
+            for alias, ing in EST_INGREDIENTS:
+                entry_ = {"alias": alias, "path": f"/models/{alias}.gguf", "architecture": "llama"}
+                entry_.update({k: v for k, v in ing.items() if v is not None})
+                models.append(entry_)
+            steps = [l.call("POST", "/register", register_body("cpu", a.url, hardware={"gpus": []},
+                                                                models=models))]
+            for alias, _ in EST_INGREDIENTS:
+                for i, (ctx, kv) in enumerate(EST_SHAPES):
+                    for layers in (99, 0):
+                        name = f"e-{alias}-{i}-{layers}"
+                        steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": {
+                            "binary": "llama-server", "intent": {"gpu_layers": layers}, "context": ctx,
+                            "kv_type": kv, "default_port": 18080, "model_alias": alias}})["status"])
+                        steps.append(l.call("POST", "/api/placement_preview", {"profile_name": name}))
+            return steps
+        transcripts, _ = self.run_both(scenario)
+        previews = [s for s in transcripts["hemlock"] if isinstance(s, dict) and "placement_preview" in s["request"]]
+        # Not parity of nothing: real estimates on both paths.
+        self.assertTrue(any(p["body"].get("ok") is False and "est_mb" in p["body"] for p in previews))
+        self.assertTrue(any(p["body"].get("ok") is True and "est_mb" in p["body"] for p in previews))
+        gqa = previews[0]["body"]
+        # 2 * 32 * 8 * 128 * 2 B * 8192 / 2^20 = 1024 MB KV + 5000 + 1024.
+        self.assertEqual(gqa["est_mb"], 7048)
+
+    def test_gguf_path_through_layout_plan(self):
+        def scenario(l, _):
+            a, b, work, sick, profiles = layout_fleet(l)
+            steps = []
+            for stem, shape in EST_FILES:
+                path = l.root / f"est/{stem}.gguf"
+                est_gguf(path, **shape)
+                for i, (ctx, kv) in enumerate(EST_FILE_SHAPES):
+                    name = f"g-{stem}-{i}"
+                    steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": {
+                        "binary": "llama-server", "intent": {"context": ctx, "gpu_layers": 99},
+                        "kv_type": kv, "default_port": 19555, "default_model": str(path)}})["status"])
+                    for gpus in ([1], [0, 1]):
+                        step = layout_call(l, "POST", "/api/layout/plan", {
+                            "desired": [entry("chat", "a", [0], work["chat"].port), entry(name, "a", gpus)],
+                            "pin": False, "margin_mb": 0})
+                        body = step["body"]
+                        if step["status"] == 200 and isinstance(body, dict):
+                            body = {"estimates": [e for e in body.get("estimates", []) if name in e.get("profiles", [])],
+                                    "notes": [n for n in body.get("notes", []) if name in json.dumps(n)]}
+                        steps.append({"status": step["status"], "body": body, "gpus": gpus, "profile": name})
+            return steps
+        transcripts, _ = self.run_both(scenario)
+        plans = [s for s in transcripts["hemlock"] if isinstance(s, dict) and "profile" in s]
+        gqa = next(p for p in plans if p["profile"] == "g-gqa-0" and p["gpus"] == [1])
+        # weights = header bytes / 2^20 (~0), KV 1024 MB, overhead 1024 -> i32 2048.
+        self.assertEqual(gqa["body"]["estimates"][0]["mb"], {"1": 2048}, gqa)
+        self.assertTrue(any("GGUF estimate" in json.dumps(p) for p in plans))
+        # A throwing estimator (zero/missing heads or layers, no arch, unknown
+        # KV type) is -1, which the plan reports as source "unknown", 0 MB.
+        thrown = next(p for p in plans if p["profile"] == "g-gqa-3" and p["gpus"] == [1])
+        self.assertEqual((thrown["body"]["estimates"][0]["source"], thrown["body"]["estimates"][0]["total_mb"]),
+                         ("unknown", 0), thrown)
+
+
 class KnownDifferences(Differential):
     @unittest.expectedFailure
     def test_status_reason_phrases(self):
