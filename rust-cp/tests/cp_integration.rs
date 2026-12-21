@@ -3380,3 +3380,305 @@ async fn backup_loop_writes_stamps_prunes_and_stops_on_bad_settings() {
     );
     wait_for("the loop to end", || task.is_finished()).await;
 }
+
+// ── MCP ───────────────────────────────────────────────────────────────
+
+async fn mcp(port: u16, headers: &[(&str, &str)], body: &str) -> Reply {
+    call(port, "POST", "/mcp", headers, body).await
+}
+
+async fn tool(port: u16, headers: &[(&str, &str)], name: &str, args: Value) -> (Value, String) {
+    let body = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                      "params": {"name": name, "arguments": args}});
+    let r = mcp(port, headers, &body.to_string()).await;
+    assert_eq!(r.status, 200, "{name}: {}", r.body);
+    assert!(
+        r.body
+            .starts_with(r#"{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"#),
+        "{}",
+        r.body
+    );
+    let result = r.json()["result"].clone();
+    let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+    (result["isError"].clone(), text)
+}
+
+#[tokio::test]
+async fn mcp_framing_auth_and_read_tools_match_their_routes() {
+    let cp = start_cp(AuthConfig {
+        shared_secret: "s3cret".into(),
+        protect_read: false,
+        protect_inference: false,
+    })
+    .await;
+    let bearer = [("Authorization", "Bearer s3cret")];
+    // Control tier for both methods; GET answers 405 only after auth.
+    let r = get(cp.port, "/mcp").await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (401, r#"{"error":"unauthorized"}"#)
+    );
+    let r = call(cp.port, "GET", "/mcp", &bearer, "").await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (
+            405,
+            r#"{"error":"GET not supported; POST JSON-RPC to /mcp"}"#
+        )
+    );
+    assert_eq!(r.headers["allow"], "POST");
+    assert_eq!(r.headers["content-type"], "application/json");
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    assert_eq!(mcp(cp.port, &[], ping).await.status, 401);
+    let r = mcp(
+        cp.port,
+        &[],
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping","_auth_token":"s3cret"}"#,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (200, r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)
+    );
+
+    // Framing and error envelopes.
+    for (body, status, expected) in [
+        (
+            "",
+            400,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"empty request body"}}"#,
+        ),
+        (
+            " ",
+            400,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error: invalid JSON"}}"#,
+        ),
+        (
+            "null",
+            200,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request: not an object"}}"#,
+        ),
+        ("[]", 500, r#"{"error":"internal"}"#),
+        (
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#,
+            500,
+            r#"{"error":"internal"}"#,
+        ),
+        (
+            r#"{"id":1e400,"method":"ping"}"#,
+            500,
+            r#"{"error":"internal"}"#,
+        ),
+        (
+            r#"{"id":1,"method":"nope"}"#,
+            200,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found: nope"}}"#,
+        ),
+        (
+            r#"{"id":1}"#,
+            200,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"invalid request: missing method"}}"#,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            202,
+            "",
+        ),
+    ] {
+        let r = mcp(cp.port, &bearer, body).await;
+        assert_eq!((r.status, r.body.as_str()), (status, expected), "{body}");
+        assert_eq!(r.headers["content-type"], "application/json", "{body}");
+    }
+
+    // A realistic client exchange.
+    let r = mcp(
+        cp.port,
+        &bearer,
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+    )
+    .await;
+    assert_eq!(
+        r.body,
+        r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"witchgrid-cp","version":"0.9.7"}}}"#
+    );
+    let r = mcp(
+        cp.port,
+        &bearer,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    )
+    .await;
+    assert_eq!(
+        r.body,
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":{}}}}}"#,
+            witchgrid_rust_cp::mcp::TOOLS_JSON
+        )
+    );
+
+    // Read tools answer what their routes answer.
+    let agent = Fake::start().await;
+    agent.set(
+        "GET /services",
+        200,
+        json!([{"id": "s1", "profile": "chat", "alive": true, "port": 18080}]).to_string(),
+    );
+    let reg = json!({"node_id": "box", "hostname": "box", "agent_url": agent.url()});
+    let r = call(cp.port, "POST", "/register", &bearer, &reg.to_string()).await;
+    assert_eq!(r.status, 200);
+    for (name, path) in [
+        ("list_nodes", "/nodes"),
+        ("list_profiles", "/api/profiles"),
+        ("list_catalog", "/api/catalog"),
+        ("fleet_status", "/api/state"),
+        ("get_layout", "/api/layout"),
+    ] {
+        let (is_error, text) = tool(cp.port, &bearer, name, json!({})).await;
+        let route = call(cp.port, "GET", path, &bearer, "").await;
+        assert_eq!(is_error, json!(false), "{name}");
+        let text: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(text, route.json(), "{name}");
+    }
+    let (is_error, text) = tool(cp.port, &bearer, "list_services", json!({})).await;
+    assert_eq!(is_error, json!(false));
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()[0]["node_id"],
+        "box"
+    );
+    let (is_error, text) = tool(
+        cp.port,
+        &bearer,
+        "resolve_profile",
+        json!({"profile": "chat"}),
+    )
+    .await;
+    assert_eq!(is_error, json!(false));
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["base_url"],
+        "http://127.0.0.1:18080"
+    );
+    let (is_error, text) = tool(
+        cp.port,
+        &bearer,
+        "resolve_profile",
+        json!({"profile": "nope"}),
+    )
+    .await;
+    assert_eq!(is_error, json!(true));
+    assert_eq!(
+        text,
+        call(cp.port, "GET", "/resolve/nope", &bearer, "")
+            .await
+            .body
+    );
+    let (is_error, text) = tool(cp.port, &bearer, "resolve_profile", json!([1])).await;
+    assert_eq!(is_error, json!(true));
+    assert_eq!(
+        text,
+        r#"{"error":"tool 'resolve_profile' failed: Property access requires object (trying to get 'profile' from type array)"}"#
+    );
+    let (is_error, text) = tool(cp.port, &bearer, "get_layout_run", json!({"run_id": "abc"})).await;
+    assert_eq!(
+        (is_error, text.as_str()),
+        (json!(true), r#"{"error":"no such run: abc"}"#)
+    );
+    let (is_error, text) = tool(cp.port, &bearer, "get_layout_run", json!({})).await;
+    assert_eq!((is_error, text.as_str()), (json!(false), "[]"));
+    let (is_error, text) = tool(cp.port, &bearer, "apply_layout", json!({})).await;
+    assert_eq!(is_error, json!(true));
+    assert!(text.contains("send confirm: true"), "{text}");
+    let (is_error, text) = tool(cp.port, &bearer, "apply_layout", json!("s")).await;
+    assert_eq!(is_error, json!(true));
+    assert!(
+        text.contains("trying to get 'wait_s' from type string"),
+        "{text}"
+    );
+    // The bearer the CP sends agents is its own, not the client's.
+    assert!(
+        agent
+            .seen("/services")
+            .iter()
+            .all(|(auth, _)| auth.as_deref() == Some("Bearer s3cret"))
+    );
+}
+
+#[tokio::test]
+async fn mcp_tools_spawn_stop_plan_and_apply_through_the_route_handlers() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let (fleet, healthy, _sick) = layout_fleet(&cp).await;
+    let desired = json!([{"profile": "chat", "node_id": "a", "gpus": [1]}]);
+    let (is_error, text) = tool(cp.port, &[], "plan_layout", json!({"desired": desired})).await;
+    assert_eq!(is_error, json!(false), "{text}");
+    let plan: Value = serde_json::from_str(&text).unwrap();
+    let route = post(cp.port, "/api/layout/plan", &json!({"desired": desired})).await;
+    assert_eq!(plan, route.json());
+    assert!(fleet.state.lock().unwrap().spawns.is_empty());
+
+    // No wait_s: the tool waits up to 120 s, and this run is quick.
+    let (is_error, text) = tool(
+        cp.port,
+        &[],
+        "apply_layout",
+        json!({"desired": desired, "confirm": true, "health_timeout_s": 10}),
+    )
+    .await;
+    assert_eq!(is_error, json!(false), "{text}");
+    let run: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(run["status"], "done", "{text}");
+    let stored: String = cp
+        .app
+        .db()
+        .query_row("select request_json from layout_runs", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        stored.ends_with(r#""health_timeout_s":10,"wait_s":120}"#),
+        "{stored}"
+    );
+    let id = run["run_id"].as_str().unwrap().to_owned();
+    let (is_error, text) = tool(cp.port, &[], "get_layout_run", json!({"run_id": id})).await;
+    assert_eq!(is_error, json!(false));
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["status"],
+        "done"
+    );
+    {
+        let s = fleet.state.lock().unwrap();
+        assert_eq!(s.spawns.len(), 1);
+        assert_eq!(s.spawns[0]["port"], json!(healthy.port));
+    }
+
+    // spawn_service / stop_service go through POST /services and
+    // POST /services/stop.
+    let (is_error, text) = tool(
+        cp.port,
+        &[],
+        "spawn_service",
+        json!({"profile": "sick", "node_id": "a", "gpus": [0], "model": "/m.gguf", "port": 19999}),
+    )
+    .await;
+    assert_eq!(is_error, json!(false), "{text}");
+    let spawned: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(spawned["node_id"], "a");
+    let svc = spawned["id"].as_str().unwrap().to_owned();
+    let (is_error, text) = tool(cp.port, &[], "spawn_service", json!({})).await;
+    assert_eq!(
+        (is_error, text.as_str()),
+        (json!(true), r#"{"error":"profile required"}"#)
+    );
+    let (is_error, text) = tool(
+        cp.port,
+        &[],
+        "stop_service",
+        json!({"id": svc, "node_id": "a"}),
+    )
+    .await;
+    assert_eq!(is_error, json!(false), "{text}");
+    let (is_error, text) = tool(cp.port, &[], "stop_service", json!({"id": "x"})).await;
+    assert_eq!(
+        (is_error, text.as_str()),
+        (json!(true), r#"{"error":"id+node_id required"}"#)
+    );
+    let s = fleet.state.lock().unwrap();
+    assert_eq!(s.spawns.len(), 2);
+    assert_eq!(s.spawns[1]["port"], json!(19999));
+    assert_eq!(s.stops, vec![svc]);
+}

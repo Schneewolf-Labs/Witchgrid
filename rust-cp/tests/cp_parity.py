@@ -3397,6 +3397,203 @@ class Backup(Differential):
             return steps
         self.run_both(scenario)
 
+# ── MCP ───────────────────────────────────────────────────────────────
+
+TOOL_ENVELOPE = re.compile(r'\{"jsonrpc":"2\.0","id":(.*?),"result":\{"content":\[\{"type":"text","text":"(.*)"\}\],'
+                           r'"isError":(true|false)\}\}', re.S)
+MCP_FRAMING = [
+    b"", b" ", b"null", b"5", b'"abc"', b"true", b"[]", b'[{"jsonrpc":"2.0","id":1,"method":"ping"}]',
+    b"{}", b'{"id":1}', b'{"id":null}', b'{"id":1,"method":null}', b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+    b'{"jsonrpc":"2.0","id":null,"method":"ping"}', b'{"jsonrpc":"2.0","method":"ping"}',
+    b'{"method":"nope","params":5}', b'{"jsonrpc":"2.0","method":"notifications/initialized"}',
+    b'{"jsonrpc":"2.0","id":"x","method":"initialize"}',
+    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}',
+    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":5}}',
+    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":null}}',
+    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":{"x":[1,"a"]}}}',
+    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":5}',
+    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":[1]}',
+    b'{"jsonrpc":"2.0","id":2.5,"method":"nope"}', b'{"jsonrpc":"2.0","id":2,"method":5}',
+    b'{"jsonrpc":"2.0","id":2,"method":{"a":1}}', b'{"id":1,"method":true}',
+    b'{"jsonrpc":"2.0","id":[1],"method":"ping"}', b'{"id":1,"method":"ping","id":2}',
+    b'{"id":1e400,"method":"ping"}', b'{"id":1.0,"method":"ping"}', b'{"id":12345678901234,"method":"ping"}',
+    b'{"id":"\\u00e9\\n","method":"ping"}', b'{"id":1,"method":"ping"} x',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}', b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":"x"}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":null}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"zzz"}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":5}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":1.5}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":true}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":{"a":1}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_nodes","arguments":[1,2]}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_layout_run","arguments":null}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_layout_run","arguments":{"run_id":5}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":{"profile":"x"}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":{"profile":5}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":{"profile":{"a":1}}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":[1]}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":"str"}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apply_layout","arguments":[1]}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apply_layout","arguments":"s"}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apply_layout","arguments":{}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan_layout","arguments":{}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan_layout","arguments":[]}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan_layout","arguments":{"x":1e400}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":{}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":{"profile":"nope"}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":{}}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":"x"}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":[1]}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":"x"}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":7}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":5000000000}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":2.5}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan_layout","arguments":"x"}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_layout_run","arguments":[1]}}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":{"id":"s","node_id":"ghost"}}}',
+]
+
+
+def mcp_step(l, body, headers=None, *, timeout=150):
+    """POST /mcp: status, headers and the answer. Envelopes are compared
+    byte for byte; a tool's text block is parsed and normalized (ports,
+    timestamps, run ids, durations), since member order inside the wrapped
+    handler's JSON is difference 2."""
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    status, _, response_headers, data = request(l.port, "POST", "/mcp", raw, headers, timeout=timeout)
+    shown = scrub(raw.decode("utf-8", "replace"))
+    for port, name in l.names.items():
+        shown = re.sub(rf"\b{port}\b", f"<port:{name}>", shown)
+    step = {"request": "POST /mcp " + shown[:300], "status": status,
+            "headers": {k: response_headers[k] for k in COMPARED_HEADERS + ("allow",) if k in response_headers}}
+    text = data.decode("utf-8", "replace")
+    match = TOOL_ENVELOPE.fullmatch(text)
+    if match is None:
+        step["body"] = text
+        return step
+    inner = json.loads(text)["result"]["content"][0]["text"]
+    try:
+        parsed = json.loads(inner) if inner else None
+    except ValueError:
+        parsed = {"<raw>": inner}
+    parsed = name_ports(l, scrub(l.normalize(parsed)))
+    if isinstance(parsed, dict) and parsed.get("status") == "running":
+        parsed = {k: v for k, v in parsed.items() if k in ("run_id", "status", "note")}
+    step["tool"] = {"id": match.group(1), "isError": match.group(3), "text": parsed}
+    return step
+
+
+def tool_call(l, request_id, name, arguments=None, headers=None):
+    params = {"name": name}
+    if arguments is not None:
+        params["arguments"] = arguments
+    return mcp_step(l, {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": params}, headers)
+
+
+class Mcp(Differential):
+    def auth_requests(self, l):
+        bearer = {"Authorization": f"Bearer {SECRET}"}
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        steps = [l.call("GET", "/mcp"), l.call("GET", "/mcp", None, bearer),
+                 l.call("GET", "/mcp", None, {"Authorization": "Bearer wrong"}),
+                 l.call("GET", "/mcp?x=1", None, bearer), l.call("PUT", "/mcp", ping, bearer)]
+        for step in steps:
+            step["allow"] = None
+        steps[1]["allow"] = request(l.port, "GET", "/mcp", None, bearer)[2].get("allow")
+        steps += [mcp_step(l, ping), mcp_step(l, ping, {"Authorization": "Bearer wrong"}),
+                  mcp_step(l, ping, bearer), mcp_step(l, dict(ping, _auth_token=SECRET)),
+                  mcp_step(l, dict(ping, _auth_token="nope")),
+                  mcp_step(l, {"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                  mcp_step(l, b"", bearer), mcp_step(l, b"{", bearer)]
+        # A tool that calls an agent forwards the CP's own bearer.
+        steps.append(tool_call(l, 3, "list_services", headers=bearer))
+        steps.append(tool_call(l, 4, "resolve_profile", {"profile": "chat"}, headers=bearer))
+        return steps
+
+    def auth_fleet(self, l, env):
+        l.start(**env)
+        agent = l.fake("agent")
+        agent.set("/services", 200, [{"id": "s1", "profile": "chat", "alive": True, "port": 18080}])
+        bearer = {"Authorization": f"Bearer {SECRET}"}
+        l.call("POST", "/register", register_body("n", agent.url), bearer)
+        steps = self.auth_requests(l)
+        steps.append(agent_logs(l, agent))
+        return steps
+
+    def test_auth_tiers_with_and_without_a_secret(self):
+        def scenario(l, _):
+            steps = self.auth_fleet(l, {"WITCHGRID_SHARED_SECRET": SECRET})
+            l.stop()
+            for fake in l.fakes:
+                fake.close()
+            l.fakes = []
+            steps += self.auth_fleet(l, {"WITCHGRID_SHARED_SECRET": SECRET, "WITCHGRID_AUTH_PROTECT_READ": "1"})
+            l.stop()
+            for fake in l.fakes:
+                fake.close()
+            l.fakes = []
+            steps += self.auth_fleet(l, {"WITCHGRID_AUTH_PROTECT_READ": "1"})
+            return steps
+        self.run_both(scenario)
+
+    def test_framing_errors_and_tool_argument_shapes(self):
+        def scenario(l, _):
+            l.start()
+            return [mcp_step(l, body) for body in MCP_FRAMING]
+        self.run_both(scenario)
+
+    def test_client_replay_every_tool(self):
+        """An offline replay of what an MCP client sends: initialize,
+        notifications/initialized, tools/list, then tools/call for every
+        tool, against the stateful layout fleet."""
+        def scenario(l, _):
+            a, b, work, sick, profiles = layout_fleet(l)
+            order_registrations(l, "a", "b")
+            steps = [
+                mcp_step(l, {"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                             "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                        "clientInfo": {"name": "replay", "version": "1.0"}}}),
+                mcp_step(l, {"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                mcp_step(l, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+                tool_call(l, 2, "list_nodes"), tool_call(l, 3, "list_services", {}),
+                tool_call(l, 4, "list_profiles"), tool_call(l, 5, "list_catalog"),
+                tool_call(l, 6, "fleet_status"), tool_call(l, 7, "resolve_profile", {"profile": "chat"}),
+                tool_call(l, 8, "resolve_profile", {"profile": "embed"}), tool_call(l, 9, "get_layout"),
+                tool_call(l, 10, "plan_layout", {"desired": [entry("chat", "a", [1])], "pin": False}),
+                tool_call(l, 11, "plan_layout", {"desired": [entry("chat", "a", [0]),
+                                                             entry("img", "a", [0], vram_mb=20000)]}),
+                tool_call(l, 12, "apply_layout", {"desired": [entry("chat", "a", [1])]}),
+                # No wait_s: the tool adds wait_s 120 (stored in request_json).
+                tool_call(l, 13, "apply_layout", {"desired": [entry("chat", "a", [1]), entry("embed", "b", [0])],
+                                                  "confirm": True, "health_timeout_s": 5}),
+                tool_call(l, 14, "apply_layout", {"desired": [entry("chat", "a", [1]), entry("embed", "b", [0])],
+                                                  "confirm": True, "wait_s": None}),
+                tool_call(l, 15, "get_layout_run"),
+            ]
+            with l.db() as db:
+                first = db.execute("select id from layout_runs order by started_at, rowid").fetchone()[0]
+            steps.append(tool_call(l, 16, "get_layout_run", {"run_id": first}))
+            steps.append(tool_call(l, 17, "spawn_service", {"profile": "img", "node_id": "b", "gpus": [0],
+                                                            "model": "/srv/img.gguf",
+                                                            "port": work["img"].port}))
+            steps.append(tool_call(l, 18, "spawn_service", {"profile": "sick", "device": "tpu"}))
+            steps.append(tool_call(l, 19, "spawn_service", {"profile": "embed", "device": "cpu"}))
+            spawned = [e["id"] for e in b.listing() if e["profile"] == "img"]
+            steps.append(tool_call(l, 20, "stop_service", {"id": spawned[0] if spawned else "none",
+                                                           "node_id": "b"}))
+            steps.append(tool_call(l, 21, "stop_service", {"id": "ghost", "node_id": "b"}))
+            steps.append(tool_call(l, 22, "list_services"))
+            steps.append(mcp_step(l, {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                      "params": {"requestId": 22}}))
+            steps.append(mcp_step(l, {"jsonrpc": "2.0", "id": 23, "method": "ping"}))
+            steps.append(tables(l, ("profiles", "select name, profile_json, version from profiles "
+                                                "where name in ('chat', 'embed', 'img') order by name")))
+            steps.append({"runs": run_rows(l)})
+            steps.append(agent_logs(l, a.fake, b.fake))
+            return steps
+        self.run_both(scenario)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
