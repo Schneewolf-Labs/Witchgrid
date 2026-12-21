@@ -1636,6 +1636,124 @@ def sse_pushes(engine, vendor):
             cdn.close()
 
 
+# ── /events across a CP restart (A15) ─────────────────────────────────────
+
+# Installed before any page script: every EventSource the page creates is
+# kept, with counts of its open, error and `state` events. dashboard.js
+# keeps its EventSource in a closure; this is how the suite sees it.
+EVENTSOURCE_WATCH = r"""
+(() => {
+  const Original = window.EventSource;
+  if (!Original || Original.__wgWatched) return;
+  const sources = [], counts = [];
+  function Watched(url, options) {
+    const es = new Original(url, options);
+    const c = {url: String(url), opens: 0, errors: 0, states: 0};
+    es.addEventListener('open', () => { c.opens += 1; });
+    es.addEventListener('error', () => { c.errors += 1; });
+    es.addEventListener('state', () => { c.states += 1; });
+    sources.push(es); counts.push(c);
+    return es;
+  }
+  Watched.prototype = Original.prototype;
+  Watched.CONNECTING = 0; Watched.OPEN = 1; Watched.CLOSED = 2; Watched.__wgWatched = true;
+  window.EventSource = Watched;
+  window.__wgEventSources = () => counts.map((c, i) => Object.assign({}, c, {readyState: sources[i].readyState}));
+})();
+"""
+EVENTSOURCES = "JSON.stringify(window.__wgEventSources ? window.__wgEventSources() : null)"
+RESTART_DOWN_S = 4.0      # the CP stays down past one EventSource retry (Chrome's default retry is 3 s)
+RECONNECT_LIMIT_S = 20    # the restarted CP must be streaming to the page again within this
+CP_ENV = {"WITCHGRID_STALE_NODE_SECONDS": "900"}
+
+
+def kill_cp(l):
+    """SIGKILL, like a crash or `kill -9`: no graceful shutdown, the DB is
+    left as the process had it (WAL included)."""
+    l.proc.kill()
+    l.proc.wait(timeout=10)
+    l.proc = None
+
+
+def events_restart(engine, vendor):
+    with cpp.lab(engine) as l:
+        cdn = Cdn(l.root, vendor)
+        chrome = tab = None
+        try:
+            fleet = Fleet(l)
+            chrome = Chrome(l.root, cdn.port)
+            tab = Tab(chrome, l, l.root / "downloads")
+            tab.send("Page.addScriptToEvaluateOnNewDocument", {"source": EVENTSOURCE_WATCH})
+            records = []
+            for index, page in enumerate(PAGES):
+                tab.goto(page, settle=4)
+                tab.js("document.getElementById('wg-toasts')?.remove()")
+                seen = tab.drain()
+                _, sse = split_requests(l, seen, set())
+                before = json.loads(tab.js(EVENTSOURCES))
+                kill_cp(l)
+                time.sleep(1.0)
+                down = json.loads(tab.js(EVENTSOURCES))
+                # While the CP is down the listed service crashes; the agent
+                # keeps answering, so the restarted CP's first snapshot
+                # carries it and the page diffs it against the snapshot it
+                # held from before the restart.
+                fleet.gpu.update("gpu-chat", alive=False, state="failed")
+                time.sleep(RESTART_DOWN_S - 1.0)
+                retrying = json.loads(tab.js(EVENTSOURCES))
+                seen += tab.drain()
+                l.start(port=l.port, PATH=fleet.curl.path, **CP_ENV)
+                restarted = time.monotonic()
+                cpp.deadline(lambda: json.loads(tab.js(EVENTSOURCES))[0]["opens"] >= 2, limit=RECONNECT_LIMIT_S)
+                reconnect_s = time.monotonic() - restarted
+                time.sleep(SSE_WAIT_S)
+                events = tab.drain()
+                seen += events
+                requests, first = split_requests(l, events, set())
+                polled = sorted(set(POLLED_FAST.findall((cpp.CRATE.parent / cpp.ASSET_FILES[page]).read_text())))
+                after_restart = {"state_events": len(first), "pushed": first[-1] if first else None,
+                                 "toast": "✗ Service failed (crash-loop): chat-mahou on gpu"
+                                          in normalize_action_dom(l, tab.dom()),
+                                 "fast_polls_resumed": {p: p in requests["reads"] for p in polled},
+                                 "left_loopback": requests["left_loopback"]}
+                phases = []
+                for name, toast, change in (
+                        ("node registered", f"Node online: after-restart-{index}",
+                         lambda: fleet.check(l.call("POST", "/register",
+                                                    cpp.register_body(f"after-restart-{index}", None)))),
+                        ("service recovered", "✓ Service recovered: chat-mahou on gpu",
+                         lambda: fleet.gpu.update("gpu-chat", alive=True, state="running"))):
+                    tab.js("document.getElementById('wg-toasts')?.remove()")
+                    seen += tab.drain()
+                    change()
+                    time.sleep(SSE_WAIT_S)
+                    phase_events = tab.drain()
+                    seen += phase_events
+                    phase_requests, sse_after = split_requests(l, phase_events, page_background(page))
+                    dom = normalize_action_dom(l, tab.dom())
+                    phases.append({"phase": name, "state_events": len(sse_after),
+                                   "pushed": sse_after[-1] if sse_after else None, "toast": toast in dom,
+                                   "left_loopback": phase_requests["left_loopback"]})
+                exceptions = [normalize_dom(l, str(e["params"]["exceptionDetails"].get("text")))
+                              for e in seen if e.get("method") == "Runtime.exceptionThrown"]
+                sources = json.loads(tab.js(EVENTSOURCES))
+                records.append({
+                    "page": page, "initial_state_events": len(sse),
+                    "before": [{k: s[k] for k in ("url", "opens", "readyState")} for s in before],
+                    # After the kill the same EventSource is retrying, not closed.
+                    "down_ready_states": [s["readyState"] for s in down + retrying],
+                    "errors_while_down": [s["errors"] >= 1 for s in retrying],
+                    "after": [{k: s[k] for k in ("url", "opens", "readyState")} for s in sources],
+                    "reconnected_in_time": reconnect_s < RECONNECT_LIMIT_S,
+                    "after_restart": after_restart, "phases": phases, "exceptions": exceptions,
+                    "dom": normalize_action_dom(l, tab.dom())})
+            return records
+        finally:
+            if chrome is not None:
+                chrome.close()
+            cdn.close()
+
+
 def pico_pages(engine, vendor):
     with cpp.lab(engine) as l:
         cdn = Cdn(l.root, vendor)
@@ -1871,6 +1989,48 @@ class DashboardBrowser(unittest.TestCase):
                 self.assertEqual(record["computed"]["radius"], "0.25rem", (engine, record["page"]))
                 self.assertEqual(record["computed"]["sans"], "system-ui", (engine, record["page"]))
                 self.assertEqual(record["pico_responses"], [[PICO_HREF, 200, "text/css"]], (engine, record["page"]))
+        self.assertEqual(records["rust"], records["hemlock"])
+
+
+class EventsReconnect(unittest.TestCase):
+    maxDiff = None
+
+    def test_events_reconnect_across_a_cp_restart_on_both_cps(self):
+        """A15. On every page: the page is open and streaming /events; the
+        CP is SIGKILLed; while it is down the listed chat service crashes;
+        the CP is restarted on the same port and DB. The page's own
+        EventSource (dashboard.js, never recreated) must go to CONNECTING,
+        not CLOSED, fail at least one retry, then reopen within
+        RECONNECT_LIMIT_S; the restarted CP's first snapshot raises the
+        crash toast (the page diffs against its pre-restart snapshot), the
+        page's 3 s/5 s polls resume, and two later changes (a node
+        registers, the service recovers) each arrive as exactly one `state`
+        frame with their toast. No request leaves loopback, no exception.
+        Equal on both CPs."""
+        vendor = require_browser_run(self)
+        records = on_both(events_restart, vendor)
+        show_differences(records)
+        for engine in cpp.ENGINES:
+            self.assertEqual([r["page"] for r in records[engine]], list(PAGES))
+            for record in records[engine]:
+                where = (engine, record["page"])
+                self.assertEqual(record["initial_state_events"], 1, where)
+                self.assertEqual(record["before"], [{"url": "/events", "opens": 1, "readyState": 1}], where)
+                self.assertEqual(record["down_ready_states"], [0, 0], where)
+                self.assertEqual(record["errors_while_down"], [True], where)
+                self.assertEqual(record["after"], [{"url": "/events", "opens": 2, "readyState": 1}], where)
+                self.assertTrue(record["reconnected_in_time"], where)
+                after = record["after_restart"]
+                self.assertEqual(after["state_events"], 1, where)
+                self.assertTrue(after["toast"], where)
+                self.assertTrue(all(after["fast_polls_resumed"].values()), (where, after["fast_polls_resumed"]))
+                self.assertEqual(after["left_loopback"], [], where)
+                self.assertEqual(record["exceptions"], [], where)
+                self.assertEqual([p["phase"] for p in record["phases"]], ["node registered", "service recovered"])
+                for phase in record["phases"]:
+                    self.assertEqual(phase["state_events"], 1, (where, phase["phase"]))
+                    self.assertTrue(phase["toast"], (where, phase["phase"]))
+                    self.assertEqual(phase["left_loopback"], [], (where, phase["phase"]))
         self.assertEqual(records["rust"], records["hemlock"])
 
 
