@@ -4654,4 +4654,9 @@ Independent maintainer review and isolated replay passed at 2026-12-19T20:36:39Z
 - A23: `cp_parity` `McpSdkClient` runs in the CI oracle job against a hash-pinned `mcp` 1.27.2 venv (3f4de9c).
 - A21: docs review of the a962e1f truth pass. D1, D9, D11 re-fixed; about 25 stale "open"/"not covered" passages corrected against the tests they cite; C45/C46 added for rust-cp differences 34/35; rust-agent/README.md config text matched to `config.rs`. Links, `PROGRESS.md#` anchors, C-IDs, cited test names and difference numbers checked by script.
 - Local at cc4fa72: fmt, clippy `--all-targets -D warnings`, `cargo deny`, `cargo test --locked`, build rc=0 in both crates (agent 74+172+103+6+8+6 passed, 0 failed; CP 120+38 passed, 0 failed).
-- CI: see the run on the commit that adds this entry.
+- CI: 50915360568 (d6162d2) red: cp_parity cancelled at its 40-min job limit; hemlock_parity:4 HistoryPruneRelease timed out on the v0.9.7 oracle side (6/6 local reruns at cc4fa72 rc=0; called a runner-load flake).
+
+## Run 36: CI timeout, green CI on A22/A23 (2026-12-21)
+
+- bdd1094: oracle `cp_parity` timeout 40 -> 60 min (CI config only, no assertion changed).
+- CI 50923197384 at bdd1094: every job green. hemlock_parity 42+45+43+34 = 164/164; cp_parity 107 run, 0 skips (McpSdkClient ran), 1 expected failure (C24), 41m37s; inspect 17/17; fleet_interop 14/14; dashboard_browser 12/12; rust-agent/rust-cp linux and macOS arm64 green.
