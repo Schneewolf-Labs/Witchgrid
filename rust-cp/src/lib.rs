@@ -7,7 +7,7 @@
 //! inference proxy with auto-spawn, declarative layout, settings and
 //! config, capabilities, the model catalog, distribution, transfers and
 //! HuggingFace discovery and pulls, `/metrics`, `/api/state` and the
-//! `/events` stream, bench runs, the DB backup loop and the MCP server. See `PARITY.md` for
+//! `/events` stream, bench runs, the DB backup loop, the MCP server and the dashboard (pages, assets, `/ui/*` fragments). See `PARITY.md` for
 //! scope and evidence.
 
 pub mod auth;
@@ -15,6 +15,7 @@ pub mod backup;
 pub mod bench;
 pub mod client;
 pub mod config;
+pub mod dashboard;
 pub mod db;
 pub mod events;
 pub mod fingerprint;
@@ -39,6 +40,7 @@ pub mod registry;
 pub mod rpc;
 pub mod services;
 pub mod settings;
+pub mod ui;
 
 use std::future::Future;
 use std::sync::atomic::AtomicUsize;

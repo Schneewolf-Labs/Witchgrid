@@ -3,9 +3,8 @@
 //! The release matches the *raw request target* (path plus any query
 //! string) against its route table: first exact `(method, path)` routes,
 //! then prefix routes, in table order. A method mismatch is a 404, not a
-//! 405. Auth runs only after a route matched. The full release table is
-//! kept here so out-of-slice routes keep their auth tier and answer
-//! `501` instead of being mistaken for unknown paths.
+//! 405. Auth runs only after a route matched. The table is the release's
+//! full route table; every route has a Rust handler.
 
 use std::sync::Arc;
 
@@ -150,8 +149,18 @@ pub enum Handler {
     GetBench,
     Mcp,
     McpGet,
-    /// A v0.9.7 route that a later Rust slice owns.
-    NotInSlice,
+    /// A dashboard page or static asset (`html_response`, asset handlers).
+    Page,
+    UiNodes,
+    UiServices,
+    UiLayout,
+    UiProfiles,
+    UiCapabilities,
+    UiCatalog,
+    UiBench,
+    UiTransfers,
+    UiMissing,
+    UiStats,
 }
 
 pub struct Route {
@@ -201,22 +210,22 @@ pub const ROUTES: &[Route] = &[
     route("POST", "/unmanaged/kill", Control, KillUnmanaged),
     prefix("GET", "/services/log/", Read, ServiceLog),
     prefix("GET", "/resolve/", Read, Resolve),
-    route("GET", "/", Public, NotInSlice),
-    route("GET", "/catalog", Public, NotInSlice),
-    route("GET", "/transfers", Public, NotInSlice),
-    route("GET", "/profiles", Public, NotInSlice),
-    route("GET", "/bench", Public, NotInSlice),
-    route("GET", "/utilities", Public, NotInSlice),
-    route("GET", "/deploy", Public, NotInSlice),
-    route("GET", "/settings", Public, NotInSlice),
-    route("GET", "/assets/styles.css", Public, NotInSlice),
-    route("GET", "/assets/dashboard.js", Public, NotInSlice),
-    route("GET", "/assets/logo.svg", Public, NotInSlice),
-    route("GET", "/ui/nodes", Read, NotInSlice),
-    route("GET", "/ui/services", Read, NotInSlice),
-    route("GET", "/ui/layout", Read, NotInSlice),
-    route("GET", "/ui/profiles", Read, NotInSlice),
-    route("GET", "/ui/capabilities", Read, NotInSlice),
+    route("GET", "/", Public, Page),
+    route("GET", "/catalog", Public, Page),
+    route("GET", "/transfers", Public, Page),
+    route("GET", "/profiles", Public, Page),
+    route("GET", "/bench", Public, Page),
+    route("GET", "/utilities", Public, Page),
+    route("GET", "/deploy", Public, Page),
+    route("GET", "/settings", Public, Page),
+    route("GET", "/assets/styles.css", Public, Page),
+    route("GET", "/assets/dashboard.js", Public, Page),
+    route("GET", "/assets/logo.svg", Public, Page),
+    route("GET", "/ui/nodes", Read, UiNodes),
+    route("GET", "/ui/services", Read, UiServices),
+    route("GET", "/ui/layout", Read, UiLayout),
+    route("GET", "/ui/profiles", Read, UiProfiles),
+    route("GET", "/ui/capabilities", Read, UiCapabilities),
     route("GET", "/events", Read, Events),
     route("GET", "/api/state", Read, State),
     prefix("GET", "/api/ready/", Read, Ready),
@@ -233,7 +242,7 @@ pub const ROUTES: &[Route] = &[
     prefix("PUT", "/api/profiles/", Control, UpdateProfile),
     prefix("DELETE", "/api/profiles/", Control, DeleteProfile),
     route("GET", "/api/catalog", Read, ListCatalog),
-    route("GET", "/ui/catalog", Read, NotInSlice),
+    route("GET", "/ui/catalog", Read, UiCatalog),
     route("POST", "/models/distribute", Control, Distribute),
     route("POST", "/models/delete", Control, ModelDelete),
     route("POST", "/api/scan-dirs", Control, ScanDirs),
@@ -251,10 +260,10 @@ pub const ROUTES: &[Route] = &[
     route("POST", "/api/bench", Control, CreateBench),
     route("GET", "/api/bench", Read, ListBench),
     prefix("GET", "/api/bench/", Read, GetBench),
-    route("GET", "/ui/bench", Read, NotInSlice),
-    route("GET", "/ui/transfers", Read, NotInSlice),
-    route("GET", "/ui/missing", Read, NotInSlice),
-    route("GET", "/ui/stats", Read, NotInSlice),
+    route("GET", "/ui/bench", Read, UiBench),
+    route("GET", "/ui/transfers", Read, UiTransfers),
+    route("GET", "/ui/missing", Read, UiMissing),
+    route("GET", "/ui/stats", Read, UiStats),
     prefix("*", crate::llama::LLAMA_PREFIX, Inference, Llama),
 ];
 
@@ -332,22 +341,23 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         GetBench => crate::bench::get(app, req),
         Mcp => crate::mcp::handle(app, req).await,
         McpGet => Ok(crate::mcp::handle_get()),
-        NotInSlice => Ok(not_in_slice(route)),
+        Page => crate::dashboard::static_page(route.path)
+            .ok_or_else(|| Internal(format!("no embedded asset for {}", route.path))),
+        UiNodes => crate::ui::nodes(app).await,
+        UiServices => crate::ui::services(app).await,
+        UiLayout => crate::ui::layout(app),
+        UiProfiles => crate::ui::profiles(app),
+        UiCapabilities => crate::ui::capabilities(app).await,
+        UiCatalog => crate::ui::catalog(app),
+        UiBench => crate::ui::bench(app),
+        UiTransfers => crate::ui::transfers(app).await,
+        UiMissing => crate::ui::missing(app),
+        UiStats => crate::ui::stats(app).await,
     };
     result.unwrap_or_else(|Internal(error)| {
         eprintln!("[error] {} {}: {}", req.method, req.path, error);
         Reply::internal()
     })
-}
-
-fn not_in_slice(route: &Route) -> Reply {
-    Reply::value(
-        501,
-        &serde_json::json!({
-            "error": "not implemented in witchgrid-rust-cp",
-            "route": route.path,
-        }),
-    )
 }
 
 /// Axum fallback: adapt a hyper request to the release request model.
@@ -505,15 +515,22 @@ mod tests {
         assert!(find_route("PUT", "/mcp").is_none());
         assert!(find_route("GET", "/mcp?x=1").is_none());
         assert!(find_route("GET", "/metrics?x=1").is_none());
-        assert_eq!(find_route("GET", "/ui/bench").unwrap().handler, NotInSlice);
-        assert_eq!(find_route("GET", "/catalog").unwrap().handler, NotInSlice);
-        assert_eq!(
-            find_route("GET", "/ui/catalog").unwrap().handler,
-            NotInSlice
-        );
+        assert_eq!(find_route("GET", "/ui/bench").unwrap().handler, UiBench);
+        assert_eq!(find_route("GET", "/catalog").unwrap().handler, Page);
+        assert_eq!(find_route("GET", "/ui/catalog").unwrap().handler, UiCatalog);
+        assert_eq!(find_route("GET", "/ui/catalog").unwrap().tier, Read);
         assert_eq!(
             find_route("GET", "/ui/transfers").unwrap().handler,
-            NotInSlice
+            UiTransfers
         );
+        assert_eq!(find_route("GET", "/ui/transfers").unwrap().tier, Read);
+        assert_eq!(find_route("GET", "/assets/logo.svg").unwrap().tier, Public);
+        assert_eq!(find_route("GET", "/").unwrap().tier, Public);
+        assert!(find_route("GET", "/?x=1").is_none());
+        // The release table's 69 routes, every one served (no 501 handler).
+        assert_eq!(ROUTES.len(), 69);
+        for (path, _, _) in crate::dashboard::STATIC {
+            assert_eq!(find_route("GET", path).unwrap().handler, Page, "{path}");
+        }
     }
 }

@@ -68,10 +68,10 @@ fn tag_entries(body: &str, node_id: &Value) -> Fetched {
     }
 }
 
-struct Collected {
-    services: Vec<Value>,
-    unreachable: Vec<String>,
-    stale: Vec<String>,
+pub(crate) struct Collected {
+    pub(crate) services: Vec<Value>,
+    pub(crate) unreachable: Vec<String>,
+    pub(crate) stale: Vec<String>,
 }
 
 fn cache_node_services(db: &Connection, node_id: &Value, body: &str) {
@@ -104,7 +104,7 @@ fn cached_node_services(db: &Connection, node_id: &Value) -> HResult<Option<(Vec
     }
 }
 
-async fn collect_services(app: &Arc<App>) -> HResult<Collected> {
+pub(crate) async fn collect_services(app: &Arc<App>) -> HResult<Collected> {
     let agents = list_all_agents(&app.db(), app.config.stale_node_seconds)?;
     // Ask every agent concurrently; merge in registry order as the release does.
     let mut tasks = tokio::task::JoinSet::new();
