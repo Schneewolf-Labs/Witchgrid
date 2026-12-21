@@ -248,12 +248,25 @@ pub fn create(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     Ok(Reply::json(202, body.stringify()))
 }
 
+/// A stored text cell as the release reads it back: SQLite text comes
+/// through a C string, so it ends at the first NUL (a stored `"a\0b"`
+/// is served as `"a"`).
+fn c_text_cell(cell: Sql) -> Sql {
+    match cell {
+        Sql::Text(text) => match text.find('\0') {
+            Some(nul) => Sql::Text(text[..nul].to_owned()),
+            None => Sql::Text(text),
+        },
+        other => other,
+    }
+}
+
 fn row_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<HValue> {
     let mut fields = Vec::with_capacity(KEYS.len());
     for (i, key) in KEYS.iter().enumerate() {
         fields.push((
             (*key).to_owned(),
-            crate::settings::sql_value(row.get::<_, Sql>(i)?),
+            crate::settings::sql_value(c_text_cell(row.get::<_, Sql>(i)?)),
         ));
     }
     Ok(HValue::Obj(fields))
@@ -673,6 +686,20 @@ mod tests {
         assert_eq!(median(&[h("1"), h("0"), h("1"), h("0")]), Ok(0.5));
         assert_eq!(median(&[h("\"3\"")]), Ok(3.0));
         assert!(median(&[h("[1]")]).is_err());
+    }
+
+    #[test]
+    fn stored_text_reads_back_up_to_the_first_nul_like_the_release() {
+        // The excerpt keeps the NUL (the release stores it whole) …
+        assert_eq!(excerpt(&h(r#""a\u0000b""#)), Ok("a\0b".to_owned()));
+        // … and reading the cell back ends it there.
+        assert_eq!(c_text_cell(Sql::Text("a\0b".into())), Sql::Text("a".into()));
+        assert_eq!(
+            c_text_cell(Sql::Text("\0b".into())),
+            Sql::Text(String::new())
+        );
+        assert_eq!(c_text_cell(Sql::Text("ab".into())), Sql::Text("ab".into()));
+        assert_eq!(c_text_cell(Sql::Integer(7)), Sql::Integer(7));
     }
 
     #[test]
