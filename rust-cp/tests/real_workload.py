@@ -634,6 +634,384 @@ class RealWorkload(unittest.TestCase):
         self.check("cp-rust/agent-rust")
 
 
+# ── adoption of a server the agent never launched (A9 part 3) ─────────────
+
+# One line v0.9.7 `discover_orphan_llama_servers` and Rust's
+# `supervisor_boot::discover_orphans` write per foreign process at boot.
+ORPHAN_LINE = re.compile(r"^\[(orphan|adopt)\] ")
+ROW_PREFIX = re.compile(r"(row |into )([0-9A-Fa-f]{8,32})")
+FAKE_GPU = "0, Fake GPU, 24576, 20000, GPU-fake-0, 100.5, 350.0, 45\n"
+FOREIGN_MB = 300
+SPARK_PATH = re.compile(r'(<path class="(?:area|line)" d=")[^"]*"')
+
+
+class AdoptNode(RealNode):
+    """A RealNode whose PATH also has pgrep: v0.9.7's boot orphan discovery
+    is `pgrep -u <uid> -f llama-server` and silently does nothing without it
+    (every real host has it). The Rust agent scans /proc itself."""
+
+    def stage(self):
+        super().stage()
+        (self.root / "bin/pgrep").symlink_to("/usr/bin/pgrep")
+
+
+class AdoptCell(RealCell):
+    node_class = AdoptNode
+
+
+class AdoptRun(RealRun):
+    """Real llama-servers started by the test, outside the agent, on the
+    agent's node: what the agent reports and adopts at boot, and what the
+    CP shows. Steps:
+      A1 a foreign server with no history row: logged, not adopted, not
+         listed (unmanaged inventory is GPU-sourced: empty on a CPU box);
+      A2 the same server listed by (fake) nvidia-smi as a compute app: the
+         unmanaged inventory in the registration, the CP's table, /ui/nodes
+         and /api/layout, then POST /unmanaged/kill through the CP;
+      A3 a stopped CP-spawned service relaunched by hand with the agent's
+         exact argv/env/cwd: both agents adopt it into the stopped row;
+      A4 the same relaunch with one extra flag: v0.9.7 adopts, Rust refuses
+         (rust-agent/DEVIATIONS.md C9/C10, stricter orphan identity) -
+         engine-specific, compared only between cells of the same agent."""
+
+    def __init__(self, c):
+        super().__init__(c)
+        self.foreign = {}  # label -> Popen
+        self.logs_seen = 0
+
+    def start_foreign(self, label, argv, env, cwd):
+        log = self.node.root / f"foreign-{label}.log"
+        with log.open("wb") as out:
+            proc = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                    start_new_session=True)
+        self.foreign[label] = proc
+        # Reap it the moment it exits, as its real parent (a shell, systemd)
+        # would: an unreaped zombie still looks alive to both agents' stop.
+        threading.Thread(target=proc.wait, daemon=True).start()
+        must(self.pid_alive(proc.pid), f"foreign {label} is not the node's llama-server copy")
+        self.c.pids[proc.pid] = f"<pid:foreign-{label}>"
+        self.workload_pids.add(proc.pid)
+        return proc
+
+    def foreign_gone(self, label):
+        proc = self.foreign[label]
+        return proc.poll() is not None or not self.pid_alive(proc.pid)
+
+    def signal_foreign(self, label, sig):
+        proc = self.foreign[label]
+        with contextlib.suppress(ProcessLookupError, FileNotFoundError, OSError):
+            pidfd = os.pidfd_open(proc.pid)
+            try:
+                if self.pid_alive(proc.pid):
+                    signal.pidfd_send_signal(pidfd, sig)
+            finally:
+                os.close(pidfd)
+
+    def graceful(self, label):
+        text = (self.node.root / f"foreign-{label}.log").read_text(errors="replace")
+        must(CUDA_NONE in text and not CUDA_USED.search(text), f"foreign {label}: CUDA in use: {text[-500:]}")
+        return "cleaning up before exit" in text
+
+    def serves(self, port, limit=60):
+        wait(lambda: fi.port_open(port) == 200, f"port {port} serves", limit=limit)
+
+    def restart_agent(self):
+        """Stop the agent, start the same engine on the same data: boot
+        discovery runs once, then a few heartbeats and watchdog ticks."""
+        node = self.node
+        self.logs_seen = len(node.logs)
+        node.stop()
+        node.start(node.engine, self.c.secret)
+        wait(lambda: all(n.get("state") == "active" and n.get("runtime") for n in self.nodes()), "node back")
+        time.sleep(2.5)
+
+    def boot_lines(self):
+        """[orphan]/[adopt] lines about this cell's foreign pids written by
+        the agent started last (host llama-servers are other pids)."""
+        ours = {str(p.pid) for p in self.foreign.values()}
+        out = []
+        for path in self.node.logs[self.logs_seen:]:
+            for line in path.read_text(errors="replace").splitlines():
+                pid = re.search(r"\bpid (\d+)\b", line)
+                if not ORPHAN_LINE.match(line) or not pid or pid.group(1) not in ours:
+                    continue
+                line = self.c.norm_text(line)
+
+                def label(m):
+                    full = [i for i in self.c.ids if i.lower().startswith(m.group(2).lower())]
+                    return m.group(1) + (self.c.ids[full[0]] if full else "<unknown-row>")
+                out.append(ROW_PREFIX.sub(label, line))
+        return out
+
+    def agent_listing(self):
+        status, body = self.node.call("GET", "/services")
+        must(status == 200, f"agent /services {status} {body}")
+        for entry in body:
+            self.learn(entry)
+        return self.view(body)
+
+    def unmanaged_rows(self):
+        with self.c.cp.db() as db:
+            return [dict(r) for r in db.execute("select * from node_unmanaged_procs order by pid")]
+
+    def cp_view(self, tag):
+        c = self.c
+        self.record(f"{tag}.agent-services", self.agent_listing())
+        self.record(f"{tag}.cp-services", self.view(self.services()))
+        self.record(f"{tag}.agent-rows", self.agent_rows())
+        self.record(f"{tag}.resolve", c.call("GET", "/resolve/chat"))
+        self.record(f"{tag}.ready", c.call("GET", "/api/ready/chat"))
+
+    def define_chat(self):
+        c = self.c
+        self.ports = {"chat": c.port("wl-chat"), "foreign": c.port("foreign")}
+        self.profiles = {"chat": {"binary": "llama-server",
+                                  "intent": {"context": CONTEXT, "gpu_layers": 0, "parallel_slots": 1},
+                                  "model_alias": "tiny", "default_port": self.ports["chat"], "context": CONTEXT,
+                                  "kv_type": "f16"}}
+        self.record("A0.create-chat", c.call("POST", "/api/profiles", {"name": "chat",
+                                                                       "profile": self.profiles["chat"]}))
+        c.fps[cpp.fingerprint(self.profiles["chat"])] = "<fp:chat>"
+
+    def foreign_env(self):
+        node = self.node
+        return {"HOME": str(node.root / "home"), "PATH": str(node.root / "bin"), "LANG": "C",
+                "CUDA_VISIBLE_DEVICES": "", "LLAMA_ARG_THREADS": str(THREADS)}
+
+    def argv0(self):
+        return str(self.node.root / "home/.witchgrid/llama-server/current/build/bin/llama-server")
+
+    # A1. No history row.
+    def no_history(self):
+        model = str(self.node.root / "models/tiny.gguf")
+        argv = [self.argv0(), "-m", model, "--port", str(self.ports["foreign"]), "--host", "127.0.0.1",
+                "-c", "256", "-ngl", "0"]
+        self.start_foreign("1", argv, self.foreign_env(), self.node.root)
+        self.serves(self.ports["foreign"])
+        self.restart_agent()
+        lines = self.boot_lines()
+        must(lines == [f"[orphan] pid <pid:foreign-1> port=<port:foreign> model=<root>/node-a/models/tiny.gguf "
+                       "— running but no matching history row. Kill manually or spawn a fresh service for "
+                       "the same profile."], f"A1 boot lines: {lines}")
+        self.record("A1.boot-lines", lines)
+        must(not self.foreign_gone("1"), "A1: the foreign server was touched")
+        self.cp_view("A1")
+        nodes = self.nodes()
+        self.record("A1.unmanaged-on-cpu", {"db": self.unmanaged_rows(),
+                                            "gpus": [n["hardware"].get("gpus") for n in nodes]})
+        self.record("A1.direct", self.completion_port(self.ports["foreign"]))
+
+    def completion_port(self, port):
+        status, _, headers, data = cpp.request(port, "POST", "/v1/chat/completions", CHAT,
+                                               {"Content-Type": "application/json"}, timeout=60)
+        must(status == 200, f"direct completion {port}: {status} {data[:300]!r}")
+        reply = json.loads(data)
+        return {"status": status, "shape": shape(reply), "text": reply["choices"][0]["message"]["content"]}
+
+    # A2. Unmanaged inventory and kill.
+    def unmanaged(self):
+        c = self.c
+        node = self.node
+        pid = self.foreign["1"].pid
+        port = self.ports["foreign"]
+        # Fake telemetry only: the process itself has CUDA_VISIBLE_DEVICES=""
+        # and the real nvidia-smi watch below must never list it.
+        agp.write_inventory(node, "ss.out", f'LISTEN 0 512 127.0.0.1:{port} 0.0.0.0:* '
+                                            f'users:(("llama-server",pid={pid},fd=3))\n')
+        agp.write_inventory(node, "nvidia.apps", f"{pid}, {FOREIGN_MB}, GPU-fake-0\n")
+        agp.write_inventory(node, "nvidia.procs", f"{pid}, llama-server, {FOREIGN_MB}, GPU-fake-0\n")
+        agp.write_inventory(node, "nvidia.gpus", FAKE_GPU)
+        wait(lambda: [r["pid"] for r in self.unmanaged_rows()] == [pid], "CP stores the unmanaged process")
+        time.sleep(1.5 * fi.HEARTBEAT_S)  # one more heartbeat: the GPU view settles
+        rows = self.unmanaged_rows()
+        for row in rows:
+            for key in ("ports", "cmdline"):
+                if isinstance(row.get(key), str):
+                    row[key] = json.loads(row[key]) if row[key].startswith(("[", "{")) else row[key]
+            if isinstance(row.get("ports"), list):
+                row["ports"] = [c.norm(p, "port") for p in row["ports"]]
+        self.record("A2.unmanaged-db", c.norm(rows))
+        nodes = self.nodes()
+        self.record("A2.nodes-gpus", c.norm([n["hardware"].get("gpus") for n in nodes]))
+        ui = self.html("/ui/nodes")
+        must("<pid:foreign-1>" in ui["html"], f"/ui/nodes lacks the unmanaged process: {ui['html'][-2000:]}")
+        ui["html"] = fi.AGENT_LABEL.sub("agent <build></span>", fi.DRIFT_BADGE.sub("", ui["html"]))
+        # Sparkline paths plot the host's own CPU/RAM samples: live values.
+        ui["html"] = SPARK_PATH.sub(r'\1<live>"', ui["html"])
+        self.record("A2.ui-nodes", ui)
+        self.record("A2.layout", cpp.scrub(c.call("GET", "/api/layout")))
+        self.record("A2.cp-services", self.view(self.services()))
+        reply = c.call("POST", "/unmanaged/kill", {"node_id": "node-a", "pid": pid})
+        self.record("A2.kill", reply)
+        must(reply["status"] == 200, f"unmanaged kill: {reply}")
+        wait(lambda: self.foreign_gone("1"), "foreign server exits after the unmanaged kill")
+        self.record("A2.graceful-exit", self.graceful("1"))
+        for name, text in (("nvidia.gpus", ""), ("nvidia.apps", ""), ("nvidia.procs", ""), ("ss.out", "")):
+            agp.write_inventory(node, name, text)
+        wait(lambda: not self.unmanaged_rows() and all(not n["hardware"].get("gpus") for n in self.nodes()),
+             "CP back to a CPU node with nothing unmanaged")
+        self.record("A2.after", {"db": self.unmanaged_rows(), "gpus": [n["hardware"].get("gpus")
+                                                                        for n in self.nodes()]})
+
+    # A3. Relaunched by hand with the agent's own argv: adopted by both.
+    def exact_relaunch(self):
+        c = self.c
+        status, reply = c.json("POST", "/services", {"profile": "chat"}, timeout=120)
+        must(status == 201, f"spawn chat: {status} {reply}")
+        self.ids = {"chat": (reply["node_id"], reply["id"])}
+        c.label_service(reply["id"], "chat#1", reply.get("pid"))
+        c.generation["chat"] = 1
+        self.record("A3.spawn", c.norm(reply))
+        self.serves(self.ports["chat"])
+        pid, argv, environ, cwd = self.child("chat")
+        must(argv[0] == self.argv0(), f"agent argv[0] {argv[0]} != {self.argv0()}")
+        self.launched = (argv, environ, cwd)
+        self.record("A3.agent-argv", [c.norm_text(a) for a in argv])
+        self.reference = self.completion("chat")
+        self.record("A3.served-by-agent", self.reference)
+        stop = c.call("POST", "/services/stop", {"id": reply["id"], "node_id": "node-a", "grace_s": 5})
+        must(stop["status"] in (200, 204), f"stop: {stop}")
+        wait(lambda: not self.pid_alive(pid), "agent's chat exits")
+        wait(lambda: fi.port_open(self.ports["chat"]) is None, "chat port closed")
+        self.record("A3.rows-stopped", self.agent_rows())
+        self.start_foreign("2", argv, environ, cwd)
+        self.serves(self.ports["chat"])
+        self.restart_agent()
+        lines = self.boot_lines()
+        must(len(lines) == 1 and lines[0].startswith("[adopt] pid <pid:foreign-2> port=<port:wl-chat> profile=chat v1"),
+             f"A3 boot lines: {lines}")
+        self.record("A3.boot-lines", lines)
+        must(self.node.workload_pids() == [self.foreign["2"].pid], f"adopted, nothing relaunched: "
+                                                                   f"{self.node.workload_pids()}")
+        self.cp_view("A3")
+        running = self.running("chat")
+        must([e["pid"] for e in running] == [self.foreign["2"].pid], f"CP lists the adopted pid: {running}")
+        served = self.completion("chat")
+        must(served["text"] == self.reference["text"], f"adopted server text {served} vs {self.reference}")
+        self.record("A3.served-adopted", served)
+        stop = c.call("POST", "/services/stop", {"id": reply["id"], "node_id": "node-a", "grace_s": 5})
+        must(stop["status"] in (200, 204), f"stop adopted: {stop}")
+        self.record("A3.stop-adopted", stop)
+        wait(lambda: self.foreign_gone("2"), "adopted foreign server exits on a CP stop")
+        self.record("A3.graceful-exit", self.graceful("2"))
+        self.record("A3.rows-after-stop", self.agent_rows())
+
+    # A4. Relaunched with one extra flag: engine-specific (C9/C10).
+    def changed_relaunch(self):
+        c = self.c
+        argv, environ, cwd = self.launched
+        self.start_foreign("3", argv + ["--threads", "3"], environ, cwd)
+        self.serves(self.ports["chat"])
+        self.restart_agent()
+        pid = self.foreign["3"].pid
+        lines = self.boot_lines()
+        rows = self.agent_rows()
+        services = self.view(self.services())
+        adopted = [e["pid"] for e in self.running("chat")] == [pid]
+        self.observed["A4"] = {"boot-lines": lines, "rows": rows, "cp-services": services, "adopted": adopted,
+                               "resolve": c.call("GET", "/resolve/chat")}
+        must(not self.foreign_gone("3"), "A4: the foreign server was touched")
+        if adopted:
+            stop = c.call("POST", "/services/stop", {"id": self.ids["chat"][1], "node_id": "node-a",
+                                                     "grace_s": 5})
+            must(stop["status"] in (200, 204), f"stop adopted A4: {stop}")
+        else:
+            self.signal_foreign("3", signal.SIGTERM)
+        wait(lambda: self.foreign_gone("3"), "A4 foreign server exits")
+        self.observed["A4"]["graceful-exit"] = self.graceful("3")
+        self.record("A4.workloads-left", self.node.workload_pids())
+
+    def scenario(self):
+        self.c.start(cpp.SECRET)
+        try:
+            with GpuWatch() as watch:
+                for step in (self.boot, self.define_chat, self.no_history, self.unmanaged, self.exact_relaunch,
+                             self.changed_relaunch):
+                    step()
+                    self.remember()
+                wait(lambda: not self.node.workload_pids(), "no real llama-server left")
+        finally:
+            for label in self.foreign:
+                self.signal_foreign(label, signal.SIGKILL)
+                with contextlib.suppress(ChildProcessError, subprocess.TimeoutExpired):
+                    self.foreign[label].wait(timeout=5)
+        self.observed["nvidia-smi"] = watch.check(self.workload_pids)
+        return self.steps, self.observed
+
+
+def run_adopt_cell(label):
+    started = time.monotonic()
+    with fi.cell(label, cells=CELLS, cell_class=AdoptCell, prefix="witchgrid-adopt") as c:
+        steps, observed = AdoptRun(c).scenario()
+    observed["wall_s"] = round(time.monotonic() - started, 1)
+    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True), flush=True)
+    if os.environ.get("WITCHGRID_REAL_WORKLOAD_DUMP"):
+        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True), flush=True)
+    return steps, observed
+
+
+class Adoption(unittest.TestCase):
+    """A9 part 3: every cell equals the all-v0.9.7 cell on A0-A3 and the
+    engine-neutral part of A4; A4's adoption outcome is compared between
+    cells with the same agent and asserted per agent (C9/C10)."""
+    maxDiff = None
+    results = {}
+
+    @classmethod
+    def result(cls, label):
+        if label not in Adoption.results:
+            Adoption.results[label] = run_adopt_cell(label)
+        return Adoption.results[label]
+
+    def check(self, label):
+        steps, observed = self.result(label)
+        base_steps, _ = self.result(BASELINE)
+        fi.compare(self, base_steps, steps, label)
+        _, (engine,) = CELLS[label]
+        a4 = observed["A4"]
+        self.assertTrue(a4["graceful-exit"])
+        if engine == "hemlock":
+            # v0.9.7 re-attaches any same-UID llama-server on the row's port
+            # and model, whatever its other arguments.
+            self.assertTrue(a4["adopted"])
+            self.assertEqual(len(a4["boot-lines"]), 1)
+            self.assertTrue(a4["boot-lines"][0].startswith(
+                "[adopt] pid <pid:foreign-3> port=<port:wl-chat> profile=chat v1 — re-attached to historical "
+                "row <id:chat#1>"), a4["boot-lines"])
+            self.assertEqual(a4["rows"]["node-a"][0]["state"], "running")
+            self.assertEqual(a4["resolve"]["status"], 200)
+        else:
+            # Rust: argv must be what the row's profile produces
+            # (rust-agent/DEVIATIONS.md C9 "stricter orphan identity", C10
+            # "stricter adoption"); the row stays stopped, the process alone.
+            self.assertFalse(a4["adopted"])
+            self.assertEqual(len(a4["boot-lines"]), 1, a4["boot-lines"])
+            self.assertEqual(a4["boot-lines"], [
+                "[orphan] pid <pid:foreign-3> port=<port:wl-chat> not adopted into <id:chat#1>: legacy leader "
+                "executable or argv does not match the persisted launch"])
+            self.assertEqual(a4["resolve"]["status"], 404)
+            self.assertEqual(a4["rows"]["node-a"][0]["state"], "stopped")
+            self.assertEqual(a4["cp-services"], [r for r in a4["cp-services"] if not r["alive"]])
+        same_agent = [lbl for lbl, (_, (e,)) in CELLS.items() if e == engine and lbl != label]
+        for other in same_agent:
+            if other in Adoption.results:
+                self.assertEqual(a4, Adoption.results[other][1]["A4"], f"A4 differs between {label} and {other}")
+        self.assertIn(observed["nvidia-smi"], ("ok", "skipped"))
+        return steps, observed
+
+    def test_0_baseline_all_v097(self):
+        self.check(BASELINE)
+
+    def test_cp_rust_agent_v097(self):
+        self.check("cp-rust/agent-hemlock")
+
+    def test_cp_v097_agent_rust(self):
+        self.check("cp-hemlock/agent-rust")
+
+    def test_cp_rust_agent_rust(self):
+        self.check("cp-rust/agent-rust")
+
+
 def enter_netns():
     """Re-execute inside a private user+network namespace; return a skip
     reason when that is not possible."""
