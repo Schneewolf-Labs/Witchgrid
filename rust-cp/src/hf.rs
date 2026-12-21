@@ -215,12 +215,23 @@ fn valid_hf_repo(repo: Option<&HValue>) -> HResult<bool> {
 }
 
 /// `hf_host_ok`: `https://` on `huggingface.co` or a subdomain of it.
+///
+/// Rust difference 35 (review r31 #9): the release ends the authority only
+/// at `/` (then the host at `:`), so `https://evil.com#.huggingface.co/a.png`,
+/// `https://huggingface.co:pw@evil.com/a.png` and
+/// `https://evil.com\.huggingface.co/a.png` passed although a browser loads
+/// them from `evil.com`. Here the authority ends at the first `/`, `?` or
+/// `#`, and one holding `@` (userinfo) or `\` (which browsers read as `/`)
+/// is refused.
 pub fn hf_host_ok(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or(rest);
-    let host = host.split(':').next().unwrap_or(host);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains(['@', '\\']) {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
     host == "huggingface.co" || (host.len() > 15 && host.ends_with(".huggingface.co"))
 }
 
@@ -871,6 +882,40 @@ mod tests {
         assert!(!hf_host_ok("http://huggingface.co/a.png"));
         assert!(!hf_host_ok("https://.huggingface.co/a.png"));
         assert!(!hf_host_ok("https://huggingface.com/a.png"));
+        // Review r31 #9: the authority ends at `/`, `?` or `#`; `@` and `\`
+        // are refused.
+        for url in [
+            "https://evil.com?.huggingface.co/a.png",
+            "https://evil.com#.huggingface.co/a.png",
+            "https://evil.com?x=.huggingface.co",
+            "https://evil.com#huggingface.co",
+            "https://huggingface.co@evil.com/a.png",
+            "https://huggingface.co:pw@evil.com/a.png",
+            "https://x.huggingface.co@evil.com/a.png",
+            "https://evil.com@huggingface.co/a.png",
+            "https://user:pw@cdn-lfs.huggingface.co/a.png",
+            "https://evil.com\\.huggingface.co/a.png",
+            "https://huggingface.co\\@evil.com/a.png",
+            "https://evil.com\\@huggingface.co/a.png",
+        ] {
+            assert!(!hf_host_ok(url), "{url}");
+            assert_eq!(resolve_card_image(url, "o/n"), "", "{url}");
+        }
+        for url in [
+            "https://huggingface.co/o/n/resolve/main/x.png",
+            "https://huggingface.co?raw=1",
+            "https://huggingface.co#frag",
+            "https://huggingface.co:443/a.png",
+            "https://cdn-lfs.huggingface.co/a/b.webp?x=@y#z",
+            "https://cas-bridge.xethub.huggingface.co/a.gif",
+            "https://huggingface.co/o/n/resolve/main/a@b.png",
+        ] {
+            assert!(hf_host_ok(url), "{url}");
+        }
+        assert_eq!(
+            resolve_card_image("/a@b.png", "o/n"),
+            "https://huggingface.co/o/n/resolve/main/a@b.png"
+        );
         let long = format!(" \u{a0}{}\n", "ü".repeat(300));
         let summary = card_summary(&long);
         assert_eq!(hrt::len(&summary), 280);

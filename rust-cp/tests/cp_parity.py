@@ -3041,6 +3041,50 @@ class HfDiscovery(Differential):
             return steps
         self.run_both(scenario)
 
+    def test_card_image_authority_tricks(self):
+        """SAFETY DEVIATION (rust-cp difference 35, review r31 #9): the
+        release's `hf_host_ok` ends the authority only at `/`, so a README
+        image like `https://evil.com#.huggingface.co/a.png` passes as an HF
+        host and is cached and shown on the dashboard; `:pw@`, `\\` and
+        (with an image-like host) `?` tricks pass the same way. Rust ends the authority at `/`, `?` or
+        `#` and refuses `@` and `\\`. Real HF hosts (and a `?` case the
+        release also refuses) give the same card on both."""
+        # `https://evil.com?.huggingface.co/a.png` (the review's example) is
+        # refused by both: the release's `raster_ext_ok` cuts at the `?`.
+        # The `?` trick passes the release when the host itself ends in an
+        # image extension.
+        tricks = {
+            "qmpng": "https://evil.png?.huggingface.co/a",
+            "hash": "https://evil.com#.huggingface.co/a.png",
+            "at": "https://huggingface.co:pw@evil.com/a.png",
+            "at2": "https://x@evil.com\\@cdn.huggingface.co/a.png",
+            "bs": "https://evil.com\\.huggingface.co/a.png",
+        }
+        fine = {
+            "qm": "https://evil.com?.huggingface.co/a.png",
+            "plain": "https://huggingface.co/o/n/resolve/main/x.png",
+            "cdn": "https://cdn-lfs.huggingface.co:443/a/b.webp?x=@y#z",
+        }
+        summary = " Some words here so that this line is long enough to be the summary."
+
+        def scenario(l, extra):
+            curl = FakeCurl(l)
+            l.start(PATH=curl.path)
+            routes = [{"match": f"huggingface.co/t/{name}/raw", "status": 200, "body": f"![]({url}){summary}"}
+                      for name, url in {**tricks, **fine}.items()]
+            curl.routes(routes + [{"match": "/api/models/t/", "body": "{}", "status": 200}])
+            for name in tricks:
+                extra[name] = l.call("POST", "/api/hf/card", {"repo": f"t/{name}"})
+            return [l.call("POST", "/api/hf/card", {"repo": f"t/{name}"}) for name in fine]
+        transcripts, extras = self.run_both(scenario)
+        self.assertEqual([step["body"]["image"] for step in transcripts["rust"]],
+                         ["", fine["plain"], fine["cdn"]])
+        for name, url in tricks.items():
+            hemlock, rust = extras["hemlock"][name], extras["rust"][name]
+            self.assertEqual((hemlock["status"], hemlock["body"]["image"]), (200, url), name)
+            self.assertEqual((rust["status"], rust["body"]["image"]), (200, ""), name)
+            self.assertEqual({**hemlock["body"], "image": ""}, rust["body"], name)
+
     def test_curl_output_scan_time_and_size_bound(self):
         """SAFETY DEVIATION: v0.9.7 `hf_get` finds the status line by calling
         `substr(i, 1)` on every character of curl's output, which is
