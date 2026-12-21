@@ -74,7 +74,7 @@ enforces that list and the glibc 2.35 symbol-version floor (Ubuntu 22.04).
 | mio | 1.2.5 | MIT | yes |  |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | yes |  |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | yes |  |
-| pin-project-lite | 0.2.18 | Apache-2.0 OR MIT | yes |  |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | yes |  |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | no |  |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | yes |  |
 | quote | 1.0.47 | MIT OR Apache-2.0 | yes |  |
@@ -83,9 +83,9 @@ enforces that list and the glibc 2.35 symbol-version floor (Ubuntu 22.04).
 | rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT | yes |  |
 | rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 | yes |  |
 | rustls-webpki | 0.103.17 | ISC | yes |  |
-| serde | 1.0.229 | MIT OR Apache-2.0 | yes |  |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | yes |  |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 | yes |  |
+| serde | 1.0.230 | MIT OR Apache-2.0 | yes |  |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | yes |  |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | yes |  |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | yes |  |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | yes |  |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | yes |  |
