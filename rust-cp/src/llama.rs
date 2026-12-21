@@ -384,7 +384,7 @@ fn no_model_reply(app: &App, profile_name: &str, profile: &Value) -> HResult<Rep
         body.insert("alias".into(), alias.clone());
         body.insert(
             "known_sources".into(),
-            known_sources_for(app, &app.db(), alias)?,
+            known_sources_for(app, &app.db(), alias, None)?,
         );
         body.insert(
             "hint".into(),
@@ -396,10 +396,16 @@ fn no_model_reply(app: &App, profile_name: &str, profile: &Value) -> HResult<Rep
     Ok(Reply::value(503, &Value::Object(body)))
 }
 
-/// `known_sources_for(alias, null)`: fresh peers that have the alias on
-/// disk (no operator-state filter, unordered as in the release), and every
-/// profile naming the alias with an `hf_source`.
-pub fn known_sources_for(app: &App, db: &Connection, alias: &Value) -> HResult<Value> {
+/// `known_sources_for(alias, target_node)`: fresh peers that have the alias
+/// on disk (no operator-state filter, unordered as in the release) other
+/// than `target_node`, and every profile naming the alias with an
+/// `hf_source`.
+pub fn known_sources_for(
+    app: &App,
+    db: &Connection,
+    alias: &Value,
+    target_node: Option<&Value>,
+) -> HResult<Value> {
     let Value::String(alias_text) = alias else {
         return Err(Internal("known_sources_for: alias must be a string".into()));
     };
@@ -420,9 +426,13 @@ pub fn known_sources_for(app: &App, db: &Connection, alias: &Value) -> HResult<V
         .collect::<Result<_, _>>()?;
     let mut peer = Vec::new();
     for (node_id, agent_url) in rows {
+        let node_id = crate::hval::from_sql(node_id);
+        if Some(&node_id) == target_node {
+            continue; // can't pull from self
+        }
         let agent_url = concat(&crate::hval::from_sql(agent_url));
         peer.push(json!({
-            "node_id": crate::hval::from_sql(node_id),
+            "node_id": node_id,
             "agent_url": agent_url,
             "blob_url": format!("{agent_url}/models/{alias_text}/blob"),
         }));

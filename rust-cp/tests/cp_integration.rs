@@ -49,6 +49,11 @@ struct Cp {
 }
 
 async fn start_cp(auth: AuthConfig) -> Cp {
+    start_cp_with(auth, None).await
+}
+
+/// `curl_search_path`: the `PATH` the CP searches for `curl`.
+async fn start_cp_with(auth: AuthConfig, curl_search_path: Option<String>) -> Cp {
     let scratch = Scratch::new();
     let config = Config {
         host: "127.0.0.1".into(),
@@ -57,6 +62,7 @@ async fn start_cp(auth: AuthConfig) -> Cp {
         stale_node_seconds: 90,
         measure_min_uptime_s: 45,
         auth,
+        curl_search_path,
     };
     let connection = db::open(&config.db_path()).unwrap();
     let app = App::new(config, connection);
@@ -2019,4 +2025,592 @@ async fn layout_apply_background_runs_and_busy_guard() {
     }
     let r = get(cp.port, "/api/layout/runs/").await;
     assert_eq!(r.status, 200, "{}", r.body);
+}
+
+// ── settings, catalog, transfers and HuggingFace ─────────────────────
+
+/// A fake `curl` on a private `PATH`: it appends its argv (one JSON array
+/// per line) to `argv.log` and answers from `routes.json` next to it: the
+/// first route whose `match` is a substring of the URL (the last argument)
+/// wins. A route either gives `body` + `status` (written as curl's
+/// `-w "\n%{http_code}"` would) or raw `stdout`, plus optional `stderr`,
+/// `exit` and `repeat` (bytes of `x` before the body, for size limits).
+const FAKE_CURL: &str = r#"#!/usr/bin/python3 -I
+import json, sys
+from pathlib import Path
+here = Path(__file__).resolve().parent
+args = sys.argv[1:]
+with open(here / "argv.log", "a") as log:
+    log.write(json.dumps(args) + "\n")
+routes = json.loads((here / "routes.json").read_text())
+url = args[-1] if args else ""
+fmt = args[args.index("-w") + 1] if "-w" in args else ""
+route = next((r for r in routes if r.get("match", "") in url), {"status": 404, "body": "{}"})
+if "stderr" in route:
+    sys.stderr.write(route["stderr"])
+out = sys.stdout
+if route.get("repeat"):
+    chunk = "x" * (1 << 20)
+    for _ in range(route["repeat"]):
+        out.write(chunk)
+if "stdout" in route:
+    out.write(route["stdout"])
+else:
+    out.write(route.get("body", "") + fmt.replace("%{http_code}", str(route.get("status", 200))))
+out.flush()
+sys.exit(route.get("exit", 0))
+"#;
+
+struct FakeCurl {
+    dir: Scratch,
+}
+
+impl FakeCurl {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new();
+        let script = dir.0.join("curl");
+        std::fs::write(&script, FAKE_CURL).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fake = FakeCurl { dir };
+        fake.routes(json!([]));
+        fake
+    }
+
+    fn search_path(&self) -> String {
+        format!("{}:/usr/bin:/bin", self.dir.0.display())
+    }
+
+    fn routes(&self, routes: Value) {
+        std::fs::write(self.dir.0.join("routes.json"), routes.to_string()).unwrap();
+    }
+
+    fn argv(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.dir.0.join("argv.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn urls(&self) -> Vec<String> {
+        self.argv()
+            .into_iter()
+            .map(|a| a.last().cloned().unwrap_or_default())
+            .collect()
+    }
+}
+
+fn hf_argv(url: &str) -> Vec<String> {
+    ["-sSL", "--max-time", "30", "-w", "\n%{http_code}", url]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+async fn put(port: u16, path: &str, body: &str) -> Reply {
+    call(port, "PUT", path, &[], body).await
+}
+
+#[tokio::test]
+async fn settings_seed_update_config_and_trusted_authors() {
+    let curl = FakeCurl::new();
+    let cp = start_cp_with(
+        AuthConfig {
+            shared_secret: "topsecret".into(),
+            protect_read: false,
+            protect_inference: true,
+        },
+        Some(curl.search_path()),
+    )
+    .await;
+    let bearer = [("Authorization", "Bearer topsecret")];
+    let r = get(cp.port, "/api/settings").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.headers["content-type"], "application/json");
+    // Release member order: keys sorted, `{value, updated_at}` each.
+    let positions: Vec<usize> = [
+        "db_backup_dir",
+        "db_backup_interval_min",
+        "db_backup_keep",
+        "db_backup_last_at",
+        "db_backup_last_path",
+        "hf_trusted_authors",
+    ]
+    .iter()
+    .map(|k| r.body.find(&format!("\"{k}\":{{\"value\":")).unwrap())
+    .collect();
+    assert!(positions.windows(2).all(|w| w[0] < w[1]), "{}", r.body);
+    assert_eq!(r.json().as_object().unwrap().len(), 6);
+    assert_eq!(r.json()["db_backup_keep"]["value"], "24");
+
+    // Control tier: no bearer → 401; unknown keys skipped; values as text.
+    assert_eq!(put(cp.port, "/api/settings", "{}").await.status, 401);
+    let body = r#"{"hf_trusted_authors":" Other , ,x","db_backup_keep":5,"bogus":1,"db_backup_dir":{"a":[1,2.5]},"db_backup_interval_min":null}"#;
+    let r = call(cp.port, "PUT", "/api/settings", &bearer, body).await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (
+            200,
+            r#"{"updated":["hf_trusted_authors","db_backup_keep","db_backup_dir","db_backup_interval_min"]}"#
+        )
+    );
+    for bad in ["[1]", "", "x", "5", "null", "\"s\""] {
+        let r = call(cp.port, "PUT", "/api/settings", &bearer, bad).await;
+        assert_eq!(
+            (r.status, r.body.as_str()),
+            (500, r#"{"error":"internal"}"#),
+            "{bad}"
+        );
+    }
+    let r = get(cp.port, "/api/settings").await.json();
+    assert_eq!(r["db_backup_dir"]["value"], r#"{"a":[1,2.5]}"#);
+    assert_eq!(r["db_backup_interval_min"]["value"], "null");
+    assert!(r.get("bogus").is_none());
+
+    let r = get(cp.port, "/api/config").await;
+    assert_eq!(r.headers["content-type"], "application/json");
+    assert!(!r.body.contains("topsecret"));
+    assert_eq!(
+        r.json(),
+        json!({"version": "0.9.7", "host": "127.0.0.1", "port": 0, "auth_enabled": true,
+               "auth_protect_read": false, "auth_protect_inference": true,
+               "stale_node_seconds": 90, "hf_trusted_authors": " Other , ,x",
+               "settings": {"db_backup_dir": "{\"a\":[1,2.5]}", "db_backup_interval_min": "null",
+                            "db_backup_keep": "5", "db_backup_last_at": "",
+                            "db_backup_last_path": "",
+                            "hf_trusted_authors": " Other , ,x"}})
+    );
+
+    // Discover reads the trusted list on every request.
+    curl.routes(json!([{"match": "filter=gguf", "status": 200,
+                        "body": "[{\"id\":\"OTHER/a\"},{\"id\":\"bartowski/b\"}]"}]));
+    let trusted = |r: &Reply| -> Vec<bool> {
+        r.json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["trusted"].as_bool().unwrap())
+            .collect()
+    };
+    let r = call(cp.port, "POST", "/api/hf/discover", &bearer, "{}").await;
+    assert_eq!(trusted(&r), [true, false]);
+    call(
+        cp.port,
+        "PUT",
+        "/api/settings",
+        &bearer,
+        r#"{"hf_trusted_authors":"BARTOWSKI"}"#,
+    )
+    .await;
+    let r = call(cp.port, "POST", "/api/hf/discover", &bearer, "{}").await;
+    assert_eq!(trusted(&r), [false, true]);
+}
+
+#[tokio::test]
+async fn hf_routes_exec_curl_from_path_with_the_release_argv() {
+    let curl = FakeCurl::new();
+    let cp = start_cp_with(AuthConfig::default(), Some(curl.search_path())).await;
+    curl.routes(json!([
+        {"match": "search=err", "stdout": "partial", "stderr": "curl: (6) nope\n", "exit": 6},
+        {"match": "search=bad", "status": 200, "body": "not json"},
+        {"match": "search=down", "status": 503, "body": "{\"error\":\"x\"}"},
+        {"match": "search=huge", "repeat": 65, "status": 200, "body": "[]"},
+        {"match": "search=", "status": 200,
+         "body": "[{\"id\":\"a/b\",\"downloads\":5,\"likes\":1,\"lastModified\":\"2024\"},{\"id\":\"c/d\"}]"},
+        {"match": "/tree/main", "status": 200,
+         "body": "[{\"type\":\"file\",\"path\":\"Q4-00001-of-00002.gguf\",\"size\":10},{\"type\":\"file\",\"path\":\"README.md\"}]"},
+        {"match": "/api/models/o/n", "status": 200,
+         "body": "{\"downloads\":2,\"tags\":[\"gguf\",\"license:mit\"],\"pipeline_tag\":\"text-generation\"}"},
+        {"match": "co/o/n/raw/main/README.md", "status": 200,
+         "body": "![x](img/a.png)\nA summary line that is long enough to be picked as the card text."},
+        {"match": "sort=likes", "status": 500, "body": "{}"},
+    ]));
+    let r = post(cp.port, "/api/hf/search", &json!({"q": "a b+é"})).await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (
+            200,
+            r#"[{"id":"a/b","downloads":5,"likes":1,"updated":"2024"},{"id":"c/d","downloads":0,"likes":0,"updated":null}]"#
+        )
+    );
+    assert_eq!(
+        curl.argv(),
+        [hf_argv(
+            "https://huggingface.co/api/models?search=a%20b%2B%C3%A9&filter=gguf&limit=20"
+        )]
+    );
+    // Only stdout is part of the error text, as in the release.
+    let r = post(cp.port, "/api/hf/search", &json!({"q": "err"})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            502,
+            json!({"error": "HF unreachable: curl exit 6: partial"})
+        )
+    );
+    let r = post(cp.port, "/api/hf/search", &json!({"q": "bad"})).await;
+    assert_eq!(
+        r.json(),
+        json!({"error": "HF unreachable: Unexpected character 'n' in JSON"})
+    );
+    let r = post(cp.port, "/api/hf/search", &json!({"q": "down"})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            502,
+            json!({"error": "HF search 503", "body": "{\"error\":\"x\"}"})
+        )
+    );
+    // Safety bound: the release buffers any amount of curl output.
+    let r = post(cp.port, "/api/hf/search", &json!({"q": "huge"})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            502,
+            json!({"error": "HF unreachable: curl output exceeds 64 MiB"})
+        )
+    );
+    for (body, status) in [
+        ("{}", 400),
+        (r#"{"q":""}"#, 400),
+        (r#"{"q":5}"#, 500),
+        ("", 500),
+    ] {
+        assert_eq!(
+            call(cp.port, "POST", "/api/hf/search", &[], body)
+                .await
+                .status,
+            status,
+            "{body}"
+        );
+    }
+
+    let r = post(cp.port, "/api/hf/files", &json!({"repo": "o/n"})).await;
+    assert_eq!(
+        r.body,
+        r#"[{"path":"Q4-00001-of-00002.gguf","size":10,"sharded":true}]"#
+    );
+    for repo in [json!("o"), json!("o/.."), json!("-o/n"), json!([])] {
+        let r = post(cp.port, "/api/hf/files", &json!({ "repo": repo })).await;
+        assert_eq!(
+            r.json(),
+            json!({"error": "invalid repo (expected org/name)"})
+        );
+    }
+    assert_eq!(
+        post(cp.port, "/api/hf/files", &json!({"repo": true}))
+            .await
+            .status,
+        500
+    );
+
+    // Card: scraped once, then served from hf_card_cache for 14 days.
+    let before = curl.argv().len();
+    let expected = r#"{"id":"o/n","downloads":2,"likes":0,"pipeline_tag":"text-generation","license":"mit","tags":["gguf"],"summary":"A summary line that is long enough to be picked as the card text.","image":"https://huggingface.co/o/n/resolve/main/img/a.png"}"#;
+    let r = post(cp.port, "/api/hf/card", &json!({"repo": "o/n"})).await;
+    assert_eq!((r.status, r.body.as_str()), (200, expected));
+    assert_eq!(
+        curl.urls()[before..],
+        [
+            "https://huggingface.co/api/models/o/n",
+            "https://huggingface.co/o/n/raw/main/README.md"
+        ]
+    );
+    let r = post(cp.port, "/api/hf/card", &json!({"repo": "o/n"})).await;
+    assert_eq!((r.status, r.body.as_str()), (200, expected));
+    assert_eq!(curl.argv().len(), before + 2);
+    exec(
+        &cp,
+        "update hf_card_cache set fetched_at = datetime('now', '-15 days')",
+    );
+    post(cp.port, "/api/hf/card", &json!({"repo": "o/n"})).await;
+    assert_eq!(curl.argv().len(), before + 4);
+    let rows: i64 = cp
+        .app
+        .db()
+        .query_row(
+            "select count(*) from hf_card_cache where repo = 'o/n' \
+             and fetched_at > datetime('now', '-1 minute')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+    let r = post(cp.port, "/api/hf/card", &json!({"repo": "x"})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (400, json!({"error": "invalid repo"}))
+    );
+
+    let r = post(
+        cp.port,
+        "/api/hf/discover",
+        &json!({"sort": "likes", "author": "TheBloke"}),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (502, json!({"error": "HF discover 500"}))
+    );
+    assert_eq!(
+        curl.urls().last().unwrap(),
+        "https://huggingface.co/api/models?filter=gguf&sort=likes&direction=-1&limit=24&author=TheBloke"
+    );
+    let r = post(cp.port, "/api/hf/discover", &json!({"author": "a b"})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (400, json!({"error": "invalid author"}))
+    );
+}
+
+#[tokio::test]
+async fn hf_routes_report_a_missing_curl() {
+    let empty = Scratch::new();
+    let cp = start_cp_with(AuthConfig::default(), Some(empty.0.display().to_string())).await;
+    let r = post(cp.port, "/api/hf/search", &json!({"q": "x"})).await;
+    assert_eq!(r.status, 502);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("HF unreachable: could not run curl:"),
+        "{}",
+        r.body
+    );
+}
+
+async fn agent_with_models(cp: &Cp, node: &str, models: Value) -> Fake {
+    let agent = Fake::start().await;
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": node, "hostname": node, "agent_url": agent.url(), "models": models}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    agent
+}
+
+#[tokio::test]
+async fn catalog_capabilities_and_transfers_fan_out() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let a = agent_with_models(
+        &cp,
+        "n1",
+        json!([{"alias": "b", "path": "/m/b1.gguf", "size_mb": 21, "architecture": "llama"},
+               {"alias": "a", "path": "/m/a.gguf", "size_mb": 10}]),
+    )
+    .await;
+    let b = agent_with_models(
+        &cp,
+        "n2",
+        json!([{"alias": "b", "path": "/m/b2.gguf", "size_mb": 20}]),
+    )
+    .await;
+    let r = get(cp.port, "/api/catalog").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.body,
+        r#"[{"alias":"a","size_mb":10,"architecture":null,"claimed_context":null,"general_name":null,"source_url":null,"on_nodes":[{"node_id":"n1","path":"/m/a.gguf"}]},{"alias":"b","size_mb":21,"architecture":"llama","claimed_context":null,"general_name":null,"source_url":null,"on_nodes":[{"node_id":"n1","path":"/m/b1.gguf"},{"node_id":"n2","path":"/m/b2.gguf"}]}]"#
+    );
+
+    a.set(
+        "/capabilities",
+        200,
+        r#"{"llama-server":{"--ctx-size":{"short":"-c"}}}"#,
+    );
+    b.set("/capabilities", 500, "{}");
+    a.set(
+        "/models/transfers",
+        200,
+        r#"[{"id":"t1","state":"running"},{"id":"t2","node_id":"spoof"}]"#,
+    );
+    b.set("/models/transfers", 200, "not json");
+    // A stale node is not asked at all.
+    let stale = agent_with_models(&cp, "n3", json!([])).await;
+    stale.set("/models/transfers", 200, r#"[{"id":"t9"}]"#);
+    exec(
+        &cp,
+        "update nodes set last_seen_at = datetime('now', '-1 hour') where node_id = 'n3'",
+    );
+    let r = get(cp.port, "/api/capabilities").await;
+    assert_eq!(r.headers["content-type"], "application/json");
+    assert_eq!(
+        r.json(),
+        json!({"n1": {"llama-server": {"--ctx-size": {"short": "-c"}}}})
+    );
+    let r = get(cp.port, "/api/transfers").await;
+    assert_eq!(
+        r.body,
+        r#"[{"id":"t1","state":"running","node_id":"n1"},{"id":"t2","node_id":"n1"}]"#
+    );
+    assert!(stale.seen("/models/transfers").is_empty());
+    b.set("/models/transfers", 200, r#"[{"id":"t3"}]"#);
+    let ids: Vec<Value> = get(cp.port, "/api/transfers")
+        .await
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["node_id"].clone())
+        .collect();
+    assert_eq!(ids, [json!("n1"), json!("n1"), json!("n2")]);
+}
+
+#[tokio::test]
+async fn distribute_and_pull_hf_forward_to_the_target_agent() {
+    let cp = start_cp(AuthConfig {
+        shared_secret: "s".into(),
+        ..AuthConfig::default()
+    })
+    .await;
+    let bearer = [("Authorization", "Bearer s")];
+    let reg = |node: &str, url: String, models: Value| {
+        json!({"node_id": node, "hostname": node, "agent_url": url, "models": models}).to_string()
+    };
+    let peer = Fake::start().await;
+    let target = Fake::start().await;
+    for body in [
+        reg(
+            "peer",
+            peer.url(),
+            json!([{"alias": "m", "path": "/m/m.gguf", "size_mb": 1}]),
+        ),
+        reg("target", target.url(), json!([])),
+    ] {
+        assert_eq!(
+            call(cp.port, "POST", "/register", &bearer, &body)
+                .await
+                .status,
+            200
+        );
+    }
+    create_profile_with(
+        &cp,
+        &bearer,
+        "hfp",
+        json!({"binary": "llama-server", "model_alias": "h",
+               "hf_source": {"repo": "o/n", "file": "h.gguf"}}),
+    )
+    .await;
+    target.set("/models/pull", 202, r#"{"transfer_id":"t1"}"#);
+    let dist = |body: Value| {
+        let port = cp.port;
+        async move {
+            call(
+                port,
+                "POST",
+                "/models/distribute",
+                &bearer,
+                &body.to_string(),
+            )
+            .await
+        }
+    };
+    let r = dist(json!({"alias": "m", "target_node": "target"})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            202,
+            json!({"transfer_id": "t1", "target_node": "target",
+                   "source": {"kind": "peer", "url": format!("{}/models/m/blob", peer.url())}})
+        )
+    );
+    let r = dist(json!({"alias": "h", "target_node": "target"})).await;
+    assert_eq!(
+        r.json()["source"],
+        json!({"kind": "huggingface", "repo": "o/n", "file": "h.gguf"})
+    );
+    let r = dist(json!({"alias": "m", "target_node": "peer"})).await;
+    assert_eq!(r.status, 422, "the target itself is never a peer source");
+    assert_eq!(
+        dist(json!({"alias": "m", "target_node": "target", "source_kind": "ftp"}))
+            .await
+            .json(),
+        json!({"error": "unknown source_kind: ftp (expected 'peer' or 'huggingface')"})
+    );
+    assert_eq!(
+        dist(json!({"alias": "../x", "target_node": "target"}))
+            .await
+            .status,
+        400
+    );
+    assert_eq!(
+        dist(json!({"alias": "m", "target_node": "ghost"}))
+            .await
+            .json(),
+        json!({"error": "no agent for target_node: ghost"})
+    );
+    let sent: Vec<Value> = target
+        .seen("/models/pull")
+        .into_iter()
+        .map(|(auth, body)| {
+            assert_eq!(auth.as_deref(), Some("Bearer s"));
+            serde_json::from_str(&body).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"alias": "m", "source": {"kind": "peer", "url": format!("{}/models/m/blob", peer.url())}, "_auth_token": "s"}),
+            json!({"alias": "h", "source": {"kind": "huggingface", "repo": "o/n", "file": "h.gguf"}, "_auth_token": "s"}),
+        ]
+    );
+
+    let pull = |body: Value| {
+        let port = cp.port;
+        async move { call(port, "POST", "/models/pull_hf", &bearer, &body.to_string()).await }
+    };
+    let r = pull(
+        json!({"repo": "o/n", "file": "dir/Q4_K-00001-of-00002.gguf", "target_node": "target"}),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            202,
+            json!({"transfer_id": "t1", "target_node": "target", "alias": "q4_k",
+                   "source": {"kind": "huggingface", "repo": "o/n", "file": "dir/Q4_K-00001-of-00002.gguf"}})
+        )
+    );
+    for (body, error) in [
+        (
+            json!({"repo": "o/n", "file": "f.gguf"}),
+            "repo + file + target_node required",
+        ),
+        (
+            json!({"repo": "o", "file": "f.gguf", "target_node": "target"}),
+            "invalid repo (expected org/name)",
+        ),
+        (
+            json!({"repo": "o/n", "file": "../f.gguf", "target_node": "target"}),
+            "invalid file path",
+        ),
+        (
+            json!({"repo": "o/n", "file": "f.gguf", "alias": "a/b", "target_node": "target"}),
+            "invalid alias: single segment of [A-Za-z0-9._-], no '..'",
+        ),
+    ] {
+        let r = pull(body).await;
+        assert_eq!((r.status, r.json()), (400, json!({ "error": error })));
+    }
+    target.set("/models/pull", 409, "busy");
+    let r = pull(json!({"repo": "o/n", "file": "f.gguf", "target_node": "target"})).await;
+    assert_eq!((r.status, r.body.as_str()), (409, "busy"));
+    target.set("/models/pull", 200, "not json");
+    let r = pull(json!({"repo": "o/n", "file": "f.gguf", "target_node": "target"})).await;
+    assert_eq!(r.status, 502);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("target agent unreachable: ")
+    );
+}
+
+async fn create_profile_with(cp: &Cp, headers: &[(&str, &str)], name: &str, profile: Value) {
+    let body = json!({"name": name, "profile": profile}).to_string();
+    let r = call(cp.port, "POST", "/api/profiles", headers, &body).await;
+    assert_eq!(r.status, 201, "{}", r.body);
 }

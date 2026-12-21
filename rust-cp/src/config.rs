@@ -23,6 +23,10 @@ pub struct Config {
     pub stale_node_seconds: i64,
     pub measure_min_uptime_s: i64,
     pub auth: AuthConfig,
+    /// `PATH` used to find `curl` for the HuggingFace routes. `None` (the
+    /// only value the binary uses) inherits the CP's own `PATH`, as the
+    /// release's `exec_argv` does; tests point it at a fake `curl`.
+    pub curl_search_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -91,6 +95,7 @@ impl Config {
                 protect_read: truthy("WITCHGRID_AUTH_PROTECT_READ"),
                 protect_inference: truthy("WITCHGRID_AUTH_PROTECT_INFERENCE"),
             },
+            curl_search_path: None,
         })
     }
 }

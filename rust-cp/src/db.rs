@@ -1,10 +1,10 @@
 //! SQLite state shared with the v0.9.7 CP.
 //!
 //! The DDL below is copied verbatim from `cp/cp.hml::init_db` for the tables
-//! this slice reads or writes, so either implementation can open a file the
-//! other created. Tables owned by later slices (bench runs, settings, HF
-//! card cache) are left for the release CP to create when it
-//! next opens the file; it uses `create table if not exists` throughout.
+//! the ported routes read or write, so either implementation can open a file
+//! the other created. The bench table (`bench_runs`, a later slice) is left
+//! for the release CP to create when it next opens the file; it uses
+//! `create table if not exists` throughout.
 
 use std::path::Path;
 use std::time::Duration;
@@ -104,6 +104,16 @@ const SCHEMA: &[&str] = &[
      created_at text not null,\
      updated_at text not null\
      )",
+    "create table if not exists cp_settings (\
+     key text primary key,\
+     value text not null,\
+     updated_at text not null\
+     )",
+    "create table if not exists hf_card_cache (\
+     repo text primary key,\
+     card_json text not null,\
+     fetched_at text not null\
+     )",
 ];
 
 /// Additive migrations; each fails harmlessly when the column exists.
@@ -145,7 +155,33 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
     for migration in MIGRATIONS {
         let _ = db.execute_batch(migration);
     }
-    seed_default_profiles(db)
+    seed_default_profiles(db)?;
+    seed_default_settings(db)
+}
+
+/// `seed_default_settings`: release keys, values and order, insert-or-ignore
+/// so operator edits survive restarts.
+pub const DEFAULT_SETTINGS: [(&str, &str); 6] = [
+    ("db_backup_interval_min", "0"),
+    ("db_backup_dir", "./backups"),
+    ("db_backup_keep", "24"),
+    ("db_backup_last_at", ""),
+    ("db_backup_last_path", ""),
+    (
+        "hf_trusted_authors",
+        "bartowski,mradermacher,TheBloke,unsloth,QuantFactory,lmstudio-community",
+    ),
+];
+
+fn seed_default_settings(db: &Connection) -> rusqlite::Result<()> {
+    let now = iso_now(db)?;
+    for (key, value) in DEFAULT_SETTINGS {
+        db.execute(
+            "insert or ignore into cp_settings (key, value, updated_at) values (?, ?, ?)",
+            (key, value, &now),
+        )?;
+    }
+    Ok(())
 }
 
 fn seed_default_profiles(db: &Connection) -> rusqlite::Result<()> {

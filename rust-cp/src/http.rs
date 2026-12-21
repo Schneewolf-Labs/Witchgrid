@@ -118,6 +118,18 @@ pub enum Handler {
     PlanLayout,
     ApplyLayout,
     LayoutRun,
+    ListSettings,
+    GetConfig,
+    UpdateSettings,
+    ListCapabilities,
+    ListCatalog,
+    Distribute,
+    HfSearch,
+    HfFiles,
+    HfCard,
+    HfDiscover,
+    PullHf,
+    ListTransfers,
     /// A v0.9.7 route that a later Rust slice owns.
     NotInSlice,
 }
@@ -188,34 +200,34 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/events", Read, NotInSlice),
     route("GET", "/api/state", Read, NotInSlice),
     prefix("GET", "/api/ready/", Read, Ready),
-    route("GET", "/api/capabilities", Read, NotInSlice),
+    route("GET", "/api/capabilities", Read, ListCapabilities),
     route("GET", "/api/profiles", Read, ListProfiles),
     route("POST", "/api/profiles", Control, CreateProfile),
-    route("GET", "/api/settings", Read, NotInSlice),
-    route("GET", "/api/config", Read, NotInSlice),
-    route("PUT", "/api/settings", Control, NotInSlice),
+    route("GET", "/api/settings", Read, ListSettings),
+    route("GET", "/api/config", Read, GetConfig),
+    route("PUT", "/api/settings", Control, UpdateSettings),
     route("GET", "/api/profile-aliases", Read, ListAliases),
     route("PUT", "/api/profile-aliases", Control, UpsertAlias),
     prefix("DELETE", "/api/profile-aliases/", Control, DeleteAlias),
     prefix("GET", "/api/profiles/", Read, GetProfile),
     prefix("PUT", "/api/profiles/", Control, UpdateProfile),
     prefix("DELETE", "/api/profiles/", Control, DeleteProfile),
-    route("GET", "/api/catalog", Read, NotInSlice),
+    route("GET", "/api/catalog", Read, ListCatalog),
     route("GET", "/ui/catalog", Read, NotInSlice),
-    route("POST", "/models/distribute", Control, NotInSlice),
+    route("POST", "/models/distribute", Control, Distribute),
     route("POST", "/models/delete", Control, ModelDelete),
     route("POST", "/api/scan-dirs", Control, ScanDirs),
-    route("POST", "/api/hf/search", Control, NotInSlice),
-    route("POST", "/api/hf/files", Control, NotInSlice),
-    route("POST", "/api/hf/card", Control, NotInSlice),
-    route("POST", "/api/hf/discover", Control, NotInSlice),
-    route("POST", "/models/pull_hf", Control, NotInSlice),
+    route("POST", "/api/hf/search", Control, HfSearch),
+    route("POST", "/api/hf/files", Control, HfFiles),
+    route("POST", "/api/hf/card", Control, HfCard),
+    route("POST", "/api/hf/discover", Control, HfDiscover),
+    route("POST", "/models/pull_hf", Control, PullHf),
     route("POST", "/api/placement_preview", Read, PlacementPreview),
     route("GET", "/api/layout", Read, GetLayout),
     route("POST", "/api/layout/plan", Read, PlanLayout),
     route("POST", "/api/layout/apply", Control, ApplyLayout),
     prefix("GET", "/api/layout/runs/", Read, LayoutRun),
-    route("GET", "/api/transfers", Read, NotInSlice),
+    route("GET", "/api/transfers", Read, ListTransfers),
     route("POST", "/api/bench", Control, NotInSlice),
     route("GET", "/api/bench", Read, NotInSlice),
     prefix("GET", "/api/bench/", Read, NotInSlice),
@@ -280,6 +292,18 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         PlanLayout => crate::layout_api::plan(app, req).await,
         ApplyLayout => crate::layout_api::apply(app, req).await,
         LayoutRun => crate::layout_api::get_run(app, req),
+        ListSettings => crate::settings::list_settings(app),
+        GetConfig => crate::settings::get_config(app),
+        UpdateSettings => crate::settings::update_settings(app, req),
+        ListCapabilities => crate::models::list_capabilities(app).await,
+        ListCatalog => crate::models::list_catalog(app),
+        Distribute => crate::models::distribute(app, req).await,
+        HfSearch => crate::hf::search(app, req).await,
+        HfFiles => crate::hf::files(app, req).await,
+        HfCard => crate::hf::card(app, req).await,
+        HfDiscover => crate::hf::discover(app, req).await,
+        PullHf => crate::hf::pull_hf(app, req).await,
+        ListTransfers => crate::models::list_transfers(app).await,
         NotInSlice => Ok(not_in_slice(route)),
     };
     result.unwrap_or_else(|Internal(error)| {
@@ -402,5 +426,40 @@ mod tests {
         assert_eq!(find_route("GET", "/services").unwrap().tier, Control);
         assert_eq!(find_route("GET", "/api/ready/x").unwrap().tier, Read);
         assert_eq!(find_route("DELETE", "/v1/llama/x").unwrap().tier, Inference);
+    }
+
+    #[test]
+    fn models_settings_and_hf_routes_keep_release_tiers() {
+        for (method, path, tier, handler) in [
+            ("GET", "/api/settings", Read, ListSettings),
+            ("PUT", "/api/settings", Control, UpdateSettings),
+            ("GET", "/api/config", Read, GetConfig),
+            ("GET", "/api/capabilities", Read, ListCapabilities),
+            ("GET", "/api/catalog", Read, ListCatalog),
+            ("POST", "/models/distribute", Control, Distribute),
+            ("POST", "/api/hf/search", Control, HfSearch),
+            ("POST", "/api/hf/files", Control, HfFiles),
+            ("POST", "/api/hf/card", Control, HfCard),
+            ("POST", "/api/hf/discover", Control, HfDiscover),
+            ("POST", "/models/pull_hf", Control, PullHf),
+            ("GET", "/api/transfers", Read, ListTransfers),
+        ] {
+            let route = find_route(method, path).unwrap();
+            assert_eq!(
+                (route.tier, route.handler),
+                (tier, handler),
+                "{method} {path}"
+            );
+        }
+        assert!(find_route("POST", "/api/settings").is_none());
+        assert_eq!(find_route("GET", "/catalog").unwrap().handler, NotInSlice);
+        assert_eq!(
+            find_route("GET", "/ui/catalog").unwrap().handler,
+            NotInSlice
+        );
+        assert_eq!(
+            find_route("GET", "/ui/transfers").unwrap().handler,
+            NotInSlice
+        );
     }
 }

@@ -212,7 +212,8 @@ impl HValue {
     /// v0.9.7 release binary: an object replaces the first member of that
     /// name in place, or appends; an array treats a non-numeric key as
     /// index 0 (appending when empty); null, numbers and booleans ignore
-    /// the assignment; a string throws.
+    /// the assignment; a string throws (with the runtime's text; `key` is
+    /// not part of it).
     pub fn set(&mut self, key: &str, value: HValue) -> Result<(), String> {
         match self {
             HValue::Obj(fields) => {
@@ -230,7 +231,9 @@ impl HValue {
                 Ok(())
             }
             HValue::Null | HValue::Bool(_) | HValue::Int(_) | HValue::Float(_) => Ok(()),
-            HValue::Str(_) => Err(format!("cannot assign field '{key}' on a string")),
+            HValue::Str(_) => {
+                Err("String index assignment requires rune or integer value".to_owned())
+            }
         }
     }
 

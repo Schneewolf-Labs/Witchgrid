@@ -3,9 +3,10 @@
 //! Reproduces the v0.9.7 Hemlock CP (`cp/cp.hml`) for startup/config/auth,
 //! the node registry, the `/services` fan-out, the stop proxy, profile
 //! resolution and readiness, profile and alias CRUD, spawn and placement,
-//! the placement preview, the owner-agent proxies and the `/v1/llama`
-//! inference proxy with auto-spawn. See `PARITY.md` for
-//! scope and evidence.
+//! the placement preview, the owner-agent proxies, the `/v1/llama`
+//! inference proxy with auto-spawn, declarative layout, settings and
+//! config, capabilities, the model catalog, distribution, transfers and
+//! HuggingFace discovery and pulls. See `PARITY.md` for scope and evidence.
 
 pub mod auth;
 pub mod client;
@@ -13,13 +14,16 @@ pub mod config;
 pub mod db;
 pub mod fingerprint;
 pub mod gguf;
+pub mod hf;
 pub mod hjson;
+pub mod hrt;
 pub mod http;
 pub mod hval;
 pub mod layout;
 pub mod layout_api;
 pub mod llama;
 pub mod lora_share;
+pub mod models;
 pub mod placement;
 pub mod profile_vram;
 pub mod profiles;
@@ -27,6 +31,7 @@ pub mod proxies;
 pub mod registry;
 pub mod rpc;
 pub mod services;
+pub mod settings;
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
