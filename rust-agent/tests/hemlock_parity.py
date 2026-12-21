@@ -49,6 +49,8 @@ LITERAL = "space ; $(touch shell-was-used) *"
 TEST_CUDA_ROOT_ENV = "WITCHGRID_TEST_CUDA_ROOT"
 CUDA_ROOT_EXEC = "--cuda-root-exec"
 SECCOMP_ERRNO_EXEC = "--seccomp-errno-exec"
+# =1 in the test environment is forwarded to every Rust agent the fixture starts.
+FORCE_PGID_FALLBACK_ENV = "WITCHGRID_RUST_FORCE_PGID_FALLBACK"
 
 
 def copy_verified_oracle(destination):
@@ -158,7 +160,18 @@ def child_process(pid):
         dirfd = os.open(f"/proc/{pid}", os.O_DIRECTORY | os.O_RDONLY)
         files.callback(os.close, dirfd)
         anchored = Path(f"/proc/self/fd/{dirfd}")
-        pidfd = os.pidfd_open(pid)
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError as error:
+            # The process was reaped between the two opens (by its parent, or
+            # by this fixture's other waiter). Recent kernels answer ESRCH.
+            # Older ones (the CI runner's 6.8) answer EINVAL while the number
+            # is still a PGID/SID, i.e. for a reaped group leader whose
+            # members are not all reaped yet. Letting it escape killed
+            # reap_workers, so reparented service zombies were never reaped.
+            if error.errno == errno.EINVAL:
+                raise ProcessLookupError(errno.ESRCH, f"pid {pid} is no thread-group leader") from error
+            raise
         files.callback(os.close, pidfd)
         # The anchored directory still has to refer to a child after opening
         # the pidfd, so PID reuse between the two opens cannot retarget it.
@@ -406,6 +419,11 @@ class Fixture:
         }
         if self.secret is not None:
             env["WITCHGRID_SHARED_SECRET"] = self.secret
+        if engine == "rust" and os.environ.get(FORCE_PGID_FALLBACK_ENV) == "1":
+            # CI-like runs on a kernel with pidfd group signals: the Rust agent
+            # takes the verified kill(-pgid) fallback (scripts/ci-oracle.sh
+            # forwards the variable and reports the mode it selected).
+            env[FORCE_PGID_FALLBACK_ENV] = "1"
         binary = [executable or (self.oracle if engine == "hemlock" else RUST)]
         if self.cuda_root is not None:
             if engine == "rust":
@@ -606,6 +624,47 @@ class FixtureRegressions(unittest.TestCase):
                         sentinel = lab.sentinel
                         self.assertEqual(list(lab.markers()), [])
         self.assertIsNotNone(sentinel.returncode)
+
+    def test_reaper_survives_pidfd_open_einval(self):
+        # Linux 6.8 answers EINVAL (not ESRCH) when a marked group leader is
+        # reaped between child_process's /proc open and pidfd_open while its
+        # PGID is still held. That used to kill reap_workers, so no later
+        # reparented service was reaped and an agent's stop waited for a
+        # zombie-held group (CI run 50831397395, ServiceCreateListRelease).
+        real_pidfd_open = os.pidfd_open
+        with fixture() as lab:
+            pid = os.posix_spawn(sys.executable, [sys.executable, "-I", "-c", "import time; time.sleep(0.5)"],
+                                 {}, setsid=True)
+            handle = real_pidfd_open(pid)  # Cleanup signals and waits through this, never by number.
+            try:
+                ticks = proc_stat(pid)[4]
+                (lab.root / "work" / f"process-{pid}.json").write_text(json.dumps(
+                    {"pid": pid, "pgid": pid, "ticks": ticks, "log": "/dev/null"}))
+                inject, reaper_hits = threading.Event(), []
+                inject.set()
+
+                def pidfd_open(target, *args):
+                    if target == pid and inject.is_set():
+                        if threading.current_thread() is lab.reaper:
+                            reaper_hits.append(target)
+                        raise OSError(errno.EINVAL, "Invalid argument")
+                    return real_pidfd_open(target, *args)
+
+                with mock.patch.object(os, "pidfd_open", pidfd_open):
+                    with self.assertRaises(ProcessLookupError):
+                        with child_process(pid):
+                            pass
+                    deadline(lambda: reaper_hits)
+                    inject.clear()
+                    # The reaper is still running and reaps the child once it exits.
+                    deadline(lambda: not Path(f"/proc/{pid}").exists(), limit=8)
+                self.assertTrue(lab.reaper.is_alive())
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(handle, signal.SIGKILL)
+                with contextlib.suppress(ChildProcessError):
+                    os.waitid(os.P_PIDFD, handle, os.WEXITED)
+                os.close(handle)
 
 
 class FingerprintCorpus(unittest.TestCase):
