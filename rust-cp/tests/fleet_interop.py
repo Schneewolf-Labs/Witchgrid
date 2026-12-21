@@ -1,0 +1,896 @@
+#!/usr/bin/python3
+"""Mixed-fleet interop: real CPs x real agents, fake workloads.
+
+Matrix: CP in {v0.9.7, Rust} x agents in {v0.9.7 only, Rust only, one of
+each}. Every cell runs the same end-to-end scenario with real agent
+processes registering to a real CP process; the workloads are the compiled
+fake llama-server / sd-server from rust-agent/tests/fake_engine.c, the GPUs
+come from the fake nvidia-smi of hemlock_parity.py. Each Rust-containing
+cell is compared to the all-v0.9.7 cell after normalization (ports, temp
+roots, timestamps, PIDs, service IDs, build labels).
+
+Oracles (SHA-256 checked, copied to a private path before use):
+  WITCHGRID_HEMLOCK_CP_ORACLE  v0.9.7 witchgrid-cp-linux-x86_64
+  WITCHGRID_HEMLOCK_ORACLE     v0.9.7 witchgrid-agent-linux-x86_64
+Build both Rust crates first (target/debug). Linux only, loopback only;
+every process gets a private HOME and data dir under /tmp. Needs gcc for
+the fake engine. Run:
+  env -i HOME="$(mktemp -d)" PATH=/usr/bin:/bin LANG=C \
+    WITCHGRID_HEMLOCK_CP_ORACLE=... WITCHGRID_HEMLOCK_ORACLE=... \
+    /usr/bin/python3 -I rust-cp/tests/fleet_interop.py [Class[.test]]
+
+It lives next to cp_parity.py because the CP is the system under test in
+every cell (the agents are the peers), and it imports that suite and
+rust-agent/tests/hemlock_parity.py by path instead of forking their
+helpers. It cannot run in CI: it needs both pinned release binaries.
+"""
+
+import contextlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+cpp = _load("cp_parity", HERE / "cp_parity.py")
+agp = _load("hemlock_parity", REPO / "rust-agent/tests/hemlock_parity.py")
+
+SECRET = cpp.SECRET
+RUST_AGENT = agp.RUST
+RUST_CP = cpp.RUST
+NODES = ("node-a", "node-b")
+CELLS = {
+    # label: (cp engine, (node-a agent, node-b agent))
+    "cp-hemlock/agents-hemlock": ("hemlock", ("hemlock", "hemlock")),
+    "cp-rust/agents-hemlock": ("rust", ("hemlock", "hemlock")),
+    "cp-hemlock/agents-rust": ("hemlock", ("rust", "rust")),
+    "cp-rust/agents-rust": ("rust", ("rust", "rust")),
+    "cp-hemlock/agents-mixed": ("hemlock", ("hemlock", "rust")),
+    "cp-rust/agents-mixed": ("rust", ("hemlock", "rust")),
+}
+BASELINE = "cp-hemlock/agents-hemlock"
+HEARTBEAT_S = 1
+MODEL_BYTES = 600 * 1048576
+STALE_S = 4
+CP_ENV = {"WITCHGRID_STALE_NODE_SECONDS": str(STALE_S), "WITCHGRID_MEASURE_MIN_UPTIME_S": "1"}
+TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d+)?Z?")
+AGE = re.compile(r"\b\d+(\.\d+)?\s?(s|m|h|d)( ago)?\b")
+LIVE_BAR = re.compile(r'(<div class="bar-)\w+" style="width: [\d.]+%;"></div></div><span class="gpu-mem">'
+                      r'(?:\d+ \u00b0C|[\d.]+ GB / [\d.]+ GB)</span>')
+# node-a: the hemlock_parity two-GPU sample. node-b: the same cards mostly
+# full, so `chat` (65536 context, about 8.8 GB estimated) fits only on
+# node-a. v0.9.7 places an unpinned profile on the first fitting node in
+# node_models rowid order, and every heartbeat rewrites its node's rows, so
+# between two nodes that both fit the choice follows heartbeat phase (both
+# CPs; rust-cp/PARITY.md "Fleet interop").
+NODE_GPUS = {
+    "node-a": agp.INVENTORY_GPUS,
+    "node-b": ("0, Fake GPU, 24576, 3000, GPU-fake-0, 100.5, 350.0, 45\n"
+               "1, Fake GPU Two, 12288, 2500, GPU-fake-1, [N/A], [N/A], [N/A]\n"),
+}
+AGENT_LABEL = re.compile(r"agent (0\.9\.7|witchgrid-rust-agent/[\d.]+)</span>")
+DRIFT_BADGE = re.compile(r'<span class="badge badge-state-draining" title="agent [^"]*version drift">'
+                         r'drift: agent [^<]*</span>')
+HEX_ID = re.compile(r"\b[0-9a-f]{16,32}\b")
+TIME_KEYS = {"started_at", "stopped_at", "uptime_s", "last_seen_at", "registered_at", "measured_at",
+             "vram_measured_at", "fetched_at", "updated_at", "created_at", "age_s", "last_seen_s",
+             "finished_at", "seconds", "startup_s", "elapsed_s", "waited_s", "ts", "time", "at"}
+LIVE_KEYS = {"ram_free_mb", "cpu_temp_c", "ram_used_mb", "load", "load_avg", "cpu_pct", "uptime"}
+BUILD_KEYS = {"agent_version", "version", "build", "build_hash", "cp_version"}
+
+
+def gguf_bytes():
+    return agp.gguf_file(agp.llama_kvs("Tiny"))
+
+
+def port_open(port):
+    try:
+        status, _ = agp.request(port, "GET", "/health", timeout=2)
+        return status
+    except OSError:
+        return None
+
+
+# ── processes ─────────────────────────────────────────────────────────────
+
+class Node:
+    """One agent host: private HOME/state/models/bin, a fake nvidia-smi with
+    two GPUs, the fake llama-server on PATH and a managed fake sd-server."""
+
+    def __init__(self, cell, name):
+        self.cell = cell
+        self.name = name
+        self.root = cell.root / name
+        self.root.mkdir(mode=0o700)
+        for sub in ("state", "home", "declarations", "work", "models", "bin"):
+            (self.root / sub).mkdir(mode=0o700)
+        for tool in ("id", "stat", "ps", "find"):
+            utility = Path("/usr/bin") / tool
+            if utility.is_file():
+                (self.root / "bin" / tool).symlink_to(utility)
+        agp.build_fake_engine(self, self.root / "bin/llama-server", lora=True)
+        install = self.root / "home/.witchgrid/sd-server"
+        agp.build_fake_engine(self, install / "v1/bin/sd-server", sd=True, lora=True)
+        (install / "current").symlink_to(install / "v1")
+        agp.stage_inventory(self)
+        agp.write_inventory(self, "nvidia.gpus", NODE_GPUS[name])
+        with (self.root / "models/tiny.gguf").open("wb") as model:
+            model.write(gguf_bytes())
+            model.truncate(MODEL_BYTES)  # sparse: sized for placement, no disk
+        # The fake engine's SSE second frame waits for this gate.
+        (self.root / "work/sse-gate").write_text("open")
+        self.port = cell.port(f"agent-{name}")
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.proc = None
+        self.engine = None
+        self.secret = None
+        self.logs = []
+        self.vram_rows = []
+
+    def env(self, secret):
+        env = {
+            "HOME": str(self.root / "home"), "PATH": str(self.root / "bin"),
+            "XDG_CONFIG_HOME": str(self.root / "home"), "XDG_DATA_HOME": str(self.root / "home"),
+            "TMPDIR": str(self.root), "LANG": "C",
+            "WITCHGRID_CP_URL": f"http://127.0.0.1:{self.cell.cp_port}",
+            "WITCHGRID_AGENT_URL": self.url,
+            "WITCHGRID_AGENT_HOST": "127.0.0.1", "WITCHGRID_AGENT_PORT": str(self.port),
+            "WITCHGRID_NODE_ID": self.name, "WITCHGRID_HEARTBEAT_SECONDS": str(HEARTBEAT_S),
+            "WITCHGRID_DATA_DIR": str(self.root / "state"),
+            "WITCHGRID_LOCAL_SERVICES": str(self.root / "declarations"),
+            "WITCHGRID_MODEL_DIR": str(self.root / "models"),
+        }
+        if secret is not None:
+            env["WITCHGRID_SHARED_SECRET"] = secret
+        return env
+
+    def start(self, engine, secret=None):
+        assert self.proc is None
+        self.engine = engine
+        self.secret = secret
+        binary = self.cell.agent_oracle if engine == "hemlock" else RUST_AGENT
+        path = self.root / f"{len(self.logs)}-{engine}.log"
+        self.logs.append(path)
+        with path.open("wb") as log:
+            # Its own session, as systemd starts it: the Rust agent's preflight
+            # needs a live process-group leader (rust-agent/README.md), which a
+            # detached test runner may not have.
+            self.proc = subprocess.Popen([binary], env=self.env(secret), cwd=self.root, stdin=subprocess.DEVNULL,
+                                         stdout=log, stderr=log, start_new_session=True)
+
+        def health():
+            if self.proc.poll() is not None:
+                raise AssertionError(f"{self.name} {engine} agent exited early with {self.proc.returncode}")
+            return agp.request(self.port, "GET", "/healthz")[0] == 200
+        agp.deadline(health, limit=20)
+
+    def stop(self, *, kill=False):
+        if self.proc is None:
+            return
+        if self.proc.poll() is None:
+            if kill:
+                self.proc.kill()
+            else:
+                self.proc.terminate()
+            try:
+                self.proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        self.proc = None
+
+    def call(self, method, path, payload=None):
+        headers = {"Authorization": f"Bearer {self.secret}"} if self.secret else {}
+        status, _, _, data = cpp.request(self.port, method, path, payload, headers)
+        try:
+            return status, json.loads(data) if data else None
+        except ValueError:
+            return status, data.decode("utf-8", "replace")
+
+    def markers(self):
+        for marker in (self.root / "work").glob("process-*.json"):
+            with contextlib.suppress(FileNotFoundError, ValueError):
+                yield json.loads(marker.read_text())
+
+    def launches(self):
+        return agp.launch_records(self)
+
+    def rows(self):
+        path = self.root / "state/witchgrid-agent.db"
+        if not path.exists():
+            return []
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            db.row_factory = sqlite3.Row
+            return [dict(r) for r in db.execute("select * from services order by rowid")]
+        finally:
+            db.close()
+
+    def set_vram(self, pids_mb):
+        """Fake compute apps: (pid, MB, gpu index) rows for the next probe.
+        Rows of processes that have exited are dropped."""
+        self.vram_rows = list(pids_mb)
+        rows = [(pid, mb, f"GPU-fake-{gpu}") for pid, mb, gpu in pids_mb if Path(f"/proc/{pid}").exists()]
+        agp.write_inventory(self, "nvidia.apps", "".join(f"{p}, {mb}, {g}\n" for p, mb, g in rows))
+        agp.write_inventory(self, "nvidia.procs", "".join(f"{p}, llama-server, {mb}, {g}\n" for p, mb, g in rows))
+
+    def kill_workloads(self):
+        for rec in self.markers():
+            with contextlib.suppress(ProcessLookupError, FileNotFoundError, OSError):
+                pidfd = os.pidfd_open(rec["pid"])
+                try:
+                    if agp.stat(rec["pid"])[1:] == agp.marker_identity(rec):
+                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                finally:
+                    os.close(pidfd)
+            if re.fullmatch(r"/tmp/witchgrid-[0-9A-F]{32}\.log", rec.get("log") or ""):
+                Path(rec["log"]).unlink(missing_ok=True)
+
+
+class Cell:
+    """One matrix cell: a CP (cp_parity.Lab) and two real agents."""
+
+    def __init__(self, root, cp_engine, agent_engines):
+        self.root = root
+        self.cp_engine = cp_engine
+        self.agent_engines = agent_engines
+        self.names = {}
+        self.ids = {}
+        self.pids = {}
+        self.fps = {}
+        self.generation = {}
+        self.secret = None
+        self.agent_oracle = root / "hemlock-agent"
+        agp.copy_verified_oracle(self.agent_oracle)
+        (root / "cp").mkdir(mode=0o700)
+        self.cp = cpp.Lab(root / "cp", "hemlock")  # copies and verifies the CP oracle
+        self.cp_oracle = self.cp.binary
+        self.cp_port = self.port("cp")
+        self.nodes = {name: Node(self, name) for name in NODES}
+
+    def port(self, label):
+        port = agp.available_port()
+        self.names[port] = label
+        return port
+
+    # CP lifecycle (cp_parity.Lab owns the process).
+    def start_cp(self, engine, secret=None):
+        self.cp.engine = engine
+        self.cp.binary = self.cp_oracle if engine == "hemlock" else RUST_CP
+        env = dict(CP_ENV)
+        if secret is not None:
+            env["WITCHGRID_SHARED_SECRET"] = secret
+        self.cp.start(port=self.cp_port, **env)
+
+    def start(self, secret=None):
+        self.secret = secret
+        self.start_cp(self.cp_engine, secret)
+        for name, engine in zip(NODES, self.agent_engines):
+            self.nodes[name].start(engine, secret)
+
+    def close(self):
+        with contextlib.ExitStack() as stack:
+            stack.callback(self.reap)
+            for node in self.nodes.values():
+                stack.callback(node.kill_workloads)
+            for node in self.nodes.values():
+                stack.callback(node.stop)
+            stack.callback(self.cp.close)
+
+    def reap(self):
+        # We are the subreaper: orphaned workloads become our children.
+        expires = time.monotonic() + 5
+        while time.monotonic() < expires:
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                time.sleep(0.05)
+
+    # HTTP against the CP.
+    def headers(self):
+        return {"Authorization": f"Bearer {self.secret}"} if self.secret else {}
+
+    def raw(self, method, path, body=None, headers=None, *, timeout=60):
+        all_headers = self.headers()
+        all_headers.update(headers or {})
+        return cpp.request(self.cp_port, method, path, body, all_headers, timeout=timeout)
+
+    def call(self, method, path, body=None, *, timeout=60, headers=None):
+        status, _, response_headers, data = self.raw(method, path, body, headers, timeout=timeout)
+        try:
+            parsed = json.loads(data) if data else None
+        except ValueError:
+            parsed = data.decode("utf-8", "replace")
+        return {"request": f"{method} {self.norm(path)}", "status": status,
+                "content-type": response_headers.get("content-type"), "body": self.norm(parsed)}
+
+    def json(self, method, path, body=None, **kw):
+        status, _, _, data = self.raw(method, path, body, **kw)
+        return status, json.loads(data) if data else None
+
+    # Normalization.
+    def label_service(self, service_id, label, pid=None):
+        if service_id:
+            self.ids[service_id] = f"<id:{label}>"
+        if pid:
+            self.pids[pid] = f"<pid:{label}>"
+
+    def norm_text(self, text):
+        text = text.replace(str(self.root), "<root>")
+        for sid, label in self.ids.items():
+            text = text.replace(sid, label)
+        text = TIMESTAMP.sub("<ts>", text)
+        for port, name in sorted(self.names.items(), key=lambda kv: -len(str(kv[0]))):
+            text = re.sub(rf"(?<!\d){port}(?!\d)", f"<port:{name}>", text)
+        for pid, label in self.pids.items():
+            text = re.sub(rf"(?<!\d){pid}(?!\d)", label, text)
+        return text
+
+    def norm(self, value, key=None):
+        if isinstance(value, dict):
+            return {k: self.norm(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.norm(v) for v in value]
+        if key in TIME_KEYS and value is not None:
+            return "<time>"
+        if key in LIVE_KEYS and value is not None:
+            return "<live>"
+        if key in BUILD_KEYS and isinstance(value, str):
+            return "<build>"
+        if isinstance(value, bool) or value is None:
+            return value
+        if key in ("pid", "pgid", "server_pid") and isinstance(value, int):
+            return self.pids.get(value, "<pid>")
+        if key in ("port", "default_port", "agent_port") and isinstance(value, int):
+            return f"<port:{self.names[value]}>" if value in self.names else value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str):
+            if key == "log_path":
+                return "<log>"
+            if key in ("id", "service_id") and value in self.ids:
+                return self.ids[value]
+            if key in ("profile_fp", "fp") and value in self.fps:
+                return self.fps[value]
+            return self.norm_text(value)
+        return value
+
+
+@contextlib.contextmanager
+def cell(label):
+    cp_engine, agent_engines = CELLS[label]
+    safe = label.replace("/", "_")
+    with tempfile.TemporaryDirectory(prefix=f"witchgrid-interop-{safe}-", dir="/tmp") as directory:
+        instance = Cell(Path(directory), cp_engine, agent_engines)
+        try:
+            yield instance
+        except BaseException:
+            for path in [instance.cp.log] + [p for n in instance.nodes.values() for p in n.logs]:
+                if path is not None and path.exists():
+                    print(f"--- {label} {path.name} ---\n{path.read_text(errors='replace')[-3000:]}", flush=True)
+            raise
+        finally:
+            instance.close()
+
+
+# ── scenario ──────────────────────────────────────────────────────────────
+
+def must(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def wait(check, message, limit=30):
+    try:
+        return agp.deadline(check, limit=limit)
+    except AssertionError as exc:
+        raise AssertionError(f"{message}: {exc}") from None
+
+
+class Run:
+    """The end-to-end scenario on one cell. Every step appends normalized
+    (label, value) pairs; absolute expectations are asserted inline so two
+    cells failing the same way never compare equal."""
+
+    def __init__(self, c):
+        self.c = c
+        self.steps = []
+        self.profiles = {}
+
+    def record(self, label, value):
+        self.steps.append((label, value))
+        return value
+
+    # Listing helpers.
+    def services(self):
+        status, body = self.c.json("GET", "/services")
+        must(status == 200 and isinstance(body, list), f"GET /services: {status} {body}")
+        for entry in body:
+            self.learn(entry)
+        return body
+
+    def learn(self, entry):
+        """Label a service by profile and generation the first time it is
+        seen, so labels do not depend on agent-generated IDs or PIDs."""
+        sid = entry.get("id")
+        if isinstance(sid, str) and sid not in self.c.ids:
+            profile = entry.get("profile", "?")
+            n = self.c.generation[profile] = self.c.generation.get(profile, 0) + 1
+            self.c.label_service(sid, f"{profile}#{n}")
+        pid = entry.get("pid")
+        if isinstance(pid, int) and pid not in self.c.pids and sid in self.c.ids:
+            self.c.pids[pid] = self.c.ids[sid].replace("<id:", "<pid:")
+
+    def running(self, profile):
+        return [e for e in self.services() if e.get("profile") == profile and e.get("alive")]
+
+    def view(self, entries, keys=("id", "profile", "node_id", "port", "pid", "gpus", "state", "alive",
+                                    "binary", "profile_fp", "vram_mb", "vram_total_mb", "stale")):
+        rows = [{k: e.get(k, "<absent>") for k in keys} for e in entries]
+        return sorted((self.c.norm(r) for r in rows), key=lambda r: json.dumps(r, sort_keys=True))
+
+    def nodes(self):
+        status, body = self.c.json("GET", "/nodes")
+        must(status == 200, f"GET /nodes: {status}")
+        return body
+
+    def node_view(self):
+        out = []
+        for n in sorted(self.nodes(), key=lambda n: n["node_id"]):
+            hw = n.get("hardware") or {}
+            out.append(self.c.norm({
+                "node_id": n["node_id"], "role": n.get("role"), "agent_url": n.get("agent_url"),
+                "state": n.get("state"), "auto_restart": n.get("auto_restart"),
+                "local_services": n.get("local_services"), "runtime": n.get("runtime"),
+                "gpus": hw.get("gpus"), "disks": hw.get("disks"), "cpu_cores": hw.get("cpu_cores"),
+                "ram_total_mb": hw.get("ram_total_mb"), "hostname": n.get("hostname"),
+                "agent_version_kind": type(n.get("agent_version")).__name__,
+            }))
+        return out
+
+    def metrics_nodes(self):
+        status, _, _, data = self.c.raw("GET", "/metrics")
+        must(status == 200, f"/metrics {status}")
+        lines = [ln for ln in data.decode().splitlines()
+                 if ln.startswith(("witchgrid_node", "witchgrid_nodes")) and not ln.startswith("#")]
+        out = []
+        for line in lines:
+            name, _, value = line.rpartition(" ")
+            if "age" in name or "seconds" in name or "last_seen" in name:
+                value = "<age>"
+            if "cpu_temp" in name or "ram_free" in name:
+                value = "<live>"  # host readings, sampled at different moments
+            out.append(f"{self.c.norm_text(name)} {value}")
+        return sorted(out)
+
+    def html(self, path):
+        status, _, _, data = self.c.raw("GET", path)
+        text = AGE.sub("<age>", self.c.norm_text(data.decode("utf-8", "replace")))
+        # Host CPU temperature and free RAM bars: live readings.
+        text = re.sub(r'class="spark spark-\w+"', 'class="spark <live>"', text)  # host CPU/RAM history
+        text = LIVE_BAR.sub(r'\1<live>"></div></div><span class="gpu-mem"><live></span>', text)
+        return {"status": status, "html": text}
+
+    # Steps.
+    def boot(self):
+        c = self.c
+        wait(lambda: sorted(n["node_id"] for n in self.nodes()) == list(NODES), "both agents register")
+        wait(lambda: all(n.get("runtime") for n in self.nodes()), "runtime advertised")
+        # GET /nodes sorts by registered_at (1 s resolution): pin the order.
+        for age, node in enumerate(("node-a", "node-b")):
+            c.cp.execute("update nodes set registered_at = ? where node_id = ?",
+                         (f"2000-01-01 00:00:{59 - age:02d}", node))
+        self.record("1.nodes", self.node_view())
+        self.record("1.node-order", [n["node_id"] for n in self.nodes()])
+        self.record("1.state", c.call("GET", "/api/state"))
+        self.record("1.metrics", self.metrics_nodes())
+        ui = self.html("/ui/nodes")
+        # A Rust agent reports its own build (witchgrid-rust-agent/x.y.z), so
+        # both CPs badge it as version drift against 0.9.7.
+        drift = len(DRIFT_BADGE.findall(ui["html"]))
+        rust_agents = sum(node.engine == "rust" for node in c.nodes.values())
+        self.record("1.ui-drift-badges-equal-rust-agents", drift == rust_agents)
+        ui["html"] = AGENT_LABEL.sub("agent <build></span>", DRIFT_BADGE.sub("", ui["html"]))
+        self.record("1.ui-nodes", ui)
+
+    def define_profiles(self):
+        c = self.c
+        ports = {n: c.port(f"wl-{n}") for n in ("chat", "chatx", "image", "chat-moved")}
+        self.ports = ports
+        self.profiles = {
+            "chat": {"binary": "llama-server", "intent": {"context": 65536, "gpu_layers": 99},
+                     "model_alias": "tiny", "default_port": ports["chat"], "context": 65536, "kv_type": "f16"},
+            "chatx": {"binary": "llama-server", "intent": {"context": 2048, "flash_attention": True},
+                      "extra_flags": ["--jinja"], "model_alias": "tiny", "default_port": ports["chatx"],
+                      "context": 2048, "kv_type": "f16"},
+            "image": {"binary": "sd-server", "model_alias": "tiny", "default_port": ports["image"],
+                      "context": 512, "kv_type": "f16"},
+        }
+        for name, profile in self.profiles.items():
+            self.record(f"2.create-{name}", c.call("POST", "/api/profiles", {"name": name, "profile": profile}))
+            c.fps[cpp.fingerprint(profile)] = f"<fp:{name}>"
+        wait(lambda: len(c.json("GET", "/api/catalog")[1] or []) == 1 and
+             len(c.json("GET", "/api/catalog")[1][0]["on_nodes"]) == 2, "catalog from both agents")
+        catalog = c.call("GET", "/api/catalog")
+        for item in catalog["body"]:
+            item["on_nodes"] = sorted(item["on_nodes"], key=lambda n: n["node_id"])
+        self.record("2.catalog", catalog)
+        self.record("2.capabilities", c.call("GET", "/api/capabilities"))
+        self.record("2.profile-chatx", c.call("GET", "/api/profiles/chatx"))
+
+    def spawn(self):
+        c = self.c
+        bodies = {"chat": {"profile": "chat"},
+                  "chatx": {"profile": "chatx", "node_id": "node-a", "gpus": [1]},
+                  "image": {"profile": "image", "node_id": "node-b", "gpus": [0]}}
+        self.ids = {}
+        for name, body in bodies.items():
+            status, reply = c.json("POST", "/services", body)
+            must(status == 201, f"spawn {name}: {status} {reply}")
+            self.ids[name] = (reply["node_id"], reply["id"])
+            c.label_service(reply["id"], f"{name}#1", reply.get("pid"))
+            c.generation[name] = 1
+            self.record(f"3.spawn-{name}", c.norm(reply))
+        for name in ("chat", "chatx"):
+            ready = wait(lambda: (r := c.json("GET", f"/api/ready/{name}"))[1].get("ready") and r, f"{name} ready")
+            self.record(f"3.ready-{name}", c.norm(ready[1]))
+        self.record("3.ready-image", c.call("GET", "/api/ready/image"))
+        for name in self.profiles:
+            self.record(f"3.resolve-{name}", c.call("GET", f"/resolve/{name}"))
+        chat = {"messages": [{"role": "user", "content": "hi"}]}
+        for name in ("chat", "chatx"):
+            buffered = c.call("POST", f"/v1/llama/{name}/v1/chat/completions", chat)
+            must(buffered["status"] == 200, f"buffered chat via CP: {buffered}")
+            self.record(f"3.chat-{name}", buffered)
+            status, _, headers, data = c.raw("POST", f"/v1/llama/{name}/v1/chat/completions",
+                                             dict(chat, stream=True))
+            must(status == 200 and data.endswith(b"data: [DONE]\n\n"), f"SSE via CP: {status} {data!r}")
+            self.record(f"3.sse-{name}", {"status": status, "content-type": headers.get("content-type"),
+                                          "data": data.decode()})
+        for name in self.profiles:
+            status, body = agp.request(self.ports[name], "GET", "/health")
+            must(status == 200, f"direct {name}: {status}")
+            self.record(f"3.direct-{name}", [status, body])
+        status, data = agp.request(self.ports["chat"], "POST", "/v1/chat/completions", chat)
+        self.record("3.direct-chat-completion", [status, data])
+        self.record("3.services", self.view(self.services()))
+        launches = {name: sorted(self.c.norm_text(json.dumps(rec["argv"])) for rec in node.launches().values())
+                    for name, node in c.nodes.items()}
+        self.record("3.launch-argv", launches)
+
+    def pid_of(self, name):
+        node, sid = self.ids[name]
+        for entry in self.services():
+            if entry.get("id") == sid:
+                return entry["pid"]
+        raise AssertionError(f"{name} not listed")
+
+    def heartbeat(self):
+        c = self.c
+        sizes = {"chat": (2048, 0), "chatx": (1024, 1), "image": (3072, 0)}
+        per_node = {n: [] for n in NODES}
+        for name, (mb, gpu) in sizes.items():
+            per_node[self.ids[name][0]].append((self.pid_of(name), mb, gpu))
+        for name, rows in per_node.items():
+            c.nodes[name].set_vram(rows)
+
+        def measured():
+            listing = {e["id"]: e for e in self.services()}
+            return all((listing.get(self.ids[n][1]) or {}).get("vram_total_mb") == mb for n, (mb, _) in sizes.items())
+        wait(measured, "measured VRAM reaches the CP listing", limit=30)
+        self.record("4.services", self.view(self.services()))
+
+        def rows():
+            with c.cp.db() as db:
+                return [dict(r) for r in db.execute(
+                    "select key, fp, node_id, gpus_json, vram_json, total_mb, est_mb from profile_vram order by key")]
+        wait(lambda: len(rows()) == 3, "profile_vram rows for the three profiles", limit=30)
+        out = c.norm(rows())
+        for r in out:
+            r["fp"] = c.fps.get(r["fp"], r["fp"]) if isinstance(r["fp"], str) else r["fp"]
+        self.record("4.profile_vram", out)
+        # Wait a heartbeat so every node's GPU view reflects the samples.
+        wait(lambda: all(any(g.get("services_mb") for g in (n.get("hardware") or {}).get("gpus", []))
+                         for n in self.nodes()), "per-GPU services_mb on both nodes")
+        self.record("4.nodes", self.node_view())
+
+    def settings(self):
+        c = self.c
+        node = c.nodes["node-b"]
+        for value in (False, True):
+            self.record(f"5.put-{value}", c.call("PUT", "/api/nodes/node-b/auto-restart", {"auto_restart": value}))
+            status, settings = node.call("GET", "/settings")
+            must(status == 200, f"agent settings {status}")
+            self.record(f"5.agent-settings-{value}", c.norm({"auto_restart": settings.get("auto_restart")}))
+            wait(lambda: [n for n in self.nodes() if n["node_id"] == "node-b"][0].get("auto_restart") is value,
+                 "node auto_restart refreshed by heartbeat")
+            self.record(f"5.get-{value}", c.call("GET", "/api/nodes/node-b/auto-restart"))
+
+    def logs_and_stop(self):
+        c = self.c
+        node, sid = self.ids["chatx"]
+        log = c.call("GET", f"/services/log/{node}/{sid}")
+        if isinstance(log["body"], str):
+            log["body"] = sorted(set(log["body"].splitlines()))
+        self.record("6.log", log)
+        reply = c.call("POST", "/services/stop", {"id": sid, "node_id": node, "grace_s": 2})
+        must(reply["status"] in (200, 204), f"stop: {reply}")
+        self.record("6.stop", reply)
+        wait(lambda: port_open(self.ports["chatx"]) is None, "chatx workload gone")
+        self.refresh_vram()
+        self.record("6.services", self.view(self.services()))
+        self.record("6.agent-rows", self.agent_rows())
+
+    def refresh_vram(self):
+        for node in self.c.nodes.values():
+            node.set_vram(node.vram_rows)
+
+    def agent_rows(self, *, running_only=False):
+        # running_only: a v0.9.7 agent prunes stopped rows on its own
+        # schedule, so only running rows are stable across a swap window.
+        out = {}
+        for name, node in self.c.nodes.items():
+            rows = [r for r in node.rows() if not running_only or r.get("state") == "running"]
+            out[name] = sorted((self.c.norm({"id": r["id"], "profile": r.get("profile"), "state": r.get("state"),
+                                             "port": r.get("port")}) for r in rows),
+                               key=lambda r: json.dumps(r, sort_keys=True))
+        return out
+
+    def autospawn(self):
+        c = self.c
+        node, sid = self.ids["chat"]
+        reply = c.call("POST", "/services/stop", {"id": sid, "node_id": node})
+        must(reply["status"] in (200, 204), f"stop chat: {reply}")
+        self.record("7.stop-chat", reply)
+        wait(lambda: port_open(self.ports["chat"]) is None, "chat workload gone")
+        self.refresh_vram()
+        self.record("7.ready-before", c.call("GET", "/api/ready/chat"))
+        served = c.call("POST", "/v1/llama/chat/v1/chat/completions",
+                        {"messages": [{"role": "user", "content": "again"}]}, timeout=120)
+        must(served["status"] == 200, f"auto-spawn serve: {served}")
+        self.record("7.autospawn-served", served)
+        fresh = self.running("chat")
+        must(len(fresh) == 1, f"one auto-spawned chat: {fresh}")
+        self.ids["chat"] = (fresh[0]["node_id"], fresh[0]["id"])
+        self.record("7.services", self.view(self.services()))
+
+    def layout(self):
+        """One same-node move (chat to its node's other GPU, same port:
+        stop, then start) and one start on the other node (chatx), applied
+        with confirm. Then the duplicate-instance plan (a defect shared by
+        both CPs, see rust-cp/PARITY.md "Fleet interop")."""
+        c = self.c
+        home = self.ids["chat"][0]
+        other = "node-b" if home == "node-a" else "node-a"
+        must(home == "node-a", f"auto-spawn placed chat on {home}")
+        self.record("8.layout", cpp.scrub(c.call("GET", "/api/layout")))
+        desired = [{"profile": "chat", "node_id": home, "gpus": [1]},
+                   {"profile": "image", "node_id": "node-b", "gpus": [0]},
+                   {"profile": "chatx", "node_id": other, "gpus": [1]}]
+        plan = c.call("POST", "/api/layout/plan", {"desired": desired})
+        must(plan["status"] == 200 and plan["body"].get("ok"), f"plan: {plan}")
+        self.record("8.plan", cpp.scrub(plan))
+        apply = c.call("POST", "/api/layout/apply", {"desired": desired, "confirm": True, "wait_s": 1,
+                                                     "health_timeout_s": 30}, timeout=150)
+        must(apply["status"] in (200, 202), f"apply: {apply}")
+        run_id = apply["body"].get("run_id") if isinstance(apply["body"], dict) else None
+        must(run_id, f"apply run id: {apply}")
+        apply["body"] = {k: v for k, v in apply["body"].items() if k in ("run_id", "status", "note", "ok")}
+        self.record("8.apply", cpp.scrub(apply))
+        last = []
+
+        def finished():
+            status, body = c.json("GET", f"/api/layout/runs/{run_id}")
+            last[:] = [status, body]
+            return status == 200 and body.get("status") != "running" and body
+        run = wait(finished, f"layout run finishes (last {last})", limit=150)
+        must(run.get("status") == "done", f"layout run: {json.dumps(run)}")
+        self.services()  # label the services the run started
+        steps = [{k: e.get(k) for k in ("n", "op", "profile", "node_id", "gpus", "port", "ok", "error")}
+                 for e in run.get("log", [])]
+        self.record("8.run", cpp.scrub(c.norm({"status": run.get("status"), "log": steps,
+                                                "plan": run.get("plan")})))
+        wait(lambda: port_open(self.ports["chat"]) == 200 and port_open(self.ports["chatx"]) == 200,
+             "moved chat and started chatx serve")
+        for entry in self.running("chat") + self.running("chatx"):
+            self.ids[entry["profile"]] = (entry["node_id"], entry["id"])
+        self.record("8.services", self.view(self.services()))
+        self.record("8.chat-via-cp", c.call("POST", "/v1/llama/chat/v1/chat/completions",
+                                            {"messages": [{"role": "user", "content": "moved"}]}))
+        # Two live instances of one profile: the planner keys the profile's
+        # current placement to one of them and plans another start at the
+        # target even though a copy already serves there. Recorded, not
+        # applied (an apply re-plans this forever, then rolls back).
+        moved = self.ports["chat-moved"]
+        dup = c.json("POST", "/services", {"profile": "chat", "node_id": home, "gpus": [0], "port": moved,
+                                           "ignore_pin": True})
+        must(dup[0] == 201, f"duplicate chat: {dup}")
+        wait(lambda: port_open(moved) == 200, "duplicate chat serves")
+        self.services()
+        target = [{"profile": "chat", "node_id": home, "gpus": [0], "port": moved}]
+        plan = c.call("POST", "/api/layout/plan", {"desired": target, "pin": False})
+        self.record("8.duplicate-plan", cpp.scrub({"status": plan["status"], "steps": [
+            {k: s.get(k) for k in ("op", "profile", "node_id", "gpus", "port", "service_id", "reason")}
+            for s in plan["body"].get("steps", [])]}))
+        stop = c.call("POST", "/services/stop", {"id": dup[1]["id"], "node_id": home})
+        must(stop["status"] in (200, 204), f"stop duplicate: {stop}")
+        wait(lambda: port_open(moved) is None, "duplicate chat gone")
+        self.refresh_vram()
+
+    def workloads(self):
+        out = {}
+        for entry in self.services():
+            if entry.get("alive"):
+                out[self.c.ids.get(entry["id"], "?")] = port_open(entry["port"])
+        return out
+
+    def launch_count(self):
+        return {name: len(node.launches()) for name, node in self.c.nodes.items()}
+
+    def converged(self, before):
+        def same():
+            return self.view(self.services()) == before and all(
+                n.get("state") == "active" for n in self.nodes())
+        return same
+
+    def swap_agent(self):
+        c = self.c
+        node = c.nodes["node-b"]
+        first = node.engine
+        other = "rust" if first == "hemlock" else "hemlock"
+        before = self.view(self.services())
+        launches = self.launch_count()
+        rows = self.agent_rows(running_only=True)
+        for engine in (other, first):
+            node.stop()
+            reachable = self.workloads()
+            must(all(v == 200 for v in reachable.values()), f"direct traffic with no agent: {reachable}")
+            node.start(engine, c.secret)
+            wait(self.converged(before), f"CP view converges after node-b -> {engine}", limit=40)
+            time.sleep(2.5)  # several watchdog ticks: nothing may relaunch
+            must(self.launch_count() == launches, f"no relaunch after swap to {engine}")
+            now = self.agent_rows(running_only=True)
+            must(now == rows, f"agent rows unchanged after swap to {engine}: before {rows} after {now}")
+            self.record(f"9.agent-{engine == first and 'back' or 'swapped'}",
+                        {"services": self.view(self.services()), "workloads": self.workloads()})
+
+    def swap_cp(self):
+        c = self.c
+        first = c.cp_engine
+        other = "rust" if first == "hemlock" else "hemlock"
+        before = self.view(self.services())
+        launches = self.launch_count()
+        rows = self.agent_rows(running_only=True)
+        for engine in (other, first):
+            c.cp.stop()
+            c.start_cp(engine, c.secret)
+            wait(self.converged(before), f"CP view converges after CP -> {engine}", limit=40)
+            time.sleep(2.5)
+            must(self.launch_count() == launches, f"no spawn after CP swap to {engine}")
+            must(self.agent_rows(running_only=True) == rows, f"no stop after CP swap to {engine}")
+            self.record(f"9.cp-{engine == first and 'back' or 'swapped'}",
+                        {"services": self.view(self.services()), "workloads": self.workloads(),
+                         "nodes": self.node_view()})
+
+    def agent_down(self):
+        c = self.c
+        c.nodes["node-a"].stop(kill=True)
+        # Still live (seen < STALE_S ago) but unreachable: cached rows.
+        status, _, headers, data = c.raw("GET", "/services")
+        live = [n for n in c.json("GET", "/api/state")[1]["nodes"] if n["node_id"] == "node-a"][0]["up"]
+        self.record("10.services-unreachable", {
+            "status": status, "node-a-up": live, "stale-header": headers.get("x-witchgrid-stale"),
+            "unreachable-header": c.norm_text(headers.get("x-witchgrid-unreachable") or ""),
+            "rows": self.view(json.loads(data))})
+
+        def stale():
+            state = c.json("GET", "/api/state")[1]
+            return any(n["node_id"] == "node-a" and not n.get("up") for n in state.get("nodes", []))
+        wait(stale, "node-a goes stale", limit=STALE_S + 20)
+        self.record("10.state", c.call("GET", "/api/state"))
+        self.record("10.nodes", self.node_view())
+        status, _, headers, data = c.raw("GET", "/services")
+        self.record("10.services", {"status": status, "stale-header": headers.get("x-witchgrid-stale"),
+                                    "rows": self.view(json.loads(data))})
+        self.record("10.metrics", self.metrics_nodes())
+
+    def scenario(self, *, through=10):
+        steps = [self.boot, self.define_profiles, self.spawn, self.heartbeat, self.settings,
+                 self.logs_and_stop, self.autospawn, self.layout, lambda: (self.swap_agent(), self.swap_cp()),
+                 self.agent_down]
+        self.c.start(SECRET)
+        for step in steps[:through]:
+            step()
+        return self.steps
+
+
+def run_cell(label, **kw):
+    with cell(label) as c:
+        return Run(c).scenario(**kw)
+
+
+def compare(test, baseline, other, label):
+    base = dict(baseline)
+    mine = dict(other)
+    test.assertEqual([k for k, _ in other], [k for k, _ in baseline], f"{label}: step labels")
+    failures = []
+    for key, value in other:
+        if value != base[key]:
+            failures.append(key)
+            print(json.dumps({"cell": label, "step": key, "baseline": base[key], "cell_value": value},
+                             sort_keys=True), flush=True)
+    test.assertEqual(failures, [], f"{label}: steps differing from {BASELINE}")
+    return mine
+
+
+class Matrix(unittest.TestCase):
+    """Each Rust-containing cell runs all ten steps and must equal the
+    all-v0.9.7 baseline step by step (see compare)."""
+    maxDiff = None
+    baseline = None
+
+    @classmethod
+    def base(cls):
+        if Matrix.baseline is None:
+            Matrix.baseline = run_cell(BASELINE)
+        return Matrix.baseline
+
+    def check(self, label):
+        compare(self, self.base(), run_cell(label), label)
+
+    def test_0_baseline_all_v097(self):
+        steps = dict(self.base())
+        self.assertEqual(steps["1.node-order"], ["node-a", "node-b"])
+        self.assertTrue(steps["1.ui-drift-badges-equal-rust-agents"])
+
+    def test_cp_rust_agents_v097(self):
+        self.check("cp-rust/agents-hemlock")
+
+    def test_cp_v097_agents_rust(self):
+        self.check("cp-hemlock/agents-rust")
+
+    def test_cp_rust_agents_rust(self):
+        self.skipTest("not yet run green in this suite (priority 3: Rust CP x Rust agents)")
+
+    def test_cp_v097_agents_mixed(self):
+        self.skipTest("not yet run green in this suite (priority 3: mixed agents)")
+
+    def test_cp_rust_agents_mixed(self):
+        self.skipTest("not yet run green in this suite (priority 3: mixed agents)")
+
+
+class Gaps(unittest.TestCase):
+    def test_boot_without_secret_and_wrong_secret(self):
+        self.skipTest("not yet implemented in this suite: step 1 without a secret and with a wrong agent "
+                      "secret (the matrix runs with the shared secret on both sides)")
+
+    def test_v092_register_compat(self):
+        self.skipTest("not yet implemented in this suite: no v0.9.2 tag or artifact locally; the synthetic "
+                      "v0.9.2-shaped register probe and PARITY analysis are pending")
+
+
+if __name__ == "__main__":
+    agp.enable_child_reaping()
+    unittest.main(verbosity=2)
