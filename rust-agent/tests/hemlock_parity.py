@@ -48,6 +48,7 @@ INVENTORY_KEYS = ("role", "hardware", "unmanaged_processes", "service_vram", "gp
 LITERAL = "space ; $(touch shell-was-used) *"
 TEST_CUDA_ROOT_ENV = "WITCHGRID_TEST_CUDA_ROOT"
 CUDA_ROOT_EXEC = "--cuda-root-exec"
+SECCOMP_ERRNO_EXEC = "--seccomp-errno-exec"
 
 
 def copy_verified_oracle(destination):
@@ -383,10 +384,11 @@ class Fixture:
         self.owner = None
 
     def agent(self, engine, *, heartbeat_seconds=1, workload_ports=(), extra_env=None,
-              executable=None, new_session=False):
+              executable=None, new_session=False, wrap=()):
         """Start `engine` ("hemlock"/"rust"). `executable` runs an installed copy
         instead of the fixture binary; `new_session` starts it as its own
-        session leader, as systemd does for a unit's main process."""
+        session leader, as systemd does for a unit's main process. `wrap` is an
+        argv prefix that ends by exec'ing the binary (e.g. seccomp_errno_wrap)."""
         assert self.owner is None, "previous agent must be reaped before any handoff"
         if self.server is None and engine != "rust":
             raise ValueError("only the Rust agent can use the external test CP")
@@ -414,6 +416,9 @@ class Fixture:
                 # so it gets the same root through a private mount namespace.
                 binary = [sys.executable, "-I", str(Path(__file__).resolve()), CUDA_ROOT_EXEC,
                           str(self.root / "usr-local"), str(binary[0])]
+        if wrap:
+            assert self.cuda_root is None, "one exec wrapper at a time"
+            binary = [*wrap, str(binary[0])]
         env.update(extra_env or {})
         self.sequence += 1
         path = self.root / f"{self.sequence}-{engine}.log"
@@ -8257,6 +8262,53 @@ class InventoryCollectorFailureRelease(unittest.TestCase):
                                  [{"path": "<root>/models", "role": "canonical", "total_mb": 10240, "free_mb": 9216}])
 
 
+class InventoryMemoryFailureRelease(unittest.TestCase):
+    """A failed RAM read: sysinfo(2) (what both runtimes read for RAM; no
+    /proc/meminfo) fails with EFAULT, its one documented error, through a
+    seccomp filter on the agent. v0.9.7 exits 1 at boot before it listens
+    or registers. Rust (C3) keeps serving and registers on boot and every
+    heartbeat with RAM 0/0 and the rest of the release's healthy payload."""
+
+    def run_engine(self, engine, failing):
+        with fixture() as lab:
+            stage_inventory(lab)
+            norm = InventoryNormalizer(lab)
+            lab.server.inventory_capture = []
+            wrap = seccomp_errno_wrap(SYS_SYSINFO_X86_64, errno.EFAULT) if failing else ()
+            try:
+                lab.agent(engine, heartbeat_seconds=1, wrap=wrap)
+            except AssertionError:
+                return {"exit": lab.owner.wait(timeout=4), "registrations": len(lab.server.inventory_capture),
+                        "log": lab.logs[-1].read_text(errors="replace")}
+            rows = registrations_from(lab, f"http://127.0.0.1:{lab.agent_port}", 3)[:3]
+            self.assertIsNone(lab.owner.poll(), f"{engine} exited")
+            healthz = lab.call("GET", "/healthz")
+            return {"exit": None, "healthz": healthz,
+                    "ram": [(r["hardware"]["ram_total_mb"], r["hardware"]["ram_free_mb"]) for r in rows],
+                    "views": [inventory_view(r, norm) for r in rows],
+                    "log": lab.logs[-1].read_text(errors="replace")}
+
+    def test_release_exits_rust_registers_with_zero_ram(self):
+        self.maxDiff = None
+        release = self.run_engine("hemlock", True)
+        self.assertEqual((release["exit"], release["registrations"]), (1, 0))
+        self.assertIn("Error: total_memory() failed: Bad address", release["log"])
+        self.assertNotIn("listening on", release["log"])
+        healthy = self.run_engine("hemlock", False)
+        rust = self.run_engine("rust", True)
+        self.assertIsNone(rust["exit"])
+        self.assertEqual(rust["healthz"], healthy["healthz"])
+        self.assertEqual(rust["ram"], [(0, 0)] * 3)
+        self.assertTrue(all(total > 0 for total, _ in healthy["ram"]), healthy["ram"])
+        # Everything but the RAM counters equals the release's healthy payload.
+        want = copy_json(healthy["views"])
+        for view in want:
+            view["hardware"]["ram_total_mb"] = 0
+        self.assertEqual(rust["views"], want)
+        for field in ("Total", "Free"):
+            self.assertIn(f"[hardware] degraded: Memory(MemoryUnavailable({field}, Os {{ code: 14,", rust["log"])
+
+
 class InventoryCollectorCrashRelease(unittest.TestCase):
     """Malformed nvidia-smi numbers throw out of v0.9.7's probe: the agent
     exits at boot and the heartbeat task dies silently later. Rust keeps
@@ -9546,6 +9598,43 @@ def cuda_root_exec(usr_local, binary):
     os.execv(binary, [binary])
 
 
+SYS_SYSINFO_X86_64 = 99
+
+
+def seccomp_errno_wrap(syscall_nr, error):
+    """Fixture.agent `wrap`: the agent (and everything it spawns) gets
+    `error` from syscall `syscall_nr` (x86-64 numbering)."""
+    return [sys.executable, "-I", str(Path(__file__).resolve()), SECCOMP_ERRNO_EXEC, str(syscall_nr), str(error)]
+
+
+def seccomp_errno_exec(syscall_nr, error, binary):
+    """Install a seccomp filter failing one x86-64 syscall with `error`
+    (every other syscall and architecture allowed), then exec `binary`.
+    Unprivileged: needs only no_new_privs. The filter survives exec."""
+    class Insn(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte), ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint)]
+
+    class Prog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(Insn))]
+
+    ld_abs, jeq, ret = 0x20, 0x15, 0x06  # BPF_LD|BPF_W|BPF_ABS, BPF_JMP|BPF_JEQ|BPF_K, BPF_RET|BPF_K
+    insns = (Insn * 6)(
+        Insn(ld_abs, 0, 0, 4),                      # seccomp_data.arch
+        Insn(jeq, 0, 3, 0xC000003E),                # AUDIT_ARCH_X86_64, else allow
+        Insn(ld_abs, 0, 0, 0),                      # seccomp_data.nr
+        Insn(jeq, 0, 1, syscall_nr),
+        Insn(ret, 0, 0, 0x00050000 | (error & 0xFFFF)),  # SECCOMP_RET_ERRNO
+        Insn(ret, 0, 0, 0x7FFF0000),                # SECCOMP_RET_ALLOW
+    )
+    prog = Prog(len(insns), insns)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+        raise OSError(ctypes.get_errno(), "no_new_privs")
+    if libc.prctl(22, 2, ctypes.byref(prog), 0, 0) != 0:  # PR_SET_SECCOMP, SECCOMP_MODE_FILTER
+        raise OSError(ctypes.get_errno(), "seccomp filter")
+    os.execv(binary, [binary])
+
+
 def enable_child_reaping():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
@@ -9558,5 +9647,7 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[1:2] == [CUDA_ROOT_EXEC] and len(sys.argv) == 4:
         cuda_root_exec(sys.argv[2], sys.argv[3])
+    if sys.argv[1:2] == [SECCOMP_ERRNO_EXEC] and len(sys.argv) == 5:
+        seccomp_errno_exec(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
     enable_child_reaping()
     unittest.main(verbosity=2)

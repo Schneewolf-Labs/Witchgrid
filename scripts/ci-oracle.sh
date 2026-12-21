@@ -79,7 +79,7 @@ SHARDS=(
   "AudioInstallRelease InstallHandoffRelease InstallInterruptRelease BootOrphanRelease
    HistoryPruneRelease ReconcilePolicyRelease InventoryRegistrationRelease
    InventoryServicesVramRelease UnmanagedKillRelease InventoryCollectorFailureRelease
-   InventoryCollectorCrashRelease StartupConfigRelease AgentDatabaseRelease
+   InventoryCollectorCrashRelease InventoryMemoryFailureRelease StartupConfigRelease AgentDatabaseRelease
    AgentDatabaseRobustnessRelease HttpEnvelopeRelease UpgradeRollbackRelease"
 )
 
