@@ -1966,10 +1966,11 @@ LAYOUT_PROFILES = {
 }
 
 
-def layout_fleet(l, **env):
+def layout_fleet(l, headers=None, **env):
     """Node `a` (two 24 GB cards) running `chat` on GPU 0, node `b` (one
     12 GB card), healthy workloads for every profile's default port, and
-    one workload that never answers /health (`sick`)."""
+    one workload that never answers /health (`sick`). `headers` go on the
+    setup calls (a bearer when `env` sets a secret)."""
     l.start(**env)
     a = FleetAgent(l, "a", [{"index": 0, "total_mb": 24000, "other_mb": 500},
                             {"index": 1, "total_mb": 24000, "other_mb": 400}],
@@ -1983,14 +1984,14 @@ def layout_fleet(l, **env):
         profiles[name] = dict(profiles[name], default_port=work[name].port)
     profiles["sick"] = {"binary": "llama-server", "vram_mb": 1000, "default_port": sick.port}
     for name, profile in profiles.items():
-        l.call("POST", "/api/profiles", {"name": name, "profile": profile})
+        l.call("POST", "/api/profiles", {"name": name, "profile": profile}, headers)
     hw = {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 16500}, {"index": 1, "total_mb": 24000,
                                                                          "free_mb": 23600}]}
     l.call("POST", "/register", register_body("a", a.url, hardware=hw,
-                                              models=[catalog_entry("m7", "/models/m7.gguf", 5000)]))
+                                              models=[catalog_entry("m7", "/models/m7.gguf", 5000)]), headers)
     l.call("POST", "/register", register_body("b", b.url, hardware={
         "gpus": [{"index": 0, "total_mb": 12000, "free_mb": 11700}]},
-        models=[catalog_entry("m7", "/srv/m7.gguf", 5000)]))
+        models=[catalog_entry("m7", "/srv/m7.gguf", 5000)]), headers)
     a.run("chat", profiles["chat"], work["chat"].port, [0], model="/models/m7.gguf")
     return a, b, work, sick, profiles
 
@@ -3592,6 +3593,96 @@ class Mcp(Differential):
             steps.append(tables(l, ("profiles", "select name, profile_json, version from profiles "
                                                 "where name in ('chat', 'embed', 'img') order by name")))
             steps.append({"runs": run_rows(l)})
+            steps.append(agent_logs(l, a.fake, b.fake))
+            return steps
+        self.run_both(scenario)
+
+
+MCP_CLIENT_ENV = "WITCHGRID_MCP_CLIENT_PYTHON"
+MCP_CLIENT = Path(__file__).resolve().parent / "mcp_sdk_client.py"
+# Every tool without side effects, plus error cases. spawn_service,
+# stop_service and apply_layout change the fleet and stay in the replay.
+SDK_CALLS = [
+    {"tool": "list_nodes"}, {"tool": "list_services", "args": {}}, {"tool": "list_profiles"},
+    {"tool": "list_catalog"}, {"tool": "fleet_status"},
+    {"tool": "resolve_profile", "args": {"profile": "chat"}},
+    {"tool": "resolve_profile", "args": {"profile": "embed"}},
+    {"tool": "get_layout"},
+    {"tool": "plan_layout", "args": {"desired": [{"profile": "chat", "node_id": "a", "gpus": [1]}], "pin": False}},
+    {"tool": "plan_layout", "args": {"desired": [{"profile": "chat", "node_id": "a", "gpus": [0]},
+                                                 {"profile": "img", "node_id": "a", "gpus": [0],
+                                                  "vram_mb": 20000}]}},
+    {"tool": "get_layout_run"}, {"tool": "get_layout_run", "args": {"run_id": "nope"}},
+    # Unknown tool and bad arguments.
+    {"tool": "no_such_tool", "args": {}},
+    {"tool": "resolve_profile", "args": {}}, {"tool": "resolve_profile", "args": {"profile": 7}},
+    {"tool": "plan_layout", "args": {"desired": "x"}}, {"tool": "plan_layout", "args": {}},
+    {"tool": "get_layout_run", "args": {"run_id": ["a"]}}, {"tool": "list_nodes", "args": {"extra": 1}},
+]
+
+
+def sdk_session(l, bearer):
+    """One official-SDK client session against l's CP, run in the venv
+    named by WITCHGRID_MCP_CLIENT_PYTHON; returns the normalized transcript."""
+    plan = json.dumps({"bearer": bearer, "calls": SDK_CALLS})
+    environment = {"HOME": str(l.root / "home"), "PATH": "/usr/bin:/bin", "LANG": "C", "TMPDIR": str(l.root)}
+    done = subprocess.run([os.environ[MCP_CLIENT_ENV], "-I", str(MCP_CLIENT), f"http://127.0.0.1:{l.port}/mcp"],
+                          input=plan, capture_output=True, text=True, env=environment, cwd=l.root / "cwd",
+                          timeout=150, check=False)
+    if done.returncode != 0:
+        raise AssertionError(f"SDK client exited {done.returncode}: {done.stderr[-3000:]}")
+    out = json.loads(done.stdout)
+    for call in out.get("calls", []):
+        for block in call.get("result", {}).get("content", []):
+            try:
+                parsed = json.loads(block["text"]) if block.get("text") else None
+            except ValueError:
+                parsed = {"<raw>": block["text"]}
+            block["text"] = name_ports(l, scrub(l.normalize(parsed)))
+    return l.normalize(out)
+
+
+class McpSdkClient(Differential):
+    """The official MCP Python SDK (streamable HTTP client) against both
+    CPs. The release answers every POST with buffered application/json,
+    sets no Mcp-Session-Id and refuses GET with 405; the SDK therefore never
+    opens the GET stream or sends DELETE, which the wire log pins."""
+
+    def setUp(self):
+        python = os.environ.get(MCP_CLIENT_ENV, "")
+        if not python:
+            self.skipTest(f"set {MCP_CLIENT_ENV} to the python of a venv with the pinned `mcp` SDK installed")
+        if not Path(python).is_absolute() or not Path(python).is_file():
+            raise ValueError(f"{MCP_CLIENT_ENV} must be the absolute path of a python interpreter")
+
+    def check_wire(self, transcript, authorized=True):
+        wire = transcript["wire"]
+        self.assertTrue(wire)
+        self.assertEqual({w["method"] for w in wire}, {"POST"})
+        self.assertTrue(all(w["response-mcp-session-id"] is None for w in wire))
+        if authorized:
+            self.assertNotIn("failure", transcript)
+            self.assertIsNone(transcript["session_id"])
+
+    def test_sdk_session_with_and_without_a_secret(self):
+        def scenario(l, _):
+            a, b, _work, _sick, _profiles = layout_fleet(l)
+            order_registrations(l, "a", "b")
+            open_session = sdk_session(l, None)
+            self.check_wire(open_session)
+            steps = [open_session, agent_logs(l, a.fake, b.fake)]
+            l.stop()
+            for fake in l.fakes:
+                fake.close()
+            l.fakes = []
+            a, b, _work, _sick, _profiles = layout_fleet(l, {"Authorization": f"Bearer {SECRET}"}, WITCHGRID_SHARED_SECRET=SECRET)
+            order_registrations(l, "a", "b")
+            for bearer in (SECRET, None, "wrong"):
+                session = sdk_session(l, bearer)
+                self.check_wire(session, authorized=bearer == SECRET)
+                if bearer != SECRET:
+                    self.assertEqual(session["failure"], [{"type": "HTTPStatusError", "status": 401}])
+                steps.append(session)
             steps.append(agent_logs(l, a.fake, b.fake))
             return steps
         self.run_both(scenario)
