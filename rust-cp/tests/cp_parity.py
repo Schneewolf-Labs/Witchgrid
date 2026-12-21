@@ -1532,14 +1532,18 @@ def raw_exchange(port, method, path, body=b"", headers=b"", *, timeout=120):
     sock.sendall(b"%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n"
                  % (method.encode(), path.encode(), headers, len(body)) + body)
     started = time.monotonic()
-    raw, arrivals = b"", []
+    # A bytearray: `bytes += piece` copies everything received so far on
+    # every recv, quadratic in the body (seconds per 65 MiB answer here,
+    # far more on a 2-CPU runner).
+    buffer, arrivals = bytearray(), []
     while True:
         piece = sock.recv(65536)
         if not piece:
             break
-        raw += piece
-        arrivals.append((time.monotonic() - started, len(raw)))
+        buffer += piece
+        arrivals.append((time.monotonic() - started, len(buffer)))
     sock.close()
+    raw = bytes(buffer)
     head, _, rest = raw.partition(b"\r\n\r\n")
     lines = head.decode("latin-1").split("\r\n")
     status = int(lines[0].split(" ")[1])
@@ -3803,7 +3807,14 @@ class RcDifferences(Differential):
 
     def test_diff_18_buffered_body_bound(self):
         def scenario(l, extra):
-            l.start()
+            # The fake agent registers once and never heartbeats. Four
+            # 63-65 MiB exchanges can outlast the default 90 s stale window
+            # on a slow runner, and a stale node drops out of
+            # find_service_for_profile, so the last request falls through to
+            # auto_spawn's 503 "no agent advertises profile". This test is
+            # about the buffered-body bound, so keep the node fresh for the
+            # whole scenario.
+            l.start(WITCHGRID_STALE_NODE_SECONDS="86400")
             agent = l.fake("agent")
             work = workload(l, "work", health=())
             agent.set("/services", 200, [{"profile": "chat", "alive": True, "port": work.port}])
