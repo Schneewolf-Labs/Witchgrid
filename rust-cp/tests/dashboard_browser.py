@@ -88,6 +88,7 @@ Run (both oracles as for cp_parity.py; Linux only, loopback only):
 
 import base64
 import contextlib
+import hashlib
 import importlib.util
 import json
 import os
@@ -389,17 +390,22 @@ def page_record(l, page, dom, events):
     }
 
 
-def browse(engine, vendor, settle_s=SETTLE_S):
+def browse(engine, vendor, settle_s=SETTLE_S, *, packaged=None):
     with cpp.lab(engine) as l:
         cdn = Cdn(l.root, vendor)
         chrome = None
         try:
+            preface = []
+            if packaged is not None:
+                preface = packaged(l)
             l.start(WITCHGRID_STALE_NODE_SECONDS="900")
             steps, fakes = cpp.dashboard_fleet(l)
+            if packaged is not None:
+                preface += served_dashboard(l)
             # dashboard_fleet ages `old` 200 s; keep it stale under this window.
             l.execute("update nodes set last_seen_at = datetime('now', '-100000 seconds') where node_id = 'old'")
             chrome = Chrome(l.root, cdn.port)
-            records = []
+            records = list(preface)
             for page in PAGES:
                 dom, events = chrome.visit(f"http://127.0.0.1:{l.port}{page}", settle_s)
                 records.append(page_record(l, page, dom, events))
@@ -411,6 +417,67 @@ def browse(engine, vendor, settle_s=SETTLE_S):
             if chrome is not None:
                 chrome.close()
             cdn.close()
+
+
+# ── the packaged binary, no source tree (A14 part 4) ──────────────────────
+
+RELEASE_BIN_ENV = "WITCHGRID_RUST_CP_RELEASE_BIN"
+PACKAGED_NAME = "witchgrid-cp"
+
+
+def release_binary():
+    """The `cargo build --release --locked` Rust CP (scripts/ci-oracle.sh
+    builds it and sets WITCHGRID_RUST_CP_RELEASE_BIN), or None."""
+    raw = os.environ.get(RELEASE_BIN_ENV, "")
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute() or not path.is_file():
+        raise ValueError(f"{RELEASE_BIN_ENV} must be an absolute path to the release binary: {raw!r}")
+    return path
+
+
+def install_alone(release):
+    """Copy this lab's CP binary, alone, into a fresh directory outside the
+    repo and run it from there with an empty cwd elsewhere: no dashboard/,
+    no assets/, no source tree within reach. The Rust CP copied is the
+    release build; the v0.9.7 oracle is the verified release asset."""
+    def hook(l):
+        source = release if l.engine == "rust" else l.binary
+        pkg = l.root / "pkg"
+        pkg.mkdir(mode=0o700)
+        binary = pkg / PACKAGED_NAME
+        binary.write_bytes(source.read_bytes())
+        binary.chmod(0o500)
+        l.binary = binary
+        repo = cpp.CRATE.parent.resolve()
+        cwd = (l.root / "cwd").resolve()
+        return [{"packaged": {
+            "binary_dir": sorted(p.name for p in pkg.iterdir()),
+            "cwd_entries": sorted(p.name for p in cwd.iterdir()),
+            "outside_repo": all(repo not in d.parents and d != repo for d in (pkg.resolve(), cwd)),
+            "same_bytes_as_built": binary.read_bytes() == source.read_bytes()}}]
+    return hook
+
+
+# dashboard_fleet's gpu listing carries an entry the release's
+# render_services throws on (PARITY.md "/ui/* fragments", the release's
+# 500s); both CPs answer 500 {"error":"internal"} for it, compared whole.
+PACKAGED_FRAGMENT_STATUS = {"/ui/services": 500}
+
+
+def served_dashboard(l):
+    """Every page and asset (status, headers, length, SHA-256) and every
+    `/ui/*` fragment (exact normalized HTML) the running CP serves."""
+    out = []
+    for path in cpp.PAGES:
+        step = cpp.page_step(l, "GET", path)
+        file = cpp.CRATE.parent / cpp.ASSET_FILES[path]
+        step["matches_repo_file"] = step["sha256"] == hashlib.sha256(file.read_bytes()).hexdigest()
+        out.append(step)
+    for path in cpp.FRAGMENTS:
+        out.append(cpp.html_step(l, path))
+    return out
 
 
 # ── the action inventory ──────────────────────────────────────────────────
@@ -1796,14 +1863,14 @@ def pico_pages(engine, vendor):
             cdn.close()
 
 
-def on_both(run, *args):
-    """Run `run(engine, *args)` for both engines at once (each has its own
+def on_both(run, *args, **kwargs):
+    """Run `run(engine, *args, **kwargs)` for both engines at once (each has its own
     CP, fakes and Chrome); re-raise the first failure."""
     results, errors = {}, {}
 
     def one(engine):
         try:
-            results[engine] = run(engine, *args)
+            results[engine] = run(engine, *args, **kwargs)
         except BaseException as exc:  # noqa: BLE001 - re-raised below
             errors[engine] = exc
     threads = [threading.Thread(target=one, args=(engine,)) for engine in cpp.ENGINES]
@@ -2032,6 +2099,40 @@ class EventsReconnect(unittest.TestCase):
                     self.assertTrue(phase["toast"], (where, phase["phase"]))
                     self.assertEqual(phase["left_loopback"], [], (where, phase["phase"]))
         self.assertEqual(records["rust"], records["hemlock"])
+
+
+class PackagedBinary(unittest.TestCase):
+    maxDiff = None
+
+    def test_packaged_release_binary_serves_the_dashboard_alone(self):
+        """A14 part 4. The `cargo build --release --locked` Rust CP, copied
+        alone into a temp directory (no repo, no dashboard/ or assets/ on
+        disk) and started with an empty cwd elsewhere, serves every page and
+        asset byte-identical to v0.9.7 (and to the repo files), every `/ui/*`
+        fragment equal, and the 8 pages render, poll and run their scripts
+        in headless Chrome equal to v0.9.7, which runs the same way."""
+        vendor = require_browser_run(self)
+        release = release_binary()
+        if release is None:
+            self.skipTest(f"{RELEASE_BIN_ENV} is not set (scripts/ci-oracle.sh dashboard_browser builds and sets it)")
+        records = on_both(browse, vendor, SETTLE_S, packaged=install_alone(release))
+        show_differences(records)
+        for engine in cpp.ENGINES:
+            self.assertEqual(records[engine][0], {"packaged": {
+                "binary_dir": [PACKAGED_NAME], "cwd_entries": [], "outside_repo": True,
+                "same_bytes_as_built": True}}, engine)
+            served = [r for r in records[engine] if "request" in r]
+            self.assertEqual(len(served), len(cpp.PAGES) + len(cpp.FRAGMENTS), engine)
+            for step in served:
+                path = step["request"].split(" ", 1)[1]
+                self.assertEqual(step["status"], PACKAGED_FRAGMENT_STATUS.get(path, 200), (engine, step["request"]))
+                if "sha256" in step:
+                    self.assertTrue(step["matches_repo_file"], (engine, step["request"]))
+            for record in records[engine]:
+                if "page" in record:
+                    self.assertTrue(all(record["fast_polls_repeated"].values()), (engine, record["page"]))
+                    self.assertEqual(record["exceptions"], [], (engine, record["page"]))
+        DashboardBrowser.compare(self, records)
 
 
 if __name__ == "__main__":

@@ -213,6 +213,13 @@ for crate in "${crates[@]}"; do
   echo "ci-oracle: cargo build --locked ($crate)"
   (cd "$REPO/$crate" && cargo build --locked)
 done
+release_env=()
+if [ "$suite" = dashboard_browser ]; then
+  # PackagedBinary copies this release binary alone into a temp dir.
+  echo "ci-oracle: cargo build --release --locked (rust-cp)"
+  (cd "$REPO/rust-cp" && cargo build --release --locked)
+  release_env=(WITCHGRID_RUST_CP_RELEASE_BIN="$REPO/rust-cp/target/release/witchgrid-rust-cp")
+fi
 
 # ── 3. environment report ───────────────────────────────────────────────
 echo "ci-oracle: kernel $(uname -r)"
@@ -269,7 +276,7 @@ home="$work/home"
 mkdir -m 700 -- "$home"
 echo "ci-oracle: running $script ${args[*]}"
 set +e
-setsid --wait env -i HOME="$home" PATH=/usr/bin:/bin LANG=C "${pass_env[@]}" "${vendor_env[@]}" \
+setsid --wait env -i HOME="$home" PATH=/usr/bin:/bin LANG=C "${pass_env[@]}" "${vendor_env[@]}" "${release_env[@]}" \
   WITCHGRID_HEMLOCK_ORACLE="$oracle/witchgrid-agent-linux-x86_64" \
   WITCHGRID_HEMLOCK_CP_ORACLE="$oracle/witchgrid-cp-linux-x86_64" \
   WITCHGRID_HEMLOCK_INSPECT_ORACLE="$oracle/witchgrid-inspect-linux-x86_64" \
