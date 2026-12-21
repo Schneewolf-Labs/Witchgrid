@@ -541,7 +541,40 @@ async fn simple_response(
         body.len()
     );
     write_all(stream, head.as_bytes()).await?;
-    write_all(stream, body.as_bytes()).await
+    write_all(stream, body.as_bytes()).await?;
+    linger_close(stream).await;
+    Ok(())
+}
+
+/// Most bytes [`linger_close`] reads and discards.
+const LINGER_BYTES: usize = 4 << 20;
+/// Longest [`linger_close`] waits for the client to finish.
+const LINGER_TIME: Duration = Duration::from_secs(2);
+
+/// Every response the proxy writes itself ends the connection, often
+/// before the client has finished sending (a body over the limit, a bad
+/// head or chunk, a refused path). Closing a socket whose receive buffer
+/// still holds unread bytes makes the kernel send RST instead of FIN, and
+/// the client's stack may then drop the response it has not read yet
+/// (macOS does; Linux keeps it but reports ECONNRESET). So half-close,
+/// then read and discard until the client closes, [`LINGER_BYTES`] or
+/// [`LINGER_TIME`], whichever comes first. Runs in the connection's own
+/// task; the caller drops the socket afterwards.
+async fn linger_close(stream: &mut TcpStream) {
+    if stream.shutdown().await.is_err() {
+        return;
+    }
+    let mut buf = vec![0; READ_CHUNK];
+    let mut drained = 0usize;
+    let _ = timeout(LINGER_TIME, async {
+        while drained < LINGER_BYTES {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    })
+    .await;
 }
 
 /// The shape llama-server answers with while its model loads.

@@ -550,6 +550,70 @@ async fn control_bytes_and_non_token_header_names_are_refused() {
     r.task.abort();
 }
 
+/// An early 400 (sent before the request was fully read) must reach a
+/// client that is still uploading. Closing with unread bytes in the
+/// receive buffer makes the kernel answer with RST, which can discard the
+/// response before the client reads it (reliably so on macOS); the proxy
+/// lingers, draining a bounded amount, so the client sees the 400 and EOF.
+#[tokio::test]
+async fn early_errors_reach_a_client_that_keeps_uploading() {
+    let r = running(MEMBER).await;
+    let cases: [(&[u8], &str); 3] = [
+        (
+            b"POST /tokenize HTTP/1.1\r\nContent-Length: 70000000\r\n\r\n",
+            "body too large",
+        ),
+        (
+            b"POST /tokenize HTTP/1.1\r\nX-A: a\nB: b\r\nContent-Length: 70000000\r\n\r\n",
+            INVALID_HEAD,
+        ),
+        (
+            b"POST /tokenize HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+            "bad chunk size 'zz'",
+        ),
+    ];
+    for (head, error) in cases {
+        for _ in 0..5 {
+            let stream = TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+            let (mut rd, mut wr) = stream.into_split();
+            wr.write_all(head).await.unwrap();
+            // Keep uploading after the head, as a client streaming a big
+            // body does; stop on the first write error.
+            let writer = tokio::spawn(async move {
+                let data = vec![b'x'; 256 * 1024];
+                let mut sent = 0usize;
+                while wr.write_all(&data).await.is_ok() {
+                    sent += data.len();
+                }
+                sent
+            });
+            let mut got = Vec::new();
+            let read = timeout(Duration::from_secs(10), rd.read_to_end(&mut got)).await;
+            // A clean EOF, not ECONNRESET: the proxy half-closed and
+            // drained instead of closing on unread bytes.
+            assert!(matches!(read, Ok(Ok(_))), "{error}: {read:?}");
+            assert!(
+                got.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+                "{error}: {:?}",
+                String::from_utf8_lossy(&got)
+            );
+            assert_eq!(
+                body_of(&got),
+                format!("{{\"error\":{}}}", serde_json::Value::String(error.into()))
+            );
+            // The drain is bounded: a client that never stops uploading is
+            // cut off after the byte or time cap, not served forever.
+            let sent = timeout(Duration::from_secs(10), writer)
+                .await
+                .expect("the proxy kept draining an endless upload")
+                .unwrap();
+            assert!(sent < 64 << 20, "{sent} bytes drained");
+        }
+    }
+    assert!(r.seen.lock().unwrap().is_empty());
+    r.task.abort();
+}
+
 /// Review r31 M2: the chunked reader is bounded in body, extension and
 /// trailer bytes, and the whole request has a read deadline.
 #[tokio::test]
