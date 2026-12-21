@@ -14,6 +14,7 @@ mod port_check;
 mod process;
 mod profile;
 mod registration;
+mod server;
 mod store;
 mod supervisor;
 #[cfg(test)]
@@ -583,7 +584,15 @@ async fn run_agent(
     eprintln!("[agent] heartbeat every {}s", heartbeat_interval.as_secs());
     eprintln!("[agent] sqlite ready: {}", db_path.display());
     eprintln!("[http] listening on {addr}");
-    axum::serve(listener, routes).await?;
+    // No graceful drain: the agent has none (it never had one under
+    // `axum::serve` either); SIGTERM ends the process.
+    server::serve(
+        listener,
+        routes,
+        server::Limits::default(),
+        std::future::pending(),
+    )
+    .await;
     Ok(())
 }
 

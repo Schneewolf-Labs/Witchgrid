@@ -735,6 +735,8 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "http-body",
+ "hyper",
+ "hyper-util",
  "rusqlite",
  "rustls",
  "rustls-pki-types",

@@ -38,6 +38,7 @@ pub mod profiles;
 pub mod proxies;
 pub mod registry;
 pub mod rpc;
+pub mod server;
 pub mod services;
 pub mod settings;
 pub mod ui;
@@ -121,9 +122,13 @@ pub async fn serve(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let result = axum::serve(listener, router(Arc::clone(&app)))
-        .with_graceful_shutdown(shutdown)
-        .await;
+    server::serve(
+        listener,
+        router(Arc::clone(&app)),
+        server::Limits::default(),
+        shutdown,
+    )
+    .await;
     db::checkpoint(&app.db());
-    result
+    Ok(())
 }
