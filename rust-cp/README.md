@@ -44,7 +44,7 @@ The HuggingFace routes run `curl` from `PATH` exactly as v0.9.7 does (`curl -sSL
 
 The database opens with `busy_timeout=5000`, `journal_mode=WAL` and `synchronous=NORMAL`, as in v0.9.7. The CP creates every release table, with DDL copied verbatim from the release, plus the release's additive `ALTER`s. It seeds the 6 default settings and the 17 default profiles byte-for-byte as the release stores them (`src/default_profiles.json`, captured from a fresh release database) using insert-or-ignore. The release CP can open a Rust-created file, and the reverse also works. SIGTERM or SIGINT runs `PRAGMA wal_checkpoint(TRUNCATE)` and exits 0.
 
-Rust and Cargo 1.94.0 were tested. Every dependency is already in `rust-agent`'s `Cargo.lock` at the same version, so the build works offline. `http-body` (axum's own dependency) is named directly only to implement the streamed response body. SQLite is linked from the system library, as in `rust-agent`.
+Rust and Cargo 1.94.0 were tested. Every dependency is already in `rust-agent`'s `Cargo.lock` at the same version, so the build works offline. `http-body` (axum's own dependency) is named directly only to implement the streamed response body. SQLite is compiled from the copy bundled by `libsqlite3-sys` (3.55.0), as in `rust-agent`.
 
 ## Checks
 
@@ -61,7 +61,7 @@ cargo build --offline --locked
 
 ## Release package
 
-From `rust-cp/` (Linux x86-64, Rust 1.94.0, system `libsqlite3-dev` + `pkg-config`):
+From `rust-cp/` (Linux x86-64, Rust 1.94.0, a C compiler for the bundled SQLite):
 
 ```sh
 scripts/package.sh OUT_DIR               # honors CARGO_TARGET_DIR (default target/release-package)
@@ -72,7 +72,7 @@ python3 -I scripts/gen-dependencies.py --check   # DEPENDENCIES.md current, lice
 cargo deny --locked check licenses bans sources
 ```
 
-`package.sh` writes `witchgrid-rust-cp-<version>-linux-x86_64.tar.gz` and its `SHA256SUMS`. The tarball holds `bin/witchgrid-rust-cp`, `systemd/witchgrid-cp.service` (the release's `scripts/witchgrid-cp.service` with only `ExecStart` changed, to the launcher), `witchgrid-rust-cp.sh` (the `docs/operations.md` launcher with the binary path changed), this README, `DEPENDENCIES.md` and an inner `SHA256SUMS`. The build is reproducible from the same commit and toolchain whatever the checkout path, `CARGO_HOME` or target directory: the binary embeds `../dashboard` and `../assets`, so the copied tree keeps `rust-cp/` beside them. Runtime needs on the CP host: glibc ≥ 2.35, `libsqlite3.so.0` (linked, `NEEDED`, unlike the release which `dlopen()`s it) and `curl` on `PATH` for the HuggingFace routes. The CI jobs `rust-cp (linux-x86_64)` (all of the above, artifact upload except on tags) and `rust-cp (macos-arm64)` (fmt, build, clippy, tests) mirror the Rust agent's.
+`package.sh` writes `witchgrid-rust-cp-<version>-linux-x86_64.tar.gz` and its `SHA256SUMS`. The tarball holds `bin/witchgrid-rust-cp`, `systemd/witchgrid-cp.service` (the release's `scripts/witchgrid-cp.service` with only `ExecStart` changed, to the launcher), `witchgrid-rust-cp.sh` (the `docs/operations.md` launcher with the binary path changed), this README, `DEPENDENCIES.md` and an inner `SHA256SUMS`. The build is reproducible from the same commit and toolchain whatever the checkout path, `CARGO_HOME` or target directory: the binary embeds `../dashboard` and `../assets`, so the copied tree keeps `rust-cp/` beside them. Runtime needs on the CP host: glibc ≥ 2.35 (SQLite is bundled into the binary, unlike the release which `dlopen()`s the host's `libsqlite3.so.0`) and `curl` on `PATH` for the HuggingFace routes. The CI jobs `rust-cp (linux-x86_64)` (all of the above, artifact upload except on tags) and `rust-cp (macos-arm64)` (fmt, build, clippy, tests) mirror the Rust agent's.
 
 ## Install, upgrade and rollback
 

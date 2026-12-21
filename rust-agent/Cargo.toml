@@ -11,9 +11,9 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 hyper = { version = "1.13.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 libc = "0.2.191"
-rusqlite = "0.37.0"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = "0.10.9"
 subtle = "2.6.1"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

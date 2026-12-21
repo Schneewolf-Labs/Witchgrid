@@ -6,12 +6,12 @@
 #
 # Reads the dynamic symbol version references (objdump -T) and DT_NEEDED
 # entries (readelf -d). Allowed NEEDED: glibc's libc/libm/libdl/libpthread/
-# librt/ld-linux, libgcc_s (unwinding), and libsqlite3.so.0, the system SQLite
-# that rusqlite links (no bundled copy).
+# librt/ld-linux and libgcc_s (unwinding). SQLite is bundled into the binary
+# (rusqlite `bundled`), so libsqlite3.so.0 is no longer allowed.
 set -euo pipefail
 export LC_ALL=C
 floor=${FLOOR:-2.35}
-allowed='^(libc\.so\.6|libm\.so\.6|libdl\.so\.2|libpthread\.so\.0|librt\.so\.1|ld-linux-x86-64\.so\.2|libgcc_s\.so\.1|libsqlite3\.so\.0)$'
+allowed='^(libc\.so\.6|libm\.so\.6|libdl\.so\.2|libpthread\.so\.0|librt\.so\.1|ld-linux-x86-64\.so\.2|libgcc_s\.so\.1)$'
 (($#)) || { echo "usage: $0 BINARY..." >&2; exit 2; }
 status=0
 for bin in "$@"; do

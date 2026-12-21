@@ -14,7 +14,7 @@ Use Linux 6.9 or later with mounted, readable procfs and permitted `pidfd_open` 
 
 At startup the agent checks that procfs matches its PID namespace and reads the boot and process identity data it needs. It opens a pidfd for the verified leader of its own process group and calls `pidfd_send_signal` with the process-group flag and signal 0. A failure exits before HTTP bind, state access or service reconciliation. The probe delivers no signal and starts no child. Run the agent in a process group with a live, visible leader. A missing group leader or procfs mounted for a different PID namespace fails preflight.
 
-Rust and Cargo 1.94.0 were tested. Install system SQLite development files and a linker. The fake workers use `/usr/bin/python3` (3.10+).
+Rust and Cargo 1.94.0 were tested. Install a C compiler and linker (SQLite is compiled from the copy bundled by `libsqlite3-sys`). The fake workers use `/usr/bin/python3` (3.10+).
 
 From `rust-agent/`, run the socket-free Rust checks and build the debug binary for the Python suite. The startup failure tests install seccomp filters on private agent subprocesses.
 
@@ -58,7 +58,7 @@ Add `--record` to rewrite `tests/inspect_recorded.json`. `cargo test` replays th
 
 Linux x86-64 only (macOS is not packaged). Build the package with `scripts/package.sh [OUT_DIR]`. It runs a `--locked` release build and writes `witchgrid-rust-agent-<version>-linux-x86_64.tar.gz` and `SHA256SUMS`. The tarball holds both binaries, `install-agent.sh`, `systemd/` units, this README and `DEPENDENCIES.md`. The build is reproducible: build paths are remapped, `SOURCE_DATE_EPOCH` comes from the HEAD commit, and the tar is deterministic. `scripts/check-reproducible.sh` builds it twice and compares the hashes. `scripts/check-glibc-floor.sh` rejects binaries needing glibc newer than 2.35 (Ubuntu 22.04) or linking unexpected libraries.
 
-Runtime needs: glibc ≥ 2.35, `libgcc_s`, the system `libsqlite3.so.0` (`apt install libsqlite3-0`; it is linked, not bundled), and Linux ≥ 6.9 for the process preflight (see [Requirements](#requirements-and-checks)).
+Runtime needs: glibc ≥ 2.35, `libgcc_s`, no system SQLite (bundled SQLite 3.55.0 since the RUSTSEC-2026-0459 upgrade; see [DEPENDENCIES.md](DEPENDENCIES.md)), and Linux ≥ 6.9 for the process preflight (see [Requirements](#requirements-and-checks)).
 
 ```sh
 sha256sum -c SHA256SUMS && tar -xzf witchgrid-rust-agent-*-linux-x86_64.tar.gz && cd witchgrid-rust-agent-*/

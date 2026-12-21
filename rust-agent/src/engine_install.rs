@@ -687,11 +687,7 @@ pub fn apply_step(db: &Connection, kind: Kind, id: &str, step: &Step) -> rusqlit
 /// Recent jobs, serialized in column order with SQLite's value types.
 pub fn recent_jobs(db: &Connection, kind: Kind) -> rusqlite::Result<String> {
     let mut statement = db.prepare(&kind.recent_jobs_sql())?;
-    let names: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let mut rows = statement.query([])?;
     let mut out = String::from("[");
     let mut first = true;

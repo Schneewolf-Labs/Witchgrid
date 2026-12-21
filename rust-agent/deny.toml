@@ -30,11 +30,14 @@ ignore = true
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
-# SQLite must stay the system library (see DEPENDENCIES.md); a bundled copy
-# would change the runtime dependency and the glibc/NEEDED check.
+# SQLite is the copy bundled by libsqlite3-sys (`bundled`, see DEPENDENCIES.md).
+# The libsqlite3-sys releases that fix RUSTSEC-2026-0459 (>= 0.39) need system
+# SQLite >= 3.44 symbols to link, above Ubuntu 22.04's 3.37.2 (the supported
+# floor), so the system-library build is no longer possible there. SQLCipher
+# and the Windows bundle stay banned.
 features = [
-    { crate = "libsqlite3-sys", deny = ["bundled", "bundled-sqlcipher", "bundled-windows"] },
-    { crate = "rusqlite", deny = ["bundled", "bundled-full", "bundled-sqlcipher", "bundled-windows"] },
+    { crate = "libsqlite3-sys", deny = ["bundled-sqlcipher", "bundled-windows"] },
+    { crate = "rusqlite", deny = ["bundled-sqlcipher", "bundled-windows"] },
 ]
 
 [sources]

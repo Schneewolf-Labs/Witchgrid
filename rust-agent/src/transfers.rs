@@ -474,7 +474,6 @@ pub fn list(db: &Store) -> rusqlite::Result<Box<RawValue>> {
     )?;
     let names: Vec<String> = statement
         .column_names()
-        .into_iter()
         .map(str::to_owned)
         .collect();
     let mut out = String::from("[");

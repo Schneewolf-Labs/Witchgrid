@@ -12,7 +12,7 @@ locks but never builds here).
   Enforced by `deny.toml` (`cargo deny check licenses bans sources`) and this generator.
 - Flagged packages: none.
 - Notable terms: `subtle` is BSD-3-Clause and `matchit` is MIT AND BSD-3-Clause (attribution
-  notice required in redistributions); `foldhash` is Zlib; `unicode-ident` carries Unicode-3.0 data
+  notice required in redistributions); `unicode-ident` carries Unicode-3.0 data
   terms; `memchr` is taken under MIT. All are permissive and compatible with shipping the binaries.
 - The crate itself is `publish = false` and declares no `license` field (internal prototype).
 - Sources: crates.io only; no git or path dependencies besides the crate itself.
@@ -22,12 +22,13 @@ locks but never builds here).
 
 ## Runtime (system) dependencies of the binaries
 
-`rusqlite` is used with default features, so `libsqlite3-sys` links the **system**
-`libsqlite3.so.0` dynamically (no `bundled` feature; confirm with
-`cargo tree -e features -i libsqlite3-sys`). Install it on every agent host
-(`apt install libsqlite3-0`; `libsqlite3-dev` + `pkg-config` to build). Unlike the Hemlock binary,
-which `dlopen()`s it, the Rust agent lists it as `NEEDED`, so a missing library fails at exec
-time with a loader error and shows in `ldd`. The other `NEEDED` entries are glibc
+`rusqlite` is built with the `bundled` feature, so `libsqlite3-sys` compiles its vendored
+SQLite (3.55.0 in `libsqlite3-sys` 0.41) into the binary; confirm with
+`cargo tree -e features -i libsqlite3-sys`. Building needs only a C compiler. The `libsqlite3-sys`
+releases that fix RUSTSEC-2026-0459 (0.39 and later) need system SQLite 3.44+ symbols to link,
+newer than Ubuntu 22.04's 3.37.2, so the system-library link used up to rusqlite 0.37 is gone.
+Unlike the Hemlock binary, which `dlopen()`s the host's `libsqlite3.so.0`, the Rust agent needs no
+SQLite on the host and does not list it as `NEEDED`. The `NEEDED` entries are glibc
 (`libc.so.6`, `libm.so.6`, `ld-linux-x86-64.so.2`) and `libgcc_s.so.1`; `scripts/check-glibc-floor.sh`
 enforces that list and the glibc 2.35 symbol-version floor (Ubuntu 22.04).
 
@@ -41,20 +42,19 @@ enforces that list and the glibc 2.35 symbol-version floor (Ubuntu 22.04).
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | yes |  |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 | yes |  |
 | bytes | 1.12.2 | MIT | yes |  |
+| cc | 1.15.0 | MIT OR Apache-2.0 | no |  |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | yes |  |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | yes |  |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 | yes |  |
 | digest | 0.10.7 | MIT OR Apache-2.0 | yes |  |
 | fallible-iterator | 0.3.0 | MIT/Apache-2.0 | yes |  |
 | fallible-streaming-iterator | 0.1.9 | MIT/Apache-2.0 | yes |  |
-| foldhash | 0.1.5 | Zlib | yes |  |
+| find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 | no |  |
 | futures-channel | 0.3.34 | MIT OR Apache-2.0 | yes |  |
 | futures-core | 0.3.34 | MIT OR Apache-2.0 | yes |  |
 | futures-task | 0.3.34 | MIT OR Apache-2.0 | yes |  |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 | yes |  |
 | generic-array | 0.14.7 | MIT | yes |  |
-| hashbrown | 0.15.5 | MIT OR Apache-2.0 | yes |  |
-| hashlink | 0.10.0 | MIT OR Apache-2.0 | yes |  |
 | http | 1.5.0 | MIT OR Apache-2.0 | yes |  |
 | http-body | 1.1.0 | MIT | yes |  |
 | http-body-util | 0.1.5 | MIT | yes |  |
@@ -64,7 +64,7 @@ enforces that list and the glibc 2.35 symbol-version floor (Ubuntu 22.04).
 | hyper-util | 0.1.21 | MIT | yes |  |
 | itoa | 1.0.19 | MIT OR Apache-2.0 | yes |  |
 | libc | 0.2.191 | MIT OR Apache-2.0 | yes |  |
-| libsqlite3-sys | 0.35.0 | MIT | yes |  |
+| libsqlite3-sys | 0.41.0 | MIT | yes |  |
 | matchit | 0.8.4 | MIT AND BSD-3-Clause | yes |  |
 | memchr | 2.8.3 | Unlicense OR MIT | yes |  |
 | mime | 0.3.18 | MIT OR Apache-2.0 | yes |  |
@@ -75,13 +75,14 @@ enforces that list and the glibc 2.35 symbol-version floor (Ubuntu 22.04).
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | no |  |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | yes |  |
 | quote | 1.0.47 | MIT OR Apache-2.0 | yes |  |
-| rusqlite | 0.37.0 | MIT | yes |  |
+| rusqlite | 0.44.0 | MIT | yes |  |
 | serde | 1.0.229 | MIT OR Apache-2.0 | yes |  |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | yes |  |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 | yes |  |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 | yes |  |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | yes |  |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | yes |  |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | yes |  |
+| shlex | 2.0.1 | MIT OR Apache-2.0 | no |  |
 | slab | 0.4.12 | MIT | yes |  |
 | smallvec | 1.16.6 | MIT OR Apache-2.0 | yes |  |
 | socket2 | 0.6.5 | MIT OR Apache-2.0 | yes |  |

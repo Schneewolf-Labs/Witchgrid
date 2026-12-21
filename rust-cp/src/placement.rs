@@ -51,11 +51,7 @@ pub struct Pick {
 /// Query rows as JSON objects keyed by column name.
 pub(crate) fn rows(db: &Connection, sql: &str, params: Vec<Sql>) -> HResult<Vec<Value>> {
     let mut statement = db.prepare(sql)?;
-    let names: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let out = statement
         .query_map(rusqlite::params_from_iter(params), |row| {
             let mut map = Map::new();
