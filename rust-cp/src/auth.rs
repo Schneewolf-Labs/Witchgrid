@@ -18,7 +18,7 @@ pub enum Tier {
 
 /// Release limit for the `_auth_token` body fallback (`< 1048576`
 /// characters). Bodies at or above it are not parsed for a token.
-const BODY_TOKEN_LIMIT: usize = 1_048_576;
+pub const BODY_TOKEN_LIMIT: usize = 1_048_576;
 
 /// `auth_match`: `provided` must be exactly `Bearer <secret>`. Comparison
 /// goes through SHA-256 so timing depends only on fixed-length digests.

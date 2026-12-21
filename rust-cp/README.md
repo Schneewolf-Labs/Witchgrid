@@ -157,5 +157,5 @@ The release CP calls `curl` and `sh` for its `/services` fan-out, so `PATH` must
 - `/register` does not refresh `profile_vram.est_mb` (the release's GGUF estimate for the measured profile). That value belongs to the placement slice.
 - The HF routes read at most 64 MiB of curl output; the release reads any amount, with a scan whose time grows quadratically (over 5 minutes for 1 MiB).
 - `/metrics` escapes label values and a failing bench completion stops the spawned service; the release does neither (safety deviations in [PARITY.md](PARITY.md)).
-- Request bodies larger than 32 MiB are refused with 413. The release has no limit.
+- Request bodies larger than 32 MiB are refused with 413. The release has no limit. Unmatched routes read at most 64 KiB (then 404), and protected routes without a valid bearer at most 4 MiB (then 401), before answering.
 - See [PARITY.md](PARITY.md) for every observed difference and what is explicitly not done.

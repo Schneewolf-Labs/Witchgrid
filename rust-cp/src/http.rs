@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::{HeaderValue, Request, Response, StatusCode};
 
 use crate::App;
@@ -18,6 +18,19 @@ use crate::hval::Internal;
 /// Bodies above this size are refused before dispatch. The release reads
 /// any Content-Length; agents' register payloads are far below this.
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// An unmatched route reads at most this much before its 404: enough to
+/// drain an ordinary request so the answer is not lost to a reset, and
+/// never the 32 MiB a matched, authorized route may take.
+const UNMATCHED_BODY_BYTES: usize = 65536;
+
+/// A protected route whose `Authorization` header does not pass reads at
+/// most this much while looking for the `_auth_token` body fallback. The
+/// fallback needs fewer than `auth::BODY_TOKEN_LIMIT` characters of the
+/// body before its first NUL (`c_string`), and every character of a
+/// lossy UTF-8 decode spans at most 4 bytes, so no body whose pre-NUL part
+/// is longer than 4 × that limit can authenticate.
+const TOKEN_SCAN_BYTES: usize = 4 * auth::BODY_TOKEN_LIMIT;
 
 #[derive(Debug)]
 pub struct Reply {
@@ -360,6 +373,96 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
     })
 }
 
+/// How far [`read_body`] got.
+enum BodyRead {
+    /// The whole body, at most the limit.
+    Done(Vec<u8>),
+    /// More than the limit; the bytes read so far (limit + 1 or more).
+    Over(Vec<u8>),
+    /// The client's body stream failed.
+    Failed,
+}
+
+/// Append the rest of `body` to `buf` while `buf` stays within `limit`.
+async fn read_body(body: &mut Body, mut buf: Vec<u8>, limit: usize) -> BodyRead {
+    use http_body::Body as _;
+    loop {
+        if buf.len() > limit {
+            return BodyRead::Over(buf);
+        }
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)).await;
+        match frame {
+            None => return BodyRead::Done(buf),
+            Some(Err(_)) => return BodyRead::Failed,
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    buf.extend_from_slice(&data);
+                }
+            }
+        }
+    }
+}
+
+fn too_large() -> Reply {
+    Reply::json(413, r#"{"error":"request body too large or unreadable"}"#)
+}
+
+/// Read the body only as far as the route and its auth need (review r31
+/// M3): the route and the `Authorization` header are decided first, from
+/// the request line and headers. A protected request without a passing
+/// bearer cannot be refused from its headers alone, because v0.9.7 admits
+/// a body `_auth_token` (rust-cp PARITY "Auth"; `cp_parity.py` Auth sends
+/// one); its body read is bounded instead, 4 MiB rather than 32 MiB.
+/// - No route: up to 64 KiB, then the 404 (the release's answer for any
+///   body; the Rust CP used to read up to 32 MiB and answer 413 past it).
+/// - Open tier or a passing bearer: up to 32 MiB as before (413 past it).
+/// - Otherwise only the `_auth_token` fallback can admit the request, so
+///   at most `TOKEN_SCAN_BYTES` are read before deciding; a body admitted
+///   by its token is then read on up to 32 MiB. The 401 for a body past
+///   32 MiB used to be a 413; every outcome for smaller bodies (the
+///   `cp_parity.py` Auth cases) is unchanged.
+async fn read_request_body(
+    app: &App,
+    route: Option<&Route>,
+    authorization: Option<&str>,
+    body: &mut Body,
+) -> Result<Vec<u8>, Reply> {
+    let Some(route) = route else {
+        return match read_body(body, Vec::new(), UNMATCHED_BODY_BYTES).await {
+            BodyRead::Failed => Err(too_large()),
+            _ => Err(Reply::not_found()),
+        };
+    };
+    if auth::check(&app.config.auth, route.tier, authorization, "").is_none() {
+        return match read_body(body, Vec::new(), MAX_BODY_BYTES).await {
+            BodyRead::Done(bytes) => Ok(bytes),
+            BodyRead::Over(_) | BodyRead::Failed => Err(too_large()),
+        };
+    }
+    let prefix = match read_body(body, Vec::new(), TOKEN_SCAN_BYTES).await {
+        // dispatch makes the auth decision on the whole body.
+        BodyRead::Done(bytes) => return Ok(bytes),
+        BodyRead::Failed => return Err(too_large()),
+        BodyRead::Over(prefix) => prefix,
+    };
+    let head = crate::llama::c_string(&prefix);
+    if head.len() == prefix.len()
+        || auth::check(
+            &app.config.auth,
+            route.tier,
+            authorization,
+            &String::from_utf8_lossy(head),
+        )
+        .is_some()
+    {
+        return Err(auth::unauthorized());
+    }
+    match read_body(body, prefix, MAX_BODY_BYTES).await {
+        BodyRead::Done(bytes) => Ok(bytes),
+        BodyRead::Over(_) | BodyRead::Failed => Err(too_large()),
+    }
+}
+
 /// Axum fallback: adapt a hyper request to the release request model.
 pub async fn entry(app: Arc<App>, request: Request<Body>) -> Response<Body> {
     let method = request.method().as_str().to_owned();
@@ -371,22 +474,25 @@ pub async fn entry(app: Arc<App>, request: Request<Body>) -> Response<Body> {
         .headers()
         .get("authorization")
         .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned());
-    let reply = match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
-        Ok(bytes) => {
+    let route = find_route(&method, &path);
+    let mut body = request.into_body();
+    let reply = match read_request_body(&app, route, authorization.as_deref(), &mut body).await {
+        Ok(mut bytes) => {
             // `parse_request` turns the body into a Hemlock string, which
             // ends at the first NUL byte: every route sees only the bytes
             // before it (rust-cp difference 11, matched).
-            let bytes = crate::llama::c_string(&bytes);
+            let kept = crate::llama::c_string(&bytes).len();
+            bytes.truncate(kept);
             let req = Req {
                 method,
                 path,
                 authorization,
-                body: String::from_utf8_lossy(bytes).into_owned(),
-                raw: bytes.to_vec(),
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+                raw: bytes,
             };
             dispatch(&app, &req).await
         }
-        Err(_) => Reply::json(413, r#"{"error":"request body too large or unreadable"}"#),
+        Err(reply) => reply,
     };
     into_response(reply)
 }
@@ -536,5 +642,199 @@ mod tests {
         for (path, _, _) in crate::dashboard::STATIC {
             assert_eq!(find_route("GET", path).unwrap().handler, Page, "{path}");
         }
+    }
+
+    /// A request body that yields `chunks`, then either ends or stays
+    /// pending forever (a client that stopped sending).
+    struct Drip {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+        ends: bool,
+    }
+
+    impl http_body::Body for Drip {
+        type Data = axum::body::Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            match self.chunks.pop_front() {
+                Some(chunk) => {
+                    std::task::Poll::Ready(Some(Ok(http_body::Frame::data(chunk.into()))))
+                }
+                None if self.ends => std::task::Poll::Ready(None),
+                None => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    fn secret_app() -> Arc<App> {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let config = crate::config::Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_dir: None,
+            stale_node_seconds: 90,
+            measure_min_uptime_s: 45,
+            auth: crate::config::AuthConfig {
+                shared_secret: "s3cret".into(),
+                protect_read: false,
+                protect_inference: false,
+            },
+            curl_search_path: None,
+        };
+        App::new(config, db)
+    }
+
+    /// `entry` for one request; None when it is still waiting after 5 s.
+    async fn answer(
+        app: &Arc<App>,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        chunks: Vec<Vec<u8>>,
+        ends: bool,
+    ) -> Option<(u16, String)> {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let body = Body::new(Drip {
+            chunks: chunks.into(),
+            ends,
+        });
+        let request = builder.body(body).unwrap();
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), entry(Arc::clone(app), request))
+                .await
+                .ok()?;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        Some((status, String::from_utf8(bytes.to_vec()).unwrap()))
+    }
+
+    use std::time::Duration;
+
+    /// Review r31 M3: route and header auth are decided before the body.
+    #[tokio::test]
+    async fn route_and_auth_are_decided_before_the_body_is_read() {
+        let app = secret_app();
+        let unauthorized = (401, r#"{"error":"unauthorized"}"#.to_owned());
+        let stalled = vec![vec![b'{'; 1024]];
+        assert_eq!(
+            answer(&app, "POST", "/x", None, stalled.clone(), true)
+                .await
+                .map(|r| r.0),
+            Some(404)
+        );
+        // An unmatched route stops reading at 64 KiB and answers 404 (not
+        // 413) even though the client never finishes its body.
+        let big = vec![vec![b'x'; UNMATCHED_BODY_BYTES + 1]];
+        assert_eq!(
+            answer(&app, "POST", "/x", None, big, false)
+                .await
+                .map(|r| r.0),
+            Some(404)
+        );
+        // An authorized client's body is still awaited (no early answer).
+        assert_eq!(
+            answer(
+                &app,
+                "POST",
+                "/register",
+                Some("s3cret"),
+                stalled.clone(),
+                false
+            )
+            .await,
+            None
+        );
+        // A protected route without a passing bearer may still be admitted
+        // by `_auth_token` (the release accepts it), so its body is awaited
+        // too, but only up to TOKEN_SCAN_BYTES (see the next test).
+        assert_eq!(
+            answer(
+                &app,
+                "POST",
+                "/register",
+                Some("wrong"),
+                stalled.clone(),
+                false
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            answer(&app, "POST", "/register", None, vec![], true).await,
+            Some(unauthorized)
+        );
+        // Open tiers read the body as before.
+        assert_eq!(
+            answer(&app, "GET", "/healthz", None, vec![], true)
+                .await
+                .map(|r| r.0),
+            Some(200)
+        );
+    }
+
+    /// The `_auth_token` fallback keeps the release semantics around the
+    /// token scan cap.
+    #[tokio::test]
+    async fn body_token_fallback_around_the_scan_cap() {
+        let app = secret_app();
+        let reg = br#"{"node_id":"n","hostname":"h","_auth_token":"s3cret"}"#.to_vec();
+        // A small body authenticates by token.
+        assert_eq!(
+            answer(&app, "POST", "/register", None, vec![reg.clone()], true)
+                .await
+                .map(|r| r.0),
+            Some(200)
+        );
+        // Bytes after a NUL are not part of the body: a token before it
+        // still admits a body far past the scan cap (read on to 32 MiB).
+        let tail = vec![b'x'; TOKEN_SCAN_BYTES + 10];
+        let chunks = vec![reg.clone(), vec![0], tail.clone()];
+        assert_eq!(
+            answer(&app, "POST", "/register", None, chunks, true)
+                .await
+                .map(|r| r.0),
+            Some(200)
+        );
+        // Past 32 MiB in total it is the 413, as before.
+        let chunks = vec![reg.clone(), vec![0], vec![b'x'; MAX_BODY_BYTES]];
+        assert_eq!(
+            answer(&app, "POST", "/register", None, chunks, true)
+                .await
+                .map(|r| r.0),
+            Some(413)
+        );
+        // Without a NUL in the first 4 MiB + 1 bytes the body has at least
+        // BODY_TOKEN_LIMIT characters: 401 at the cap, the rest unread.
+        let mut long = reg[..reg.len() - 1].to_vec();
+        long.extend_from_slice(br#","pad":""#);
+        long.resize(TOKEN_SCAN_BYTES + 1, b'p');
+        assert_eq!(
+            answer(&app, "POST", "/register", None, vec![long], false)
+                .await
+                .map(|r| r.0),
+            Some(401)
+        );
+        // Just under the character limit the token is honoured (multi-byte
+        // characters: 3 bytes each, so this is more than 1 MiB of bytes).
+        let mut wide = reg[..reg.len() - 1].to_vec();
+        wide.extend_from_slice(br#","pad":""#);
+        let room = auth::BODY_TOKEN_LIMIT - 1 - wide.len() - 2;
+        wide.extend("\u{20ac}".repeat(room).as_bytes());
+        wide.extend_from_slice(br#""}"#);
+        assert!(wide.len() > auth::BODY_TOKEN_LIMIT);
+        assert_eq!(
+            answer(&app, "POST", "/register", None, vec![wide], true)
+                .await
+                .map(|r| r.0),
+            Some(200)
+        );
     }
 }
