@@ -4950,6 +4950,40 @@ def self_signed(directory):
     return cert, key, context
 
 
+def openssl(directory, *args):
+    subprocess.run(["/usr/bin/openssl", *args], check=True, capture_output=True, cwd=directory,
+                   env={"PATH": "/usr/bin:/bin", "HOME": str(directory)})
+
+
+def signed_leaf(directory, *, self_signed_leaf=False):
+    """Throwaway TLS material for a loopback agent: (trust bundle, server
+    context). Default: a CA (CA:TRUE, keyCertSign) issuing a CA:FALSE
+    serverAuth leaf for IP 127.0.0.1; the bundle is the CA. With
+    `self_signed_leaf`, the leaf signs itself (CA:FALSE, same extensions)
+    and is its own bundle."""
+    import ssl
+    directory.mkdir(mode=0o700, exist_ok=True)
+    (directory / "leaf.ext").write_text(
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n")
+    openssl(directory, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem",
+            "-out", "leaf.csr", "-subj", "/CN=127.0.0.1")
+    if self_signed_leaf:
+        openssl(directory, "x509", "-req", "-in", "leaf.csr", "-signkey", "key.pem", "-days", "1",
+                "-set_serial", "7", "-extfile", "leaf.ext", "-out", "cert.pem")
+        bundle = directory / "cert.pem"
+    else:
+        openssl(directory, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key",
+                "-out", "ca.pem", "-days", "1", "-subj", "/CN=witchgrid-parity-ca",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+        openssl(directory, "x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+                "-days", "1", "-set_serial", "7", "-extfile", "leaf.ext", "-out", "cert.pem")
+        bundle = directory / "ca.pem"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
+    return bundle, context
+
+
 class AgentTransport(unittest.TestCase):
     """How the CP carries the shared secret to agents (v0.9.7 `curl_auth.cfg`
     for its curl fan-outs) and what it does with `https://` agent URLs."""
@@ -5009,11 +5043,17 @@ class AgentTransport(unittest.TestCase):
                     # rust-cp/PARITY.md difference 7).
                     self.assertFalse(step["exists"], (engine, step))
 
-    def https_fleet(self, l, *, trust):
-        cert, _, context = self_signed(l.root / "tls")
+    def https_fleet(self, l, *, trust, fixture="self-signed", variables=("SSL_CERT_FILE", "CURL_CA_BUNDLE")):
+        """`fixture`: "self-signed" (openssl req -x509: CA:TRUE, used
+        directly as the server certificate), "ca" (CA + CA:FALSE leaf) or
+        "self-signed-leaf" (CA:FALSE leaf signing itself)."""
+        if fixture == "self-signed":
+            cert, _, context = self_signed(l.root / "tls")
+        else:
+            cert, context = signed_leaf(l.root / "tls", self_signed_leaf=fixture == "self-signed-leaf")
         env = {"WITCHGRID_SHARED_SECRET": SECRET}
         if trust:  # OpenSSL (libwebsockets) and curl both honor these
-            env.update(SSL_CERT_FILE=str(cert), CURL_CA_BUNDLE=str(cert))
+            env.update({name: str(cert) for name in variables})
         l.start(**env)
         agent = l.fake("tls-agent", tls=context)
         agent.set("/services", 200, [{"id": "s1", "profile": "chat", "alive": True, "port": 4444}])
@@ -5032,7 +5072,7 @@ class AgentTransport(unittest.TestCase):
     def test_https_agent_with_an_untrusted_certificate(self):
         """Self-signed and not trusted: v0.9.7 verifies certificates (curl
         and libwebsockets), so the agent is registered but unreachable;
-        the Rust CP has no TLS client, so the outcome is identical."""
+        the Rust CP verifies too (rustls), so the outcome is identical."""
         transcripts = {}
         for engine in ENGINES:
             with lab(engine) as l:
@@ -5046,14 +5086,17 @@ class AgentTransport(unittest.TestCase):
         self.assertEqual(steps[-1], {"agent_requests": []})
 
     def test_https_agent_with_a_trusted_certificate(self):
-        """Trusted through SSL_CERT_FILE/CURL_CA_BUNDLE: v0.9.7 reaches the
-        agent for GETs (fan-out, capabilities, resolve, readiness lookup)
-        but its libwebsockets POST (stop) still fails with 502. The Rust CP
-        reaches no https agent (difference 3: no TLS crate in Cargo.lock)."""
+        """A CA-issued leaf, the CA trusted through SSL_CERT_FILE and
+        CURL_CA_BUNDLE: v0.9.7 reaches the agent with the bearer for GETs
+        (fan-out, /api/state, capabilities, resolve, readiness lookup) and
+        the Rust CP's GET transcript is identical. The release's
+        libwebsockets POST (stop) fails with 502 and never arrives; the
+        Rust CP's stop reaches the agent with the bearer and returns its
+        answer (decided deviation, rust-cp/PARITY.md difference 3)."""
         transcripts = {}
         for engine in ENGINES:
             with lab(engine) as l:
-                transcripts[engine] = strip_reason(self.https_fleet(l, trust=True))
+                transcripts[engine] = strip_reason(self.https_fleet(l, trust=True, fixture="ca"))
         print(json.dumps(transcripts, sort_keys=True), flush=True)
         hemlock, rust = transcripts["hemlock"], transcripts["rust"]
         auth = f"Bearer {SECRET}"
@@ -5065,13 +5108,93 @@ class AgentTransport(unittest.TestCase):
         self.assertEqual(hemlock[-2]["status"], 502)
         self.assertTrue(hemlock[-1]["agent_requests"])
         self.assertEqual({(m, a) for m, _, a in hemlock[-1]["agent_requests"]}, {("GET", auth)})
-        # Rust: registered and listed like the release, never reached.
-        self.assertEqual(rust[:2], hemlock[:2])
+        # Rust: every step before the stop is the release's, byte for byte,
+        # and the same GETs reach the agent with the bearer.
+        self.assertEqual(rust[:-2], hemlock[:-2])
+        gets = [r for r in rust[-1]["agent_requests"] if r[0] == "GET"]
+        self.assertEqual(sorted(gets), sorted(hemlock[-1]["agent_requests"]))
+        # Deviation: the Rust stop arrives (once, with the bearer) and the
+        # agent's answer is returned.
+        self.assertEqual([r for r in rust[-1]["agent_requests"] if r[0] != "GET"],
+                         [("POST", "/services/stop", auth)])
+        self.assertEqual((rust[-2]["status"], rust[-2]["body"]), (200, {"found": True}))
+
+    def test_https_trust_variables_one_at_a_time(self):
+        """Only one of CURL_CA_BUNDLE / SSL_CERT_FILE set. The Rust CP
+        builds one trust store from the first existing of CURL_CA_BUNDLE,
+        SSL_CERT_FILE, then the system bundle, so either variable trusts
+        the CA for every call."""
+        seen = {}
+        for variable in ("CURL_CA_BUNDLE", "SSL_CERT_FILE"):
+            for engine in ENGINES:
+                with lab(engine) as l:
+                    steps = strip_reason(self.https_fleet(l, trust=True, fixture="ca", variables=(variable,)))
+                    seen[(variable, engine)] = steps
+        print(json.dumps({f"{v}/{e}": t for (v, e), t in seen.items()}, sort_keys=True), flush=True)
+        auth = f"Bearer {SECRET}"
+        for variable in ("CURL_CA_BUNDLE", "SSL_CERT_FILE"):
+            rust = seen[(variable, "rust")]
+            self.assertNotIn("x-witchgrid-unreachable", rust[2]["headers"], variable)
+            self.assertEqual(rust[4]["body"], {"tls": {"llama_server": {}}}, variable)
+            self.assertEqual(rust[5]["status"], 200, variable)
+            self.assertEqual(rust[-2]["status"], 200, variable)
+            self.assertEqual({(m, a) for m, _, a in rust[-1]["agent_requests"]},
+                             {("GET", auth), ("POST", auth)}, variable)
+        # v0.9.7 with SSL_CERT_FILE alone: curl and OpenSSL both trust the
+        # CA, so every GET matches the Rust CP's (the stop deviates as above).
+        hemlock, rust = seen[("SSL_CERT_FILE", "hemlock")], seen[("SSL_CERT_FILE", "rust")]
+        self.assertEqual(rust[:-2], hemlock[:-2])
+        self.assertEqual(hemlock[-2]["status"], 502)
+        self.assertEqual(sorted(r for r in rust[-1]["agent_requests"] if r[0] == "GET"),
+                         sorted(hemlock[-1]["agent_requests"]))
+        # v0.9.7 with CURL_CA_BUNDLE alone: only its curl GETs (fan-out,
+        # /api/state) trust the CA; the libwebsockets capabilities GET
+        # never arrives. The Rust CP's single trust store reaches it too
+        # (decided deviation, rust-cp/PARITY.md difference 3).
+        hemlock, rust = seen[("CURL_CA_BUNDLE", "hemlock")], seen[("CURL_CA_BUNDLE", "rust")]
+        self.assertNotIn("x-witchgrid-unreachable", hemlock[2]["headers"])
+        self.assertEqual(hemlock[4]["body"], {})
+        self.assertEqual({(m, p, a) for m, p, a in hemlock[-1]["agent_requests"]}, {("GET", "/services", auth)})
+        self.assertEqual(hemlock[-2]["status"], 502)
+        self.assertEqual(rust[:4], hemlock[:4])
+        self.assertEqual(rust[5:-2], hemlock[5:-2])
+
+    def test_https_agent_with_a_trusted_self_signed_certificate(self):
+        """Self-signed certificates, trusted through SSL_CERT_FILE and
+        CURL_CA_BUNDLE. `openssl req -x509` marks its certificate CA:TRUE;
+        v0.9.7 (OpenSSL, curl) accepts it as the server's own certificate,
+        rustls/webpki rejects a CA certificate used as an end entity, so the
+        Rust CP finds the agent unreachable exactly as if it were untrusted
+        (decided deviation, rust-cp/PARITY.md difference 3). A self-signed
+        CA:FALSE leaf is accepted by both."""
+        transcripts = {}
+        for fixture in ("self-signed", "self-signed-leaf"):
+            for engine in ENGINES:
+                with lab(engine) as l:
+                    transcripts[f"{fixture}/{engine}"] = strip_reason(
+                        self.https_fleet(l, trust=True, fixture=fixture))
+        print(json.dumps(transcripts, sort_keys=True), flush=True)
+        auth = f"Bearer {SECRET}"
+        hemlock, rust = transcripts["self-signed/hemlock"], transcripts["self-signed/rust"]
+        # The release reaches the agent for GETs, as with a CA-issued leaf.
+        self.assertNotIn("x-witchgrid-unreachable", hemlock[2]["headers"])
+        self.assertEqual(hemlock[4]["body"], {"tls": {"llama_server": {}}})
+        self.assertEqual({(m, a) for m, _, a in hemlock[-1]["agent_requests"]}, {("GET", auth)})
+        # Rust: the untrusted transcript, nothing reaches the agent.
+        with lab("rust") as l:
+            untrusted = strip_reason(self.https_fleet(l, trust=False))
+        self.assertEqual(rust, untrusted)
         self.assertEqual(rust[2]["headers"].get("x-witchgrid-unreachable"), "tls")
-        self.assertEqual(rust[4]["body"], {})
-        self.assertEqual(rust[5]["status"], 404)
-        self.assertEqual(rust[-2]["status"], 502)
         self.assertEqual(rust[-1], {"agent_requests": []})
+        # A self-signed CA:FALSE leaf: GETs identical, the stop deviates as
+        # in test_https_agent_with_a_trusted_certificate.
+        hemlock, rust = transcripts["self-signed-leaf/hemlock"], transcripts["self-signed-leaf/rust"]
+        self.assertNotIn("x-witchgrid-unreachable", hemlock[2]["headers"])
+        self.assertEqual(rust[:-2], hemlock[:-2])
+        self.assertEqual(hemlock[-2]["status"], 502)
+        self.assertEqual((rust[-2]["status"], rust[-2]["body"]), (200, {"found": True}))
+        self.assertEqual(sorted(r for r in rust[-1]["agent_requests"] if r[0] == "GET"),
+                         sorted(hemlock[-1]["agent_requests"]))
 
 
 if __name__ == "__main__":

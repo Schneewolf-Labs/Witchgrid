@@ -4,14 +4,28 @@
 //! `/services` fan-out and libwebsockets (`cp_post_json`, 60 s; `get`, 5 s)
 //! for stop and readiness. Requests here are `Connection: close`, carry a
 //! Content-Length body, accept Content-Length, chunked or close-delimited
-//! responses, and never follow redirects. Only `http://` URLs are
-//! supported; the release topology uses plain HTTP on the LAN.
+//! responses, and never follow redirects.
+//!
+//! `https://` URLs go over rustls (ring provider) with certificate and
+//! hostname verification always on, trusting `$CURL_CA_BUNDLE`, else
+//! `$SSL_CERT_FILE`, else (only when neither is set) the system bundle; a
+//! configured bundle that cannot be loaded fails closed
+//! (rust-cp/PARITY.md difference 3).
 
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::ClientConfig;
+use rustls::RootCertStore;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, ServerName};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
 
 /// Upper bound on a buffered response. Agent listings are small.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -45,6 +59,7 @@ pub const PROBE: Timeouts = Timeouts {
 };
 
 struct Target {
+    tls: bool,
     host: String,
     port: u16,
     authority: String,
@@ -52,9 +67,14 @@ struct Target {
 }
 
 fn parse_url(url: &str) -> Result<Target, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| "Invalid URL format".to_owned())?;
+    let (tls, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else {
+        return Err("Invalid URL format".to_owned());
+    };
+    let default_port = if tls { 443 } else { 80 };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
     let mut path = rest[end..].split('#').next().unwrap_or("").to_owned();
@@ -70,7 +90,7 @@ fn parse_url(url: &str) -> Result<Target, String> {
             .ok_or_else(|| "Invalid URL format".to_owned())?;
         let port = match after.strip_prefix(':') {
             Some(p) => p.parse().map_err(|_| "Invalid URL format".to_owned())?,
-            None if after.is_empty() => 80,
+            None if after.is_empty() => default_port,
             None => return Err("Invalid URL format".to_owned()),
         };
         (host.to_owned(), port)
@@ -80,18 +100,166 @@ fn parse_url(url: &str) -> Result<Target, String> {
                 host.to_owned(),
                 p.parse().map_err(|_| "Invalid URL format".to_owned())?,
             ),
-            None => (hostport.to_owned(), 80),
+            None => (hostport.to_owned(), default_port),
         }
     };
     if host.is_empty() || path.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return Err("Invalid URL format".to_owned());
     }
     Ok(Target {
+        tls,
         host,
         port,
         authority: hostport.to_owned(),
         path,
     })
+}
+
+/// Bundles curl and OpenSSL fall back to when no variable names one
+/// (Debian/Ubuntu/Arch, then Fedora/RHEL).
+const SYSTEM_BUNDLES: [&str; 2] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+];
+
+/// The CA bundle to trust: `$CURL_CA_BUNDLE` if set non-empty, else
+/// `$SSL_CERT_FILE` if set non-empty, else the first existing system
+/// bundle. A configured variable fails closed: its file is used even when
+/// missing (loading it then fails, naming the file), never replaced by a
+/// system bundle, as curl (error 77) and OpenSSL (no roots) do.
+fn pick_bundle(
+    env: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    if let Some(configured) = ["CURL_CA_BUNDLE", "SSL_CERT_FILE"]
+        .iter()
+        .find_map(|name| env(name).filter(|v| !v.is_empty()))
+    {
+        return Ok(PathBuf::from(configured));
+    }
+    SYSTEM_BUNDLES
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| exists(path))
+        .ok_or_else(|| "no CA bundle found".to_owned())
+}
+
+/// Every certificate in a PEM bundle as a trust root. A missing,
+/// unreadable or certificate-less file is an error.
+fn load_roots(path: &Path) -> Result<RootCertStore, String> {
+    let shown = path.display();
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|e| format!("CA bundle {shown}: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("CA bundle {shown}: {e}"))?;
+    let mut roots = RootCertStore::empty();
+    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(format!("CA bundle {shown}: no usable certificates"));
+    }
+    Ok(roots)
+}
+
+fn build_tls_config(bundle: Result<PathBuf, String>) -> Result<Arc<ClientConfig>, String> {
+    let path = bundle?;
+    let roots = load_roots(&path)?;
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS setup: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// The process-wide TLS client configuration, built on first use.
+fn tls_config() -> Result<Arc<ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            build_tls_config(pick_bundle(
+                |name| std::env::var(name).ok(),
+                |path| path.is_file(),
+            ))
+        })
+        .clone()
+}
+
+/// A TLS session (a tokio-rustls `TlsStream` in production, a scripted stream in tests).
+trait TlsIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> TlsIo for T {}
+
+/// A connection to an agent or workload: plain TCP or TLS over TCP.
+enum Conn {
+    Plain(TcpStream),
+    Tls(Box<dyn TlsIo>),
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Conn::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Conn::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Conn::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Conn::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Conn::Plain(s) => Pin::new(s).poll_flush(cx),
+            Conn::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Conn::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Conn::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Connect to `target`, completing the TLS handshake for `https://`.
+/// Callers bound the whole thing with their connect/total timeouts.
+async fn connect(target: &Target) -> Result<Conn, String> {
+    let tcp = TcpStream::connect((target.host.as_str(), target.port))
+        .await
+        .map_err(|e| format!("connect failed: {e}"))?;
+    if !target.tls {
+        return Ok(Conn::Plain(tcp));
+    }
+    let config = tls_config()?;
+    let name = ServerName::try_from(target.host.clone())
+        .map_err(|e| format!("invalid TLS server name: {e}"))?;
+    let stream = TlsConnector::from(config)
+        .connect(name, tcp)
+        .await
+        .map_err(|e| format!("TLS handshake failed: {e}"))?;
+    Ok(Conn::Tls(Box::new(stream)))
+}
+
+/// A TLS peer that closes without `close_notify` makes tokio-rustls report
+/// `UnexpectedEof`. That is never a clean end of stream: a close-delimited
+/// body cut that way is a failed (truncated) response. Plain TCP never
+/// reports `UnexpectedEof`.
+fn tls_truncation(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::UnexpectedEof
 }
 
 pub async fn request(
@@ -103,13 +271,9 @@ pub async fn request(
 ) -> Result<Response, String> {
     let target = parse_url(url)?;
     timeout(timeouts.total, async {
-        let stream = timeout(
-            timeouts.connect,
-            TcpStream::connect((target.host.as_str(), target.port)),
-        )
-        .await
-        .map_err(|_| "connect timed out".to_owned())?
-        .map_err(|e| format!("connect failed: {e}"))?;
+        let stream = timeout(timeouts.connect, connect(&target))
+            .await
+            .map_err(|_| "connect timed out".to_owned())??;
         exchange(stream, method, &target, headers, body).await
     })
     .await
@@ -117,7 +281,7 @@ pub async fn request(
 }
 
 async fn exchange(
-    mut stream: TcpStream,
+    mut stream: Conn,
     method: &str,
     target: &Target,
     headers: &[(&str, &str)],
@@ -147,6 +311,10 @@ async fn exchange(
             .await
             .map_err(|e| format!("write failed: {e}"))?;
     }
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("write failed: {e}"))?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
@@ -280,7 +448,7 @@ enum Framing {
 /// read incrementally.
 pub struct Upstream {
     pub status: u16,
-    stream: TcpStream,
+    stream: Conn,
     buffer: Vec<u8>,
     framing: Framing,
 }
@@ -311,16 +479,28 @@ async fn open_exchange(
     body: &[u8],
     method: &str,
 ) -> Result<Upstream, OpenError> {
+    let stream = connect(&target).await.map_err(OpenError)?;
+    open_on(stream, head, body, method).await
+}
+
+/// Send the request on a connected `stream` and read the response headers.
+async fn open_on(
+    mut stream: Conn,
+    head: &str,
+    body: &[u8],
+    method: &str,
+) -> Result<Upstream, OpenError> {
     let fail = |what: &str| OpenError(what.to_owned());
-    let mut stream = TcpStream::connect((target.host.as_str(), target.port))
-        .await
-        .map_err(|e| OpenError(format!("connect failed: {e}")))?;
     let mut request = Vec::with_capacity(head.len() + 2 + body.len());
     request.extend_from_slice(head.as_bytes());
     request.extend_from_slice(b"\r\n");
     request.extend_from_slice(body);
     stream
         .write_all(&request)
+        .await
+        .map_err(|e| OpenError(format!("write failed: {e}")))?;
+    stream
+        .flush()
         .await
         .map_err(|e| OpenError(format!("write failed: {e}")))?;
     let mut buffer = Vec::new();
@@ -412,6 +592,10 @@ impl Upstream {
             let mut chunk = [0u8; 16 * 1024];
             let n = match timeout(idle, self.stream.read(&mut chunk)).await {
                 Err(_) => return Err(BodyEnd::Idle),
+                Ok(Err(e)) if tls_truncation(&e) => {
+                    self.framing = Framing::Done;
+                    return Err(BodyEnd::Truncated);
+                }
                 Ok(Err(_)) | Ok(Ok(0)) => {
                     // Close-delimited bodies end here; anything else was cut.
                     let end = if self.framing == Framing::Close {
@@ -565,8 +749,221 @@ mod tests {
             ("::1", 9, "/x?y")
         );
         assert!(parse_url("/services").is_err());
-        assert!(parse_url("https://h/services").is_err());
+        assert!(parse_url("ftp://h/services").is_err());
         assert!(parse_url("http://h:notaport/").is_err());
+        assert!(!parse_url("http://h/").unwrap().tls);
+    }
+
+    #[test]
+    fn https_url_parsing() {
+        let t = parse_url("https://agent.lan/services").unwrap();
+        assert!(t.tls);
+        assert_eq!(
+            (
+                t.host.as_str(),
+                t.port,
+                t.authority.as_str(),
+                t.path.as_str()
+            ),
+            ("agent.lan", 443, "agent.lan", "/services")
+        );
+        let t = parse_url("https://127.0.0.1:8766").unwrap();
+        assert_eq!(
+            (t.tls, t.host.as_str(), t.port, t.path.as_str()),
+            (true, "127.0.0.1", 8766, "/")
+        );
+        let t = parse_url("https://[::1]/x").unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("::1", 443));
+        assert!(parse_url("https://h:notaport/").is_err());
+        assert!(parse_url("https:///x").is_err());
+        assert!(parse_url("HTTPS://h/").is_err());
+    }
+
+    const TEST_ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBkjCCATmgAwIBAgIUCny949WvDuhYC9sxXgtZy/yy4jcwCgYIKoZIzj0EAwIw
+HjEcMBoGA1UEAwwTd2l0Y2hncmlkLXRlc3Qtcm9vdDAgFw0yNjEyMjEwNjUxNDFa
+GA8yMTI2MTEyNzA2NTE0MVowHjEcMBoGA1UEAwwTd2l0Y2hncmlkLXRlc3Qtcm9v
+dDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABHay2wTqL2UundeR+tieWGnK6bcJ
+tbGW+pg2IeKEb+6As7SbJaNXwD9NOsbAI8GSOz2hdJa3tj/mt2T6m9i2eaOjUzBR
+MB0GA1UdDgQWBBTwlhMXsXrUxVyyorEO/00Dka+PYDAfBgNVHSMEGDAWgBTwlhMX
+sXrUxVyyorEO/00Dka+PYDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cA
+MEQCIC4q0rN53MhxLalrlL2kx0tKEnH6pNsMvaWX8A9JZwk1AiANwpFRyL4xz08c
+bqtg6MtvYW2Vs38AqtVy9y4HakqDOA==
+-----END CERTIFICATE-----
+";
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wg-client-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn trust_roots_from_pem_files() {
+        let dir = temp_dir("roots");
+        let good = dir.join("good.pem");
+        std::fs::write(&good, format!("comment line\n{TEST_ROOT}\n{TEST_ROOT}")).unwrap();
+        assert_eq!(load_roots(&good).unwrap().len(), 2);
+        assert!(build_tls_config(Ok(good)).is_ok());
+
+        let missing = dir.join("missing.pem");
+        assert!(load_roots(&missing).unwrap_err().contains("missing.pem"));
+        let garbage = dir.join("garbage.pem");
+        std::fs::write(&garbage, b"\x00\xffnot a certificate\n").unwrap();
+        assert!(load_roots(&garbage).is_err());
+        let empty = dir.join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(load_roots(&empty).is_err());
+        let corrupt = dir.join("corrupt.pem");
+        std::fs::write(
+            &corrupt,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(load_roots(&corrupt).is_err());
+        let truncated = dir.join("truncated.pem");
+        std::fs::write(&truncated, &TEST_ROOT[..200]).unwrap();
+        assert!(load_roots(&truncated).is_err());
+        assert!(load_roots(&dir).is_err());
+
+        assert_eq!(
+            build_tls_config(Err("no CA bundle found".to_owned())).unwrap_err(),
+            "no CA bundle found".to_owned()
+        );
+        assert!(build_tls_config(Ok(garbage)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_choice_follows_curl_then_openssl_then_system() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let all = |_: &Path| true;
+        let both = &[("CURL_CA_BUNDLE", "/c.pem"), ("SSL_CERT_FILE", "/s.pem")];
+        assert_eq!(pick_bundle(env(both), all), Ok("/c.pem".into()));
+        let only_ssl = &[("SSL_CERT_FILE", "/s.pem")];
+        assert_eq!(pick_bundle(env(only_ssl), all), Ok("/s.pem".into()));
+        let empty_curl = &[("CURL_CA_BUNDLE", ""), ("SSL_CERT_FILE", "/s.pem")];
+        assert_eq!(pick_bundle(env(empty_curl), all), Ok("/s.pem".into()));
+        assert_eq!(
+            pick_bundle(env(&[]), all),
+            Ok("/etc/ssl/certs/ca-certificates.crt".into())
+        );
+        let rhel = |p: &Path| p == Path::new("/etc/pki/tls/certs/ca-bundle.crt");
+        assert_eq!(
+            pick_bundle(env(&[("CURL_CA_BUNDLE", "")]), rhel),
+            Ok("/etc/pki/tls/certs/ca-bundle.crt".into())
+        );
+        assert_eq!(
+            pick_bundle(env(&[]), |_| false),
+            Err("no CA bundle found".to_owned())
+        );
+        // Fail closed: a configured but missing file is still the choice,
+        // never replaced by $SSL_CERT_FILE or a system bundle.
+        let only_system = |p: &Path| p.starts_with("/etc");
+        assert_eq!(pick_bundle(env(both), only_system), Ok("/c.pem".into()));
+        assert_eq!(pick_bundle(env(only_ssl), only_system), Ok("/s.pem".into()));
+        let dir = temp_dir("failclosed");
+        let missing = dir.join("absent.pem");
+        let named = missing.to_string_lossy().into_owned();
+        let error = build_tls_config(pick_bundle(
+            |name: &str| (name == "CURL_CA_BUNDLE").then(|| named.clone()),
+            |p: &Path| p.is_file(),
+        ))
+        .unwrap_err();
+        assert!(error.contains("absent.pem"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A stream that yields scripted reads (bytes or errors), then EOF,
+    /// and swallows writes: stands in for a TLS session.
+    struct Scripted(std::collections::VecDeque<std::io::Result<Vec<u8>>>);
+
+    impl AsyncRead for Scripted {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            match self.get_mut().0.pop_front() {
+                Some(Ok(bytes)) => {
+                    buf.put_slice(&bytes);
+                    Poll::Ready(Ok(()))
+                }
+                Some(Err(e)) => Poll::Ready(Err(e)),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    impl AsyncWrite for Scripted {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A TLS session sending a close-delimited response, then either a
+    /// clean end (`close_notify`: EOF) or an abrupt one (tokio-rustls
+    /// reports `UnexpectedEof`).
+    fn tls_close_delimited(clean: bool) -> Conn {
+        let mut reads = std::collections::VecDeque::new();
+        reads.push_back(Ok(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npart".to_vec()
+        ));
+        if !clean {
+            reads.push_back(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "peer closed connection without sending TLS close_notify",
+            )));
+        }
+        Conn::Tls(Box::new(Scripted(reads)))
+    }
+
+    #[tokio::test]
+    async fn tls_eof_without_close_notify_truncates_close_delimited_bodies() {
+        let target = parse_url("https://127.0.0.1/x").unwrap();
+        let ok = exchange(tls_close_delimited(true), "GET", &target, &[], None).await;
+        assert_eq!(
+            ok,
+            Ok(Response {
+                status: 200,
+                body: "part".into()
+            })
+        );
+        let cut = exchange(tls_close_delimited(false), "GET", &target, &[], None).await;
+        assert!(cut.unwrap_err().starts_with("read failed:"));
+
+        let idle = Duration::from_secs(5);
+        let mut clean = open_on(tls_close_delimited(true), "GET /x HTTP/1.1\r\n", b"", "GET")
+            .await
+            .unwrap();
+        assert_eq!(clean.next_chunk(idle).await, Ok(b"part".to_vec()));
+        assert_eq!(clean.next_chunk(idle).await, Err(BodyEnd::Complete));
+        let mut abrupt = open_on(
+            tls_close_delimited(false),
+            "GET /x HTTP/1.1\r\n",
+            b"",
+            "GET",
+        )
+        .await
+        .unwrap();
+        assert_eq!(abrupt.next_chunk(idle).await, Ok(b"part".to_vec()));
+        assert_eq!(abrupt.next_chunk(idle).await, Err(BodyEnd::Truncated));
     }
 
     #[test]
