@@ -743,7 +743,20 @@ fn hf_download_argv_errors_and_moves() {
 // ── https peers ──────────────────────────────────────────────────────────
 
 /// Throwaway TLS material from the openssl CLI, generated per test run.
+/// Throwaway certificates from `/usr/bin/openssl`. Every extension a
+/// certificate claims is written explicitly and `openssl` runs against a
+/// minimal config (`OPENSSL.CNF`), so the result does not depend on the
+/// host's `openssl.cnf`: OpenSSL's stock Linux config adds
+/// `basicConstraints=CA:TRUE` to `req -x509` certificates through
+/// `x509_extensions = v3_ca`, while macOS's `/usr/bin/openssl` (LibreSSL)
+/// config adds no extensions, which once left the "CA:TRUE leaf" case
+/// without basicConstraints and so trusted on macOS. Each certificate's
+/// basicConstraints is checked after it is made.
 struct Pki(PathBuf);
+
+/// No `x509_extensions`/`req_extensions`: nothing beyond `-addext` /
+/// `-extfile`. `distinguished_name` is required by `req`; `-subj` fills it.
+const OPENSSL_CNF: &str = "[ req ]\ndistinguished_name = req_dn\n[ req_dn ]\n";
 
 impl Pki {
     fn new(label: &str) -> Self {
@@ -753,6 +766,7 @@ impl Pki {
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("openssl.cnf"), OPENSSL_CNF).unwrap();
         let pki = Self(root);
         pki.openssl(&[
             "req",
@@ -769,21 +783,47 @@ impl Pki {
             "-subj",
             "/CN=wg-test-ca",
             "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
             "keyUsage=critical,keyCertSign,cRLSign",
         ]);
+        pki.assert_basic_constraints("ca", "CA:TRUE");
         pki
     }
 
-    fn openssl(&self, args: &[&str]) {
-        let out = std::process::Command::new("/usr/bin/openssl")
-            .args(args)
+    fn openssl(&self, args: &[&str]) -> String {
+        let mut command = std::process::Command::new("/usr/bin/openssl");
+        command.arg(args[0]);
+        if args[0] == "req" {
+            command.args(["-config", "openssl.cnf"]);
+        }
+        let out = command
+            .args(&args[1..])
             .current_dir(&self.0)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.0)
+            .env("OPENSSL_CONF", self.0.join("openssl.cnf"))
             .output()
             .expect("run /usr/bin/openssl");
         assert!(out.status.success(), "openssl {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// `{name}.pem` carries exactly the basicConstraints it is meant to
+    /// (`CA:TRUE` or `CA:FALSE`), so a case cannot pass or fail for a
+    /// certificate other than the one it names.
+    fn assert_basic_constraints(&self, name: &str, expected: &str) {
+        let text = self.openssl(&["x509", "-in", &format!("{name}.pem"), "-noout", "-text"]);
+        // The value is the line after the extension's header (OpenSSL and
+        // LibreSSL print `X509v3 Basic Constraints: critical` then `CA:...`).
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let found: Vec<&str> = lines
+            .windows(2)
+            .filter(|pair| pair[0].starts_with("X509v3 Basic Constraints"))
+            .map(|pair| pair[1])
+            .collect();
+        assert_eq!(found, [expected], "{name}.pem basicConstraints:\n{text}");
     }
 
     /// A CA:FALSE serverAuth leaf for IP `ip`, issued by the test CA
@@ -853,6 +893,7 @@ impl Pki {
                 &pem,
             ]);
         }
+        self.assert_basic_constraints(name, "CA:FALSE");
         name.to_owned()
     }
 
@@ -873,8 +914,11 @@ impl Pki {
             "-subj",
             "/CN=127.0.0.1",
             "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
             "subjectAltName=IP:127.0.0.1",
         ]);
+        self.assert_basic_constraints(name, "CA:TRUE");
         name.to_owned()
     }
 
@@ -1101,9 +1145,11 @@ async fn https_peer_refuses_untrusted_mismatched_and_ca_leaf_certificates() {
             tls: &tls,
             connect: Duration::from_secs(10),
         };
-        let error = download_with(&format!("https://127.0.0.1:{port}/b"), &target, &client)
-            .await
-            .unwrap_err();
+        let error =
+            match download_with(&format!("https://127.0.0.1:{port}/b"), &target, &client).await {
+                Ok(downloaded) => panic!("{label}: accepted ({downloaded:?})"),
+                Err(error) => error,
+            };
         assert!(error.starts_with(&handshake_failed), "{label}: {error}");
         assert_eq!(hits.load(Ordering::SeqCst), 0, "{label}: request sent");
         assert_nothing_published(&target);
