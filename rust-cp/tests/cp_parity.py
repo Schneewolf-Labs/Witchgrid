@@ -2965,6 +2965,554 @@ class KnownDifferences(Differential):
         self.assertEqual(transcripts["rust"], transcripts["hemlock"])
 
 
+def raw_http(port, data, *, timeout=60):
+    """Send raw bytes and return what came back: the status code, the
+    response header names (hyper's `date` dropped) and the raw body (any
+    framing kept). A reset after the response (the release closes with
+    unread request bytes) ends the read."""
+    sock = socket.create_connection(("127.0.0.1", port))
+    sock.settimeout(timeout)
+    out = b""
+    try:
+        try:
+            sock.sendall(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # answered and closed before the whole body was read
+        while True:
+            piece = sock.recv(65536)
+            if not piece:
+                break
+            out += piece
+    except ConnectionResetError:
+        pass
+    finally:
+        sock.close()
+    head, _, body = out.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split(" ")[1]) if lines[0].startswith("HTTP/") else None
+    names = sorted({line.split(":", 1)[0].strip().lower() for line in lines[1:] if ":" in line} - {"date"})
+    return {"status": status, "headers": names, "body": body.decode("latin-1")}
+
+
+def put_settings_raw(head, body=b""):
+    return b"PUT /api/settings HTTP/1.1\r\nHost: x\r\n%sConnection: close\r\n\r\n%s" % (head, body)
+
+
+INVENTORY_SHAPES = [
+    # Objects are walked by value; strings by character (the first
+    # property access throws, "" walks nothing); numbers throw.
+    '{"node_id":"m1","hostname":"h","models":{"a":{"alias":"a","path":"/p","size_mb":1}}}',
+    '{"node_id":"m2","hostname":"h","models":"ab"}',
+    '{"node_id":"m3","hostname":"h","models":""}',
+    '{"node_id":"m4","hostname":"h","models":5}',
+    '{"node_id":"u1","hostname":"h","unmanaged_processes":{"x":{"pid":3,"process_name":"x","vram_mb":1}}}',
+    '{"node_id":"u2","hostname":"h","unmanaged_processes":"ab"}',
+    '{"node_id":"u3","hostname":"h","unmanaged_processes":""}',
+    '{"node_id":"g1","hostname":"h","hardware":{"gpus":{"a":{"index":0,"total_mb":10,"free_mb":5}}}}',
+    # Keys already in sorted order: member order is difference 2.
+    '{"node_id":"g2","hostname":"h","hardware":{"gpus":{"a":{"index":0,"total_mb":10,"free_mb":5},'
+    '"b":{"index":1,"total_mb":20,"free_mb":5,"used_mb":3}}}}',
+    '{"node_id":"g3","hostname":"h","hardware":{"gpus":"ab"}}',
+    '{"node_id":"g4","hostname":"h","hardware":{"gpus":""}}',
+    '{"node_id":"d1","hostname":"h","hardware":{"disks":{"a":{"path":"/","role":"r","free_mb":5}}}}',
+    '{"node_id":"d2","hostname":"h","hardware":{"disks":"ab"}}',
+    '{"node_id":"s1","hostname":"h","service_vram":[{"id":"s","profile":"shared:g","state":"running",'
+    '"vram_mb":{"0":1},"vram_total_mb":1,"uptime_s":100,"members":{"a":{"profile":"a","fp":"1"}}}]}',
+    '{"node_id":"s2","hostname":"h","service_vram":[{"id":"s","profile":"shared:g","state":"running",'
+    '"vram_mb":{"0":1},"vram_total_mb":1,"uptime_s":100,"members":"ab"}]}',
+    '{"node_id":"s3","hostname":"h","service_vram":[{"id":"s","profile":"shared:g","state":"running",'
+    '"vram_mb":{"0":1},"vram_total_mb":1,"uptime_s":100,"members":""}]}',
+    '{"node_id":"s4","hostname":"h","service_vram":[{"id":"s","profile":"shared:g","state":"running",'
+    '"vram_mb":{"0":1},"vram_total_mb":1,"uptime_s":100,"members":null}]}',
+    '{"node_id":"s5","hostname":"h","service_vram":[{"id":"s","profile":"shared:g","state":"running",'
+    '"vram_mb":{"0":1},"vram_total_mb":1,"uptime_s":100,"members":5}]}',
+    '{"node_id":"v1","hostname":"h","service_vram":{"a":{"id":"s","profile":"p","state":"running",'
+    '"vram_mb":{"0":1},"vram_total_mb":1,"uptime_s":100,"profile_fp":"f"}}}',
+    '{"node_id":"v2","hostname":"h","service_vram":"ab"}',
+]
+
+NUL_BODIES = [
+    ("PUT", "/api/settings", b'{"db_backup_keep":"5"}\x00junk'),
+    ("PUT", "/api/settings", b'{"db_backup_keep":"6"\x00}'),
+    ("PUT", "/api/settings", b'\x00{"db_backup_keep":"6"}'),
+    ("POST", "/api/profiles", b'{"name":"p1","profile":{"binary":"llama-server"}}\x00{'),
+    ("POST", "/register", b'{"node_id":"n1","hostname":"h"}\x00xx'),
+    ("POST", "/register", b'{"node_id":"n2","hostname":"h\x00x"}'),
+    ("PUT", "/api/profile-aliases", b'{"alias_name":"a","target_profile":"p1"}\x00x'),
+    ("POST", "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"ping"}\x00x'),
+    ("POST", "/api/placement_preview", b'{"profile_name":"p1"}\x00x'),
+    ("PATCH", "/api/nodes/n1", b'{"state":"draining"}\x00x'),
+    ("POST", "/services/stop", b'{"id":"s","node_id":"zz"}\x00x'),
+    ("POST", "/api/bench", b'{"target_node":"n1"}\x00x'),
+    ("POST", "/models/distribute", b'{"alias":"a"}\x00x'),
+    ("POST", "/api/layout/plan", b'{"services":[]}\x00x'),
+]
+
+MCP_THROWS = [
+    ("spawn_service", {"profile": "p-str"}), ("spawn_service", {"profile": "p-null"}),
+    ("spawn_service", {"profile": "p-arr"}), ("spawn_service", {"profile": "p-big"}),
+    ("spawn_service", {"profile": "chat", "node_id": {"a": 1}, "gpus": [0]}),
+    ("spawn_service", {"profile": "chat", "node_id": [1], "gpus": [0]}),
+    ("spawn_service", {"profile": {"a": 1}}), ("spawn_service", {"profile": ["chat"]}),
+    ("spawn_service", {"profile": "chat", "device": 5}), ("spawn_service", {"profile": "chat", "device": {"x": 1}}),
+    ("spawn_service", {"profile": "chat", "gpus": "0", "node_id": "gpu1"}),
+    ("spawn_service", {"profile": "chat", "gpus": [0, "x"], "node_id": "gpu1"}),
+    ("stop_service", {"id": {"a": 1}, "node_id": "gpu1"}), ("stop_service", {"id": "s", "node_id": {"a": 1}}),
+    ("stop_service", {"id": "s", "node_id": [1, 2]}),
+    ("get_layout_run", {"run_id": {"a": 1}}), ("get_layout_run", {"run_id": [1]}),
+    ("get_layout_run", {"run_id": None}),
+    ("plan_layout", {"desired": "x"}),
+    ("plan_layout", {"desired": [{"profile": "chat", "node_id": "gpu1", "gpus": "x"}]}),
+    ("plan_layout", {"desired": [{"profile": "chat", "node_id": "gpu1", "gpus": [0], "port": "abc"}]}),
+    ("plan_layout", {"desired": [], "margin_mb": "x"}), ("plan_layout", {"desired": [], "margin_mb": {"a": 1}}),
+    ("plan_layout", {"desired": [{"profile": {"a": 1}, "node_id": "gpu1", "gpus": [0]}]}),
+    ("plan_layout", {"desired": [{"profile": "chat", "node_id": 5, "gpus": [0]}]}),
+    ("plan_layout", {"desired": [5]}),
+    ("plan_layout", {"desired": [{"profile": "chat", "node_id": "gpu1", "gpus": [{"a": 1}]}]}),
+    ("resolve_profile", {"profile": None}), ("resolve_profile", {}),
+]
+
+
+DELETE = object()
+
+
+def set_stored_profile(l, name, **members):
+    """Rewrite a stored profile's JSON directly, past `validate_profile`
+    (a value no API write can store, as an older or hand-edited DB can)."""
+    with l.db() as db:
+        profile = json.loads(db.execute("select profile_json from profiles where name = ?", (name,)).fetchone()[0])
+    for key, value in members.items():
+        if value is DELETE:
+            profile.pop(key, None)
+        else:
+            profile[key] = value
+    l.execute("update profiles set profile_json = ? where name = ?", (json.dumps(profile), name))
+
+
+# Observed on the v0.9.7 binary and the Rust CP (difference 4): the
+# release's lenient request parser (any request line with a space, header
+# lines without a colon ignored, any HTTP version, the last Content-Length
+# wins, no chunked decoding, a body read with one ~128 KiB read) against
+# hyper's strict HTTP/1.1 parser and the 32 MiB cap. Kept: C27.
+DIFF_04_HEMLOCK = {'1 MiB body': {'body': '{"error":"internal"}',
+                'headers': ['connection', 'content-length', 'content-type'],
+                'status': 500},
+ 'HTTP/9.9': {'body': '{"status":"ok","version":"0.9.7"}',
+              'headers': ['connection', 'content-length', 'content-type'],
+              'status': 200},
+ 'chunked body': {'body': '{"error":"internal"}',
+                  'headers': ['connection', 'content-length', 'content-type'],
+                  'status': 500},
+ 'duplicate content-length': {'body': '{"updated":[]}',
+                              'headers': ['connection', 'content-length', 'content-type'],
+                              'status': 200},
+ 'garbage request line': {'body': '{"error":"bad request"}',
+                          'headers': ['connection', 'content-length', 'content-type'],
+                          'status': 400},
+ 'header without colon': {'body': '{"status":"ok","version":"0.9.7"}',
+                          'headers': ['connection', 'content-length', 'content-type'],
+                          'status': 200},
+ 'method only': {'body': '{"error":"bad request"}',
+                 'headers': ['connection', 'content-length', 'content-type'],
+                 'status': 400},
+ 'nodes': [],
+ 'stored': {'db_backup_keep': 2, 'hf_trusted_authors': 71}}
+
+DIFF_04_RUST = {'1 MiB body': {'body': '{"updated":["hf_trusted_authors"]}',
+                'headers': ['connection', 'content-length', 'content-type'],
+                'status': 200},
+ '33 MiB body': {'body': '{"error":"request body too large or unreadable"}',
+                 'headers': ['connection', 'content-length', 'content-type'],
+                 'status': 413},
+ 'HTTP/9.9': {'body': '', 'headers': ['connection', 'content-length'], 'status': 400},
+ 'chunked body': {'body': '{"updated":["db_backup_keep"]}',
+                  'headers': ['connection', 'content-length', 'content-type'],
+                  'status': 200},
+ 'duplicate content-length': {'body': '', 'headers': ['connection', 'content-length'], 'status': 400},
+ 'garbage request line': {'body': '', 'headers': ['connection', 'content-length'], 'status': 400},
+ 'header without colon': {'body': '', 'headers': ['connection', 'content-length'], 'status': 400},
+ 'method only': {'body': '', 'headers': ['connection', 'content-length'], 'status': 400},
+ 'nodes': [],
+ 'stored': {'db_backup_keep': 1, 'hf_trusted_authors': 1048550}}
+
+# Difference 14: the release writes any upstream status number and a body
+# on HEAD, 1xx, 204 and 304 answers; hyper writes no body there, no
+# content-length on 204/304/1xx, and answers 500 for a status it cannot
+# represent (below 100 or above 999, and 1xx from an upstream). Kept: C27.
+DIFF_14_HEMLOCK = {'DELETE alias': {'body': '', 'headers': ['connection', 'content-length'], 'status': 204},
+ 'DELETE profile': {'body': '', 'headers': ['connection', 'content-length'], 'status': 204},
+ 'HEAD /healthz': {'body': '{"error":"not found"}',
+                   'headers': ['connection', 'content-length', 'content-type'],
+                   'status': 404},
+ 'HEAD /v1/llama': {'body': '{"answer":42}',
+                    'headers': ['connection', 'content-length', 'content-type'],
+                    'status': 200},
+ 'upstream 0': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 0},
+ 'upstream 0 stream': {'body': '{"s":1}', 'headers': ['cache-control', 'connection', 'content-type'], 'status': 0},
+ 'upstream 100': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 100},
+ 'upstream 100 stream': {'body': '{"s":1}',
+                         'headers': ['cache-control', 'connection', 'content-type'],
+                         'status': 100},
+ 'upstream 1000': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 1000},
+ 'upstream 1000 stream': {'body': '{"s":1}',
+                          'headers': ['cache-control', 'connection', 'content-type'],
+                          'status': 1000},
+ 'upstream 101': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 101},
+ 'upstream 101 stream': {'body': '{"s":1}',
+                         'headers': ['cache-control', 'connection', 'content-type'],
+                         'status': 101},
+ 'upstream 204': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 204},
+ 'upstream 204 stream': {'body': '{"s":1}',
+                         'headers': ['cache-control', 'connection', 'content-type'],
+                         'status': 204},
+ 'upstream 304': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 304},
+ 'upstream 304 stream': {'body': '{"s":1}',
+                         'headers': ['cache-control', 'connection', 'content-type'],
+                         'status': 304},
+ 'upstream 600': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 600},
+ 'upstream 600 stream': {'body': '{"s":1}',
+                         'headers': ['cache-control', 'connection', 'content-type'],
+                         'status': 600},
+ 'upstream 99': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 99},
+ 'upstream 99 stream': {'body': '{"s":1}', 'headers': ['cache-control', 'connection', 'content-type'], 'status': 99},
+ 'upstream 999': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 999},
+ 'upstream 999 stream': {'body': '{"s":1}',
+                         'headers': ['cache-control', 'connection', 'content-type'],
+                         'status': 999}}
+
+DIFF_14_RUST = {'DELETE alias': {'body': '', 'headers': ['connection'], 'status': 204},
+ 'DELETE profile': {'body': '', 'headers': ['connection'], 'status': 204},
+ 'HEAD /healthz': {'body': '', 'headers': ['connection', 'content-length', 'content-type'], 'status': 404},
+ 'HEAD /v1/llama': {'body': '', 'headers': ['connection', 'content-length'], 'status': 200},
+ 'upstream 0': {'body': '', 'headers': ['connection', 'content-length'], 'status': 500},
+ 'upstream 0 stream': {'body': '0\r\n\r\n',
+                       'headers': ['cache-control', 'connection', 'content-type', 'transfer-encoding'],
+                       'status': 500},
+ 'upstream 100': {'body': '', 'headers': ['content-length'], 'status': 500},
+ 'upstream 100 stream': {'body': '', 'headers': ['content-length'], 'status': 500},
+ 'upstream 1000': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 500},
+ 'upstream 1000 stream': {'body': '7\r\n{"s":1}\r\n0\r\n\r\n',
+                          'headers': ['cache-control', 'connection', 'content-type', 'transfer-encoding'],
+                          'status': 500},
+ 'upstream 101': {'body': '', 'headers': ['connection'], 'status': 101},
+ 'upstream 101 stream': {'body': '', 'headers': ['cache-control', 'connection', 'content-type'], 'status': 101},
+ 'upstream 204': {'body': '', 'headers': ['connection'], 'status': 204},
+ 'upstream 204 stream': {'body': '', 'headers': ['cache-control', 'connection', 'content-type'], 'status': 204},
+ 'upstream 304': {'body': '', 'headers': ['connection'], 'status': 304},
+ 'upstream 304 stream': {'body': '', 'headers': ['cache-control', 'connection', 'content-type'], 'status': 304},
+ 'upstream 600': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 600},
+ 'upstream 600 stream': {'body': '7\r\n{"s":1}\r\n0\r\n\r\n',
+                         'headers': ['cache-control', 'connection', 'content-type', 'transfer-encoding'],
+                         'status': 600},
+ 'upstream 99': {'body': '', 'headers': ['connection', 'content-length'], 'status': 500},
+ 'upstream 99 stream': {'body': '0\r\n\r\n',
+                        'headers': ['cache-control', 'connection', 'content-type', 'transfer-encoding'],
+                        'status': 500},
+ 'upstream 999': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 999},
+ 'upstream 999 stream': {'body': '7\r\n{"s":1}\r\n0\r\n\r\n',
+                         'headers': ['cache-control', 'connection', 'content-type', 'transfer-encoding'],
+                         'status': 999}}
+
+# Difference 20: the release's curl inherits a blocked SIGTERM, so a
+# TERMed curl that printed "partial" goes on and its output is parsed.
+DIFF_20_HEMLOCK_SIGTERM = {"error": "HF unreachable: Unexpected character 'p' in JSON"}
+
+
+class RcDifferences(Differential):
+    """A12: rust-cp/PARITY.md differences 4, 9, 11, 12, 13, 14, 18, 20 and
+    28 against the v0.9.7 binary. Matched ones compare full transcripts;
+    kept ones pin the release's and Rust's behaviour explicitly
+    (rust-agent/DEVIATIONS.md C27)."""
+
+    def test_diff_09_inventory_shapes_no_agent_sends(self):
+        def scenario(l, _):
+            l.start(WITCHGRID_MEASURE_MIN_UPTIME_S="10")
+            steps = []
+            for body in INVENTORY_SHAPES:
+                steps.append(l.call("POST", "/register", body))
+                steps.append(l.call("GET", "/nodes"))
+                dump = tables(l, *((t, f"select * from {t} order by 1, 2") for t in (
+                    "nodes", "node_models", "node_unmanaged_procs", "node_samples", "profile_vram")))
+                for rows in dump.values():
+                    for row in rows:
+                        for key, value in row.items():
+                            if key.endswith("_json") and isinstance(value, str):
+                                row[key] = json.loads(value)  # member order is difference 2
+                steps.append(dump)
+                for table in ("nodes", "node_models", "node_unmanaged_procs", "node_samples", "profile_vram"):
+                    l.execute(f"delete from {table}")
+            return steps
+        transcripts, _ = self.run_both(scenario)
+        # Not parity of nothing: object values are walked (rows inserted)
+        # before the release's `models.length` fails.
+        first = transcripts["hemlock"][2]
+        self.assertEqual([r["alias"] for r in first["node_models"]], ["a"])
+        self.assertEqual(transcripts["hemlock"][0]["status"], 500)
+
+    def test_diff_11_request_bodies_end_at_the_first_nul(self):
+        def scenario(l, _):
+            l.start()
+            steps = [l.call(method, path, body) for method, path, body in NUL_BODIES]
+            steps += [l.call("GET", "/api/settings"), l.call("GET", "/nodes"), l.call("GET", "/api/profile-aliases")]
+            return steps
+        transcripts, _ = self.run_both(scenario)
+        self.assertEqual(transcripts["hemlock"][0]["status"], 200)
+        self.assertEqual(transcripts["hemlock"][7]["body"], {"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    def test_diff_12_typed_ports_and_odd_listings_in_placement(self):
+        def scenario(l, _):
+            _, (a, b, c), _ = build_fleet(l)
+            steps = []
+            for port in ("abc", "18085", None, 18085.5, True, [1], {"a": 1}, -5, 70000, 5000000000, DELETE):
+                set_stored_profile(l, "chat", default_port=port)
+                step = l.call("POST", "/services", {"profile": "chat"})
+                step["case"] = f"default_port {'<absent>' if port is DELETE else port!r}"
+                steps.append(step)
+            for port in ("19001", "x", 1.5, True, None, 0):
+                for body in ({"profile": "cpuchat", "port": port},
+                             {"profile": "chat", "node_id": "gpu1", "gpus": [0], "port": port}):
+                    step = l.call("POST", "/services", body)
+                    step["case"] = f"request port {port!r}"
+                    steps.append(step)
+            for listing in ({"s": {"port": 18200, "alive": True}}, "abc", 5, [5], [{"port": "18200"}],
+                            [{"port": None}], [{"nope": 1}]):
+                c.set("/services", 200, listing, method="GET")
+                step = l.call("POST", "/services", {"profile": "cpuchat", "device": "cpu"})
+                step["case"] = f"listing {listing!r}"
+                steps.append(step)
+            l.execute("update nodes set state = 'disabled' where node_id = 'gpu1'")
+            for gpus in ({"x": {"index": 0, "total_mb": 24000, "free_mb": 20000}}, "ab",
+                         [{"index": "0", "total_mb": "24000", "free_mb": "20000"}],
+                         [{"index": 0, "total_mb": 24000, "free_mb": None}]):
+                l.execute("update nodes set hardware_json = ? where node_id = 'gpu2'",
+                          (json.dumps({"gpus": gpus, "ram_free_mb": 1}),))
+                for path, body in (("/api/placement_preview", {"profile_name": "split"}),
+                                   ("/api/placement_preview", {"profile_name": "chat"}),
+                                   ("/services", {"profile": "cpuchat"})):
+                    step = l.call("POST", path, body)
+                    step["case"] = f"gpus {gpus!r}"
+                    steps.append(step)
+            steps.append(agent_logs(l, a, b, c))
+            return steps
+        transcripts, _ = self.run_both(scenario)
+        # The typed `default_port: i32` parameter throws before any agent call.
+        self.assertEqual(transcripts["hemlock"][0]["status"], 500)
+        self.assertEqual(transcripts["hemlock"][3]["status"], 200)
+
+    def test_diff_13_truncated_gguf_files(self):
+        import struct
+
+        def scenario(l, _):
+            _, (a, b, c), _ = build_fleet(l)
+            full = l.root / "models/full.gguf"
+            write_tiny_gguf(full)
+            data = full.read_bytes()
+            # The same header with the string array last (6 KVs, no f32).
+            array_last = data[:16] + struct.pack("<Q", 6) + data[24:len(data) - 36]
+            files = [(f"cut-{n}", data[:n]) for n in range(len(data) + 1)]
+            files += [(f"arr-{n}", array_last[:n]) for n in range(len(array_last) - 12, len(array_last) + 1)]
+            files.append(("magic", b"XXXX" + data[4:]))
+            steps = [{"sizes": [len(data), len(array_last)]}]
+            for stem, content in files:
+                path = l.root / f"models/{stem}.gguf"
+                path.write_bytes(content)
+                layer_choices = (0, 99) if stem.startswith("arr") or len(content) >= len(data) - 40 else (0,)
+                for layers in layer_choices:
+                    name = f"{stem}-{layers}"
+                    l.call("POST", "/api/profiles", {"name": name, "profile": {
+                        "binary": "llama-server", "intent": {"gpu_layers": layers}, "context": 8192,
+                        "kv_type": "q8_0", "default_port": 18300, "default_model": str(path)}})
+                    steps.append([name, l.call("POST", "/services", {"profile": name})["status"]])
+            steps.append(agent_logs(l, a, b, c))
+            return steps
+        transcripts, _ = self.run_both(scenario)
+        statuses = dict(s for s in transcripts["hemlock"] if isinstance(s, list))
+        # A cut inside the trailing (skipped, never indexed) f32 is read as
+        # complete; one byte earlier, inside its type tag, fails.
+        size = transcripts["hemlock"][0]["sizes"][0]
+        self.assertEqual((statuses[f"cut-{size - 4}-0"], statuses[f"cut-{size - 5}-0"]), (200, 500))
+        self.assertEqual(statuses[f"cut-{size}-0"], 200)
+
+    def test_diff_28_mcp_thrown_texts(self):
+        def scenario(l, _):
+            _, (a, b, c), _ = build_fleet(l)
+            for name, port in (("p-str", "abc"), ("p-null", None), ("p-arr", [1]), ("p-big", 5000000000)):
+                l.call("POST", "/api/profiles", {"name": name, "profile": {
+                    "binary": "llama-server", "intent": {"context": 4096, "gpu_layers": 0}, "context": 4096,
+                    "kv_type": "f16", "default_port": 18200, "model_alias": "m7"}})
+                set_stored_profile(l, name, default_port=port)
+            steps = []
+            for index, (tool, arguments) in enumerate(MCP_THROWS):
+                step = tool_call(l, index, tool, arguments)
+                step["case"] = [tool, arguments]
+                steps.append(step)
+            steps.append(agent_logs(l, a, b, c))
+            # A background apply re-snapshots the fleet: last, after the logs.
+            step = tool_call(l, 99, "apply_layout", {"confirm": True, "desired": [], "wait_s": "soon"})
+            step["case"] = "apply wait_s soon"
+            steps.append(step)
+            return steps
+        transcripts, _ = self.run_both(scenario)
+        texts = [s["tool"]["text"] for s in transcripts["hemlock"] if isinstance(s, dict) and "tool" in s]
+        self.assertIn({"error": "tool 'spawn_service' failed: Cannot convert string to i32 via type annotation. "
+                                'Use i32("...") instead.'}, texts)
+        self.assertIn({"error": "tool 'stop_service' failed: Cannot convert object to string"}, texts)
+
+    def test_diff_20_curl_exec_failures_and_signal_mask(self):
+        def scenario(l, extra):
+            fakebin = l.root / "fakebin"
+            fakebin.mkdir()
+            curl = fakebin / "curl"
+            # No real curl on this PATH: nothing can reach the network.
+            l.start(PATH=str(fakebin))
+            steps = []
+            search = ("/api/hf/search", {"q": "x"})
+            for case, setup in (
+                ("missing", lambda: None),
+                ("not executable", lambda: (curl.write_text("#!/bin/sh\nexit 0\n"), curl.chmod(0o600))),
+                ("bad interpreter", lambda: (curl.write_text("#!/nonexistent/sh\n"), curl.chmod(0o700))),
+                ("exec format", lambda: (curl.write_text("not a script"), curl.chmod(0o700))),
+                ("directory", lambda: (curl.unlink(), curl.mkdir())),
+            ):
+                setup()
+                for path, body in (search, ("/api/hf/files", {"repo": "a/b"}), ("/api/hf/discover", {})):
+                    step = l.call("POST", path, body)
+                    step["case"] = case
+                    steps.append(step)
+            curl.rmdir()
+            curl.write_text("#!/bin/sh\nkill -9 $$\n")
+            curl.chmod(0o700)
+            step = l.call("POST", *search)
+            step["case"] = "SIGKILL"
+            steps.append(step)
+            # The signal mask curl inherits (kept difference).
+            curl.write_text("#!/bin/sh\nm=$(/usr/bin/grep -E '^Sig(Blk|Ign)' /proc/self/status | /usr/bin/tr '\\n\\t' '  ')"
+                            "\nprintf '[{\"id\":\"%s\"}]\\n200' \"$m\"\n")
+            mask = l.call("POST", *search)["body"][0]["id"]
+            extra["blocked"] = re.search(r"SigBlk: ([0-9a-f]+)", mask).group(1)
+            # SIGTERM to a curl that has printed part of its answer.
+            curl.write_text("#!/bin/sh\nprintf 'partial'\nkill -TERM $$\nprintf '\\n200'\n")
+            extra["sigterm"] = l.call("POST", *search)["body"]
+            return steps
+        transcripts, extras = self.run_both(scenario)
+        self.assertEqual(transcripts["hemlock"][0]["body"], {"error": "HF unreachable: curl exit 127: "})
+        self.assertEqual(transcripts["hemlock"][-1]["body"], {"error": "HF unreachable: curl exit -1: "})
+        # Kept (C27): the release's exec_argv starts curl with every
+        # blockable signal blocked except SIGINT and SIGCHLD..., so a SIGTERM
+        # does not stop it and its printed output is read as an answer with
+        # status 0; Rust starts curl with an empty mask, so the SIGTERM ends
+        # it (exit -1).
+        self.assertEqual(int(extras["hemlock"]["blocked"], 16) & (1 << (signal.SIGTERM - 1)), 1 << (signal.SIGTERM - 1))
+        self.assertEqual(extras["hemlock"]["blocked"], "fffffffe7ffbfeff")
+        self.assertEqual(extras["hemlock"]["sigterm"], DIFF_20_HEMLOCK_SIGTERM)
+        self.assertEqual(int(extras["rust"]["blocked"], 16), 0)
+        self.assertEqual(extras["rust"]["sigterm"], {"error": "HF unreachable: curl exit -1: partial"})
+
+    def test_diff_04_malformed_requests_and_body_sizes(self):
+        one_mib = b'{"hf_trusted_authors":"' + b"a" * (1048576 - 26) + b'"}'
+        big = b'{"node_id":"big","hostname":"h","pad":"' + b"x" * (33 * 1048576) + b'"}'
+        chunked = b'{"db_backup_keep":"7"}'
+        cases = [
+            ("garbage request line", b"GARBAGE\r\n\r\n"),
+            ("method only", b"GET\r\n\r\n"),
+            ("header without colon", b"GET /healthz HTTP/1.1\r\nbadheader\r\nConnection: close\r\n\r\n"),
+            ("HTTP/9.9", b"GET /healthz HTTP/9.9\r\nConnection: close\r\n\r\n"),
+            ("duplicate content-length", put_settings_raw(b"Content-Length: 2\r\nContent-Length: 3\r\n", b"{}")),
+            ("chunked body", put_settings_raw(b"Transfer-Encoding: chunked\r\n",
+                                              b"%x\r\n%s\r\n0\r\n\r\n" % (len(chunked), chunked))),
+            ("1 MiB body", put_settings_raw(b"Content-Length: %d\r\n" % len(one_mib), one_mib)),
+            ("33 MiB body", b"POST /register HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+             % len(big) + big),
+        ]
+
+        def scenario(l, extra):
+            l.start()
+            for name, data in cases:
+                extra[name] = raw_http(l.port, data)
+                extra[name]["body"] = extra[name]["body"][:200]
+            with l.db() as db:
+                extra["stored"] = dict(db.execute(
+                    "select key, length(value) from cp_settings where key in ('db_backup_keep', 'hf_trusted_authors')"))
+            extra["nodes"] = [n["node_id"] for n in l.call("GET", "/nodes")["body"]]
+            return [l.call("GET", "/healthz")]
+        _, extras = self.run_both(scenario)
+        print(json.dumps({"diff_04": extras}, sort_keys=True), flush=True)
+        # The release answers a 33 MiB body after its first read and closes
+        # with the rest unread, so the reset can overtake the 500.
+        huge = extras["hemlock"].pop("33 MiB body")
+        self.assertIn(huge["status"], (500, None), huge)
+        # Where the release closes with request bytes unread, its reset can
+        # discard the body it wrote before the client reads it; the status
+        # line and headers arrive first. Compare the body only when present.
+        for name in ("garbage request line", "method only", "chunked body", "1 MiB body"):
+            if extras["hemlock"][name]["body"] == "":
+                extras["hemlock"][name]["body"] = DIFF_04_HEMLOCK[name]["body"]
+        self.assertEqual(extras["hemlock"], DIFF_04_HEMLOCK)
+        self.assertEqual(extras["rust"], DIFF_04_RUST)
+
+    def test_diff_14_response_extras(self):
+        def scenario(l, extra):
+            l.start()
+            agent = l.fake("agent")
+            work = workload(l, "work", health=())
+            agent.set("/services", 200, [{"profile": "chat", "alive": True, "port": work.port}])
+            steps = [l.call("POST", "/register", register_body("box", agent.url))]
+            l.call("POST", "/api/profiles", {"name": "zz", "profile": {"binary": "llama-server", "default_port": 1}})
+
+            def raw(method, path, body=b""):
+                return raw_http(l.port, b"%s %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\nConnection: close"
+                                b"\r\n\r\n%s" % (method, path, len(body), body))
+            extra["HEAD /healthz"] = raw(b"HEAD", b"/healthz")
+            extra["DELETE profile"] = raw(b"DELETE", b"/api/profiles/zz")
+            extra["DELETE alias"] = raw(b"DELETE", b"/api/profile-aliases/zz")
+            extra["HEAD /v1/llama"] = raw(b"HEAD", b"/v1/llama/chat/x")
+            for status in (0, 99, 100, 101, 204, 304, 600, 999, 1000):
+                work.act = json_act(status, b'{"s":1}')
+                extra[f"upstream {status}"] = raw(b"POST", b"/v1/llama/chat/x", b"{}")
+                extra[f"upstream {status} stream"] = raw(b"POST", b"/v1/llama/chat/x", b'{"stream":true}')
+            work.act = json_act(200, b'{"s":1}')
+            steps.append(upstream_log(l, work))
+            steps.append(agent_logs(l, agent))
+            return steps
+        _, extras = self.run_both(scenario)
+        print(json.dumps({"diff_14": extras}, sort_keys=True), flush=True)
+        self.assertEqual(extras["hemlock"], DIFF_14_HEMLOCK)
+        self.assertEqual(extras["rust"], DIFF_14_RUST)
+
+    def test_diff_18_buffered_body_bound(self):
+        def scenario(l, extra):
+            l.start()
+            agent = l.fake("agent")
+            work = workload(l, "work", health=())
+            agent.set("/services", 200, [{"profile": "chat", "alive": True, "port": work.port}])
+            steps = [l.call("POST", "/register", register_body("box", agent.url))]
+            for mib in (63, 65):
+                body = b'{"x":"' + b"a" * (mib * 1048576 - 8) + b'"}'
+                for stream in (False, True):
+                    if stream:
+                        work.act = raw_act(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" + body)
+                    else:
+                        work.act = json_act(200, body)
+                    status, _, _, pieces = raw_exchange(l.port, "POST", "/v1/llama/chat/x",
+                                                        b'{"stream":true}' if stream else b"{}")
+                    data = b"".join(p for _, p in pieces)
+                    seen = {"status": status, "complete": data == body, "mib": mib, "stream": stream}
+                    if data != body:
+                        seen["body"] = l.normalize(json.loads(data))
+                    if mib == 65 and not stream:
+                        extra["65"] = [seen]
+                    else:
+                        steps.append(seen)
+            return steps
+        transcripts, extras = self.run_both(scenario)
+        self.assertTrue(all(s["complete"] for s in transcripts["hemlock"][1:]))
+        # Kept (C27): the release buffers any size; Rust refuses an upstream
+        # body over 64 MiB with the transport 502.
+        self.assertEqual(extras["hemlock"]["65"], [{"status": 200, "complete": True, "mib": 65, "stream": False}])
+        self.assertEqual(extras["rust"]["65"], [{"status": 502, "complete": False, "mib": 65, "stream": False, "body": {
+            "error": "llama-server unreachable at http://127.0.0.1:<port:work>/x: HTTP request failed or timed out"}}])
+
+
 class OracleValidation(unittest.TestCase):
     def test_requires_explicit_absolute_file(self):
         with tempfile.TemporaryDirectory() as directory:
