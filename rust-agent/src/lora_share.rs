@@ -497,6 +497,9 @@ pub fn selection_json(selection: &[(usize, f64)]) -> String {
     format!("[{}]", parts.join(","))
 }
 
+pub const ENCODED_PATH: &str = "percent-encoded request paths are refused on a shared-LoRA member \
+     port: llama-server routes the decoded path, so the member's policy could not see it";
+
 const INJECT_PATHS: [&str; 16] = [
     "/completion",
     "/completions",
@@ -520,21 +523,77 @@ pub fn strip_query(target: &str) -> &str {
     target.split_once('?').map_or(target, |(path, _)| path)
 }
 
+/// The path llama-server routes on: cpp-httplib 0.62.0 (vendored in
+/// llama.cpp as `vendor/cpp-httplib/httplib.cpp`) splits the target at the
+/// first `?` (`Server::parse_request_line`, `detail::divide`) and then runs
+/// `decode_path_component` on the left part, which:
+/// - turns `%XX` (two hex digits, either case) into that byte,
+/// - turns `%uXXXX` (four hex digits) into its UTF-8 bytes, except the
+///   surrogates D800-DFFF (`to_utf8` returns 0), which stay as written,
+/// - keeps any other `%` as is, and decodes exactly once (`%252D` → `%2D`),
+/// - leaves `+` alone (it is a space only in the query).
+///
+/// Routes are then compared literally (`PathParamsMatcher::match`:
+/// `request.path == pattern()`, or fragment-wise for `/slots/:id_slot`), so
+/// `/lora-adapters/` and `//lora-adapters` are not routed to the handler.
+pub fn routed_path(target: &str) -> Vec<u8> {
+    let raw = strip_query(target).as_bytes();
+    let hex = |at: usize, count: usize| -> Option<u32> {
+        let digits = raw.get(at..at + count)?;
+        digits.iter().try_fold(0u32, |value, &d| {
+            Some(value * 16 + char::from(d).to_digit(16)?)
+        })
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 1 < raw.len() {
+            if raw[i + 1] == b'u' {
+                if let Some(c) = hex(i + 2, 4).and_then(char::from_u32) {
+                    let mut buf = [0; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    i += 6;
+                    continue;
+                }
+            } else if let Some(byte) = hex(i + 1, 2) {
+                out.push(byte as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+/// True when llama-server would route a different path than the bytes the
+/// member proxy sees. The proxy refuses such requests (400): every policy
+/// check then runs on exactly the path llama-server routes, so no spelling
+/// of `/lora-adapters`, `/slots/*` or a generation path (single, double or
+/// lowercase-hex encoding, encoded `/` or `?`) can bypass the 403 or the
+/// adapter pin. No llama-server route contains a `%`, so nothing a client
+/// legitimately needs is lost.
+pub fn path_is_encoded(target: &str) -> bool {
+    routed_path(target) != strip_query(target).as_bytes()
+}
+
 /// Generation POSTs whose JSON body gets the member's selection.
 pub fn is_injectable(method: &str, target: &str) -> bool {
-    method == "POST" && INJECT_PATHS.contains(&strip_query(target))
+    let path = routed_path(target);
+    method == "POST" && INJECT_PATHS.iter().any(|p| p.as_bytes() == path)
 }
 
 /// Requests a member port refuses: server-global state.
 pub fn blocked_reason(method: &str, target: &str) -> Option<&'static str> {
-    let path = strip_query(target);
-    if method == "POST" && path == "/lora-adapters" {
+    let path = routed_path(target);
+    if method == "POST" && path == b"/lora-adapters" {
         return Some(
             "POST /lora-adapters is disabled on a shared-LoRA member port: the adapter scales \
              are server-wide; the member's adapter is selected per request",
         );
     }
-    if method == "POST" && path.starts_with("/slots") {
+    if method == "POST" && path.starts_with(b"/slots") {
         return Some(
             "slot save/restore/erase is disabled on a shared-LoRA member port: slots are \
              shared between members with different adapters",
@@ -545,7 +604,11 @@ pub fn blocked_reason(method: &str, target: &str) -> Option<&'static str> {
 
 /// Responses rewritten to the member's alias.
 pub fn is_alias_rewrite(method: &str, target: &str) -> bool {
-    method == "GET" && matches!(strip_query(target), "/v1/models" | "/models" | "/props")
+    method == "GET"
+        && matches!(
+            &routed_path(target)[..],
+            b"/v1/models" | b"/models" | b"/props"
+        )
 }
 
 /// Hemlock `parse(text)`: accepted when the text is one JSON value Hemlock

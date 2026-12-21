@@ -16,8 +16,9 @@
 //! restart is picked up by the very next request.
 
 use crate::lora_share::{
-    blocked_reason, concat, inject_lora, is_alias_rewrite, is_injectable, profile_adapters,
-    profile_alias, rewrite_alias_json, selection_for, selection_json, strip_query, to_i32,
+    ENCODED_PATH, blocked_reason, concat, inject_lora, is_alias_rewrite, is_injectable,
+    path_is_encoded, profile_adapters, profile_alias, rewrite_alias_json, selection_for,
+    selection_json, strip_query, to_i32,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
@@ -603,6 +604,13 @@ async fn handle_one(mut client: TcpStream, member: &Arc<Member>) -> io::Result<(
             return Ok(());
         }
     };
+    // M1 (review r31): llama-server routes the percent-decoded path, so a
+    // path decoding would change is refused before any policy check (see
+    // `lora_share::path_is_encoded`). Everything below sees exactly the
+    // path llama-server will route.
+    if path_is_encoded(&request.target) {
+        return simple_response(&mut client, 400, "Bad Request", &error_body(ENCODED_PATH)).await;
+    }
     if request.method == "GET" && strip_query(&request.target) == PROBE_PATH {
         let body = json!({ "member_id": member.id, "agent_pid": member.agent_pid });
         let body = format!(

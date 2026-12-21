@@ -557,3 +557,47 @@ fn hemlock_concat_and_conversions() {
     assert_eq!(to_f64(&json!("0.5")).unwrap(), 0.5);
     assert_eq!(trim(" \t a \x0b\n"), "a");
 }
+
+/// Review r31 M1: the policy sees the path cpp-httplib routes, not the raw
+/// percent-encoded target.
+#[test]
+fn encoded_member_paths_are_classified_as_llama_server_routes_them() {
+    for target in [
+        "/lora%2Dadapters",
+        "/lora%2dadapters",
+        "/%6Cora-adapters",
+        "/lora%u002Dadapters",
+        "/lora-adapters%3F?x=1",
+    ] {
+        assert!(path_is_encoded(target), "{target}");
+    }
+    // Single and lowercase-hex encodings classify as the decoded route.
+    assert!(blocked_reason("POST", "/lora%2Dadapters").is_some());
+    assert!(blocked_reason("POST", "/lora%2dadapters?x=1").is_some());
+    assert!(blocked_reason("POST", "/slots%2F0").is_some());
+    assert!(blocked_reason("POST", "/%73lots/0").is_some());
+    assert!(is_injectable("POST", "/v1/chat/completion%73"));
+    assert!(is_injectable("POST", "/v1%2Fchat%2Fcompletions"));
+    assert!(is_injectable("POST", "/completion%u0073?stream=1"));
+    assert!(is_alias_rewrite("GET", "/v1/model%73"));
+    // Decoded once, like httplib: `%252D` routes as `/lora%2Dadapters`
+    // (no handler), but it is still refused because decoding changes it.
+    assert_eq!(routed_path("/lora%252Dadapters"), b"/lora%2Dadapters");
+    assert!(path_is_encoded("/lora%252Dadapters"));
+    // `+` is literal in a path; an encoded `?` stays in the path.
+    assert_eq!(routed_path("/a+b?c+d"), b"/a+b");
+    assert!(!path_is_encoded("/a+b?c%2Dd"));
+    assert_eq!(routed_path("/completion%3Fx"), b"/completion?x");
+    assert!(!is_injectable("POST", "/completion%3Fx"));
+    // Escapes httplib keeps as written: not encoded, nothing to refuse.
+    for target in ["/a%", "/a%2", "/a%zz", "/a%u12", "/a%uD800", "/a%u+123"] {
+        assert_eq!(routed_path(target), target.as_bytes(), "{target}");
+        assert!(!path_is_encoded(target), "{target}");
+    }
+    // %uXXXX → UTF-8, as httplib's to_utf8.
+    assert_eq!(routed_path("/%u00e9%uFFFD"), "/é\u{FFFD}".as_bytes());
+    assert_eq!(routed_path("/%FF"), b"/\xff");
+    // Trailing slash and `//` are different literal routes in httplib.
+    assert_eq!(blocked_reason("POST", "/lora-adapters/"), None);
+    assert!(!is_injectable("POST", "//v1/chat/completions"));
+}

@@ -450,3 +450,44 @@ async fn unpinnable_generation_bodies_fail_closed() {
     assert_eq!(seen[1].1, b"[1,2]");
     r.task.abort();
 }
+
+/// Review r31 M1: a percent-encoded member path never reaches llama-server,
+/// whichever spelling hides `/lora-adapters` or a generation path.
+#[tokio::test]
+async fn percent_encoded_paths_are_refused_before_the_upstream() {
+    let r = running(MEMBER).await;
+    let expected = format!(
+        "{{\"error\":{}}}",
+        serde_json::Value::String(ENCODED_PATH.to_owned())
+    );
+    for target in [
+        "/lora%2Dadapters",
+        "/lora%2dadapters",
+        "/lora%252Dadapters",
+        "/lora%u002Dadapters?x=1",
+        "/slots%2F0?action=restore",
+        "/v1/chat/completion%73",
+        "/v1%2Fchat%2Fcompletions",
+        "/completion%3F",
+    ] {
+        let body = br#"{"lora":[{"id":0,"scale":1}]}"#;
+        let request = format!(
+            "POST {target} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let response = send(r.port, &[request.as_bytes(), body].concat()).await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+            "{target}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(body_of(&response), expected, "{target}");
+    }
+    assert!(r.seen.lock().unwrap().is_empty());
+    // A `%` httplib keeps as written, and `+`, pass through unchanged.
+    let response = send(r.port, b"POST /tokenize%zz+x?q=%2D HTTP/1.1\r\n\r\n").await;
+    assert_eq!(body_of(&response), "ok");
+    let seen = r.seen.lock().unwrap().clone();
+    assert!(seen[0].0.starts_with("POST /tokenize%zz+x?q=%2D HTTP/1.1"));
+    r.task.abort();
+}
