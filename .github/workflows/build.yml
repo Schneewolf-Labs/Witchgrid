@@ -634,6 +634,15 @@ jobs:
           rustup override set "$RUST_TOOLCHAIN"
           rustc --version
 
+      - name: Install v0.9.7 oracle runtime libraries
+        # The pinned release agent and CP link libev.so.4, libuv.so.1 and
+        # libcap.so.2 (ldd), and dlopen libsqlite3.so.0 at startup. The
+        # ubuntu-22.04 image lacks libev4, so without this every Hemlock
+        # oracle start exits 127 before a single assertion runs.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libev4 libuv1 libcap2 libsqlite3-0
+
       - name: Shard coverage
         run: scripts/ci-oracle.sh shards-check
 
