@@ -1013,8 +1013,11 @@ class Tab:
         return self.chrome.send(method, params, self.session)
 
     def goto(self, path, settle=LOAD_SETTLE_S):
-        self.send("Page.navigate", {"url": f"http://127.0.0.1:{self.l.port}{path}"})
+        """Navigate, wait `settle`; returns Page.navigate's result (its
+        loaderId identifies the new document's requests)."""
+        result = self.send("Page.navigate", {"url": f"http://127.0.0.1:{self.l.port}{path}"})
         time.sleep(settle)
+        return result
 
     def js(self, expression, *, attempts=20):
         """Evaluate, retrying while a navigation replaces the context."""
@@ -1967,6 +1970,44 @@ def cp_statuses(l, events):
     return {path: sorted(statuses) for path, statuses in sorted(out.items())}
 
 
+HX_GET_TAG = re.compile(r'<[a-zA-Z][^>]*\bhx-get="[^"]+"[^>]*>')
+PAGE_LOAD_WAIT_S = 30   # past the settle, a loaded machine gets this long to show a page's load reads
+
+
+def page_load_reads(page):
+    """The CP paths a page requests on its own as it loads, read from its
+    markup: the document, dashboard.js's /events, and every hx-get whose
+    hx-trigger includes `load`. The same set on both CPs (same page bytes)."""
+    paths = {page, "/events"}
+    for tag in HX_GET_TAG.findall((cpp.CRATE.parent / cpp.ASSET_FILES[page]).read_text()):
+        trigger = re.search(r'\bhx-trigger="([^"]*)"', tag)
+        if trigger and "load" in [t.strip() for t in trigger.group(1).split(",")]:
+            paths.add(re.search(r'\bhx-get="([^"]+)"', tag).group(1))
+    return paths
+
+
+def page_events(tab, page, loader):
+    """Every CDP event of the document `loader` loaded (Tab.goto has already
+    waited its settle), up to the moment its load reads (page_load_reads)
+    all have a response. Network events of the previous document (a poll whose
+    response lands after the navigation) carry its loaderId and are left
+    out, so a page's record never depends on when the last page's 3 s/5 s
+    poll happened to fire."""
+    want = page_load_reads(page)
+    events = []
+
+    def loaded():
+        events.extend(e for e in tab.drain() if e.get("params", {}).get("loaderId", loader) == loader)
+        return want <= set(cp_statuses(tab.l, events))
+
+    try:
+        cpp.deadline(loaded, limit=PAGE_LOAD_WAIT_S)
+    except AssertionError:
+        raise AssertionError(f"{page}: no response to {sorted(want - set(cp_statuses(tab.l, events)))} "
+                             f"within {PAGE_LOAD_WAIT_S} s of its settle") from None
+    return events
+
+
 def protected_reads(engine, vendor):
     with cpp.lab(engine) as l:
         cdn = Cdn(l.root, vendor)
@@ -1983,8 +2024,8 @@ def protected_reads(engine, vendor):
                 if mode == "bearer":
                     tab.send("Network.setExtraHTTPHeaders", {"headers": BEARER})
                 for page in PAGES:
-                    tab.goto(page, settle=6)
-                    events = tab.drain()
+                    loader = tab.goto(page, settle=6)["loaderId"]
+                    events = page_events(tab, page, loader)
                     requests, _ = split_requests(l, events, set())
                     sources = json.loads(tab.js(EVENTSOURCES))
                     source = sources[0] if sources else {}
