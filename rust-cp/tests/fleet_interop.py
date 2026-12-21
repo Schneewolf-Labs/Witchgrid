@@ -731,7 +731,8 @@ class Run:
         self.services()
         target = [{"profile": "chat", "node_id": home, "gpus": [0], "port": moved}]
         plan = c.call("POST", "/api/layout/plan", {"desired": target, "pin": False})
-        self.record("8.duplicate-plan", cpp.scrub({"status": plan["status"], "steps": [
+        self.record("8.duplicate-plan", cpp.scrub({"status": plan["status"], "error": plan["body"].get("error"),
+                                                   "steps": [
             {k: s.get(k) for k in ("op", "profile", "node_id", "gpus", "port", "service_id", "reason")}
             for s in plan["body"].get("steps", [])]}))
         stop = c.call("POST", "/services/stop", {"id": dup[1]["id"], "node_id": home})
