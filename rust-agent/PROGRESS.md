@@ -3877,3 +3877,11 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Oxana's checks: full `cp_parity.py` ×2 = 44 tests OK (1 expected failure), rc=0 (/tmp/oxana-cp-layout-{1,2}.log, 391 s/393 s). rust-cp fmt rc=0, clippy --all-targets -D warnings clean, cargo test 56+21 green. Apply/rollback/busy-guard code read: no unwrap/expect outside tests.
 - Reproduced defects: cross-node move oscillation to the 60-step cap; 500 on non-numeric `wait_s` after the run starts; runs left `running` by a CP restart block applies for 2 h.
 - Open: `/ui/layout`, MCP layout tools, real-agent/GPU runs.
+
+## Rust CP: settings, catalog, transfers and HuggingFace (2026-12-20)
+- c4b284a (feat): `rust-cp/src/settings.rs` (`cp_settings` seed, GET/PUT `/api/settings`, `/api/config`), `models.rs` (`/api/capabilities`, `/api/catalog`, `/models/distribute`, `/api/transfers`), `hf.rs` (curl from `PATH` with the release argv, search/files/card/discover, `pull_hf`), `hrt.rs` (Hemlock for-in, type names, character string ops). No new crates.
+- Measured on the pinned v0.9.7 CP: `exec_argv` output is stdout only; `url_encode` keeps `A-Za-z0-9-_.~`; string ops count characters; `trim` strips only space/tab/CR/LF; `to_lower` is ASCII-only; HF tokens are never sent.
+- Safety deviation (difference 19): the release's curl-output scan is quadratic (128 KiB 6.8 s, 1 MiB > 300 s) and unbounded; Rust is linear and capped at 64 MiB, asserted on both sides.
+- c90c740 (test): `cp_parity.py` `Settings`, `Catalog`, `Distribute`, `HfDiscovery` (2), `PullHf` with a fake `curl` first on `PATH`; `Database` now also compares `cp_settings`/`hf_card_cache` DDL. 9/9 OK. 5 integration tests.
+- Settings read at runtime in v0.9.7: only `hf_trusted_authors` (discover, wired) and `db_backup_*` (backup loop, not ported, so unwired).
+- Open: `/ui/*` catalog/transfers/missing fragments, MCP `list_catalog`, backup loop, real HF/agent pulls.
