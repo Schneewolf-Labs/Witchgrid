@@ -2,13 +2,42 @@
 # Static check of the packaged systemd units with `systemd-analyze verify`.
 # Copies each unit into a scratch dir with ExecStart pointed at a scratch
 # executable (verify requires it to exist) and never loads anything into a
-# running systemd instance.
+# running systemd instance. Diagnostics about other units on the host are
+# printed but ignored.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 if ! command -v systemd-analyze >/dev/null; then
     echo "systemd-analyze not available; skipping unit verification" >&2
     exit 0
 fi
+# Run `systemd-analyze MODE verify COPY` and let only diagnostics about our
+# unit decide the result. A line naming our unit (NAME) or the scratch dir
+# (the copy and its ExecStart), or naming no unit at all, counts as ours;
+# a line naming only some other unit is host noise (e.g. a CI runner's
+# unreadable /run/systemd/system/netplan-ovs-cleanup.service, which also
+# makes verify exit 1) and is printed as ignored. Fails on a problem line
+# of ours, or on a nonzero exit that no host-unit line accounts for.
+verify_unit() {
+    local mode=$1 copy=$2 name=$3 out rc=0 line ours=0 bad=0
+    out=$(systemd-analyze "$mode" verify "$copy" 2>&1) || rc=$?
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        if [[ $line == *"$scratch"* || $line == *"$name"* ]] \
+            || ! grep -qE '[[:alnum:]_.@:-]+\.(service|socket|target|mount|automount|swap|timer|path|slice|scope|device)\b' <<<"$line"; then
+            ours=1
+            printf '%s\n' "$line"
+            if grep -qiE 'unknown|invalid|failed to parse|ignoring|fatal|bad unit file' <<<"$line"; then
+                bad=1
+            fi
+        else
+            printf 'ignored (host unit): %s\n' "$line"
+        fi
+    done <<<"$out"
+    if ((bad)) || ((rc != 0 && (ours || ${#out} == 0))); then
+        echo "systemd-analyze $mode verify $name: failed (exit $rc)" >&2
+        return 1
+    fi
+}
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 cp /bin/true "$scratch/witchgrid-agent"
@@ -22,12 +51,6 @@ for unit in "$here"/packaging/*.service; do
     grep -qx 'KillMode=process' "$copy" || { echo "$name: KillMode=process missing" >&2; status=1; }
     echo "== systemd-analyze $mode verify $name"
     # Missing EnvironmentFile/User are runtime matters, not unit syntax.
-    if ! out=$(systemd-analyze "$mode" verify "$copy" 2>&1); then
-        status=1
-    fi
-    [[ -z $out ]] || printf '%s\n' "$out"
-    if grep -qiE 'unknown|invalid|failed to parse|ignoring' <<<"$out"; then
-        status=1
-    fi
+    verify_unit "$mode" "$copy" "$(basename -- "$copy")" || status=1
 done
 exit "$status"

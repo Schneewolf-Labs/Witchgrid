@@ -329,6 +329,10 @@ async fn run_agent(
     log_auth(&config);
     // Nothing above forks, binds or writes: the preflight runs first.
     let capabilities = process::ProcessCapabilities::preflight()?;
+    eprintln!(
+        "[agent] process-group signalling: {}",
+        capabilities.describe_group_signal()
+    );
     let hostname = config::detect_hostname();
     let node = config.node_id(&hostname);
     let host = config.host;

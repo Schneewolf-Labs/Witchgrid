@@ -75,9 +75,17 @@ impl Lab {
 
     fn open(&mut self) {
         assert!(self.agent.is_none());
+        let capabilities = ProcessCapabilities::preflight().unwrap();
+        // Proves which group-signal mode the whole suite exercised.
+        if std::env::var_os(process::FORCE_PGID_FALLBACK_ENV).is_some_and(|value| value == "1") {
+            assert_eq!(
+                capabilities.group_signal(),
+                process::GroupSignal::KillPgidVerified
+            );
+        }
         self.agent = Some(
             Supervisor::open(
-                ProcessCapabilities::preflight().unwrap(),
+                capabilities,
                 self.root.join("data"),
                 self.root.join("declarations"),
                 self.root.join("home"),

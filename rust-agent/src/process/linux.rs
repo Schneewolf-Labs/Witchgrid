@@ -1,4 +1,11 @@
 //! Linux backend: procfs identity and pidfd process-group signalling.
+//!
+//! Group signals use `pidfd_send_signal(PIDFD_SIGNAL_PROCESS_GROUP)` on
+//! Linux >= 6.9 ([`GroupSignal::PidfdGroup`]). On older kernels (Ubuntu
+//! 22.04 HWE / 24.04 ship 6.8) the preflight sees `EINVAL` for that flag
+//! and selects [`GroupSignal::KillPgidVerified`]: `kill(-pgid, sig)` only
+//! after re-verifying, immediately before the call, that the group is still
+//! the captured service's (see `Group::verified_for_kill`).
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -7,6 +14,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::UnmanagedTerm;
 
@@ -59,7 +67,52 @@ impl Boot {
     }
 }
 
-pub struct ProcessCapabilities(Boot);
+/// How service process groups are signalled, chosen once by the preflight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupSignal {
+    /// Linux >= 6.9: `pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP`
+    /// on the captured leader's pidfd. Immune to PID reuse.
+    PidfdGroup,
+    /// Older kernels: `kill(-pgid, sig)` after re-verifying the group's
+    /// identity right before the call, with a documented residual window.
+    KillPgidVerified,
+}
+
+impl GroupSignal {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::PidfdGroup => "pidfd process-group signals (Linux >= 6.9)",
+            Self::KillPgidVerified => {
+                "verified kill(-pgid) fallback (kernel lacks PIDFD_SIGNAL_PROCESS_GROUP; Linux >= 6.9 recommended)"
+            }
+        }
+    }
+}
+
+/// The mode every `Group` uses, fixed by the first successful preflight.
+static GROUP_SIGNAL: OnceLock<GroupSignal> = OnceLock::new();
+
+fn group_signal_mode() -> GroupSignal {
+    GROUP_SIGNAL
+        .get()
+        .copied()
+        .unwrap_or(GroupSignal::PidfdGroup)
+}
+
+/// `WITCHGRID_RUST_FORCE_PGID_FALLBACK=1` selects the fallback on kernels
+/// that support the pidfd group flag, so its tests run on any host. Honoured
+/// only in test and debug builds; release builds ignore it.
+pub const FORCE_PGID_FALLBACK_ENV: &str = "WITCHGRID_RUST_FORCE_PGID_FALLBACK";
+
+fn force_pgid_fallback() -> bool {
+    cfg!(any(test, debug_assertions))
+        && std::env::var_os(FORCE_PGID_FALLBACK_ENV).is_some_and(|value| value == "1")
+}
+
+pub struct ProcessCapabilities {
+    boot: Boot,
+    group_signal: GroupSignal,
+}
 
 impl ProcessCapabilities {
     pub fn preflight() -> io::Result<Self> {
@@ -73,13 +126,45 @@ impl ProcessCapabilities {
         if current.pgid != pgid || !current.live() {
             return Err(preflight_error("procfs group leader recheck", bad_proc()));
         }
-        send_group_signal(&pidfd, 0)
-            .map_err(|error| preflight_error("pidfd_send_signal process-group signal 0", error))?;
-        Ok(Self(boot))
+        let group_check = "pidfd_send_signal process-group signal 0";
+        let probed = if force_pgid_fallback() {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        } else {
+            send_group_signal(&pidfd, 0)
+        };
+        let mode = match probed {
+            Ok(()) => GroupSignal::PidfdGroup,
+            // EINVAL here can only mean an unknown flag (signal 0, null
+            // info and a fresh pidfd are valid) if the same call without
+            // the group flag succeeds. Anything else fails as before.
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+                send_signal(&pidfd, 0).map_err(|_| preflight_error(group_check, error))?;
+                // Exercise the fallback's kill(-pgid) on the agent's own group.
+                // SAFETY: signal 0 delivers nothing; pgid > 0 was verified above.
+                if unsafe { libc::kill(-pgid, 0) } != 0 {
+                    return Err(preflight_error(
+                        "kill process-group signal 0",
+                        io::Error::last_os_error(),
+                    ));
+                }
+                GroupSignal::KillPgidVerified
+            }
+            Err(error) => return Err(preflight_error(group_check, error)),
+        };
+        let group_signal = *GROUP_SIGNAL.get_or_init(|| mode);
+        Ok(Self { boot, group_signal })
+    }
+
+    pub fn group_signal(&self) -> GroupSignal {
+        self.group_signal
+    }
+
+    pub fn describe_group_signal(&self) -> &'static str {
+        self.group_signal().describe()
     }
 
     pub fn into_boot(self) -> Boot {
-        self.0
+        self.boot
     }
 }
 
@@ -171,6 +256,7 @@ pub struct Group {
     pub ticks: u64,
     proc_dir: File,
     pidfd: OwnedFd,
+    mode: GroupSignal,
 }
 
 fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
@@ -196,6 +282,25 @@ fn send_group_signal(pidfd: &OwnedFd, signal: i32) -> io::Result<()> {
             signal,
             std::ptr::null::<libc::siginfo_t>(),
             PIDFD_SIGNAL_PROCESS_GROUP,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// `pidfd_send_signal` to the pidfd's own process (no group flag; Linux 5.1+).
+fn send_signal(pidfd: &OwnedFd, signal: i32) -> io::Result<()> {
+    // SAFETY: an owned pidfd; null siginfo requests kernel-generated info.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
         )
     };
     if result == 0 {
@@ -252,20 +357,10 @@ pub fn terminate_unmanaged(pid: i32) -> io::Result<UnmanagedTerm> {
     if uids.len() != 4 || !uids.iter().all(|uid| uid.parse() == Ok(euid)) {
         return Ok(UnmanagedTerm::OtherUser);
     }
-    // SAFETY: an owned pidfd for the verified process; null siginfo, no flags.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
-            libc::SIGTERM,
-            std::ptr::null::<libc::siginfo_t>(),
-            0u32,
-        )
-    };
-    if result == 0 {
-        Ok(UnmanagedTerm::Signaled)
-    } else {
-        gone(io::Error::last_os_error())
+    // The pidfd was verified against the pinned /proc entry above.
+    match send_signal(&pidfd, libc::SIGTERM) {
+        Ok(()) => Ok(UnmanagedTerm::Signaled),
+        Err(error) => gone(error),
     }
 }
 
@@ -293,7 +388,16 @@ impl Group {
             ticks: initial.ticks,
             proc_dir,
             pidfd,
+            mode: group_signal_mode(),
         })
+    }
+
+    /// Use `mode` for this group regardless of the preflight's choice, so
+    /// the fallback can be tested on kernels with the pidfd group flag.
+    #[cfg(test)]
+    pub fn with_mode(mut self, mode: GroupSignal) -> Self {
+        self.mode = mode;
+        self
     }
 
     pub fn leader_live(&self) -> io::Result<bool> {
@@ -304,12 +408,76 @@ impl Group {
         }
     }
 
+    /// Signal the group. Returns false when the group no longer exists or,
+    /// in the fallback mode, can no longer be verified as this service's.
     pub fn signal(&self, signal: i32) -> io::Result<bool> {
-        match send_group_signal(&self.pidfd, signal) {
+        let result = match self.mode {
+            GroupSignal::PidfdGroup => send_group_signal(&self.pidfd, signal),
+            GroupSignal::KillPgidVerified => {
+                if !self.verified_for_kill()? {
+                    return Ok(false);
+                }
+                // SAFETY: self.pid > 1 (checked at capture) and the group was
+                // verified as this service's just above. Residual TOCTOU
+                // window: PGID `pid` is kept out of PID allocation while any
+                // task (the leader, even as an unreaped zombie, or any member)
+                // still holds it as PID, PGID or SID. A different group can
+                // therefore only be hit if the leader is reaped and every
+                // verified member exits, and the number is recycled into a
+                // new session leader, all between the check and this call.
+                // That is strictly narrower than v0.9.7's unguarded
+                // kill(-pgid), and Linux >= 6.9 (`PidfdGroup`) closes it.
+                if unsafe { libc::kill(-self.pid, signal) } == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            }
+        };
+        match result {
             Ok(()) => Ok(true),
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    /// Fallback-mode identity check before `kill(-pgid)`. True when either
+    /// - the captured leader still exists (live or an unreaped zombie): its
+    ///   pinned `/proc/<pid>` directory still answers with the captured start
+    ///   ticks, PGID and SID, and its pidfd accepts signal 0 — while it
+    ///   exists the PGID cannot be recycled; or
+    /// - the leader is gone, no other task holds the number (a task at
+    ///   `/proc/<pid>` means the number was recycled, so the old group had
+    ///   emptied), and at least one live process is in session and process
+    ///   group `pid`, started no earlier than the captured leader (same boot,
+    ///   so the start ticks compare), and runs entirely as the agent's UID.
+    ///
+    /// False means nothing verifies: treat the group as gone, signal nothing.
+    fn verified_for_kill(&self) -> io::Result<bool> {
+        match stat(&proc_path(&self.proc_dir)) {
+            Ok(leader) => {
+                if leader.ticks != self.ticks
+                    || leader.pgid != self.pid
+                    || leader.session != self.pid
+                {
+                    return Ok(false);
+                }
+                match send_signal(&self.pidfd, 0) {
+                    Ok(()) => return Ok(true),
+                    // Exited between the two reads; judge by the members.
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if absent(&error) => {}
+            Err(error) => return Err(error),
+        }
+        match fs::symlink_metadata(format!("/proc/{}", self.pid)) {
+            Ok(_) => return Ok(false),
+            Err(error) if absent(&error) => {}
+            Err(error) => return Err(error),
+        }
+        verified_member(self.pid, self.ticks)
     }
 
     pub fn cwd_matches(&self, cwd: &Path) -> io::Result<bool> {
@@ -542,6 +710,49 @@ fn members(pgid: i32) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// A live process in session and process group `pgid`, started at or after
+/// `leader_ticks`, whose four UIDs are all the agent's effective UID. Each
+/// candidate is read through its own opened `/proc/<pid>` directory so the
+/// checks describe one process even if its number is reused meanwhile.
+fn verified_member(pgid: i32, leader_ticks: u64) -> io::Result<bool> {
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    for path in members(pgid)? {
+        let dir = match File::open(&path) {
+            Ok(dir) => dir,
+            Err(error) if absent(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let pinned = proc_path(&dir);
+        let member = match stat(&pinned) {
+            Ok(member) => member,
+            Err(error) if absent(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        if member.pgid != pgid
+            || member.session != pgid
+            || !member.live()
+            || member.ticks < leader_ticks
+        {
+            continue;
+        }
+        let status = match fs::read_to_string(pinned.join("status")) {
+            Ok(status) => status,
+            Err(error) if absent(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let uids: Vec<&str> = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .map(|uids| uids.split_ascii_whitespace().collect())
+            .unwrap_or_default();
+        if uids.len() == 4 && uids.iter().all(|uid| uid.parse() == Ok(euid)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether any live process is in session/process group `pgid` (v0.9.7
 /// `group_alive`, read from procfs instead of probing with a signal).
 pub fn group_has_members(pgid: i32) -> io::Result<bool> {
@@ -650,6 +861,109 @@ fn group_owns_listener(proc: &Path, pid: i32, port: u16) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    /// A `/bin/sh -c script` session leader captured in the fallback mode,
+    /// whatever the preflight chose on this host.
+    fn fallback_group(script: &str, stdout: Stdio) -> (Child, Group) {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(Stdio::null());
+        let child = super::super::spawn(&mut command).unwrap();
+        let group = Group::capture(child.id() as i32)
+            .unwrap()
+            .with_mode(GroupSignal::KillPgidVerified);
+        (child, group)
+    }
+
+    /// Leader exits right away; its backgrounded `sleep` stays in the group.
+    /// Returns the reaped leader's group and the descendant's PID.
+    fn orphaned_descendant() -> (Group, i32) {
+        let (mut child, group) =
+            fallback_group("sleep 30 >/dev/null 2>&1 & echo $!", Stdio::piped());
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let descendant: i32 = line.trim().parse().unwrap();
+        (group, descendant)
+    }
+
+    fn live(pid: i32) -> bool {
+        stat(Path::new(&format!("/proc/{pid}"))).is_ok_and(Stat::live)
+    }
+
+    #[test]
+    fn fallback_stops_a_verified_group() {
+        let (mut child, group) = fallback_group("exec sleep 30", Stdio::null());
+        assert!(group.signal(0).unwrap());
+        assert!(group.signal(libc::SIGTERM).unwrap());
+        let status = child.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGTERM)
+        );
+        // Leader reaped, no members left: gone, and nothing is signalled.
+        assert!(!group.signal(0).unwrap());
+        assert!(!group.signal(libc::SIGKILL).unwrap());
+        assert!(!group_has_members(group.pid).unwrap());
+    }
+
+    #[test]
+    fn fallback_drains_a_descendant_after_the_leader_exits() {
+        let (group, descendant) = orphaned_descendant();
+        assert!(!group.leader_live().unwrap());
+        assert!(live(descendant));
+        // The reaped leader is unverifiable; the descendant verifies the group.
+        assert!(group.signal(0).unwrap());
+        assert!(group.signal(libc::SIGTERM).unwrap());
+        assert!(super::super::wait_gone(&group, &mut None, Duration::from_secs(5)).unwrap());
+        assert!(!live(descendant));
+        assert!(!group.signal(0).unwrap());
+    }
+
+    #[test]
+    fn fallback_refuses_a_live_leader_whose_identity_no_longer_matches() {
+        let (mut child, mut group) = fallback_group("exec sleep 30", Stdio::null());
+        // A recorded start time that the process holding the PID does not
+        // have: the identity check used for adoption and stop no longer
+        // matches, so the group is treated as gone and is not signalled.
+        group.ticks += 1;
+        assert!(!group.signal(libc::SIGTERM).unwrap());
+        assert!(!group.signal(libc::SIGKILL).unwrap());
+        assert!(!group.signal(0).unwrap());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "foreign group was signalled"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn fallback_refuses_members_older_than_the_recorded_leader() {
+        let (mut group, descendant) = orphaned_descendant();
+        let recorded = group.ticks;
+        // Every remaining member predates the recorded leader start, as a
+        // group under a reused number would relative to the old record.
+        group.ticks = u64::MAX;
+        assert!(!group.signal(libc::SIGTERM).unwrap());
+        assert!(!group.signal(0).unwrap());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(live(descendant), "unverified group was signalled");
+        // The same group with its true identity verifies and is stopped.
+        group.ticks = recorded;
+        assert!(group.signal(libc::SIGKILL).unwrap());
+        assert!(super::super::wait_gone(&group, &mut None, Duration::from_secs(5)).unwrap());
+        assert!(!live(descendant));
+    }
 
     #[test]
     fn proc_stat_with_difficult_process_name() {

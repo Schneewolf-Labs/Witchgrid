@@ -318,7 +318,7 @@ jobs:
   # Metal probe) is exercised only by these tests.
   rust-agent-macos:
     name: rust-agent (macos-arm64)
-    runs-on: macos-14
+    runs-on: macos-15          # macos-14 image retired by GitHub
     env:
       RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-agent/Cargo.toml
       CARGO_TERM_COLOR: always
@@ -388,12 +388,13 @@ jobs:
             || { echo "::error::RUST_TOOLCHAIN does not match Cargo.toml rust-version"; exit 1; }
 
       - name: Kernel
-        # The agent's start-up preflight (and the supervisor unit tests that
-        # call it) need pidfd process-group signals, upstream Linux >= 6.9.
+        # Linux >= 6.9 has pidfd process-group signals (preferred mode).
+        # Older kernels (this runner ships 6.8) make the preflight select the
+        # verified kill(-pgid) fallback, so `cargo test` exercises that mode.
         run: |
           uname -r
           if [ "$(printf '%s\n' 6.9 "$(uname -r | cut -d- -f1)" | sort -V | head -n1)" != 6.9 ]; then
-            echo "::warning::kernel $(uname -r) < 6.9: supervisor tests that run the process preflight will fail here"
+            echo "::notice::kernel $(uname -r) < 6.9: tests run the verified kill(-pgid) fallback"
           fi
 
       - name: cargo fmt
@@ -404,6 +405,13 @@ jobs:
 
       - name: cargo test
         run: cargo test --locked
+
+      - name: cargo test (forced kill(-pgid) fallback)
+        # Covers the fallback mode whatever the runner kernel is
+        # (debug/test builds only; see rust-agent/README.md Requirements).
+        env:
+          WITCHGRID_RUST_FORCE_PGID_FALLBACK: '1'
+        run: cargo test --locked --bin witchgrid-rust-agent
 
       - name: Install script + launchd plist tests
         run: |
@@ -459,7 +467,7 @@ jobs:
   # oracle binary and runs outside CI.
   rust-cp-macos:
     name: rust-cp (macos-arm64)
-    runs-on: macos-14
+    runs-on: macos-15          # macos-14 image retired by GitHub
     env:
       RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-cp/Cargo.toml
       CARGO_TERM_COLOR: always

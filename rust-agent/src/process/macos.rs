@@ -382,6 +382,11 @@ impl ProcessCapabilities {
         ))
     }
 
+    /// The process-group signalling mode, for the startup log line.
+    pub fn describe_group_signal(&self) -> &'static str {
+        "kill(-pgid) after leader identity verification (macOS, no pidfd)"
+    }
+
     pub fn into_boot(self) -> Boot {
         self.0
     }
@@ -727,7 +732,7 @@ pub fn split_command(command: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    // These run only on a macOS host (the CI macos-14 job).
+    // These run only on a macOS host (the CI macos-15 job).
     #[test]
     fn own_identity_is_readable_and_stable() {
         let pid = std::process::id() as i32;

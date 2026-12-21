@@ -4,7 +4,8 @@
 //! (startup preflight), `Group` (a captured session/process-group leader),
 //! `terminate_unmanaged`, `open_file_holders`, `group_has_members`,
 //! `number_available` and `port_has_listener`.
-//! - Linux (`linux.rs`): procfs identity and pidfd process-group signals.
+//! - Linux (`linux.rs`): procfs identity and pidfd process-group signals
+//!   (Linux >= 6.9), or a verified `kill(-pgid)` fallback on older kernels.
 //! - macOS (`macos.rs`): `proc_pidinfo` identity re-verified immediately
 //!   before every `kill(-pgid, sig)`; see its module docs for the residual
 //!   race that pidfds close on Linux.

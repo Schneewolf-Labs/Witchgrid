@@ -25,30 +25,30 @@ fn instruction(code: u32, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
     }
 }
 
-fn check_failure(name: &str, syscall: libc::c_long, errno: i32, check: &str, existing_db: bool) {
+struct Paths {
+    data: PathBuf,
+    home: PathBuf,
+    declarations: PathBuf,
+}
+
+fn fixture(name: &str) -> (Fixture, Paths) {
     let root =
         std::env::temp_dir().join(format!("witchgrid-preflight-{}-{name}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
     let fixture = Fixture(root);
-    let data = fixture.0.join("data");
-    let db = data.join("witchgrid-agent.db");
-    let home = fixture.0.join("home");
-    let declarations = fixture.0.join("declarations");
-    for path in [&data, &home, &declarations] {
+    let paths = Paths {
+        data: fixture.0.join("data"),
+        home: fixture.0.join("home"),
+        declarations: fixture.0.join("declarations"),
+    };
+    for path in [&paths.data, &paths.home, &paths.declarations] {
         fs::create_dir(path).unwrap();
     }
-    if existing_db {
-        fs::write(&db, b"untouched fixture database").unwrap();
-    }
+    (fixture, paths)
+}
 
-    // seccomp_data starts with the system call number. Return the requested
-    // errno for the capability probe and terminate on any socket or fork attempt.
-    let mut filters = vec![instruction(
-        libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
-        0,
-        0,
-        0,
-    )];
+/// Terminate on any socket or fork attempt, then allow everything else.
+fn finish_filter(filters: &mut Vec<libc::sock_filter>) {
     let mut deny = |number, action| {
         filters.push(instruction(
             libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
@@ -58,7 +58,6 @@ fn check_failure(name: &str, syscall: libc::c_long, errno: i32, check: &str, exi
         ));
         filters.push(instruction(libc::BPF_RET | libc::BPF_K, 0, 0, action));
     };
-    deny(syscall as u32, libc::SECCOMP_RET_ERRNO | errno as u32);
     for number in [
         libc::SYS_socket,
         libc::SYS_bind,
@@ -78,12 +77,14 @@ fn check_failure(name: &str, syscall: libc::c_long, errno: i32, check: &str, exi
         0,
         libc::SECCOMP_RET_ALLOW,
     ));
+}
 
+fn run_filtered(paths: &Paths, filters: Vec<libc::sock_filter>) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_witchgrid-rust-agent"));
     cmd.env_clear()
-        .env("HOME", &home)
-        .env("WITCHGRID_DATA_DIR", &data)
-        .env("WITCHGRID_LOCAL_SERVICES", &declarations)
+        .env("HOME", &paths.home)
+        .env("WITCHGRID_DATA_DIR", &paths.data)
+        .env("WITCHGRID_LOCAL_SERVICES", &paths.declarations)
         .env("WITCHGRID_NODE_ID", "offline-preflight-test")
         // Required as in v0.9.7. The preflight fails before any socket, so
         // neither URL is contacted; port 9 and loopback keep it inert anyway.
@@ -121,7 +122,35 @@ fn check_failure(name: &str, syscall: libc::c_long, errno: i32, check: &str, exi
             Ok(())
         });
     }
-    let output = cmd.output().unwrap();
+    cmd.output().unwrap()
+}
+
+fn check_failure(name: &str, syscall: libc::c_long, errno: i32, check: &str, existing_db: bool) {
+    let (_fixture, paths) = fixture(name);
+    let db = paths.data.join("witchgrid-agent.db");
+    if existing_db {
+        fs::write(&db, b"untouched fixture database").unwrap();
+    }
+
+    // seccomp_data starts with the system call number. Return the requested
+    // errno for the capability probe and terminate on any socket or fork attempt.
+    let mut filters = vec![
+        instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            0,
+            1,
+            syscall as u32,
+        ),
+        instruction(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | errno as u32,
+        ),
+    ];
+    finish_filter(&mut filters);
+    let output = run_filtered(&paths, filters);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
@@ -131,7 +160,7 @@ fn check_failure(name: &str, syscall: libc::c_long, errno: i32, check: &str, exi
     assert!(stderr.contains(&format!("os error {errno}")), "{stderr}");
     assert!(!stderr.contains("listening"), "{stderr}");
     assert!(output.stdout.is_empty());
-    let entries: Vec<_> = fs::read_dir(data)
+    let entries: Vec<_> = fs::read_dir(&paths.data)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
@@ -141,8 +170,53 @@ fn check_failure(name: &str, syscall: libc::c_long, errno: i32, check: &str, exi
     } else {
         assert!(entries.is_empty());
     }
-    assert!(fs::read_dir(home).unwrap().next().is_none());
-    assert!(fs::read_dir(declarations).unwrap().next().is_none());
+    assert!(fs::read_dir(&paths.home).unwrap().next().is_none());
+    assert!(fs::read_dir(&paths.declarations).unwrap().next().is_none());
+}
+
+/// A pre-6.9 kernel: `pidfd_send_signal` answers EINVAL only for the
+/// process-group flag. The preflight selects the verified kill(-pgid)
+/// fallback, logs it, and startup continues to the HTTP bind (which the
+/// filter turns into SIGSYS, so nothing listens or writes state).
+#[cfg(target_endian = "little")]
+#[test]
+fn pre_6_9_kernel_selects_the_verified_kill_fallback() {
+    const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 1 << 2;
+    // Low word of seccomp_data.args[3] (the flags argument).
+    const FLAGS_LOW: u32 = 16 + 3 * 8;
+    let (_fixture, paths) = fixture("pre-6-9");
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let jeq = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let mut filters = vec![
+        instruction(load, 0, 0, 0),
+        instruction(jeq, 0, 3, libc::SYS_pidfd_send_signal as u32),
+        instruction(load, 0, 0, FLAGS_LOW),
+        instruction(jeq, 0, 1, PIDFD_SIGNAL_PROCESS_GROUP),
+        instruction(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
+        ),
+        instruction(load, 0, 0, 0),
+    ];
+    finish_filter(&mut filters);
+    let output = run_filtered(&paths, filters);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("runtime process capability preflight"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[agent] process-group signalling: verified kill(-pgid) fallback"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&output.status),
+        Some(libc::SIGSYS),
+        "{stderr}"
+    );
+    assert!(fs::read_dir(&paths.data).unwrap().next().is_none());
 }
 
 #[test]
