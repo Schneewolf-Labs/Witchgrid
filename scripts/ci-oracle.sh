@@ -12,7 +12,8 @@
 #   cp_parity           rust-cp/tests/cp_parity.py
 #   fleet_interop       rust-cp/tests/fleet_interop.py
 #   dashboard_browser   rust-cp/tests/dashboard_browser.py (needs
-#                       /usr/bin/google-chrome; any skipped test fails the run)
+#                       /usr/bin/google-chrome and /usr/bin/firefox; any
+#                       skipped test fails the run)
 #   shards-check        only check that every TestCase class of
 #                       hemlock_parity.py is in exactly one shard
 #
@@ -215,6 +216,12 @@ for crate in "${crates[@]}"; do
 done
 release_env=()
 if [ "$suite" = dashboard_browser ]; then
+  for browser in /usr/bin/google-chrome /usr/bin/firefox; do
+    if [ ! -x "$browser" ]; then
+      echo "::error::ci-oracle: dashboard_browser needs $browser" >&2
+      exit 1
+    fi
+  done
   # PackagedBinary copies this release binary alone into a temp dir.
   echo "ci-oracle: cargo build --release --locked (rust-cp)"
   (cd "$REPO/rust-cp" && cargo build --release --locked)
@@ -289,7 +296,7 @@ ran=$(grep -oE '^Ran [0-9]+' -- "$log" | tail -n 1 | grep -oE '[0-9]+' || echo 0
 skipped=$(grep -oE '^(OK|FAILED) \(.*skipped=[0-9]+' -- "$log" | tail -n 1 | grep -oE '[0-9]+$' || echo 0)
 echo "ci-oracle: $suite: exit $status; $summary; non-skipped $((ran - skipped)) of $ran"
 if [ "$status" -eq 0 ] && [ "$suite" = dashboard_browser ] && [ "$skipped" -ne 0 ]; then
-  echo "::error::ci-oracle: dashboard_browser skipped $skipped test(s) (Chrome missing?)" >&2
+  echo "::error::ci-oracle: dashboard_browser skipped $skipped test(s) (Chrome, vendored libraries or the release binary missing?)" >&2
   status=1
 fi
 exit "$status"

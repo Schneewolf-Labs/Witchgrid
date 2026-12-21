@@ -95,6 +95,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -1821,6 +1822,392 @@ def events_restart(engine, vendor):
             cdn.close()
 
 
+# ── Firefox over WebDriver BiDi (A14 part 1) ─────────────────────────────
+#
+# Firefox (/usr/bin/firefox) has no CDP and no --host-resolver-rules. It is
+# driven over WebDriver BiDi on `--remote-debugging-port` (a stdlib
+# WebSocket client below), headless, with a private profile in the lab's
+# temp dir whose user.js turns off telemetry, updates, safe browsing,
+# remote settings, captive-portal / connectivity checks, OCSP, DoH and
+# prefetching. Every non-loopback connection goes to `LoopbackProxy`
+# (network.proxy.*; loopback stays direct): CONNECT unpkg.com:443 and
+# cdn.jsdelivr.net:443 are tunnelled to the loopback CDN stand-in (its
+# self-signed certificate accepted by the session's acceptInsecureCerts);
+# anything else is refused with 403 and recorded. Both the page's
+# off-loopback requests (network.beforeRequestSent) and the proxy's refused
+# list must be empty.
+
+FIREFOX = Path("/usr/bin/firefox")
+CDN_HOSTS = ("unpkg.com", "cdn.jsdelivr.net")
+FIREFOX_PREFS = {
+    "browser.privatebrowsing.autostart": True,
+    "network.proxy.type": 1, "network.proxy.share_proxy_settings": True, "network.proxy.no_proxies_on": "",
+    "network.proxy.allow_hijacking_localhost": False, "network.proxy.socks_remote_dns": True,
+    "network.dns.disablePrefetch": True, "network.prefetch-next": False, "network.predictor.enabled": False,
+    "network.http.speculative-parallel-limit": 0, "network.trr.mode": 5, "network.dns.native_https_query": False,
+    "network.connectivity-service.enabled": False, "network.captive-portal-service.enabled": False,
+    "security.OCSP.enabled": 0, "security.remote_settings.crlite_filters.enabled": False,
+    "security.remote_settings.intermediates.enabled": False, "security.certerrors.mitm.priming.enabled": False,
+    "browser.safebrowsing.malware.enabled": False, "browser.safebrowsing.phishing.enabled": False,
+    "browser.safebrowsing.downloads.enabled": False, "browser.safebrowsing.downloads.remote.enabled": False,
+    "browser.safebrowsing.blockedURIs.enabled": False, "browser.safebrowsing.update.enabled": False,
+    "browser.safebrowsing.provider.google.updateURL": "", "browser.safebrowsing.provider.google4.updateURL": "",
+    "browser.safebrowsing.provider.mozilla.updateURL": "",
+    "toolkit.telemetry.enabled": False, "toolkit.telemetry.unified": False, "toolkit.telemetry.server": "",
+    "toolkit.telemetry.archive.enabled": False, "toolkit.telemetry.shutdownPingSender.enabled": False,
+    "toolkit.telemetry.firstShutdownPing.enabled": False, "toolkit.telemetry.newProfilePing.enabled": False,
+    "toolkit.telemetry.updatePing.enabled": False, "toolkit.telemetry.bhrPing.enabled": False,
+    "datareporting.healthreport.uploadEnabled": False, "datareporting.policy.dataSubmissionEnabled": False,
+    "datareporting.usage.uploadEnabled": False, "browser.ping-centre.telemetry": False,
+    "app.update.enabled": False, "app.update.auto": False, "app.update.disabledForTesting": True,
+    "app.update.checkInstallTime": False, "app.normandy.enabled": False, "app.normandy.api_url": "",
+    "app.shield.optoutstudies.enabled": False, "messaging-system.rsexperimentloader.enabled": False,
+    "extensions.update.enabled": False, "extensions.update.autoUpdateDefault": False,
+    "extensions.getAddons.cache.enabled": False, "extensions.blocklist.enabled": False,
+    "extensions.systemAddon.update.enabled": False, "extensions.systemAddon.update.url": "",
+    "services.settings.server": "data:,#remote-settings-dummy/v1", "services.sync.enabled": False,
+    "identity.fxaccounts.enabled": False, "browser.region.update.enabled": False, "browser.region.network.url": "",
+    "browser.search.update": False, "browser.search.geoip.url": "", "geo.enabled": False, "geo.provider.network.url": "",
+    "media.gmp-manager.url": "", "media.gmp-manager.updateEnabled": False, "media.gmp-provider.enabled": False,
+    "media.gmp-widevinecdm.visible": False, "media.gmp-gmpopenh264.visible": False, "media.gmp-gmpopenh264.enabled": False, "media.gmp-widevinecdm.enabled": False,
+    "media.eme.enabled": False, "browser.shell.checkDefaultBrowser": False,
+    "browser.startup.homepage_override.mstone": "ignore", "browser.startup.page": 0,
+    "browser.startup.homepage": "about:blank", "browser.newtabpage.enabled": False,
+    "browser.newtabpage.activity-stream.feeds.telemetry": False, "browser.newtabpage.activity-stream.telemetry": False,
+    "browser.newtabpage.activity-stream.feeds.section.topstories": False,
+    "browser.newtabpage.activity-stream.feeds.system.topstories": False,
+    "browser.newtabpage.activity-stream.feeds.snippets": False, "browser.aboutwelcome.enabled": False,
+    "browser.discovery.enabled": False, "browser.uitour.enabled": False, "browser.translations.enable": False,
+    "browser.ml.enable": False, "dom.push.enabled": False, "dom.push.connection.enabled": False,
+    "dom.push.serverURL": "", "network.cookie.cookieBehavior": 0, "privacy.trackingprotection.enabled": False,
+    "browser.contentblocking.category": "custom", "browser.vpn_promo.enabled": False,
+    "browser.topsites.contile.enabled": False, "browser.urlbar.suggest.quicksuggest.sponsored": False,
+    "browser.urlbar.quicksuggest.enabled": False, "browser.sessionstore.resume_from_crash": False,
+    "toolkit.startup.max_resumed_crashes": -1, "browser.tabs.warnOnClose": False,
+    "datareporting.healthreport.service.enabled": False, "breakpad.reportURL": "",
+    "browser.crashReports.unsubmittedCheck.autoSubmit2": False, "network.http.http3.enable": False,
+}
+
+
+class LoopbackProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_CONNECT(self):
+        host, _, port = self.path.rpartition(":")
+        server = self.server
+        allowed = host in CDN_HOSTS and port == "443"
+        with server.lock:
+            (server.tunnelled if allowed else server.refused).append(self.path)
+        if not allowed:
+            self.send_error(403, "loopback-only test proxy")
+            return
+        upstream = socket.create_connection(("127.0.0.1", server.cdn_port), timeout=30)
+        self.send_response(200, "Connection Established")
+        self.end_headers()
+        self.wfile.flush()
+        client = self.connection
+        done = threading.Event()
+
+        def pump(source, sink):
+            try:
+                while not done.is_set():
+                    data = source.recv(65536)
+                    if not data:
+                        break
+                    sink.sendall(data)
+            except OSError:
+                pass
+            finally:
+                done.set()
+                for sock in (source, sink):
+                    with contextlib.suppress(OSError):
+                        sock.shutdown(socket.SHUT_RDWR)
+        other = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+        other.start()
+        pump(client, upstream)
+        other.join(timeout=5)
+        upstream.close()
+        self.close_connection = True
+
+    def refuse(self):
+        with self.server.lock:
+            self.server.refused.append(f"{self.command} {self.path}")
+        self.send_error(403, "loopback-only test proxy")
+
+    do_GET = do_POST = do_PUT = do_HEAD = do_OPTIONS = do_DELETE = do_PATCH = refuse
+
+    def log_message(self, *args):
+        pass
+
+
+class LoopbackProxy:
+    def __init__(self, cdn_port):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackProxyHandler)
+        self.server.daemon_threads = True
+        self.server.lock = threading.Lock()
+        self.server.tunnelled, self.server.refused = [], []
+        self.server.cdn_port = cdn_port
+        self.port = self.server.server_port
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def seen(self):
+        with self.server.lock:
+            return {"tunnelled": sorted(set(self.server.tunnelled)), "refused": sorted(set(self.server.refused))}
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class WebSocket:
+    """A minimal RFC 6455 client (text frames, ping/pong, close), enough
+    for WebDriver BiDi on loopback."""
+
+    def __init__(self, port, path):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                          .encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise AssertionError(f"BiDi handshake closed: {head!r}")
+            head += chunk
+        head, self.buffer = head.split(b"\r\n\r\n", 1)
+        lines = head.decode("latin-1").split("\r\n")
+        if " 101 " not in lines[0] + " ":
+            raise AssertionError(f"BiDi handshake refused: {lines[0]}")
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        if not any(line.lower() == f"sec-websocket-accept: {accept}".lower() for line in lines[1:]):
+            raise AssertionError("BiDi handshake: bad Sec-WebSocket-Accept")
+        self.sock.settimeout(None)
+        self.write_lock = threading.Lock()
+
+    def _frame(self, opcode, payload):
+        header = bytes([0x80 | opcode])
+        n = len(payload)
+        if n < 126:
+            header += bytes([0x80 | n])
+        elif n < 1 << 16:
+            header += bytes([0x80 | 126]) + n.to_bytes(2, "big")
+        else:
+            header += bytes([0x80 | 127]) + n.to_bytes(8, "big")
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        with self.write_lock:
+            self.sock.sendall(header + mask + masked)
+
+    def send(self, text):
+        self._frame(0x1, text.encode())
+
+    def _exactly(self, n):
+        while len(self.buffer) < n:
+            chunk = self.sock.recv(1 << 16)
+            if not chunk:
+                raise EOFError
+            self.buffer += chunk
+        out, self.buffer = self.buffer[:n], self.buffer[n:]
+        return out
+
+    def recv(self):
+        """The next text message, or None once the peer closes."""
+        message = b""
+        while True:
+            try:
+                b0, b1 = self._exactly(2)
+                n = b1 & 0x7F
+                if n == 126:
+                    n = int.from_bytes(self._exactly(2), "big")
+                elif n == 127:
+                    n = int.from_bytes(self._exactly(8), "big")
+                mask = self._exactly(4) if b1 & 0x80 else None
+                payload = self._exactly(n)
+            except (EOFError, OSError):
+                return None
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            opcode = b0 & 0x0F
+            if opcode == 0x8:
+                return None
+            if opcode == 0x9:
+                self._frame(0xA, payload)
+                continue
+            if opcode in (0x1, 0x2, 0x0):
+                message += payload
+                if b0 & 0x80:
+                    return message.decode()
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self._frame(0x8, b"")
+        with contextlib.suppress(OSError):
+            self.sock.close()
+
+
+BIDI_LISTENING = re.compile(rb"WebDriver BiDi listening on ws://127\.0\.0\.1:(\d+)")
+
+
+class Firefox:
+    def __init__(self, root, proxy_port):
+        self.profile = root / "firefox-profile"
+        self.profile.mkdir(mode=0o700)
+        prefs = dict(FIREFOX_PREFS, **{"network.proxy.http": "127.0.0.1", "network.proxy.http_port": proxy_port,
+                                       "network.proxy.ssl": "127.0.0.1", "network.proxy.ssl_port": proxy_port})
+        (self.profile / "user.js").write_text("".join(f"user_pref({json.dumps(k)}, {json.dumps(v)});\n"
+                                                      for k, v in prefs.items()))
+        home = root / "firefox-home"
+        home.mkdir(mode=0o700)
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C", "TMPDIR": str(root),
+               "XDG_CONFIG_HOME": str(home), "XDG_CACHE_HOME": str(home), "XDG_DATA_HOME": str(home),
+               "MOZ_CRASHREPORTER_DISABLE": "1", "MOZ_HEADLESS": "1",
+               # Release builds honour services.settings.server only with this set.
+               "MOZ_REMOTE_SETTINGS_DEVTOOLS": "1"}
+        self.log_path = root / "firefox.log"
+        self.log = self.log_path.open("wb")
+        self.proc = subprocess.Popen([str(FIREFOX), "--headless", "--no-remote", "--profile", str(self.profile),
+                                      "--remote-debugging-port", "0", "--remote-allow-hosts", "127.0.0.1",
+                                      "about:blank"],
+                                     env=env, cwd=root, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log,
+                                     start_new_session=True)
+
+        def listening():
+            if self.proc.poll() is not None:
+                raise AssertionError(f"Firefox exited early: {self.log_path.read_bytes()[-2000:]!r}")
+            match = BIDI_LISTENING.search(self.log_path.read_bytes())
+            return int(match.group(1)) if match else None
+        port = cpp.deadline(listening, limit=60)
+        self.ws = WebSocket(port, "/session")
+        self.next_id = 0
+        self.replies, self.events = {}, []
+        self.cond = threading.Condition()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+        self.send("session.new", {"capabilities": {"alwaysMatch": {"acceptInsecureCerts": True}}})
+        self.send("session.subscribe", {"events": ["network.beforeRequestSent", "log.entryAdded"]})
+
+    def read(self):
+        while True:
+            raw = self.ws.recv()
+            with self.cond:
+                if raw is None:
+                    self.replies[None] = "closed"
+                    self.cond.notify_all()
+                    return
+                message = json.loads(raw)
+                if message.get("type") == "event":
+                    self.events.append(message)
+                elif "id" in message:
+                    self.replies[message["id"]] = message
+                self.cond.notify_all()
+
+    def send(self, method, params=None, *, timeout=60):
+        with self.cond:
+            self.next_id += 1
+            ident = self.next_id
+        self.ws.send(json.dumps({"id": ident, "method": method, "params": params or {}}))
+        expires = time.monotonic() + timeout
+        with self.cond:
+            while ident not in self.replies:
+                if None in self.replies:
+                    raise AssertionError(f"Firefox closed the BiDi session during {method}")
+                left = expires - time.monotonic()
+                if left <= 0:
+                    raise AssertionError(f"BiDi {method} timed out")
+                self.cond.wait(left)
+            reply = self.replies.pop(ident)
+        if reply.get("type") == "error":
+            raise AssertionError(f"BiDi {method}: {reply.get('error')}: {reply.get('message')}")
+        return reply.get("result", {})
+
+    def drain(self, context):
+        def mine(event):
+            params = event.get("params", {})
+            return (params.get("context") or params.get("source", {}).get("context")) == context
+        with self.cond:
+            taken = [e for e in self.events if mine(e)]
+            self.events = [e for e in self.events if not mine(e)]
+        return taken
+
+    @staticmethod
+    def as_cdp(events):
+        """BiDi events in the CDP shape page_record() reads: requests and
+        uncaught JavaScript errors (log.entryAdded type `javascript`)."""
+        out = []
+        for event in events:
+            params = event["params"]
+            if event["method"] == "network.beforeRequestSent":
+                out.append({"method": "Network.requestWillBeSent", "params": {"request": {
+                    "url": params["request"]["url"], "method": params["request"]["method"]}}})
+            elif event["method"] == "log.entryAdded" and params.get("type") == "javascript":
+                out.append({"method": "Runtime.exceptionThrown", "params": {"exceptionDetails": {
+                    "text": params.get("text")}}})
+        return out
+
+    def visit(self, url, settle_s):
+        context = self.send("browsingContext.create", {"type": "tab"})["context"]
+        try:
+            self.send("browsingContext.navigate", {"context": context, "url": url, "wait": "none"})
+            time.sleep(settle_s)
+            reply = self.send("script.evaluate", {"expression": "document.documentElement.outerHTML",
+                                                  "target": {"context": context}, "awaitPromise": False})
+            if reply.get("type") != "success":
+                raise AssertionError(f"Firefox evaluate failed: {reply}")
+            return reply["result"]["value"], self.as_cdp(self.drain(context))
+        finally:
+            self.send("browsingContext.close", {"context": context})
+
+    def close(self):
+        with contextlib.suppress(AssertionError, OSError):
+            self.send("browser.close", timeout=10)
+        self.ws.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.proc.wait(timeout=15)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.proc.wait(timeout=5)
+        left = subprocess.run(["pgrep", "-f", str(self.profile)], capture_output=True, text=True)
+        for pid in left.stdout.split():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid), signal.SIGKILL)
+        self.log.close()
+
+
+def firefox_browse(engine, vendor, settle_s=SETTLE_S):
+    with cpp.lab(engine) as l:
+        cdn = Cdn(l.root, vendor)
+        proxy = LoopbackProxy(cdn.port)
+        firefox = None
+        try:
+            l.start(WITCHGRID_STALE_NODE_SECONDS="900")
+            steps, fakes = cpp.dashboard_fleet(l)
+            l.execute("update nodes set last_seen_at = datetime('now', '-100000 seconds') where node_id = 'old'")
+            firefox = Firefox(l.root, proxy.port)
+            records = []
+            for page in PAGES:
+                dom, events = firefox.visit(f"http://127.0.0.1:{l.port}{page}", settle_s)
+                records.append(page_record(l, page, dom, events))
+            with cdn.server.lock:
+                records.append({"cdn_requests": sorted(set(cdn.server.seen))})
+            records.append({"agent_paths": {f.name: sorted({r["path"] for r in f.log()}) for f in fakes}})
+            firefox.close()
+            firefox = None
+            records.append({"proxy": proxy.seen()})
+            return records
+        finally:
+            if firefox is not None:
+                firefox.close()
+            proxy.close()
+            cdn.close()
+
+
 def pico_pages(engine, vendor):
     with cpp.lab(engine) as l:
         cdn = Cdn(l.root, vendor)
@@ -2099,6 +2486,33 @@ class EventsReconnect(unittest.TestCase):
                     self.assertTrue(phase["toast"], (where, phase["phase"]))
                     self.assertEqual(phase["left_loopback"], [], (where, phase["phase"]))
         self.assertEqual(records["rust"], records["hemlock"])
+
+
+class FirefoxPages(unittest.TestCase):
+    maxDiff = None
+
+    def test_pages_render_and_poll_the_same_in_firefox_on_both_cps(self):
+        """A14 part 1. The 8 pages in headless Firefox (WebDriver BiDi,
+        private profile, telemetry/updates/network services off, vendored
+        htmx/Alpine/Pico through the loopback-only proxy) on both CPs: the
+        post-JS DOM, the CP paths requested, the 3 s/5 s polls repeating, no
+        request off loopback (page and proxy), no JavaScript error. Equal."""
+        vendor = require_browser_run(self)
+        if not FIREFOX.is_file():
+            self.fail(f"{FIREFOX} not installed")
+        records = on_both(firefox_browse, vendor)
+        show_differences(records)
+        for engine in cpp.ENGINES:
+            pages = [r for r in records[engine] if "page" in r]
+            self.assertEqual([r["page"] for r in pages], list(PAGES), engine)
+            for record in pages:
+                self.assertTrue(all(record["fast_polls_repeated"].values()), (engine, record["page"]))
+                self.assertEqual(record["exceptions"], [], (engine, record["page"]))
+            self.assertEqual(records[engine][-1], {"proxy": {"refused": [], "tunnelled": sorted(
+                f"{h}:443" for h in CDN_HOSTS)}}, engine)
+            self.assertEqual(records[engine][-3], {"cdn_requests": sorted(
+                f"{h}{p}" for h, p in VENDOR)}, engine)
+        DashboardBrowser.compare(self, records)
 
 
 class PackagedBinary(unittest.TestCase):
