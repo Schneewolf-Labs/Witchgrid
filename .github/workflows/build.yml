@@ -463,8 +463,8 @@ jobs:
   # embeds ../dashboard and ../assets), enforces the glibc 2.35 floor and
   # uploads the tarball + SHA256SUMS as a workflow artifact. Not attached to
   # GitHub releases (upload skipped on tag pushes), like the Rust agent.
-  # The differential suite (tests/cp_parity.py) needs the pinned v0.9.7
-  # oracle binary and runs outside CI.
+  # The differential suites against the pinned v0.9.7 release (cp_parity,
+  # fleet_interop, dashboard_browser) run in the `oracle` job below.
   rust-cp-macos:
     name: rust-cp (macos-arm64)
     runs-on: macos-15          # macos-14 image retired by GitHub
@@ -576,6 +576,80 @@ jobs:
           name: witchgrid-rust-cp-linux-x86_64
           path: dist-rust-cp/*
           if-no-files-found: error
+
+  # ── v0.9.7 oracle differential suites ───────────────────────────────
+  # Each suite runs the PUBLIC v0.9.7 release binaries (agent, cp, inspect;
+  # downloaded with `gh` and checked against SHA-256 pins in
+  # scripts/ci-oracle.sh before anything runs) next to debug builds of the
+  # Rust crates and compares them; see the script header. hemlock_parity.py
+  # is sharded by class (SHARDS in the script; `shards-check` fails if a
+  # TestCase class is in no shard or in two, or if this matrix does not list
+  # every shard). The runner kernel (6.8) makes the Rust agent use the
+  # verified kill(-pgid) fallback; the script logs the mode.
+  # Not here:
+  # - rust-cp/tests/real_workload.py needs a real llama.cpp build
+  #   (llama-server binary + a GGUF generated with the `gguf` package) and
+  #   minutes of CPU inference per cell; it stays a manual run.
+  # - rust-agent/tests/install_agent_test.py is offline and needs no oracle;
+  #   it already runs in the rust-agent job.
+  # - cp_parity.py McpSdkClient skips: it needs a venv with the exact-pinned
+  #   `mcp` SDK and its unpinned transitive deps from PyPI.
+  # Not on tag pushes (the release job downloads every artifact of the run).
+  oracle:
+    name: oracle (${{ matrix.suite }})
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The whole hemlock_parity.py takes ~55 min serially locally, so a
+          # shard is estimated at ~15 min (split by test count, not timed);
+          # 45 min leaves room for a slow runner.
+          - { suite: 'hemlock_parity:1', artifact: hemlock_parity-1, timeout: 45 }
+          - { suite: 'hemlock_parity:2', artifact: hemlock_parity-2, timeout: 45 }
+          - { suite: 'hemlock_parity:3', artifact: hemlock_parity-3, timeout: 45 }
+          - { suite: 'hemlock_parity:4', artifact: hemlock_parity-4, timeout: 45 }
+          - { suite: inspect_parity, artifact: inspect_parity, timeout: 20 }
+          - { suite: cp_parity, artifact: cp_parity, timeout: 40 }
+          - { suite: fleet_interop, artifact: fleet_interop, timeout: 45 }
+          - { suite: dashboard_browser, artifact: dashboard_browser, timeout: 45 }
+    env:
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in both Cargo.toml files
+      CARGO_TERM_COLOR: always
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Release tags: cp_parity checks its legacy-schema fixture
+          # against each tag's cp/cp.hml.
+          fetch-depth: 0
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Shard coverage
+        run: scripts/ci-oracle.sh shards-check
+
+      - name: Oracle suite
+        env:
+          WITCHGRID_ORACLE_LOG_DIR: ${{ runner.temp }}/oracle-logs
+          SUITE: ${{ matrix.suite }}
+        run: scripts/ci-oracle.sh "$SUITE"
+
+      - name: Upload suite log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-log-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/oracle-logs/
+          if-no-files-found: warn
 
   release:
     name: release
