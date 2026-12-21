@@ -66,6 +66,15 @@ struct Target {
     path: String,
 }
 
+/// The host [`parse_url`] would connect to (None: not a URL the client can
+/// use), and whether the authority it splits off (up to the first `/`, `?`
+/// or `#`) carries userinfo, which `parse_url` silently drops.
+pub fn connect_host(url: &str) -> (Option<String>, bool) {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    (parse_url(url).ok().map(|t| t.host), authority.contains('@'))
+}
+
 fn parse_url(url: &str) -> Result<Target, String> {
     let (tls, rest) = if let Some(rest) = url.strip_prefix("http://") {
         (false, rest)

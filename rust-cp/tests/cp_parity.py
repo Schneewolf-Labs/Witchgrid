@@ -439,6 +439,36 @@ class Registry(Differential):
             return steps
         self.run_both(scenario)
 
+    def test_agent_url_userinfo_and_connected_host(self):
+        # Safety deviation (rust-cp difference 34): the release accepts these
+        # (its LAN check reads `x@8.8.8.8` as a hostname); Rust refuses them.
+        urls = {
+            "http://x@8.8.8.8:8766": "userinfo",
+            "http://user:pw@8.8.8.8": "userinfo",
+            "http://x@10.0.0.1:8766": "userinfo",
+            "http://8.8.8.8#@10.0.0.1": "lan",
+            "http://8.8.8.8?x": "lan",
+        }
+
+        def scenario(l, extra):
+            l.start()
+            for index, url in enumerate(urls):
+                extra[url] = l.call("POST", "/register", {"node_id": f"u{index}", "hostname": "h",
+                                                          "agent_url": url})
+            # Ordinary URLs still register the same way on both.
+            return [l.call("POST", "/register", {"node_id": "ok", "hostname": "h",
+                                                 "agent_url": "http://10.0.0.1:8766/a@b"}),
+                    l.call("POST", "/register", {"node_id": "ok2", "hostname": "h",
+                                                 "agent_url": "http://[::1]:8766"})]
+        _, extras = self.run_both(scenario)
+        errors = {"userinfo": {"error": "agent_url must not contain userinfo"},
+                  "lan": {"error": "agent_url host must be a LAN address (private or loopback)"}}
+        for url, kind in urls.items():
+            hemlock, rust = extras["hemlock"][url], extras["rust"][url]
+            self.assertEqual(hemlock["status"], 200, url)
+            self.assertEqual(hemlock["body"]["welcome"], "joined the grid", url)
+            self.assertEqual((rust["status"], rust["body"]), (400, errors[kind]), url)
+
     def test_inventory_refresh_nodes_view_and_operator_state(self):
         def scenario(l, _):
             l.start(WITCHGRID_MEASURE_MIN_UPTIME_S="10")

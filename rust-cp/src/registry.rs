@@ -182,7 +182,21 @@ pub fn register(app: &Arc<App>, req: &Req) -> HResult<Reply> {
                 r#"{"error":"agent_url must be a plain http(s) URL"}"#,
             ));
         }
-        if !host_is_lan(extract_host(&u)) {
+        // Safety deviation (rust-cp difference 34): the release LAN-checks
+        // `extract_host`, which keeps userinfo and splits only on `/` and
+        // `:`, while the client connects to the host after the last `@`
+        // of the authority that ends at `/`, `?` or `#`. So
+        // `http://x@8.8.8.8:8766` or `http://8.8.8.8#@10.0.0.1` passed as a
+        // "hostname" and then got the bearer. Refuse userinfo (as the Rust
+        // agent does for peer URLs) and LAN-check the connected host too.
+        let (connected, userinfo) = crate::client::connect_host(&u);
+        if userinfo {
+            return Ok(Reply::json(
+                400,
+                r#"{"error":"agent_url must not contain userinfo"}"#,
+            ));
+        }
+        if !host_is_lan(extract_host(&u)) || connected.is_some_and(|host| !host_is_lan(&host)) {
             return Ok(Reply::json(
                 400,
                 r#"{"error":"agent_url host must be a LAN address (private or loopback)"}"#,
@@ -642,6 +656,102 @@ pub fn lookup_agent(db: &Connection, node_key: &Sql) -> HResult<Option<String>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review r31 L-userinfo (rust-cp difference 34).
+    #[test]
+    fn register_refuses_userinfo_and_checks_the_connected_host() {
+        // The release's string check passes these as "hostnames".
+        for url in [
+            "http://x@8.8.8.8:8766",
+            "http://user:pw@8.8.8.8",
+            "http://10.0.0.1@8.8.8.8",
+            "http://x@8.8.8.8:bad",
+            "http://8.8.8.8#@10.0.0.1",
+            "http://8.8.8.8?x",
+        ] {
+            assert!(host_is_lan(extract_host(url)), "{url}");
+        }
+        assert_eq!(
+            crate::client::connect_host("http://x@8.8.8.8:8766"),
+            (Some("8.8.8.8".to_owned()), true)
+        );
+        assert_eq!(
+            crate::client::connect_host("http://x@8.8.8.8:bad"),
+            (None, true)
+        );
+        assert_eq!(
+            crate::client::connect_host("http://8.8.8.8#@10.0.0.1"),
+            (Some("8.8.8.8".to_owned()), false)
+        );
+        // `@` after the authority is a path byte, not userinfo.
+        assert_eq!(
+            crate::client::connect_host("http://10.0.0.1:8766/a@b"),
+            (Some("10.0.0.1".to_owned()), false)
+        );
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let config = crate::config::Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_dir: None,
+            stale_node_seconds: 90,
+            measure_min_uptime_s: 45,
+            auth: crate::config::AuthConfig::default(),
+            curl_search_path: None,
+        };
+        let app = crate::App::new(config, db);
+        let register_url = |url: &str| {
+            let body = json!({"node_id": "n", "hostname": "h", "agent_url": url}).to_string();
+            let req = Req {
+                method: "POST".into(),
+                path: "/register".into(),
+                authorization: None,
+                raw: body.clone().into_bytes(),
+                body,
+            };
+            let reply = register(&app, &req).unwrap();
+            (reply.status, reply.body)
+        };
+        let userinfo = (
+            400,
+            r#"{"error":"agent_url must not contain userinfo"}"#.to_owned(),
+        );
+        let lan = (
+            400,
+            r#"{"error":"agent_url host must be a LAN address (private or loopback)"}"#.to_owned(),
+        );
+        for url in [
+            "http://x@8.8.8.8:8766",
+            "http://user:pw@8.8.8.8",
+            "http://10.0.0.1@8.8.8.8",
+            "http://x@10.0.0.1:8766",
+            "http://x@8.8.8.8:bad",
+        ] {
+            assert_eq!(register_url(url), userinfo, "{url}");
+        }
+        assert_eq!(register_url("http://8.8.8.8#@10.0.0.1"), lan);
+        assert_eq!(register_url("http://8.8.8.8?x"), lan);
+        assert_eq!(register_url("http://8.8.8.8:8766"), lan);
+        // Ordinary LAN URLs and hostnames still register.
+        for url in [
+            "http://10.0.0.1:8766",
+            "http://10.0.0.1:8766/a@b",
+            "https://merlin.lan:8766",
+            "http://[::1]:8766",
+        ] {
+            assert_eq!(register_url(url).0, 200, "{url}");
+        }
+        assert!(
+            app.db()
+                .query_row(
+                    "select count(*) from nodes where agent_url like '%8.8.8.8%'",
+                    [],
+                    |r| { r.get::<_, i64>(0) }
+                )
+                .unwrap()
+                == 0
+        );
+    }
 
     #[test]
     fn inventory_values_are_walked_like_the_release_for_in() {
