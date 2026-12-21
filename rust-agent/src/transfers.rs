@@ -742,11 +742,15 @@ fn hf_download_with(
         Err((CaptureError::Spawn, error)) => {
             // v0.9.7's forked child reports execvp failure and exits 127.
             let errno = error.and_then(|e| e.raw_os_error()).unwrap_or(libc::ENOENT);
-            // SAFETY: strerror returns a valid NUL-terminated static string.
-            let text = unsafe { std::ffi::CStr::from_ptr(libc::strerror(errno)) };
+            // std formats via strerror_r (thread-safe, unlike strerror on a
+            // tokio worker) and appends " (os error N)"; strip that to keep
+            // strerror's text, as engine_install does.
+            let full = std::io::Error::from_raw_os_error(errno).to_string();
+            let text = full
+                .rsplit_once(" (os error ")
+                .map_or(full.as_str(), |(message, _)| message);
             return Err(format!(
-                "hf download exited 127: exec_argv() failed to execute 'hf': {}\n",
-                text.to_string_lossy()
+                "hf download exited 127: exec_argv() failed to execute 'hf': {text}\n"
             ));
         }
         Err((error, _)) => {
