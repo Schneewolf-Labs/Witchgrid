@@ -22,10 +22,13 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 /// Bundles curl and OpenSSL fall back to when no variable names one
-/// (Debian/Ubuntu/Arch, then Fedora/RHEL).
-const SYSTEM_BUNDLES: [&str; 2] = [
+/// (Debian/Ubuntu/Arch, then Fedora/RHEL, then macOS: `/etc/ssl/cert.pem`
+/// is the bundle the system LibreSSL and `/usr/bin/curl` use there; it
+/// also exists on Alpine and the BSDs).
+const SYSTEM_BUNDLES: [&str; 3] = [
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
 ];
 
 /// The CA bundle to trust: `$CURL_CA_BUNDLE` if set non-empty, else
@@ -156,6 +159,10 @@ mod tests {
             pick_bundle(env(&[("CURL_CA_BUNDLE", "")]), rhel),
             Ok("/etc/pki/tls/certs/ca-bundle.crt".into())
         );
+        let macos = |p: &Path| p == Path::new("/etc/ssl/cert.pem");
+        assert_eq!(pick_bundle(env(&[]), macos), Ok("/etc/ssl/cert.pem".into()));
+        // A configured variable still wins over the macOS bundle.
+        assert_eq!(pick_bundle(env(only_ssl), macos), Ok("/s.pem".into()));
         assert!(pick_bundle(env(&[]), none).is_err());
     }
 

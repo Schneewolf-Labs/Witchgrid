@@ -555,9 +555,20 @@ async fn peer_download_streams_publishes_and_cleans_up() {
         CONNECT_FAILED
     );
     // https: a refused TCP connect fails before any TLS (see the
-    // `https_peer_*` tests for the TLS cases).
+    // `https_peer_*` tests for the TLS cases). The trust store is injected
+    // (a loadable test CA), so this does not depend on the host's system
+    // bundle or $CURL_CA_BUNDLE / $SSL_CERT_FILE; `download` itself loads
+    // the store before connecting and fails closed without one.
+    let pki = Pki::new("refused-connect");
+    let ca = || trusting(&pki, "ca.pem");
+    let client = PeerClient {
+        tls: &ca,
+        connect: Duration::from_secs(10),
+    };
     assert_eq!(
-        download("https://127.0.0.1:1/b", &short).await.unwrap_err(),
+        download_with("https://127.0.0.1:1/b", &short, &client)
+            .await
+            .unwrap_err(),
         CONNECT_FAILED
     );
     assert!(!Path::new(&short).exists());
