@@ -485,8 +485,10 @@ impl Supervisor {
     }
 
     /// `POST /services` with the readiness wait inline (tests, and any
-    /// caller that holds the supervisor for the whole start).
-    #[cfg(test)]
+    /// caller that holds the supervisor for the whole start). Its only
+    /// callers are in `supervisor_tests.rs`, which is Linux-only, hence the
+    /// same gate as that module (and as `stop` below).
+    #[cfg(all(test, target_os = "linux"))]
     pub fn start(&mut self, payload: Start) -> Result<Value> {
         match self.begin_start(payload)? {
             Begun::Done(value) => Ok(value),
