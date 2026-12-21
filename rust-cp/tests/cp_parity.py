@@ -3595,5 +3595,408 @@ class Mcp(Differential):
         self.run_both(scenario)
 
 
+PAGES = ("/", "/catalog", "/transfers", "/profiles", "/bench", "/utilities", "/deploy", "/settings",
+         "/assets/styles.css", "/assets/dashboard.js", "/assets/logo.svg")
+FRAGMENTS = ("/ui/nodes", "/ui/services", "/ui/layout", "/ui/profiles", "/ui/capabilities", "/ui/catalog",
+             "/ui/bench", "/ui/transfers", "/ui/missing", "/ui/stats")
+# The repo files the release embeds, pinned: the Rust CP serves the same bytes.
+ASSET_FILES = {"/": "dashboard/index.html", "/catalog": "dashboard/catalog.html",
+               "/transfers": "dashboard/transfers.html", "/profiles": "dashboard/profiles.html",
+               "/bench": "dashboard/bench.html", "/utilities": "dashboard/bench.html",
+               "/deploy": "dashboard/deploy.html", "/settings": "dashboard/settings.html",
+               "/assets/styles.css": "dashboard/styles.css", "/assets/dashboard.js": "dashboard/dashboard.js",
+               "/assets/logo.svg": "assets/logo.svg"}
+AGE = re.compile(r"\b\d+s ago\b")
+HTML_TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
+
+
+def page_step(l, method, path, headers=None):
+    """A static page: status, the headers a browser acts on, and the body's
+    length and SHA-256 (bodies are compared whole, by digest)."""
+    status, _, response_headers, data = request(l.port, method, path, None, headers)
+    return {"request": f"{method} {path}", "status": status,
+            "headers": {k: response_headers.get(k) for k in ("content-type", "cache-control", "www-authenticate")},
+            "length": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def html_step(l, path, headers=None):
+    """A `/ui/*` fragment, compared as exact text. Normalized: CP/fake ports
+    (to their names), the lab root, `YYYY-MM-DD HH:MM:SS` timestamps and
+    the `<n>s ago` node ages (which tick between the two engines' runs);
+    nothing else."""
+    status, _, response_headers, data = request(l.port, "GET", path, None, headers)
+    text = data.decode("utf-8", "replace").replace(str(l.root), "<root>")
+    for port, name in l.names.items():
+        text = re.sub(rf"\b{port}\b", f"<port:{name}>", text)
+    text = AGE.sub("<n>s ago", HTML_TIMESTAMP.sub("<ts>", text))
+    return {"request": f"GET {path}", "status": status,
+            "headers": {k: response_headers.get(k) for k in ("content-type", "cache-control", "www-authenticate")},
+            "body": text}
+
+
+def dashboard_fleet(l, hostile=False):
+    """Register a GPU node (two heartbeats, so sparklines have points), a
+    CPU node, a node whose agent is down, a stale node and one without an
+    agent URL; serve listings, capabilities and transfers from fakes; add
+    bench rows and a profile whose model no node holds."""
+    gpu, cpu, stale = l.fake("gpu-agent"), l.fake("cpu-agent"), l.fake("stale-agent")
+    dead = available_port()
+    l.names[dead] = "dead"
+    odd = "<i>x</i>\"&'" if hostile else "plain"
+    gpu_hw = {"gpus": [{"index": 0, "name": f"RTX {odd}", "total_mb": 24576, "free_mb": 4096,
+                        "power_draw_w": 210.5, "temp_c": 71, "util_pct": 93},
+                       {"index": 1, "name": "RTX B", "total_mb": 16384, "free_mb": 16000, "temp_c": 45}],
+              "cpu_cores": "<b>8</b>" if hostile else 8, "cpu_temp_c": 55.5, "ram_total_mb": 64000,
+              "ram_free_mb": 32000, "disks": [{"path": "/models", "role": "canonical", "total_mb": 100000, "free_mb": 2500},
+                        {"path": "/scratch", "role": "scan", "total_mb": 50000, "free_mb": 40000}]}
+    models = [catalog_entry("mahou", "/m/mahou.gguf", 7340, general_name=f"Mahou {odd}",
+                            source_url="javascript:alert(1)" if hostile else "https://hf.co/flammen/mahou",
+                            claimed_context=8192),
+              catalog_entry("phoenix", "/m/phoenix.gguf", 4100.5)]
+    body = register_body("gpu", gpu.url, agent_version="0.9.7", auto_restart=True,
+                         runtime={"llama_server": {"version": "b4000", "build_hash": f"abc{odd}"}},
+                         hardware=gpu_hw, models=models,
+                         unmanaged_processes=[{"pid": 4242, "process_name": f"python {odd}", "vram_mb": 2048,
+                                               "gpu_index": 0, "ports": [7860], "cmdline": f"python app.py {odd}",
+                                               "owner_uid": 1000, "owner_name": "nb"}],
+                         service_vram=[{"id": "svc1", "profile": "chat-mahou", "port": 18080, "state": "running",
+                                        "vram_mb": {"0": 15000}, "vram_total_mb": 15000, "uptime_s": 500,
+                                        "gpus": [0]},
+                                       {"id": "svc2", "profile": "shared:grp", "port": 18081, "state": "starting",
+                                        "vram_mb": {"0": 1000, "1": 600}, "vram_total_mb": 1600, "uptime_s": 9,
+                                        "members": [{"profile": "a", "fp": "1"}, {"profile": "b", "fp": "2"}],
+                                        "gpus": [0, 1]}],
+                         gpu_usage=[{"index": 0, "used_mb": 20480}, {"index": 1, "used_mb": 384}],
+                         local_services=[{"name": "riko-voice", "port": 18093, "health_path": "/healthz",
+                                          "vram_mb": 2048, "description": f"voice {odd}"}])
+    steps = [l.call("POST", "/register", body)]
+    second = json.loads(json.dumps(body))
+    second["hardware"]["gpus"][0]["free_mb"] = 3000
+    second["hardware"]["gpus"][0]["temp_c"] = 73
+    second["hardware"]["cpu_temp_c"] = 57
+    steps.append(l.call("POST", "/register", second))
+    steps.append(l.call("POST", "/register", register_body(
+        "cpu", cpu.url, agent_version="0.9.5", auto_restart=False,
+        hardware={"cpu_cores": 16, "ram_total_mb": 32000, "ram_free_mb": 1000},
+        models=[catalog_entry("mahou", "/data/mahou.gguf", 7340, source_url=models[0]["source_url"])])))
+    steps.append(l.call("POST", "/register", register_body(
+        "dead", f"http://127.0.0.1:{dead}",
+        hardware={"gpus": [{"index": 0, "name": "Dead", "total_mb": 8192, "free_mb": 8000}]})))
+    steps.append(l.call("POST", "/register", register_body(
+        "old", stale.url, agent_version="0.9.7",
+        hardware={"gpus": [{"index": 0, "name": "Old", "total_mb": 8192, "free_mb": 100}]},
+        models=[catalog_entry("relic", "/m/relic.gguf", 300)])))
+    steps.append(l.call("POST", "/register", register_body("bare", None)))
+    l.execute("update nodes set last_seen_at = datetime('now', '-200 seconds') where node_id = 'old'")
+    l.execute("update nodes set state = 'draining' where node_id = 'cpu'")
+    order_registrations(l, "gpu", "cpu", "dead", "old", "bare")
+    gpu.set("/services", 200, [
+        {"id": "svc1", "profile": "chat-mahou", "alive": True, "port": 18080, "pid": 999, "gpus": [0],
+         "model_path": "/m/mahou.gguf", "started_at": "2026-12-20 10:00:00", "profile_version": 1,
+         "restart_count": 2},
+        {"id": "x');alert(1);//" if hostile else "svc3", "profile": "designer-cpu", "alive": False,
+         "port": "1);alert(2);//" if hostile else 18082, "pid": None, "model_path": "/m/phoenix.gguf",
+         "exit_code": 1},
+    ])
+    cpu.set("/services", 200, [])
+    stale.set("/services", 200, [{"id": "never", "profile": "p", "alive": True, "port": 1}])
+    for fake in (gpu, cpu):
+        fake.set("/capabilities", 200, {"llama-server": {
+            "--ctx-size": {"short": "-c", "longs": ["--ctx-size"], "value": "N",
+                           "description": f"size of the prompt context {odd}"},
+            "--flash-attn": {"short": "-fa", "longs": ["--flash-attn"], "value": "[on|off|auto]",
+                             "description": "flash attention"}}})
+    gpu.set("/models/transfers", 200, [
+        {"id": "t1", "alias": "mahou", "status": "downloading", "bytes_downloaded": 1048576,
+         "bytes_total": 4194304, "source_kind": "peer", "source_url": f"http://10.0.0.2:8766/{odd}",
+         "started_at": "2026-12-20 10:00:00"},
+        {"id": "t2", "alias": "phoenix", "status": "error", "error": f"disk full {odd}" + "x" * 300,
+         "bytes_downloaded": 0, "bytes_total": 0, "source_kind": "huggingface", "hf_repo": f"org/{odd}",
+         "hf_file": "p.gguf", "started_at": "2026-12-20 09:00:00"},
+        {"id": "t3", "alias": "relic", "status": "complete", "bytes_downloaded": 5242880, "bytes_total": 0,
+         "source_kind": "other", "started_at": "2026-12-20 08:00:00"}])
+    cpu.set("/models/transfers", 200, [])
+    # The profiles fragment reads the legacy top-level context/kv_type/
+    # default_port keys the seeded profiles carry.
+    steps.append(l.call("POST", "/api/profiles", {"name": "ghost-chat", "profile": {
+        "binary": "llama-server", "model_alias": "relic", "context": 4096, "kv_type": "q8_0",
+        "default_port": 18200, "default_model": f"/m/{odd}.gguf"}}))
+    steps.append(l.call("POST", "/api/profiles", {"name": f"nowhere-{'x' if hostile else 'y'}", "profile": {
+        "binary": "llama-server", "model_alias": "unheld", "context": 2048, "kv_type": "f16",
+        "default_port": 18201}}))
+    with l.db() as db:
+        db.executemany(
+            "insert into bench_runs (id, node_id, profile_name, build_hash, prompt, n_predict, repetitions, "
+            "ttft_ms_median, tok_per_sec_median, total_ms_median, tokens_predicted_median, output_excerpt, "
+            "status, error, started_at, completed_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [("b1", "gpu", "chat-mahou", "abc", "hi", 128, 3, 41.5, 87.25, 1500.0, 128, "Hello", "complete",
+              None, "2026-12-20 10:00:00", "2026-12-20 10:00:05"),
+             ("b2", "gpu", "chat-mahou", None, "hi", 64, 1, None, None, None, None, None, "running", None,
+              "2026-12-20 10:01:00", None),
+             ("b3", "cpu", f"designer {odd}", "def", "p", 32, 2, None, None, None, None, None, "error",
+              f"boom {odd}", "2026-12-20 09:59:00", "2026-12-20 09:59:01")])
+        db.commit()
+    return steps, (gpu, cpu, stale)
+
+
+# Rows the fragments could touch. Samples are ordered by value, not by
+# sampled_at: two heartbeats may or may not share a second.
+FRAGMENT_ROWS = (
+    ("services_cache", "select node_id, body from node_services_cache order by node_id"),
+    ("samples", "select node_id, metric, series, value from node_samples order by node_id, metric, series, value"),
+    ("nodes", "select node_id, state, agent_version, auto_restart from nodes order by node_id"),
+    ("unmanaged", "select node_id, pid, process_name, gpu_index from node_unmanaged_procs order by node_id, pid"),
+    ("profiles", "select name, version from profiles order by name"),
+    ("bench", "select id, status from bench_runs order by id"),
+)
+
+
+class DashboardPages(Differential):
+    """Stage 2: the static dashboard pages and assets (`/`, `/catalog`, ...,
+    `/assets/*`): bytes, content types, cache headers and auth tier."""
+
+    def test_pages_and_assets_match_the_repo_files(self):
+        repo = CRATE.parent
+        for path, file in ASSET_FILES.items():
+            with self.subTest(path=path):
+                self.assertTrue((repo / file).is_file(), file)
+
+        def scenario(l, _):
+            steps = []
+            for env in ({}, {"WITCHGRID_SHARED_SECRET": SECRET},
+                        {"WITCHGRID_SHARED_SECRET": SECRET, "WITCHGRID_AUTH_PROTECT_READ": "1"}):
+                l.start(**env)
+                for path in PAGES:
+                    steps.append(page_step(l, "GET", path))
+                steps.append(page_step(l, "GET", "/", {"Authorization": "Bearer wrong"}))
+                for method, path in (("POST", "/"), ("GET", "/index.html"), ("GET", "/assets/nope.css"),
+                                     ("GET", "/assets/"), ("GET", "/catalog/"), ("GET", "/?x=1"),
+                                     ("DELETE", "/assets/logo.svg"), ("GET", "/ui/nope")):
+                    steps.append(l.call(method, path))
+                l.stop()
+            return steps
+        transcripts, _ = self.run_both(scenario)
+        repo = CRATE.parent
+        for step in transcripts["rust"]:
+            path = step["request"].split(" ", 1)[1]
+            if "sha256" in step and step["status"] == 200:
+                self.assertEqual(step["sha256"], hashlib.sha256((repo / ASSET_FILES[path]).read_bytes()).hexdigest())
+
+class UiFragments(Differential):
+    """Stage 2: the `/ui/*` HTML fragments: exact HTML, escaping, empty and
+    error states, stale and unreachable nodes, auth tiers."""
+
+    def test_fragments_empty_and_auth_tiers(self):
+        bearer = {"Authorization": f"Bearer {SECRET}"}
+
+        def scenario(l, _):
+            steps = []
+            for env in ({}, {"WITCHGRID_SHARED_SECRET": SECRET},
+                        {"WITCHGRID_SHARED_SECRET": SECRET, "WITCHGRID_AUTH_PROTECT_READ": "1"}):
+                l.start(**env)
+                for path in FRAGMENTS:
+                    steps.append(html_step(l, path))
+                for path in ("/ui/stats", "/ui/nodes"):
+                    steps.append(html_step(l, path, bearer))
+                    steps.append(html_step(l, path, {"Authorization": "Bearer wrong"}))
+                l.stop()
+            return steps
+        self.run_both(scenario)
+
+    def test_fragments_for_a_realistic_fleet(self):
+        def scenario(l, _):
+            l.start()
+            steps, fakes = dashboard_fleet(l)
+            steps.append(tables(l, *FRAGMENT_ROWS))
+            for path in FRAGMENTS:
+                steps.append(html_step(l, path))
+            # The fragments only read, except the /services listing cache
+            # that /ui/services refreshes (as GET /services does).
+            steps.append(tables(l, *FRAGMENT_ROWS))
+            # A node whose agent stops answering drops out of the listings.
+            fakes[0].set("/services", 500, {"error": "down"})
+            fakes[0].set("/models/transfers", 200, "not json")
+            fakes[0].set("/capabilities", 200, [1])
+            for path in ("/ui/nodes", "/ui/services", "/ui/stats", "/ui/transfers", "/ui/capabilities"):
+                steps.append(html_step(l, path))
+            steps.append(tables(l, *FRAGMENT_ROWS))
+            steps.append(agent_logs(l, *fakes))
+            return steps
+        self.run_both(scenario)
+
+    def test_fragment_edge_values_and_release_errors(self):
+        def scenario(l, _):
+            l.start()
+            agent = l.fake("agent")
+            steps = []
+            hw = {"gpus": [{"index": 0, "name": "A", "total_mb": 1000, "free_mb": 2000, "temp_c": 95,
+                            "power_draw_w": 0},
+                           {"index": 1, "name": "", "total_mb": 0, "free_mb": 0}],
+                  "ram_total_mb": 0, "disks": []}
+            steps.append(l.call("POST", "/register", register_body(
+                "edge", agent.url, hardware=hw, agent_version=None,
+                service_vram=[{"id": "z", "profile": "p", "port": 1, "vram_mb": {"0": 0}},
+                              {"id": "big", "profile": "q", "port": 2, "vram_mb": {"0": 5000}}],
+                gpu_usage=[{"index": 0, "used_mb": 100}])))
+            agent.set("/services", 200, [{"id": "s", "profile": "never-defined", "alive": True, "port": 3},
+                                         {"id": "s2", "profile": "chat-mahou", "alive": True}])
+            agent.set("/models/transfers", 200, [{"id": "t"}, {}])
+            for path in FRAGMENTS:
+                steps.append(html_step(l, path))
+            # Listings the release drops whole (a null profile) or renders
+            # from (non-list bodies).
+            for listing in ([{"id": "n", "alive": True}], {"k": {"id": "o", "profile": "chat-mahou"}}, "x", 5):
+                agent.set("/services", 200, listing)
+                for path in ("/ui/nodes", "/ui/services", "/ui/stats"):
+                    steps.append(html_step(l, path))
+            # Profile shapes the profiles fragment reads.
+            for name, profile in (("no-ctx", {"binary": "llama-server", "intent": {}}),
+                                  ("sd", {"binary": "sd-server", "default_port": 7861}),
+                                  ("pinned", {"binary": "llama-server", "intent": {"context": 1024},
+                                              "pin": {"node_id": "edge", "gpus": [0, 1], "port": 18300}})):
+                steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": profile}))
+                steps.append(html_step(l, "/ui/profiles"))
+            l.execute("insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, status, "
+                      "started_at) values ('e', 'edge', 'p', 'x', 1, 1, 'queued', '2026-12-20 00:00:00')")
+            steps.append(html_step(l, "/ui/bench"))
+            # Hardware the node cards cannot render (a GPU without a name,
+            # a disk without a role): the release answers 500.
+            for node, hardware in (("noname", {"gpus": [{"index": 0, "total_mb": 1, "free_mb": 1}]}),
+                                   ("norole", {"disks": [{"path": "/", "total_mb": 1, "free_mb": 1}]})):
+                steps.append(l.call("POST", "/register", register_body(node, None, hardware=hardware)))
+                steps.append(html_step(l, "/ui/nodes"))
+                steps.append(html_step(l, "/ui/stats"))
+                l.execute("delete from nodes where node_id = ?", (node,))
+            steps.append(agent_logs(l, agent))
+            return steps
+        self.run_both(scenario)
+
+    def test_hostile_agent_strings(self):
+        """Agent-reported strings the release interpolates unsafely. The
+        Rust CP escapes them (PARITY.md "Observed differences"); both
+        renderings are asserted, then everything else must match exactly."""
+        def scenario(l, _):
+            l.start()
+            steps, fakes = dashboard_fleet(l, hostile=True)
+            for path in FRAGMENTS:
+                steps.append(html_step(l, path))
+            steps.append(agent_logs(l, *fakes))
+            return steps
+        self.run_hostile(scenario, HOSTILE_RENDERINGS)
+
+    def test_hostile_numeric_and_operator_slots(self):
+        """Strings in slots the release prints raw because it expects
+        numbers (GPU index, pid, port, shared member port, profile context
+        and default_port): markup in v0.9.7, escaped text in Rust."""
+        def scenario(l, _):
+            l.start()
+            agent = l.fake("agent")
+            steps = [l.call("POST", "/register", register_body(
+                "h", agent.url, agent_version="0.9.7",
+                hardware={"gpus": [{"index": "<i>g0</i>", "name": "G", "total_mb": 24000, "free_mb": 12000}]},
+                unmanaged_processes=[{"pid": "1);alert(3);//", "process_name": "python", "vram_mb": 100,
+                                      "gpu_index": 0, "ports": [], "cmdline": "python x.py", "owner_uid": 7,
+                                      "owner_name": "nb"}],
+                service_vram=[{"id": "v", "profile": "chat-mahou", "port": "<b>18080</b>",
+                               "vram_mb": {"<i>g0</i>": 5000}, "state": "running"}],
+                gpu_usage=[{"index": "<i>g0</i>", "used_mb": 12000}],
+                models=[catalog_entry("q'x.v1", "/m/q.gguf", 100)]))]
+            # A second node without the model, so the catalog row offers a pull.
+            steps.append(l.call("POST", "/register", register_body("h2", None)))
+            order_registrations(l, "h", "h2")
+            agent.set("/services", 200, [
+                {"id": "svc-h", "profile": "chat-mahou", "alive": True, "port": 18080, "pid": "<b>77</b>",
+                 "device": "gpu", "gpus": ["<i>1</i>"], "model_path": "/m/x.gguf",
+                 "shared": {"role": "server", "members": [{"profile": "a", "port": "<b>18090</b>"}],
+                            "adapters": ["a.gguf"], "slots": 2, "ctx_per_slot": 4096}}])
+            steps.append(l.call("POST", "/api/profiles", {"name": "odd-shape", "profile": {
+                "binary": "llama-server", "context": "<img src=x onerror=alert(4)>", "kv_type": "f16",
+                "default_port": "<b>18300</b>"}}))
+            # A model alias with a quote, fetchable from HuggingFace.
+            steps.append(l.call("POST", "/api/profiles", {"name": "quoted-alias", "profile": {
+                "binary": "llama-server", "model_alias": "m'x.v2", "context": 2048, "kv_type": "f16",
+                "default_port": 18301, "hf_source": {"repo": "org/r", "file": "f.gguf"}}}))
+            for path in ("/ui/nodes", "/ui/services", "/ui/layout", "/ui/profiles", "/ui/catalog", "/ui/missing"):
+                steps.append(html_step(l, path))
+            steps.append(agent_logs(l, agent))
+            return steps
+        self.run_hostile(scenario, HOSTILE_SLOT_RENDERINGS)
+
+    def run_hostile(self, scenario, renderings):
+        """Run `scenario` on both engines. Every step must match exactly once
+        each (v0.9.7, Rust) pair in `renderings` is substituted back into
+        the Rust body; every pair must occur, the unsafe form only in the
+        release's body."""
+        transcripts = {}
+        for engine in ENGINES:
+            with lab(engine) as instance:
+                transcripts[engine] = scenario(instance, {})
+        for index, step in enumerate(transcripts["rust"]):
+            print(json.dumps({"scenario": self.id().rsplit(".", 1)[-1], "step": index, "rust": step,
+                              "hemlock": transcripts["hemlock"][index]}, sort_keys=True), flush=True)
+        self.assertEqual(len(transcripts["rust"]), len(transcripts["hemlock"]))
+        seen = set()
+        for release, rust in zip(transcripts["hemlock"], transcripts["rust"]):
+            if release == rust:
+                continue
+            body = rust["body"]
+            for index, (unsafe, safe) in enumerate(renderings):
+                if safe in body:
+                    self.assertIn(unsafe, release["body"], rust["request"])
+                    self.assertNotIn(unsafe, body, rust["request"])
+                    body = body.replace(safe, unsafe)
+                    seen.add(index)
+            self.assertEqual(dict(rust, body=body), release)
+        self.assertEqual(seen, set(range(len(renderings))))
+        # Independently of the release: no injected tag, javascript: link or
+        # unquoted payload survives in any Rust fragment.
+        for rust in transcripts["rust"]:
+            if isinstance(rust.get("body"), str):
+                self.assertNotRegex(rust["body"], r"<(i|b|img)[ >]|javascript:|[,(]1\);alert", rust["request"])
+
+
+# (v0.9.7 rendering, Rust rendering) of strings in slots the release prints
+# raw because it expects numbers (PARITY.md "Observed differences").
+HOSTILE_SLOT_RENDERINGS = [
+    # Heartbeat GPU index: node card and layout bars.
+    ('<span class="hw-name">GPU <i>g0</i> ', '<span class="hw-name">GPU &lt;i&gt;g0&lt;/i&gt; '),
+    ('<div class="layout-label">GPU <i>g0</i><span', '<div class="layout-label">GPU &lt;i&gt;g0&lt;/i&gt;<span'),
+    ('aria-label="GPU <i>g0</i> 12000', 'aria-label="GPU &lt;i&gt;g0&lt;/i&gt; 12000'),
+    # Agent listing: GPU ids of a service, its pid, a shared member's port.
+    ('badge-state-active">GPU <i>1</i></span>', 'badge-state-active">GPU &lt;i&gt;1&lt;/i&gt;</span>'),
+    ('<span class="dk">pid</span><code><b>77</b></code>',
+     '<span class="dk">pid</span><code>&lt;b&gt;77&lt;/b&gt;</code>'),
+    ('a:<b>18090</b></div>', 'a:&lt;b&gt;18090&lt;/b&gt;</div>'),
+    # Heartbeat unmanaged pid, written into onclick JavaScript as code.
+    ("killUnmanaged('h',1);alert(3);//)", "killUnmanaged('h','1);alert(3);//')"),
+    # Operator profile fields the profiles table prints raw.
+    ('<code><img src=x onerror=alert(4)></code>', '<code>&lt;img src=x onerror=alert(4)&gt;</code>'),
+    ('<code><b>18300</b></code>', '<code>&lt;b&gt;18300&lt;/b&gt;</code>'),
+    # A quote in an agent catalog alias / a profile model_alias ends the
+    # onclick JavaScript string of the pull controls.
+    ("getElementById('tgt-q&#39;x-v1')", "getElementById('tgt-q\\&#39;x-v1')"),
+    ("{alias:'q&#39;x.v1',", "{alias:'q\\&#39;x.v1',"),
+    ("getElementById('miss-m&#39;x-v2')", "getElementById('miss-m\\&#39;x-v2')"),
+    ("{alias:'m&#39;x.v2',", "{alias:'m\\&#39;x.v2',"),
+]
+
+
+# (v0.9.7 rendering, Rust rendering) of agent-reported strings the release
+# interpolates unescaped into markup or JavaScript (PARITY.md "Observed
+# differences"). Every pair must occur; everything else must match exactly.
+HOSTILE_RENDERINGS = [
+    # A string in a numeric slot (cpu_cores) is markup in the release.
+    ('<span class="hw-fill"><b>8</b> cores', '<span class="hw-fill">&lt;b&gt;8&lt;/b&gt; cores'),
+    # A quote in a service id ends the onclick JavaScript string.
+    ("('x&#39;);alert(1);//'", "('x\\&#39;);alert(1);//'"),
+    # A non-numeric port is written into onclick JavaScript as code.
+    ("'127.0.0.1',1);alert(2);//,'llama-server')", "'127.0.0.1','1);alert(2);//','llama-server')"),
+    # Any source_url scheme becomes a link.
+    ('<td><a href="javascript:alert(1)" target="_blank">link</a></td><td><div class="distribute-row">'
+     '<select id="tgt-mahou">',
+     '<td><span class="empty">—</span></td><td><div class="distribute-row"><select id="tgt-mahou">'),
+]
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

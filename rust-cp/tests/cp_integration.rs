@@ -256,16 +256,22 @@ async fn health_unknown_routes_and_out_of_slice_routes() {
             "{method} {path}"
         );
     }
-    // Profiles, layout and bench are served now (17 seeded defaults, no
-    // runs); the dashboard fragments are still a later slice and keep 501.
+    // Profiles, layout and bench are served (17 seeded defaults, no runs),
+    // and so is the dashboard bench fragment (its empty state).
     let r = get(cp.port, "/api/profiles").await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json().as_object().map(|m| m.len()), Some(17));
     let r = get(cp.port, "/api/bench").await;
     assert_eq!((r.status, r.body.as_str()), (200, "[]"));
     let r = get(cp.port, "/ui/bench").await;
-    assert_eq!(r.status, 501);
-    assert_eq!(r.json()["route"], "/ui/bench");
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (
+            200,
+            "<p class=\"empty\">No bench runs yet. Submit one above.</p>"
+        )
+    );
+    assert_eq!(r.headers["content-type"], "text/html; charset=utf-8");
 }
 
 #[tokio::test]
@@ -3681,4 +3687,322 @@ async fn mcp_tools_spawn_stop_plan_and_apply_through_the_route_handlers() {
     assert_eq!(s.spawns.len(), 2);
     assert_eq!(s.spawns[1]["port"], json!(19999));
     assert_eq!(s.stops, vec![svc]);
+}
+
+// ── Dashboard (stage 2) ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn dashboard_pages_and_assets_are_public_and_byte_identical() {
+    let cp = start_cp(AuthConfig {
+        shared_secret: "s3cret".into(),
+        protect_read: true,
+        protect_inference: false,
+    })
+    .await;
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (path, file, content_type) in [
+        ("/", "dashboard/index.html", "text/html; charset=utf-8"),
+        (
+            "/catalog",
+            "dashboard/catalog.html",
+            "text/html; charset=utf-8",
+        ),
+        (
+            "/transfers",
+            "dashboard/transfers.html",
+            "text/html; charset=utf-8",
+        ),
+        (
+            "/profiles",
+            "dashboard/profiles.html",
+            "text/html; charset=utf-8",
+        ),
+        ("/bench", "dashboard/bench.html", "text/html; charset=utf-8"),
+        (
+            "/utilities",
+            "dashboard/bench.html",
+            "text/html; charset=utf-8",
+        ),
+        (
+            "/deploy",
+            "dashboard/deploy.html",
+            "text/html; charset=utf-8",
+        ),
+        (
+            "/settings",
+            "dashboard/settings.html",
+            "text/html; charset=utf-8",
+        ),
+        (
+            "/assets/styles.css",
+            "dashboard/styles.css",
+            "text/css; charset=utf-8",
+        ),
+        (
+            "/assets/dashboard.js",
+            "dashboard/dashboard.js",
+            "application/javascript; charset=utf-8",
+        ),
+        ("/assets/logo.svg", "assets/logo.svg", "image/svg+xml"),
+    ] {
+        // Public even with protected reads, and no bearer injected.
+        let r = get(cp.port, path).await;
+        assert_eq!(r.status, 200, "{path}");
+        assert_eq!(r.headers["content-type"], content_type, "{path}");
+        assert_eq!(r.headers["cache-control"], "public, max-age=60", "{path}");
+        let expected = std::fs::read_to_string(repo.join(file)).unwrap();
+        assert!(r.body == expected, "{path} differs from {file}");
+        assert!(!r.body.contains("s3cret"), "{path}");
+    }
+    for (method, path, status) in [
+        ("POST", "/", 404),
+        ("GET", "/index.html", 404),
+        ("GET", "/assets/nope.css", 404),
+        ("GET", "/catalog/", 404),
+    ] {
+        assert_eq!(
+            call(cp.port, method, path, &[], "").await.status,
+            status,
+            "{method} {path}"
+        );
+    }
+    // Fragments are on the read tier.
+    let bearer = [("Authorization", "Bearer s3cret")];
+    for path in [
+        "/ui/nodes",
+        "/ui/services",
+        "/ui/layout",
+        "/ui/profiles",
+        "/ui/capabilities",
+        "/ui/catalog",
+        "/ui/bench",
+        "/ui/transfers",
+        "/ui/missing",
+        "/ui/stats",
+    ] {
+        let r = get(cp.port, path).await;
+        assert_eq!(
+            (r.status, r.body.as_str()),
+            (401, r#"{"error":"unauthorized"}"#),
+            "{path}"
+        );
+        let r = call(cp.port, "GET", path, &bearer, "").await;
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+        assert_eq!(r.headers["content-type"], "text/html; charset=utf-8");
+    }
+    let r = call(cp.port, "GET", "/ui/nodes", &bearer, "").await;
+    assert_eq!(r.body, "<p class=\"empty\">No nodes registered.</p>");
+}
+
+#[tokio::test]
+async fn ui_fragments_render_a_fleet_with_stale_and_unreachable_nodes() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    let hardware = json!({
+        "gpus": [{"index": 0, "name": "RTX <A>", "total_mb": 24576, "free_mb": 4096, "temp_c": 70}],
+        "cpu_cores": "<b>8</b>",
+        "disks": [{"path": "/models", "role": "canonical", "total_mb": 1000, "free_mb": 10}],
+    });
+    for free in [4096, 3000] {
+        let mut body = json!({
+            "node_id": "gpu", "hostname": "gpu-host", "agent_url": agent.url(),
+            "agent_version": "0.9.7", "auto_restart": true, "hardware": hardware,
+            "models": [{"alias": "mahou", "path": "/m/mahou.gguf", "size_mb": 7340,
+                        "source_url": "javascript:alert(1)"}],
+        });
+        body["hardware"]["gpus"][0]["free_mb"] = json!(free);
+        assert_eq!(post(cp.port, "/register", &body).await.status, 200);
+    }
+    agent.set(
+        "/services",
+        200,
+        json!([{"id": "x');alert(1);//", "profile": "chat-mahou", "alive": true,
+                "port": "1);alert(2);//", "pid": 9, "model_path": "/m/mahou.gguf"}])
+        .to_string(),
+    );
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://127.0.0.1:{}", dead.local_addr().unwrap().port());
+    drop(dead);
+    assert_eq!(register(&cp, "dead", &dead_url).await.status, 200);
+    assert_eq!(register(&cp, "old", &agent.url()).await.status, 200);
+    exec(
+        &cp,
+        "update nodes set last_seen_at = datetime('now', '-200 seconds') where node_id = 'old';
+         update nodes set registered_at = '2000-01-01 00:00:59' where node_id = 'gpu';
+         update nodes set registered_at = '2000-01-01 00:00:58' where node_id = 'dead';
+         update nodes set registered_at = '2000-01-01 00:00:57' where node_id = 'old';",
+    );
+
+    let nodes = get(cp.port, "/ui/nodes").await;
+    assert_eq!(nodes.status, 200, "{}", nodes.body);
+    let body = &nodes.body;
+    assert!(body.starts_with("<div class=\"node-cards\">"), "{body}");
+    assert!(body.contains("RTX &lt;A&gt;"));
+    // Safety deviations: text in a numeric slot and in onclick JavaScript.
+    assert!(body.contains("&lt;b&gt;8&lt;/b&gt; cores"));
+    assert!(!body.contains("<b>8</b>"));
+    assert!(body.contains("'x\\&#39;);alert(1);//'"));
+    assert!(body.contains("'1);alert(2);//'"));
+    assert!(body.contains("⟳ auto"));
+    // The stale node is still drawn, marked stale.
+    assert!(body.contains("data-detail-key=\"node-old\""));
+    assert!(body.contains("<span class=\"node-card-age stale\">"));
+    // Two heartbeats give the GPU a sparkline.
+    assert!(body.contains("<svg"), "{body}");
+
+    let services = get(cp.port, "/ui/services").await;
+    assert_eq!(services.status, 200);
+    assert!(services.body.starts_with(
+        "<p class=\"warn\">No answer from dead; their services aren't listed. Retrying on the next refresh.</p>"
+    ));
+    assert!(services.body.contains("chat-mahou"));
+
+    let catalog = get(cp.port, "/ui/catalog").await;
+    assert_eq!(catalog.status, 200);
+    assert!(catalog.body.contains("<code>mahou</code>"));
+    assert!(!catalog.body.contains("javascript:"));
+
+    let stats = get(cp.port, "/ui/stats").await;
+    assert_eq!(stats.status, 200);
+    assert!(
+        stats
+            .body
+            .contains("<p class=\"stat-value\">2<span class=\"unit\">/ 3</span></p>"),
+        "{}",
+        stats.body
+    );
+    // Only fresh agents are asked for their listings.
+    assert!(agent.seen("/services").len() >= 2);
+
+    exec(
+        &cp,
+        "insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, status, \
+         error, started_at) values ('b', 'gpu', 'p<x>', 'x', 8, 2, 'error', 'boom <y>', '2026-12-20 00:00:00')",
+    );
+    let bench = get(cp.port, "/ui/bench").await;
+    assert_eq!(bench.status, 200);
+    assert!(bench.body.contains("p&lt;x&gt;") && bench.body.contains("boom &lt;y&gt;"));
+
+    // A GPU without a name is a release 500, reproduced.
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": "noname", "hostname": "h",
+                "hardware": {"gpus": [{"index": 0, "total_mb": 1, "free_mb": 1}]}}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let r = get(cp.port, "/ui/nodes").await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (500, r#"{"error":"internal"}"#)
+    );
+}
+
+#[tokio::test]
+async fn ui_fragments_escape_numeric_slots_and_render_layout_missing_transfers_capabilities() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    let body = json!({
+        "node_id": "h", "hostname": "h-host", "agent_url": agent.url(), "agent_version": "0.9.7",
+        "hardware": {"gpus": [{"index": "<i>g0</i>", "name": "G", "total_mb": 24000, "free_mb": 12000}]},
+        "unmanaged_processes": [{"pid": "1);alert(3);//", "process_name": "python", "vram_mb": 100,
+                                 "gpu_index": 0, "ports": [], "cmdline": "python x.py",
+                                 "owner_uid": 7, "owner_name": "nb"}],
+        "service_vram": [{"id": "v", "profile": "chat-mahou", "port": 18080,
+                          "vram_mb": {"<i>g0</i>": 5000}, "state": "running"}],
+        "gpu_usage": [{"index": "<i>g0</i>", "used_mb": 12000}],
+        "models": [{"alias": "q'x.v1", "path": "/m/q.gguf", "size_mb": 100}],
+    });
+    assert_eq!(post(cp.port, "/register", &body).await.status, 200);
+    assert_eq!(
+        post(
+            cp.port,
+            "/register",
+            &json!({"node_id": "h2", "hostname": "h2"})
+        )
+        .await
+        .status,
+        200
+    );
+    agent.set(
+        "/services",
+        200,
+        json!([{"id": "s", "profile": "chat-mahou", "alive": true, "port": 18080,
+                "pid": "<b>77</b>", "device": "gpu", "gpus": ["<i>1</i>"], "model_path": "/m/x.gguf"}])
+        .to_string(),
+    );
+    agent.set(
+        "/capabilities",
+        200,
+        json!({"llama-server": {"--ctx-size": {"short": "-c", "longs": ["--ctx-size"],
+                                "value": "N", "description": "ctx <size>"}}})
+        .to_string(),
+    );
+    agent.set(
+        "/models/transfers",
+        200,
+        json!([{"id": "t1", "alias": "a<b>", "status": "error", "error": "disk <full>",
+                "bytes_downloaded": 0, "bytes_total": 0, "source_kind": "peer",
+                "source_url": "http://x/<y>", "started_at": "2026-12-20 10:00:00"}])
+        .to_string(),
+    );
+    let profile = json!({"name": "odd", "profile": {
+        "binary": "llama-server", "model_alias": "m'x.v2", "context": "<img src=x>",
+        "kv_type": "f16", "default_port": "<b>1</b>",
+        "hf_source": {"repo": "org/<r>", "file": "f.gguf"}}});
+    assert_eq!(post(cp.port, "/api/profiles", &profile).await.status, 201);
+
+    let nodes = get(cp.port, "/ui/nodes").await;
+    assert_eq!(nodes.status, 200, "{}", nodes.body);
+    assert!(nodes.body.contains("GPU &lt;i&gt;g0&lt;/i&gt; "));
+    assert!(nodes.body.contains("GPU &lt;i&gt;1&lt;/i&gt;"));
+    assert!(nodes.body.contains("<code>&lt;b&gt;77&lt;/b&gt;</code>"));
+    assert!(nodes.body.contains("killUnmanaged('h','1);alert(3);//')"));
+
+    let layout = get(cp.port, "/ui/layout").await;
+    assert_eq!(layout.status, 200, "{}", layout.body);
+    assert!(
+        layout
+            .body
+            .contains("aria-label=\"GPU &lt;i&gt;g0&lt;/i&gt; 12000 of 24000 MB used\"")
+    );
+    assert!(
+        layout
+            .body
+            .contains("title=\"chat-mahou :18080 — 5000 MB\"")
+    );
+    assert!(
+        !layout.body.contains("h2"),
+        "a node without GPUs is skipped"
+    );
+
+    let profiles = get(cp.port, "/ui/profiles").await;
+    assert!(profiles.body.contains("<code>&lt;img src=x&gt;</code>"));
+    assert!(profiles.body.contains("<code>&lt;b&gt;1&lt;/b&gt;</code>"));
+
+    let catalog = get(cp.port, "/ui/catalog").await;
+    assert!(catalog.body.contains("<select id=\"tgt-q&#39;x-v1\">"));
+    assert!(catalog.body.contains("{alias:'q\\&#39;x.v1',"));
+
+    let missing = get(cp.port, "/ui/missing").await;
+    assert_eq!(missing.status, 200, "{}", missing.body);
+    assert!(missing.body.contains("<code>org/&lt;r&gt;</code>"));
+    assert!(missing.body.contains("{alias:'m\\&#39;x.v2',"));
+
+    let transfers = get(cp.port, "/ui/transfers").await;
+    assert_eq!(transfers.status, 200, "{}", transfers.body);
+    assert!(transfers.body.contains("a&lt;b&gt;") && transfers.body.contains("disk &lt;full&gt;"));
+
+    let caps = get(cp.port, "/ui/capabilities").await;
+    assert_eq!(caps.status, 200, "{}", caps.body);
+    assert!(caps.body.contains("ctx &lt;size&gt;"));
+
+    for r in [
+        &nodes, &layout, &profiles, &catalog, &missing, &transfers, &caps,
+    ] {
+        for bad in ["<i>", "<b>", "<img", ",1);alert"] {
+            assert!(!r.body.contains(bad), "{bad} in {}", r.body);
+        }
+    }
 }
