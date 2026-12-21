@@ -15,9 +15,10 @@ WITCHGRID_DASHBOARD_VENDOR_DIR:
   <vendor>/@picocss/pico@2/css/pico.min.css          (optional; empty CSS otherwise)
 
 Each library file must contain its exact version string. Without the
-variable the HTMX/Alpine comparison skips: neither version exists anywhere on the machine it
-was written on (npm/bun/pnpm caches and node_modules searched), and nothing
-is downloaded. `test_pages_without_the_cdn_libraries_match` always runs:
+variable the HTMX/Alpine comparison skips; the suite never downloads them.
+The verified files (sha256 of each, cross-checked against the npm registry
+tarball) are listed in rust-agent/PROGRESS.md under "vendored htmx/Alpine
+browser run". `test_pages_without_the_cdn_libraries_match` always runs:
 the stand-in answers 404, and the DOM after each page's own scripts and
 dashboard.js is compared (no htmx, no polling).
 
@@ -380,9 +381,8 @@ class DashboardBrowser(unittest.TestCase):
     def test_pages_render_and_poll_the_same_on_both_cps(self):
         vendor = vendor_dir()
         if vendor is None:
-            self.skipTest(f"{VENDOR_ENV} is not set: htmx 2.0.4 and alpinejs 3.14.3 (loaded from unpkg.com by "
-                          "every dashboard page) are not on this machine (npm _cacache, bun and pnpm stores and "
-                          "node_modules searched) and the suite does not download them")
+            self.skipTest(f"{VENDOR_ENV} is not set: point it at a directory holding htmx 2.0.4 and alpinejs "
+                          "3.14.3 (loaded from unpkg.com by every dashboard page); the suite does not download them")
         if not CHROME.is_file():
             self.skipTest(f"{CHROME} not installed")
         records = {engine: browse(engine, vendor) for engine in cpp.ENGINES}
