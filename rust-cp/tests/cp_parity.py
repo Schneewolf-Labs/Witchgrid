@@ -2927,8 +2927,9 @@ class Metrics(Differential):
         self.assertIn('witchgrid_node_up{node="q\\"x"} 1\n', rust)
         self.assertIn('witchgrid_node_up{node="inj\\nwitchgrid_up 0"} 1\n', rust)
         self.assertNotIn("\nwitchgrid_up 0", rust)
-        self.assertEqual(hemlock.replace('"q"x"', "").replace("inj\nwitchgrid_up 0", ""),
-                         rust.replace('"q\\"x"', "").replace("inj\\nwitchgrid_up 0", ""))
+        # Same second-boundary normalization as the per-step body above.
+        self.assertEqual(age_buckets(hemlock.replace('"q"x"', "").replace("inj\nwitchgrid_up 0", "")),
+                         age_buckets(rust.replace('"q\\"x"', "").replace("inj\\nwitchgrid_up 0", "")))
 
 
 class SlowAgent:
