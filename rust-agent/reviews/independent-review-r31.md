@@ -141,5 +141,6 @@ Logs: `/tmp/wg-review-clippy-{,prod-,plain-}*.log`, `/tmp/wg-review-deny{,-adv}-
 ## Disposition (2026-12-21)
 
 - Fixed: #1 (M1) dd2a793, #2 (M2) e9784ee, #3 (M3) 84ac089, #5 (chunk-size overflow) 16afc2c, #8 (CP `agent_url` userinfo, rust-cp difference 34) 6a85840.
-- Still open (low, tracked as A22 in [PARITY.md](../PARITY.md#ordered-milestones)): #4 (no header-read timeout or connection cap on either server), #6 (CP quadratic response re-parse), #7 (member proxy forwards bare-LF headers), #9 (`hf_host_ok` `?`/`#` trick; also in v0.9.7).
-- Still open (info): #10-#17.
+- Fixed (low, A22): #4 70b3fb1 (hyper http1 + `TokioTimer` 30 s header-read timeout, 1024-connection cap; bodies and streamed responses untimed) plus the bounded lingering close it needed on macOS (ba7abf2 member proxy, cc4fa72 both servers: ≤ 4 MiB / 2 s); #6 189621e (incremental parser, differential test against the old whole-buffer parser); #7 708e8bf (400 for CR/LF/NUL in a head line or a non-token name, C11); #9 cfa79bf (rust-cp difference 35).
+- Fixed (info): #12 1200862, #13 3c5a42c, #14 e56a9d3, #17 02566ce (`cargo deny` clean, no yanked crates).
+- Accepted / no change (info): #10 (`extra_flags` is the documented escape hatch; listed for Nina with C10), #11 (loopback pulls need an authenticated caller and send no bearer), #15 (matches v0.9.7 `group_alive`), #16 (matches the v0.9.7 tier table; documented in rust-cp/PARITY.md "Auth").

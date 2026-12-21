@@ -4647,3 +4647,11 @@ Independent maintainer review and isolated replay passed at 2026-12-19T20:36:39Z
 - Local sequential r30 at 8cf3539: `hemlock_parity` 164 OK; fmt, clippy, deps, `cargo test` clean in both crates.
 - [Independent review r31](reviews/independent-review-r31.md): 0 critical, 0 high, 3 medium, 6 low, 8 info. Fixed M1 dd2a793, M2 e9784ee, M3 84ac089, #5 16afc2c, #8 6a85840; lows #4, #6, #7, #9 stay open (A22).
 - At a7a3638: fmt, clippy `-D warnings`, `gen-dependencies.py --check` clean in both crates; `cargo test` agent 362 / CP 150 passed, 0 failed. Targeted oracles: `hemlock_parity` SharedLora{Join,Proxy,Lifecycle,Handoff}Release 5/5, `cp_parity` Auth Registry 8/8. CI 50901000771 on a7a3638 was still running at commit time.
+
+## Run 33: r31 lows, McpSdkClient in CI, docs review (2026-12-21)
+
+- A22 (r31 lows): #4 header-read timeout 30 s + 1024-connection cap (70b3fb1) with a bounded lingering close, ≤ 4 MiB / 2 s (ba7abf2, cc4fa72; fixes the macOS RST failure in CI 50901372062); #6 incremental CP response parser with a differential test against the old one (189621e); #7 member-port 400 for CR/LF/NUL in a head line or a non-token header name (708e8bf, C11); #9 HF card image authority (cfa79bf, C46). Info #12-#14, #17 fixed; #10, #11, #15, #16 accepted (review Disposition).
+- A23: `cp_parity` `McpSdkClient` runs in the CI oracle job against a hash-pinned `mcp` 1.27.2 venv (3f4de9c).
+- A21: docs review of the a962e1f truth pass. D1, D9, D11 re-fixed; about 25 stale "open"/"not covered" passages corrected against the tests they cite; C45/C46 added for rust-cp differences 34/35; rust-agent/README.md config text matched to `config.rs`. Links, `PROGRESS.md#` anchors, C-IDs, cited test names and difference numbers checked by script.
+- Local at cc4fa72: fmt, clippy `--all-targets -D warnings`, `cargo deny`, `cargo test --locked`, build rc=0 in both crates (agent 74+172+103+6+8+6 passed, 0 failed; CP 120+38 passed, 0 failed).
+- CI: see the run on the commit that adds this entry.

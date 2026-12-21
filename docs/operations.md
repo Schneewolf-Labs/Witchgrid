@@ -618,7 +618,8 @@ the SHA-256-pinned v0.9.7 Linux x86-64 release binaries. The suites are
   `cargo build --locked`. It then runs the suite in an emptied environment,
   passing the binaries' paths in `WITCHGRID_HEMLOCK_ORACLE`,
   `WITCHGRID_HEMLOCK_CP_ORACLE` and `WITCHGRID_HEMLOCK_INSPECT_ORACLE`.
-- **`dashboard_browser`.** This suite needs `/usr/bin/google-chrome`. It also
+- **`dashboard_browser`.** This suite needs `/usr/bin/google-chrome` and
+  `/usr/bin/firefox`. It also
   needs pinned copies of htmx, Alpine and Pico, which the script downloads, or
   copies from `WITCHGRID_DASHBOARD_VENDOR_SRC` if that is set.
 - **Optional variables.** The script passes through
@@ -649,7 +650,7 @@ published in releases.
   - It restarts a unit only when you pass `--restart-unit witchgrid-agent [--user]`.
   - The units in `rust-agent/packaging/` keep `KillMode=process`, so inference
     survives an agent swap.
-- **CP.** `rust-cp/scripts/package.sh OUT_DIR` builds
+- **CP.** `rust-cp/scripts/package.sh [OUT_DIR]` builds
   `witchgrid-rust-cp-<version>-linux-x86_64.tar.gz`. It contains
   `bin/witchgrid-rust-cp`, `systemd/witchgrid-cp.service` (the release unit
   with only `ExecStart` changed) and the launcher `witchgrid-rust-cp.sh`.
