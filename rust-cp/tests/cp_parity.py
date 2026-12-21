@@ -133,15 +133,17 @@ class FakeHandler(BaseHTTPRequestHandler):
 class Fake:
     """A fake agent or workload HTTP server with settable routes."""
 
-    def __init__(self, name):
+    def __init__(self, name, tls=None):
         self.name = name
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeHandler)
         self.server.daemon_threads = True
         self.server.lock = threading.Lock()
         self.server.routes = {}
         self.server.seen = []
+        if tls is not None:  # an ssl.SSLContext: serve https on loopback
+            self.server.socket = tls.wrap_socket(self.server.socket, server_side=True)
         self.port = self.server.server_port
-        self.url = f"http://127.0.0.1:{self.port}"
+        self.url = f"{'https' if tls is not None else 'http'}://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -201,8 +203,8 @@ class Lab:
                 raise AssertionError(f"build the Rust binary first: {RUST}")
             self.binary = RUST
 
-    def fake(self, name):
-        fake = Fake(name)
+    def fake(self, name, tls=None):
+        fake = Fake(name, tls)
         self.fakes.append(fake)
         self.names[fake.port] = name
         return fake
@@ -4928,6 +4930,148 @@ class SdReadiness(Differential):
                 self.assertTrue(probes and not any(r["authorization"] for r in step["sd_requests"]), step)
                 self.assertNotIn("/health", [r["target"] for r in step["sd_requests"]], step)
         return steps
+
+
+
+# ── agent transport: curl_auth.cfg and https agent URLs ──────────────────
+
+def self_signed(directory):
+    """A throwaway loopback certificate from the openssl CLI: (cert, key,
+    server context)."""
+    import ssl
+    directory.mkdir(mode=0o700, exist_ok=True)
+    cert, key = directory / "cert.pem", directory / "key.pem"
+    subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
+                    "-out", str(cert), "-days", "1", "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1"],
+                   check=True, capture_output=True, env={"PATH": "/usr/bin:/bin", "HOME": str(directory)})
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    return cert, key, context
+
+
+class AgentTransport(unittest.TestCase):
+    """How the CP carries the shared secret to agents (v0.9.7 `curl_auth.cfg`
+    for its curl fan-outs) and what it does with `https://` agent URLs."""
+    maxDiff = None
+    TRICKY = 's3"cr\\et'  # curl config escaping: \ and " are backslash-escaped
+
+    def test_curl_auth_cfg_is_written_by_the_release_only(self):
+        seen = {}
+        for engine in ENGINES:
+            with lab(engine) as l:
+                cfg = l.root / "data/curl_auth.cfg"
+                agent = l.fake("agent")
+                agent.set("/services", 200, [])
+                steps = []
+
+                def boot(secret, *, stale):
+                    if stale:
+                        cfg.write_text('header = "Authorization: Bearer old-secret"\n')
+                        cfg.chmod(0o644)
+                    env = {"WITCHGRID_SHARED_SECRET": secret} if secret else {}
+                    l.start(**env)
+                    state = {"secret": bool(secret), "stale": stale, "exists": cfg.exists()}
+                    if cfg.exists():
+                        state["mode"] = oct(cfg.stat().st_mode & 0o777)
+                        state["text"] = cfg.read_text()
+                    headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+                    l.call("POST", "/register", register_body("n1", agent.url), headers)
+                    # GET /services and /api/state are the release's curl fan-outs.
+                    state["services"] = l.call("GET", "/services", headers=headers)["status"]
+                    state["state"] = l.call("GET", "/api/state", headers=headers)["status"]
+                    state["agent_auth"] = sorted({r["auth"] for r in agent.log()}, key=str)
+                    with agent.server.lock:
+                        agent.server.seen.clear()
+                    l.stop()
+                    steps.append(state)
+                boot(self.TRICKY, stale=True)
+                boot(None, stale=False)
+                boot(None, stale=True)
+                boot(self.TRICKY, stale=False)
+                seen[engine] = steps
+        print(json.dumps(seen, sort_keys=True), flush=True)
+        bearer = f"Bearer {self.TRICKY}"
+        written = {"exists": True, "mode": "0o600",
+                   "text": 'header = "Authorization: Bearer s3\\"cr\\\\et"\n'}
+        for engine, steps in seen.items():
+            for step in steps:
+                # Same agent-facing behavior: the fan-outs carry the bearer
+                # exactly when a secret is set.
+                self.assertEqual((step["services"], step["state"]), (200, 200), (engine, step))
+                self.assertEqual(step["agent_auth"], [bearer] if step["secret"] else [None], (engine, step))
+                if engine == "hemlock" and step["secret"]:
+                    # v0.9.7 rewrites the file (rm, then umask 077) on every boot with a secret.
+                    self.assertEqual({k: step.get(k) for k in written}, written, step)
+                else:
+                    # Without a secret both engines remove it; the Rust CP never
+                    # writes it and removes a stale copy (safer deviation,
+                    # rust-cp/PARITY.md difference 7).
+                    self.assertFalse(step["exists"], (engine, step))
+
+    def https_fleet(self, l, *, trust):
+        cert, _, context = self_signed(l.root / "tls")
+        env = {"WITCHGRID_SHARED_SECRET": SECRET}
+        if trust:  # OpenSSL (libwebsockets) and curl both honor these
+            env.update(SSL_CERT_FILE=str(cert), CURL_CA_BUNDLE=str(cert))
+        l.start(**env)
+        agent = l.fake("tls-agent", tls=context)
+        agent.set("/services", 200, [{"id": "s1", "profile": "chat", "alive": True, "port": 4444}])
+        agent.set("/capabilities", 200, {"llama_server": {}})
+        agent.set("/services/stop", 200, {"found": True})
+        bearer = {"Authorization": f"Bearer {SECRET}"}
+        steps = [l.call("POST", "/register", register_body("tls", agent.url), bearer)]
+        for method, path, body in (("GET", "/nodes", None), ("GET", "/services", None), ("GET", "/api/state", None),
+                                   ("GET", "/api/capabilities", None), ("GET", "/resolve/chat", None),
+                                   ("GET", "/api/ready/chat", None),
+                                   ("POST", "/services/stop", {"id": "s1", "node_id": "tls"})):
+            steps.append(l.call(method, path, body, bearer, timeout=30))
+        steps.append({"agent_requests": [(r["method"], r["path"], r["auth"]) for r in agent.log()]})
+        return steps
+
+    def test_https_agent_with_an_untrusted_certificate(self):
+        """Self-signed and not trusted: v0.9.7 verifies certificates (curl
+        and libwebsockets), so the agent is registered but unreachable;
+        the Rust CP has no TLS client, so the outcome is identical."""
+        transcripts = {}
+        for engine in ENGINES:
+            with lab(engine) as l:
+                transcripts[engine] = strip_reason(self.https_fleet(l, trust=False))
+        print(json.dumps(transcripts, sort_keys=True), flush=True)
+        self.assertEqual(transcripts["rust"], transcripts["hemlock"])
+        steps = transcripts["hemlock"]
+        self.assertEqual(steps[0]["status"], 200)
+        self.assertEqual(steps[2]["headers"].get("x-witchgrid-unreachable"), "tls")
+        self.assertEqual(steps[-2]["status"], 502)
+        self.assertEqual(steps[-1], {"agent_requests": []})
+
+    def test_https_agent_with_a_trusted_certificate(self):
+        """Trusted through SSL_CERT_FILE/CURL_CA_BUNDLE: v0.9.7 reaches the
+        agent for GETs (fan-out, capabilities, resolve, readiness lookup)
+        but its libwebsockets POST (stop) still fails with 502. The Rust CP
+        reaches no https agent (difference 3: no TLS crate in Cargo.lock)."""
+        transcripts = {}
+        for engine in ENGINES:
+            with lab(engine) as l:
+                transcripts[engine] = strip_reason(self.https_fleet(l, trust=True))
+        print(json.dumps(transcripts, sort_keys=True), flush=True)
+        hemlock, rust = transcripts["hemlock"], transcripts["rust"]
+        auth = f"Bearer {SECRET}"
+        self.assertEqual(hemlock[2]["body"], [{"id": "s1", "profile": "chat", "alive": True, "port": 4444,
+                                              "node_id": "tls"}])
+        self.assertNotIn("x-witchgrid-unreachable", hemlock[2]["headers"])
+        self.assertEqual(hemlock[4]["body"], {"tls": {"llama_server": {}}})
+        self.assertEqual(hemlock[5]["status"], 200)
+        self.assertEqual(hemlock[-2]["status"], 502)
+        self.assertTrue(hemlock[-1]["agent_requests"])
+        self.assertEqual({(m, a) for m, _, a in hemlock[-1]["agent_requests"]}, {("GET", auth)})
+        # Rust: registered and listed like the release, never reached.
+        self.assertEqual(rust[:2], hemlock[:2])
+        self.assertEqual(rust[2]["headers"].get("x-witchgrid-unreachable"), "tls")
+        self.assertEqual(rust[4]["body"], {})
+        self.assertEqual(rust[5]["status"], 404)
+        self.assertEqual(rust[-2]["status"], 502)
+        self.assertEqual(rust[-1], {"agent_requests": []})
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
-use witchgrid_rust_cp::config::{Config, WITCHGRID_VERSION};
+use witchgrid_rust_cp::config::{self, Config, WITCHGRID_VERSION};
 use witchgrid_rust_cp::{App, backup, db, serve};
 
 fn log_auth(config: &Config) {
@@ -54,6 +54,9 @@ async fn run(config: Config) -> Result<(), String> {
             "[cp] could not create WITCHGRID_DATA_DIR {}: {error}",
             dir.display()
         );
+    }
+    if let Some(line) = config::retire_curl_auth_cfg(&config.data_path(config::CURL_AUTH_CFG)) {
+        eprintln!("{line}");
     }
     let path = config.db_path();
     if !path.exists() {
