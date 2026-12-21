@@ -83,10 +83,28 @@ fn render(value: &Value, order: &[&str], out: &mut String) {
                 }
                 other => out.push_str(&other.to_string()),
             },
+            (true, "profile_version") => version_into(field, out),
             _ => out.push_str(&field.to_string()),
         }
     }
     out.push('}');
+}
+
+/// A non-integer `profile_version` in v0.9.7's `json_format_float` spelling
+/// (`1e-07`, `1e+20`, `1.2345678901234568e+20`); serde_json's shortest form
+/// differs for negative exponents (`1e-7`). Integers and the rest unchanged.
+fn version_into(field: &Value, out: &mut String) {
+    match field {
+        Value::Number(number) if number.as_i64().is_none() && number.as_u64().is_none() => {
+            match number.as_f64() {
+                Some(real) if real.is_finite() => {
+                    out.push_str(&crate::hjson::serialize_float(real));
+                }
+                _ => out.push_str(&field.to_string()),
+            }
+        }
+        _ => out.push_str(&field.to_string()),
+    }
 }
 
 fn raw(text: String) -> Box<RawValue> {
@@ -116,6 +134,30 @@ pub fn services(value: &Value) -> Box<RawValue> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    /// v0.9.7's spellings, observed in `VersionScalarRelease`.
+    #[test]
+    fn float_versions_use_the_release_spelling() {
+        for (version, text) in [
+            (json!(1e-7), "1e-07"),
+            (json!(1e20), "1e+20"),
+            (json!(1e21), "1e+21"),
+            (json!(-1e20), "-1e+20"),
+            (json!(1.5e300), "1.5e+300"),
+            (json!(1.234_567_890_123_456_8e20), "1.2345678901234568e+20"),
+            (json!(2.5), "2.5"),
+            (json!(3), "3"),
+            (json!("1e-7"), r#""1e-7""#),
+            (json!(null), "null"),
+        ] {
+            let body = super::service(&json!({ "id": "a", "profile_version": version }));
+            assert_eq!(
+                body.get(),
+                format!(r#"{{"id":"a","profile_version":{text}}}"#),
+                "{version}"
+            );
+        }
+    }
 
     #[test]
     fn release_order_then_sorted_extras() {

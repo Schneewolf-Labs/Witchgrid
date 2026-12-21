@@ -1039,6 +1039,9 @@ class VersionScalarRelease(unittest.TestCase):
         "int": "3", "int-negative": "-2", "int-large": "1234567890123",
         "float": "2.5", "float-integral": "3.0", "float-exponent": "1e3",
         "true": "true", "false": "false", "null": "null", "missing": None,
+        # Outside i64 or spelled with an exponent (Hemlock prints `1e+20`).
+        "float-1e20": "1e20", "float-1e21": "1e21", "float-1.5e300": "1.5e300",
+        "float-neg-1e20": "-1e20", "float-1e-7": "1e-7", "int-beyond-u64": "123456789012345678901",
     }
 
     def run_engine(self, engine):
@@ -1086,6 +1089,13 @@ class VersionScalarRelease(unittest.TestCase):
         self.assertEqual(hemlock["float"]["column"], ("real", "2.5"))
         self.assertEqual(hemlock["true"]["created"], True)
         self.assertEqual(hemlock["true"]["listed"], ("int", "1"))
+        # v0.9.7's json_format_float spellings (shortest %.15g..%.17g).
+        for name, text, column in (("float-1e20", "1e+20", "1.0e+20"), ("float-neg-1e20", "-1e+20", "-1.0e+20"),
+                                   ("float-1e21", "1e+21", "1.0e+21"), ("float-1.5e300", "1.5e+300", "1.5e+300"),
+                                   ("float-1e-7", "1e-07", "1.0e-07"),
+                                   ("int-beyond-u64", "1.2345678901234568e+20", "1.23456789012345683972e+20")):
+            self.assertEqual((hemlock[name]["created"], hemlock[name]["listed"], hemlock[name]["column"]),
+                             (("float", text), ("float", text), ("real", column)), name)
 
 
 ZOMBIE_GROUP = CRATE / "tests/fake_zombie_group.py"

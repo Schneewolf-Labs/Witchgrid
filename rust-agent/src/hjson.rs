@@ -143,7 +143,7 @@ pub fn concat_float(value: f64) -> String {
 }
 
 /// `json_format_float` for f64: the shortest `%.15g`..`%.17g` that reads back.
-fn serialize_float(value: f64) -> String {
+pub(crate) fn serialize_float(value: f64) -> String {
     let mut text = String::new();
     for precision in 15..=17 {
         text = c_format_g(precision, value);
