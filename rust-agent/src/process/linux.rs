@@ -554,9 +554,12 @@ impl Group {
     ///   exists the PGID cannot be recycled; or
     /// - the leader is gone, no other task holds the number (a task at
     ///   `/proc/<pid>` means the number was recycled, so the old group had
-    ///   emptied), and at least one live process is in session and process
-    ///   group `pid`, started no earlier than the captured leader (same boot,
-    ///   so the start ticks compare), and runs entirely as the agent's UID.
+    ///   emptied), and at least one process (live or an unreaped zombie) is
+    ///   in session and process group `pid`, started no earlier than the
+    ///   captured leader (same boot, so the start ticks compare), and runs
+    ///   entirely as the agent's UID. A zombie member still holds the PGID
+    ///   (`kill(-pgid, 0)` succeeds), so it pins the number exactly as a
+    ///   live member does, and `PidfdGroup` mode sees the same group.
     ///
     /// False means nothing verifies: treat the group as gone, signal nothing.
     fn verified_for_kill(&self) -> io::Result<bool> {
@@ -816,8 +819,11 @@ fn members(pgid: i32) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// A live process in session and process group `pgid`, started at or after
-/// `leader_ticks`, whose four UIDs are all the agent's effective UID. Each
+/// A process in session and process group `pgid`, started at or after
+/// `leader_ticks`, whose four UIDs are all the agent's effective UID. Zombies
+/// count: an unreaped member still holds the PGID, so the group is present
+/// (as `kill(-pgid, 0)` and the pidfd group signal report) and the number
+/// cannot be recycled while it exists. Each
 /// candidate is read through its own opened `/proc/<pid>` directory so the
 /// checks describe one process even if its number is reused meanwhile.
 fn verified_member(pgid: i32, leader_ticks: u64) -> io::Result<bool> {
@@ -835,11 +841,7 @@ fn verified_member(pgid: i32, leader_ticks: u64) -> io::Result<bool> {
             Err(error) if absent(&error) => continue,
             Err(error) => return Err(error),
         };
-        if member.pgid != pgid
-            || member.session != pgid
-            || !member.live()
-            || member.ticks < leader_ticks
-        {
+        if member.pgid != pgid || member.session != pgid || member.ticks < leader_ticks {
             continue;
         }
         let status = match fs::read_to_string(pinned.join("status")) {
@@ -1031,6 +1033,51 @@ mod tests {
         assert!(group.signal(libc::SIGTERM).unwrap());
         assert!(super::super::wait_gone(&group, &mut None, Duration::from_secs(5)).unwrap());
         assert!(!live(descendant));
+        assert!(!group.signal(0).unwrap());
+    }
+
+    /// A group that only a zombie holds after its leader was reaped (the
+    /// zombie's parent moved to a new session and never reaps it; the
+    /// stand-in `tests/fake_zombie_group.py` uses for a member SIGKILL
+    /// cannot remove). The fallback must see it as present, as the pidfd
+    /// group signal and `kill(-pgid, 0)` do, until the zombie is reaped.
+    #[test]
+    fn fallback_keeps_a_zombie_held_group_until_it_is_reaped() {
+        let (mut child, group) = fallback_group(
+            "sh -c 'true & exec setsid sleep 30' >/dev/null 2>&1 & echo $!",
+            Stdio::piped(),
+        );
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let keeper: i32 = line.trim().parse().unwrap();
+        // Wait until the leader is reaped and only the zombie is left in G
+        // (the keeper has moved to its own session).
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let zombie_only = || {
+            let states: Vec<bool> = members(group.pid)
+                .unwrap()
+                .iter()
+                .filter_map(|path| stat(path).ok().map(Stat::live))
+                .collect();
+            !states.is_empty() && states.iter().all(|live| !live)
+        };
+        while !zombie_only() {
+            assert!(std::time::Instant::now() < until, "no zombie-only group");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!group.leader_live().unwrap());
+        assert!(!group_has_members(group.pid).unwrap());
+        assert!(group.signal(0).unwrap(), "zombie-held group reported gone");
+        assert!(group.signal(libc::SIGKILL).unwrap());
+        assert!(group.signal(0).unwrap(), "SIGKILL cannot remove a zombie");
+        // Releasing the zombie (its parent dies, init reaps it) empties G.
+        // SAFETY: `keeper` is this test's own `setsid sleep` child, still
+        // alive (it never exits on its own within the test); no pointers.
+        assert_eq!(unsafe { libc::kill(keeper, libc::SIGKILL) }, 0);
+        assert!(super::super::wait_gone(&group, &mut None, Duration::from_secs(5)).unwrap());
         assert!(!group.signal(0).unwrap());
     }
 
