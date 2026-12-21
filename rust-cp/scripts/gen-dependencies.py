@@ -145,8 +145,8 @@ Rust CP does not.
 `ring` compiles C and assembly through `cc` at build time, so building needs a C compiler
 (`gcc`/`cc`); the binary gains no new `NEEDED` entry and trusts the CA bundle files at run time
 (`$CURL_CA_BUNDLE`, else `$SSL_CERT_FILE`; only when neither is set,
-`/etc/ssl/certs/ca-certificates.crt`, else `/etc/pki/tls/certs/ca-bundle.crt`;
-`apt install ca-certificates`). A configured bundle that is missing fails closed.
+`/etc/ssl/certs/ca-certificates.crt`, else `/etc/pki/tls/certs/ca-bundle.crt`, else
+`/etc/ssl/cert.pem` (macOS); `apt install ca-certificates`). A configured bundle that is missing fails closed.
 
 ## Direct dependencies for https agent URLs
 
