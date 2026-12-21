@@ -72,14 +72,15 @@ CELLS = {
 BASELINE = "cp-hemlock/agents-hemlock"
 HEARTBEAT_S = 1
 MODEL_BYTES = 600 * 1048576
-# Stale window for the CP. The Rust agent serializes its heartbeat behind
-# the supervisor mutex, which a spawn holds through its 2 s readiness check,
-# so its heartbeat age at the CP reaches about 5 s during a spawn (v0.9.7
-# agents: about 2 s). With 4 s, a Rust node intermittently read "not live"
-# and /api/layout/plan answered 400 (rust-agent/PARITY.md, observed
-# difference "heartbeat behind spawn"). HeartbeatMonitor asserts every gap
-# stays below this window for both engines.
-STALE_S = 10
+# Stale window for the CP (strict on purpose). Every agent's heartbeat age
+# at the CP must stay below HEARTBEAT_BOUND_S while all processes are up:
+# v0.9.7 agents measure 2.0-2.2 s worst case (1 s heartbeat plus the
+# one-second resolution of last_seen_at). Before the fix in rust-agent
+# (heartbeat no longer waits behind a start's 2 s readiness check, see
+# rust-agent/PARITY.md "Heartbeat behind spawn"), Rust agents reached 5 s
+# here and /api/layout/plan intermittently answered 400 "not live".
+STALE_S = 4
+HEARTBEAT_BOUND_S = 3.5
 CP_ENV = {"WITCHGRID_STALE_NODE_SECONDS": str(STALE_S), "WITCHGRID_MEASURE_MIN_UPTIME_S": "1"}
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d+)?Z?")
 AGE = re.compile(r"\b\d+(\.\d+)?\s?(s|m|h|d)( ago)?\b")
@@ -447,8 +448,8 @@ class HeartbeatMonitor:
         print(json.dumps({"heartbeat_worst_age_s": {n: [engines.get(n), round(a, 2)]
                                                     for n, a in self.worst.items()}}), flush=True)
         if exc[0] is None:
-            late = {n: a for n, a in self.worst.items() if a >= STALE_S - 1}
-            must(not late, f"heartbeat age within {STALE_S - 1} s of the stale window: {late}")
+            late = {n: a for n, a in self.worst.items() if a >= HEARTBEAT_BOUND_S}
+            must(not late, f"heartbeat age reached {HEARTBEAT_BOUND_S} s: {late}")
         return False
 
 
