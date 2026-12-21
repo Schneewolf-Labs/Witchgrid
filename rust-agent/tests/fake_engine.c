@@ -9,7 +9,8 @@
  *   -DLORA=0|1          shared-LoRA build: --help advertises -a/--lora/
  *                       --lora-scaled/--lora-init-without-apply (and
  *                       -cram/--cache-ram with -DCRAM=1); the server
- *                       answers /health, /v1/models, /models, /props,
+ *                       answers /health (and /sdapi/v1/options with
+ *                       -DSD=1), /v1/models, /models, /props,
  *                       GET+POST /lora-adapters and generation POSTs
  *                       (`"stream":true` → SSE whose second frame waits for
  *                       RECORD_DIR/sse-gate), one forked child per
@@ -18,7 +19,8 @@
  *
  * `--help` / `--version` print and exit. Otherwise it records argv, selected
  * env, cwd and session, then serves GET /health on 127.0.0.1:<port> until
- * signalled. A model path ending in "die.gguf" exits 1 after logging, to
+ * signalled (sd-server builds also answer GET /sdapi/v1/options, the
+ * release CP's sd readiness path). A model path ending in "die.gguf" exits 1 after logging, to
  * exercise the release's spawn-died path; one ending in "crash.gguf" serves
  * past the 2 s spawn check, then dies of SIGALRM at 3 s (a crash loop for
  * the watchdog's park policy). Loopback only.
@@ -180,7 +182,13 @@ static void serve_one(int c, pid_t server) {
 	}
 
 	char out[16384];
-	if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
+	if (SD && !strcmp(method, "GET") && !strcmp(path, "/sdapi/v1/options")) {
+		/* stable-diffusion.cpp's A1111-compatible options: the loaded
+		 * checkpoint's file name (the release CP's sd readiness probe). */
+		const char *base = strrchr(g_model, '/');
+		snprintf(out, sizeof out, "{\"sd_model_checkpoint\":\"%s\"}", base ? base + 1 : g_model);
+		reply(c, "200 OK", out);
+	} else if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
 		reply(c, "200 OK", "{\"status\":\"ok\"}");
 	} else if (!strcmp(method, "GET") && (!strcmp(path, "/v1/models") || !strcmp(path, "/models"))) {
 		snprintf(out, sizeof out, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
@@ -347,7 +355,8 @@ int main(int argc, char **argv) {
 		const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
 		                 "Content-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
 		const char *miss = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-		const char *out = strncmp(req, "GET /health ", 12) ? miss : ok;
+		int sd_ready = SD && !strncmp(req, "GET /sdapi/v1/options ", 22);
+		const char *out = strncmp(req, "GET /health ", 12) && !sd_ready ? miss : ok;
 		ssize_t w = write(c, out, strlen(out));
 		(void)w;
 		close(c);

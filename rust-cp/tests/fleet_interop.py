@@ -598,10 +598,12 @@ class Run:
             c.label_service(reply["id"], f"{name}#1", reply.get("pid"))
             c.generation[name] = 1
             self.record(f"3.spawn-{name}", c.norm(reply))
-        for name in ("chat", "chatx"):
+        # sd-server is ready when GET /sdapi/v1/options answers (both CPs'
+        # health_path_for); the fake sd-server records the probe.
+        for name in ("chat", "chatx", "image"):
             ready = wait(lambda: (r := c.json("GET", f"/api/ready/{name}"))[1].get("ready") and r, f"{name} ready")
             self.record(f"3.ready-{name}", c.norm(ready[1]))
-        self.record("3.ready-image", c.call("GET", "/api/ready/image"))
+        self.record("3.image-requests", self.workload_requests("image"))
         for name in self.profiles:
             self.record(f"3.resolve-{name}", c.call("GET", f"/resolve/{name}"))
         chat = {"messages": [{"role": "user", "content": "hi"}]}
@@ -624,6 +626,18 @@ class Run:
         launches = {name: sorted(self.c.norm_text(json.dumps(rec["argv"])) for rec in node.launches().values())
                     for name, node in c.nodes.items()}
         self.record("3.launch-argv", launches)
+
+    def workload_requests(self, name):
+        """Distinct (method, target) pairs the running `name` workload has
+        received, from the fake engine's per-request records."""
+        node, sid = self.ids[name]
+        pid = self.pid_of(name)
+        seen = set()
+        for path in (self.c.nodes[node].root / "work").glob(f"request-{pid}-*.json"):
+            with contextlib.suppress(FileNotFoundError, ValueError):
+                rec = json.loads(path.read_text())
+                seen.add(f"{rec['method']} {rec['target']}")
+        return sorted(seen)
 
     def pid_of(self, name):
         node, sid = self.ids[name]
@@ -785,6 +799,33 @@ class Run:
         wait(lambda: port_open(moved) is None, "duplicate chat gone")
         self.refresh_vram()
 
+    def image_autospawn(self):
+        """The sd-server profile, pinned by the layout apply, stopped and
+        brought back by an inference request: the pinned auto-spawn waits
+        on /sdapi/v1/options before proxying."""
+        c = self.c
+        status, profile = c.json("GET", "/api/profiles/image")
+        must(status == 200 and (profile.get("pin") or {}).get("node_id") == "node-b", f"image pin: {profile}")
+        self.record("8b.image-pin", c.norm(profile["pin"]))
+        node, sid = self.ids["image"]
+        stop = c.call("POST", "/services/stop", {"id": sid, "node_id": node})
+        must(stop["status"] in (200, 204), f"stop image: {stop}")
+        wait(lambda: port_open(self.ports["image"]) is None, "image workload gone")
+        self.refresh_vram()
+        self.record("8b.ready-before", c.call("GET", "/api/ready/image"))
+        served = c.call("GET", "/v1/llama/image/sdapi/v1/options", timeout=120)
+        must(served["status"] == 200 and served["body"] == {"sd_model_checkpoint": "tiny.gguf"},
+             f"image auto-spawn: {served}")
+        self.record("8b.autospawn-served", served)
+        fresh = self.running("image")
+        must(len(fresh) == 1 and fresh[0]["node_id"] == "node-b", f"one auto-spawned image: {fresh}")
+        self.ids["image"] = ("node-b", fresh[0]["id"])
+        self.record("8b.ready-after", c.call("GET", "/api/ready/image"))
+        requests = self.workload_requests("image")
+        must(requests == ["GET /sdapi/v1/options"], f"image probes: {requests}")
+        self.record("8b.image-requests", requests)
+        self.record("8b.services", self.view(self.services()))
+
     def workloads(self):
         out = {}
         for entry in self.services():
@@ -864,7 +905,8 @@ class Run:
 
     def scenario(self, *, through=10):
         steps = [self.boot, self.define_profiles, self.spawn, self.heartbeat, self.settings,
-                 self.logs_and_stop, self.autospawn, self.layout, lambda: (self.swap_agent(), self.swap_cp()),
+                 self.logs_and_stop, self.autospawn, lambda: (self.layout(), self.image_autospawn()),
+                 lambda: (self.swap_agent(), self.swap_cp()),
                  self.agent_down]
         self.c.start(SECRET)
         # Steps 1-8 keep every agent and the CP up: monitor heartbeats there.

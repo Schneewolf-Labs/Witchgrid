@@ -4778,5 +4778,157 @@ class CpSwap(Comparing):
         self.check("rust", "hemlock")
 
 
+
+# ── stable diffusion readiness (compiled fake sd-server) ─────────────────
+
+def agent_parity():
+    """rust-agent/tests/hemlock_parity.py, loaded by path for its fake
+    engine builder (reused, not forked)."""
+    import importlib.util
+    import sys
+    module = sys.modules.get("hemlock_parity")
+    if module is None:
+        spec = importlib.util.spec_from_file_location("hemlock_parity",
+                                                      CRATE.parent / "rust-agent/tests/hemlock_parity.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["hemlock_parity"] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+class SdServer:
+    """The compiled fake sd-server (rust-agent/tests/fake_engine.c with
+    -DSD=1 -DLORA=1): `--listen-port`, answers GET /sdapi/v1/options with
+    the checkpoint name (and GET /health), and records every request it
+    receives under <lab>/work. Started directly or a delay after a spawn."""
+
+    def __init__(self, l):
+        self.root = l.root  # build_fake_engine compiles RECORD_DIR=<root>/work
+        (self.root / "work").mkdir(mode=0o700, exist_ok=True)
+        self.binary = self.root / "bin/sd-server"
+        agent_parity().build_fake_engine(self, self.binary, sd=True, lora=True)
+        self.port = available_port()
+        l.names[self.port] = "sd"
+        self.proc = None
+        self.timer = None
+        self.lock = threading.Lock()
+        self.read = set()
+
+    def launch(self):
+        with self.lock:
+            if self.proc is None:
+                self.proc = subprocess.Popen(
+                    [self.binary, "--listen-port", str(self.port), "-m", str(self.root / "models/sdxl-tiny.gguf")],
+                    cwd=self.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def start(self, delay=0.0):
+        if delay:
+            self.timer = threading.Timer(delay, self.launch)
+            self.timer.start()
+        else:
+            self.launch()
+            deadline(lambda: socket.create_connection(("127.0.0.1", self.port), timeout=1).close() or True)
+
+    def stop(self):
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer.join(timeout=5)
+            self.timer = None
+        with self.lock:
+            proc, self.proc = self.proc, None
+        if proc is not None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+    def requests(self):
+        """Requests received since the last call: method, target and
+        whether they carried an Authorization header (readiness probes are
+        unauthenticated in the release)."""
+        out = []
+        for path in sorted((self.root / "work").glob("request-*.json")):
+            if path.name in self.read:
+                continue
+            self.read.add(path.name)
+            rec = json.loads(path.read_text())
+            out.append((rec["t"], {"method": rec["method"], "target": rec["target"],
+                                   "authorization": "\r\nauthorization:" in rec["head"].lower()}))
+        return [r for _, r in sorted(out, key=lambda item: item[0])]
+
+
+class SdReadiness(Differential):
+    """sd-server profiles are ready when GET /sdapi/v1/options answers 200
+    (`health_path_for`): `/api/ready`, the auto-spawn wait, the pinned
+    auto-spawn wait and the layout apply's health wait, against the compiled
+    fake sd-server, whose request log shows each probe path."""
+
+    def test_ready_autospawn_pinned_and_layout_probe_sdapi_options(self):
+        def scenario(l, _):
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            l.start(WITCHGRID_SHARED_SECRET=SECRET)
+            sd = SdServer(l)
+            try:
+                return self.steps(l, sd, bearer)
+            finally:
+                sd.stop()
+        self.run_both(scenario)
+
+    def steps(self, l, sd, bearer):
+        agent = FleetAgent(l, "a", [{"index": 0, "total_mb": 24000, "other_mb": 500}],
+                           {"image": 3000, "imgpin": 3000})
+        spawn = agent.spawn
+
+        def spawn_then_serve(text):
+            # The agent answers at once; the workload comes up 1.5 s later.
+            reply = spawn(text)
+            sd.start(delay=1.5)
+            return reply
+        agent.fake.answer("/services", spawn_then_serve, method="POST")
+        l.call("POST", "/register", register_body(
+            "a", agent.url, hardware={"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 23500}]},
+            models=[catalog_entry("sdm", "/models/sdm.gguf", 2000)]), bearer)
+        image = {"binary": "sd-server", "intent": {}, "model_alias": "sdm", "default_port": sd.port,
+                 "context": 512, "kv_type": "f16"}
+        profiles = {"image": image, "imgpin": dict(image, pin={"node_id": "a", "gpus": [0], "port": sd.port})}
+        steps = [l.call("POST", "/api/profiles", {"name": n, "profile": p}, bearer) for n, p in profiles.items()]
+
+        def reset():
+            sd.stop()
+            with agent.lock:
+                agent.services.clear()
+            sd.requests()
+
+        def timed(label, method, path, body=None, *, layout=False):
+            started = time.monotonic()
+            step = l.call(method, path, body, bearer, timeout=150)
+            if layout:  # layout_call's normalization, with the bearer
+                step["body"] = name_ports(l, scrub(step["body"]))
+            step["case"] = label
+            step["waited_1s_or_more"] = time.monotonic() - started >= 1
+            step["sd_requests"] = sd.requests()
+            return step
+        steps.append(timed("no service", "GET", "/api/ready/image"))
+        agent.run("image", image, sd.port, [0])
+        steps.append(timed("listed, workload down", "GET", "/api/ready/image"))
+        sd.start()
+        steps.append(timed("listed, workload up", "GET", "/api/ready/image"))
+        steps.append(timed("another sd profile, not listed", "GET", "/api/ready/imgpin"))
+        reset()
+        steps.append(timed("auto-spawn", "GET", "/v1/llama/image/sdapi/v1/options"))
+        reset()
+        steps.append(timed("pinned auto-spawn", "GET", "/v1/llama/imgpin/sdapi/v1/options"))
+        reset()
+        steps.append(timed("layout apply start", "POST", "/api/layout/apply",
+                           {"desired": [{"profile": "image", "node_id": "a", "gpus": [0]}], "confirm": True,
+                            "health_timeout_s": 10, "wait_s": 60}, layout=True))
+        steps.append({"runs": run_rows(l)})
+        steps.append(agent_logs(l, agent.fake))
+        for step in steps:
+            if "sd_requests" in step and step["case"] in ("auto-spawn", "pinned auto-spawn", "layout apply start"):
+                probes = [r for r in step["sd_requests"] if r["target"] == "/sdapi/v1/options"]
+                self.assertTrue(probes and not any(r["authorization"] for r in step["sd_requests"]), step)
+                self.assertNotIn("/health", [r["target"] for r in step["sd_requests"]], step)
+        return steps
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
