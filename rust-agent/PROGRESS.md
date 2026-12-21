@@ -3870,3 +3870,10 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Differences: chunked vs close-delimited stream framing (15); the upstream is closed on client disconnect where the release drains it (16), asserted on both sides.
 - Reproduced defects: concurrent cold starts double-spawn; upstream content type dropped; truncated bodies look complete; body `_auth_token` reaches the workload.
 - Open: bench readiness (120 s), real llama-server/agent interop, backpressure, HEAD/odd statuses.
+
+## Rust CP: declarative layout and profile_vram (2026-12-20)
+- 6908043 (feat): `rust-cp/src/layout.rs` (pure planner port of `cp/layout.hml`), `layout_api.rs` (GET /api/layout, plan, background apply with rollback, runs, `layout_runs`), `profile_vram.rs` + `fingerprint.rs` (measured sizes, `est_mb` refresh on register). No new crates.
+- 6fbebf2 (test): `cp_parity.py` `Layout` (5 scenarios) and `ProfileVram` against the pinned v0.9.7 CP; 3 integration tests; 13 planner unit cases.
+- Oxana's checks: full `cp_parity.py` ×2 = 44 tests OK (1 expected failure), rc=0 (/tmp/oxana-cp-layout-{1,2}.log, 391 s/393 s). rust-cp fmt rc=0, clippy --all-targets -D warnings clean, cargo test 56+21 green. Apply/rollback/busy-guard code read: no unwrap/expect outside tests.
+- Reproduced defects: cross-node move oscillation to the 60-step cap; 500 on non-numeric `wait_s` after the run starts; runs left `running` by a CP restart block applies for 2 h.
+- Open: `/ui/layout`, MCP layout tools, real-agent/GPU runs.

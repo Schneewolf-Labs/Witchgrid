@@ -9,6 +9,7 @@ This development-branch crate is the Rust replacement for the control plane (CP)
 - Spawn and placement: `POST /services` and `POST /api/placement_preview`.
 - Owner-agent proxies: `/api/nodes/{id}/llama_cpp/{action}`, `/api/nodes/{id}/auto-restart`, `POST /unmanaged/kill`, `GET /services/log/{node}/{id}`, `POST /api/scan-dirs`, `POST /models/delete`.
 - The inference proxy `/v1/llama/{profile-or-alias}/{suffix}` (any method): routing to a live service, auto-spawn (catalog, default model, shared-LoRA join, pinned and local profiles) with the cold-start readiness wait, buffered passthrough and SSE streaming.
+- Declarative layout: `GET /api/layout`, `POST /api/layout/plan`, `POST /api/layout/apply` and `GET /api/layout/runs/{id}` (planner, background apply with rollback, `layout_runs`), plus `profile_vram` measured sizes and the `est_mb` refresh on register.
 
 Every other v0.9.7 route keeps its auth tier and returns `501 {"error":"not implemented in witchgrid-rust-cp","route":…}`. Scope, evidence and deviations are in [PARITY.md](PARITY.md). It is not ready for production. Run it only against disposable state.
 
