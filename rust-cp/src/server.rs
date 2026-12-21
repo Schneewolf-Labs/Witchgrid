@@ -23,15 +23,17 @@
 
 use std::future::Future;
 use std::io;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::Router;
 use hyper::server::conn::http1::Builder;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 
 /// Connection limits for [`serve`].
@@ -98,7 +100,7 @@ pub async fn serve(
         tokio::spawn(async move {
             let mut conn = pin!(
                 builder
-                    .serve_connection(TokioIo::new(stream), service)
+                    .serve_connection(TokioIo::new(Lingering::new(stream)), service)
                     .with_upgrades()
             );
             let mut signalled = pin!(signal_tx.closed());
@@ -120,6 +122,103 @@ pub async fn serve(
     drop(close_rx);
     drop(listener);
     close_tx.closed().await;
+}
+
+/// Most bytes a closing connection reads and discards.
+const LINGER_BYTES: usize = 4 << 20;
+/// Longest a closing connection waits for the client to finish.
+const LINGER_TIME: Duration = Duration::from_secs(2);
+
+/// The accepted socket, with a bounded lingering close. hyper answers
+/// some requests before reading their body (an answer decided from the
+/// head, such as the CP's 404, 401 or 413 of review r31 M3, or a body
+/// limit), half-closes, then drops the socket.
+/// Dropping it with unread bytes queued makes the kernel send RST, which
+/// can discard the answer before the client reads it (macOS). Here
+/// `poll_shutdown` half-closes and then reads and discards until the
+/// client closes, `LINGER_BYTES` or `LINGER_TIME`, whichever comes first.
+/// It runs in the connection's own task and holds its connection slot.
+struct Lingering {
+    stream: TcpStream,
+    drain: Option<Drain>,
+}
+
+struct Drain {
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    left: usize,
+    write_closed: bool,
+}
+
+impl Lingering {
+    fn new(stream: TcpStream) -> Self {
+        Lingering {
+            stream,
+            drain: None,
+        }
+    }
+}
+
+impl AsyncRead for Lingering {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Lingering {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let drain = this.drain.get_or_insert_with(|| Drain {
+            deadline: Box::pin(tokio::time::sleep(LINGER_TIME)),
+            left: LINGER_BYTES,
+            write_closed: false,
+        });
+        if !drain.write_closed {
+            ready!(Pin::new(&mut this.stream).poll_shutdown(cx))?;
+            drain.write_closed = true;
+        }
+        let mut scratch = [0u8; 8192];
+        loop {
+            if drain.left == 0 || drain.deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+            let mut buf = ReadBuf::new(&mut scratch);
+            match ready!(Pin::new(&mut this.stream).poll_read(cx, &mut buf)) {
+                Ok(()) if !buf.filled().is_empty() => {
+                    drain.left = drain.left.saturating_sub(buf.filled().len());
+                }
+                // EOF (the client is done) or a read error: close now.
+                _ => return Poll::Ready(Ok(())),
+            }
+        }
+    }
 }
 
 /// axum's accept-error policy: per-connection errors are skipped; anything
@@ -184,6 +283,11 @@ mod tests {
                 }),
             )
             .route("/echo", post(|body: Bytes| async move { body }))
+            // Answers without reading the body.
+            .route(
+                "/refuse",
+                post(|| async { (axum::http::StatusCode::PAYLOAD_TOO_LARGE, "no") }),
+            )
     }
 
     async fn start(
@@ -225,6 +329,118 @@ mod tests {
         .await;
         done.ok()
             .map(|()| String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// An answer sent before the body is read reaches a client that is
+    /// still uploading, with a clean EOF, and the drain is bounded.
+    #[tokio::test]
+    async fn an_answer_before_the_body_reaches_a_client_that_keeps_uploading() {
+        let (addr, _stop, _task) = start(short(), Duration::from_millis(1)).await;
+        for _ in 0..5 {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let (mut rd, mut wr) = stream.into_split();
+            wr.write_all(b"POST /refuse HTTP/1.1\r\nHost: x\r\nContent-Length: 70000000\r\n\r\n")
+                .await
+                .unwrap();
+            let writer = tokio::spawn(async move {
+                let data = vec![b'x'; 256 * 1024];
+                let mut sent = 0usize;
+                while sent < 1 << 30 && wr.write_all(&data).await.is_ok() {
+                    sent += data.len();
+                }
+                sent
+            });
+            let mut got = Vec::new();
+            let read =
+                tokio::time::timeout(Duration::from_secs(20), rd.read_to_end(&mut got)).await;
+            assert!(matches!(read, Ok(Ok(_))), "{read:?}");
+            let text = String::from_utf8_lossy(&got);
+            assert!(text.starts_with("HTTP/1.1 413 "), "{text}");
+            assert!(text.ends_with("no"), "{text}");
+            let sent = tokio::time::timeout(Duration::from_secs(20), writer)
+                .await
+                .expect("the server kept draining an endless upload")
+                .unwrap();
+            assert!(sent < 1 << 30, "{sent} bytes taken");
+        }
+    }
+
+    fn cp_app() -> std::sync::Arc<crate::App> {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let config = crate::config::Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_dir: None,
+            stale_node_seconds: 90,
+            measure_min_uptime_s: 45,
+            auth: crate::config::AuthConfig {
+                shared_secret: "s3cret".into(),
+                protect_read: false,
+                protect_inference: false,
+            },
+            curl_search_path: None,
+        };
+        crate::App::new(config, db)
+    }
+
+    /// The CP's early answers (404 past 64 KiB, 401 past 4 MiB, 413 past
+    /// 32 MiB; review r31 M3) are sent before the body is read. They must
+    /// reach a client that is still uploading, and end in a clean EOF
+    /// rather than a reset.
+    #[tokio::test]
+    async fn early_answers_reach_a_client_that_keeps_uploading() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = cp_app();
+        let _task = tokio::spawn(serve(
+            listener,
+            crate::router(app),
+            short(),
+            std::future::pending(),
+        ));
+        let cases = [
+            (
+                "POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: 70000000\r\n\r\n",
+                "404",
+            ),
+            (
+                "POST /api/profiles HTTP/1.1\r\nHost: x\r\nContent-Length: 70000000\r\n\r\n",
+                "401",
+            ),
+            (
+                "POST /api/profiles HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\nContent-Length: 70000000\r\n\r\n",
+                "413",
+            ),
+        ];
+        for (head, status) in cases {
+            for _ in 0..3 {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                let (mut rd, mut wr) = stream.into_split();
+                wr.write_all(head.as_bytes()).await.unwrap();
+                let writer = tokio::spawn(async move {
+                    let data = vec![b'x'; 256 * 1024];
+                    let mut sent = 0usize;
+                    while sent < 1 << 30 && wr.write_all(&data).await.is_ok() {
+                        sent += data.len();
+                    }
+                    sent
+                });
+                let mut got = Vec::new();
+                let read =
+                    tokio::time::timeout(Duration::from_secs(20), rd.read_to_end(&mut got)).await;
+                assert!(matches!(read, Ok(Ok(_))), "{status}: {read:?}");
+                let text = String::from_utf8_lossy(&got);
+                assert!(text.starts_with(&format!("HTTP/1.1 {status} ")), "{text}");
+                // Bounded: an endless upload is cut off after the M3 read
+                // limit plus the linger cap (and socket buffers).
+                let sent = tokio::time::timeout(Duration::from_secs(20), writer)
+                    .await
+                    .expect("the server kept draining an endless upload")
+                    .unwrap();
+                assert!(sent < 1 << 30, "{status}: {sent} bytes taken");
+            }
+        }
     }
 
     #[tokio::test]
