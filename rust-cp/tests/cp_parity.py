@@ -334,6 +334,40 @@ class Differential(unittest.TestCase):
         self.assertEqual(strip_reason(transcripts["rust"]), strip_reason(transcripts["hemlock"]))
         return transcripts, extras
 
+    def run_concurrently(self, scenarios):
+        """Like run_both for several named scenarios, with every (scenario,
+        engine) pair in its own lab and thread at once: for scenarios that
+        mostly wait on the release's real-time budgets. Returns each
+        scenario's extras by engine."""
+        results, errors = {}, []
+
+        def one(name, engine, scenario):
+            try:
+                with lab(engine) as instance:
+                    extra = {}
+                    results[(name, engine)] = (scenario(instance, extra), extra)
+            except BaseException as exc:  # reported below, with its engine
+                errors.append((name, engine, exc))
+        threads = [threading.Thread(target=one, args=(name, engine, scenario))
+                   for name, scenario in scenarios.items() for engine in ENGINES]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(600)
+        if errors:
+            name, engine, exc = errors[0]
+            raise AssertionError(f"{name} on {engine} failed: {exc!r}") from exc
+        out = {}
+        for name in scenarios:
+            transcripts = {engine: results[(name, engine)][0] for engine in ENGINES}
+            for index, step in enumerate(transcripts["rust"]):
+                print(json.dumps({"scenario": name, "step": index, "rust": step,
+                                  "hemlock": transcripts["hemlock"][index]
+                                  if index < len(transcripts["hemlock"]) else None}, sort_keys=True), flush=True)
+            self.assertEqual(strip_reason(transcripts["rust"]), strip_reason(transcripts["hemlock"]), name)
+            out[name] = {engine: results[(name, engine)][1] for engine in ENGINES}
+        return out
+
 
 def order_registrations(l, *node_ids):
     """Give nodes distinct registered_at values, newest first in the given
@@ -4100,6 +4134,153 @@ class Backup(Differential):
                     "integrity": copy.execute("pragma integrity_check").fetchone()[0]})
             return steps
         self.run_both(scenario)
+
+
+BACKUP_STAMP = re.compile(r"^witchgrid\.db\.bak\.\d{13}$")
+
+
+def backup_lines(l):
+    """The CP's `[backup]` log lines (stdout and stderr share the log)."""
+    text = l.log.read_text(errors="replace") if l.log is not None and l.log.exists() else ""
+    return [line.replace(str(l.root), "<root>") for line in text.splitlines() if line.startswith("[backup]")]
+
+
+def backup_settings(l):
+    with l.db() as db:
+        rows = dict(db.execute("select key, value from cp_settings where key like 'db_backup%'").fetchall())
+    rows["db_backup_last_path"] = re.sub(r"\.bak\.\d{13}$", ".bak.<stamp>", rows["db_backup_last_path"])
+    return l.normalize(rows)
+
+
+def wait_backup_line(l, prefix, started, limit):
+    """Wait for the first `[backup]` line starting with prefix; return it
+    and the seconds since `started` when it was seen."""
+    line = deadline(lambda: next((x for x in backup_lines(l) if x.startswith(prefix)), None), limit=limit)
+    return line, time.monotonic() - started
+
+
+def backup_boot(l, settings, prepare=None):
+    """Write the settings through the API on a first boot, stop, prepare
+    the working directory, then boot again: the loop's first read of the
+    interval happens at this second boot, so passes come at about 60, 120,
+    180 s after `started`."""
+    l.start()
+    l.call("PUT", "/api/settings", settings)
+    l.stop()
+    if prepare is not None:
+        prepare(l.root / "cwd")
+    started = time.monotonic()
+    l.start()
+    l.call("POST", "/register", register_body("n1", None))
+    return started
+
+
+class BackupEdges(Differential):
+    """A13: the backup loop's edges at the release's one-minute
+    granularity, several passes per CP. The oracle has no tunable minute,
+    so each engine runs real minutes; the three scenarios and both engines
+    run concurrently (about 4.5 minutes in all). Settings are changed
+    through `PUT /api/settings` between passes, which the loop re-reads on
+    every pass."""
+
+    def test_unsafe_dir_mkdir_failure_and_unparsable_settings(self):
+        # Older backups under names that sort before every millisecond stamp.
+        old = [f"witchgrid.db.bak.000{i}" for i in (1, 2, 3)]
+
+        def stamped(directory):
+            return sorted(n for n in os.listdir(directory) if BACKUP_STAMP.match(n))
+
+        def shape(names):
+            return ["<stamp>" if BACKUP_STAMP.match(n) else n for n in names]
+
+        def chain(l, extra):
+            """Pass 1: unsafe directory. Pass 2: mkdir fails (a path under
+            a regular file). Pass 3: a good directory but an unparsable
+            keep, which the release reads only after writing the backup:
+            the file and stamps are written, nothing is pruned, and the loop
+            ends. No pass 4, though the CP keeps serving."""
+            def prepare(cwd):
+                (cwd / "f").write_text("a regular file")
+                (cwd / "bk").mkdir()
+                for name in old:
+                    (cwd / "bk" / name).write_text("old")
+            started = backup_boot(l, {"db_backup_interval_min": "1", "db_backup_dir": "bad dir!",
+                                      "db_backup_keep": "24"}, prepare)
+            cwd = l.root / "cwd"
+            steps = []
+            line, at = wait_backup_line(l, "[backup] refused:", started, 90)
+            steps.append({"pass": 1, "line": line, "at_55_to_80": 55 < at < 80, "cwd": sorted(os.listdir(cwd)),
+                          "settings": backup_settings(l)})
+            steps.append(l.call("PUT", "/api/settings", {"db_backup_dir": "./f/sub"}))
+            line, at = wait_backup_line(l, "[backup] mkdir ./f/sub failed:", started, 90)
+            # The error text after "failed:" is the runtime's (pinned below).
+            extra["mkdir_error"] = line
+            steps.append({"pass": 2, "line": line.split(" failed:")[0] + " failed:", "at_115_to_140": 115 < at < 140,
+                          "f_is_a_file": (cwd / "f").is_file(), "cwd": sorted(os.listdir(cwd)),
+                          "settings": backup_settings(l)})
+            steps.append(l.call("PUT", "/api/settings", {"db_backup_dir": "./bk", "db_backup_keep": "x"}))
+            deadline(lambda: stamped(cwd / "bk"), limit=90)
+            at = time.monotonic() - started
+            time.sleep(2)
+            written = stamped(cwd / "bk")
+            settings = backup_settings(l)
+            steps.append({"pass": 3, "at_175_to_200": 175 < at < 200, "bk": shape(sorted(os.listdir(cwd / "bk"))),
+                          "old_kept": all((cwd / "bk" / n).exists() for n in old),
+                          "last_path_is_the_backup": settings["db_backup_last_path"] == f"./bk/{written[0]}",
+                          "last_at": settings["db_backup_last_at"]})
+            # A parsable keep now changes nothing: the loop is gone.
+            steps.append(l.call("PUT", "/api/settings", {"db_backup_keep": "2"}))
+            while time.monotonic() - started < 262:
+                time.sleep(0.5)
+            steps.append({"after_pass_4_window": shape(sorted(os.listdir(cwd / "bk"))),
+                          "cp_alive": l.proc.poll() is None, "healthz": l.call("GET", "/healthz")["status"],
+                          "nodes": [n["node_id"] for n in l.call("GET", "/nodes")["body"]],
+                          "settings": backup_settings(l)})
+            extra["lines"] = backup_lines(l)
+            return steps
+
+        def bad_interval(l, extra):
+            """An unparsable interval at boot ends the loop before its first
+            sleep: a valid interval set afterwards never produces a backup."""
+            started = backup_boot(l, {"db_backup_interval_min": "x", "db_backup_dir": "./bk2"})
+            steps = [l.call("PUT", "/api/settings", {"db_backup_interval_min": "1"})]
+            while time.monotonic() - started < 140:
+                time.sleep(0.5)
+            steps.append({"cwd": sorted(os.listdir(l.root / "cwd")), "cp_alive": l.proc.poll() is None,
+                          "healthz": l.call("GET", "/healthz")["status"], "settings": backup_settings(l)})
+            extra["lines"] = backup_lines(l)
+            return steps
+
+        def bounds(l, extra):
+            """safe_dir_path's bounds: 257 characters and a non-ASCII
+            letter are refused, 256 characters are written."""
+            long_ok = "./" + "a" * 254
+            started = backup_boot(l, {"db_backup_interval_min": "1", "db_backup_dir": "b" * 257})
+            cwd = l.root / "cwd"
+            steps = []
+            line, at = wait_backup_line(l, "[backup] refused:", started, 90)
+            steps.append({"pass": 1, "line": line, "at_55_to_80": 55 < at < 80})
+            steps.append(l.call("PUT", "/api/settings", {"db_backup_dir": "./bké"}))
+            line, at = deadline(lambda: next(((x, time.monotonic() - started) for x in backup_lines(l)
+                                              if x.startswith("[backup] refused:") and "bk" in x and "bbb" not in x),
+                                             None), limit=90)
+            steps.append({"pass": 2, "line": line, "at_115_to_140": 115 < at < 140, "cwd": sorted(os.listdir(cwd))})
+            steps.append(l.call("PUT", "/api/settings", {"db_backup_dir": long_ok}))
+            deadline(lambda: (cwd / long_ok).is_dir() and stamped(cwd / long_ok), limit=90)
+            at = time.monotonic() - started
+            time.sleep(1)
+            settings = backup_settings(l)
+            steps.append({"pass": 3, "at_175_to_200": 175 < at < 200, "dir": shape(sorted(os.listdir(cwd / long_ok))),
+                          "last_path_is_the_backup":
+                              settings["db_backup_last_path"] == f"{long_ok}/{stamped(cwd / long_ok)[0]}"})
+            extra["lines"] = backup_lines(l)
+            return steps
+
+        extras = self.run_concurrently({"chain": chain, "bad_interval": bad_interval, "bounds": bounds})
+        self.backup_extras = extras
+        for name, by_engine in extras.items():
+            for engine, extra in by_engine.items():
+                print(json.dumps({"scenario": name, "engine": engine, "extra": extra}), flush=True)
 
 # ── MCP ───────────────────────────────────────────────────────────────
 
