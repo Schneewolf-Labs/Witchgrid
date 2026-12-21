@@ -7184,6 +7184,28 @@ class LlamaInstallRelease(InstallTestCase):
         self.assertEqual(rust["flavor-cpu"], (200, {"flavor": "ubuntu-x64"}))
         self.assertEqual(rust["flavor-gpu"], (200, {"flavor": "ubuntu-vulkan-x64"}))
 
+    def run_source_auto(self, lab, norm, engine):
+        return {"source-auto": self.scenario(lab, norm, "llama_cpp", {"tag": "auto", "flavor": "source"})}
+
+    def test_source_auto_detect_follows_the_fake_cuda_root(self):
+        """flavor=source auto-detects its backend from the fake CUDA root
+        (stage_install_tools), present then absent, never the host's
+        /usr/local/cuda. With no nvcc the next probe is the host's
+        /usr/include/vulkan/vulkan.h (identical for both agents on one host)."""
+        configure = {}
+        for nvcc in (True, False):
+            with self.subTest(nvcc=nvcc):
+                job = self.compare(self.run_source_auto, nvcc=nvcc)["source-auto"]
+                self.assertEqual(job["row"]["status"], "complete", job)
+                argv = [t["argv"] for t in job["tools"] if t["tool"] == "cmake" and t["argv"][:1] == ["-S"]]
+                self.assertEqual(len(argv), 1, job["tools"])
+                configure[nvcc] = argv[0]
+                self.assertEqual(self.nvcc_hits["rust"], self.nvcc_hits["hemlock"])
+                self.assertEqual(self.nvcc_hits["rust"] > 0, nvcc, self.nvcc_hits)
+        self.assertIn("-DGGML_CUDA=ON", configure[True])
+        self.assertIn("-DCMAKE_CUDA_COMPILER=<nvcc>", configure[True])
+        self.assertFalse([arg for arg in configure[False] if "CUDA" in arg], configure[False])
+
 
 
 SD_RELEASE = {"assets": [

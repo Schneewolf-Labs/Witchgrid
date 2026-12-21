@@ -18,6 +18,8 @@ At startup the agent checks that procfs matches its PID namespace and reads the 
 
 `WITCHGRID_RUST_FORCE_PGID_FALLBACK=1` forces the fallback on 6.9+ kernels so its tests run anywhere (`WITCHGRID_RUST_FORCE_PGID_FALLBACK=1 cargo test`). Only test and debug builds honour it; release builds ignore it.
 
+`WITCHGRID_TEST_CUDA_ROOT=<dir>` is a test seam for the engine install auto-detect: when set and non-empty, the fixed `/usr/local/cuda/bin/nvcc` probe becomes `<dir>/bin/nvcc` (`which nvcc` on PATH is still the fallback, and error texts still name `/usr/local/cuda/bin`). Unset or empty, the default, keeps v0.9.7's behaviour. `tests/hemlock_parity.py` sets it for the Rust agent and gives v0.9.7, which only reads the fixed path, the same fake root by bind-mounting it over `/usr/local` in a private user and mount namespace. Production units do not set it.
+
 Rust and Cargo 1.94.0 were tested. Install a C compiler and linker (SQLite is compiled from the copy bundled by `libsqlite3-sys`). The fake workers use `/usr/bin/python3` (3.10+).
 
 From `rust-agent/`, run the socket-free Rust checks and build the debug binary for the Python suite. The startup failure tests install seccomp filters on private agent subprocesses.
