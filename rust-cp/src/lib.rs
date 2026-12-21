@@ -7,7 +7,7 @@
 //! inference proxy with auto-spawn, declarative layout, settings and
 //! config, capabilities, the model catalog, distribution, transfers and
 //! HuggingFace discovery and pulls, `/metrics`, `/api/state` and the
-//! `/events` stream, bench runs and the DB backup loop. See `PARITY.md` for
+//! `/events` stream, bench runs, the DB backup loop and the MCP server. See `PARITY.md` for
 //! scope and evidence.
 
 pub mod auth;
@@ -28,6 +28,7 @@ pub mod layout;
 pub mod layout_api;
 pub mod llama;
 pub mod lora_share;
+pub mod mcp;
 pub mod metrics;
 pub mod models;
 pub mod placement;

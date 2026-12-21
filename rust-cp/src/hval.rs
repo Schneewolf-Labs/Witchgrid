@@ -30,7 +30,14 @@ pub fn type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
+        // Hemlock's runtime names: integers are `i32` when they fit, else
+        // `i64`; anything else (floats, beyond i64) parses as `f64`. Seen
+        // in thrown texts that MCP tool results surface.
+        Value::Number(n) => match n.as_i64() {
+            Some(i) if i32::try_from(i).is_ok() => "i32",
+            Some(_) => "i64",
+            None => "f64",
+        },
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",

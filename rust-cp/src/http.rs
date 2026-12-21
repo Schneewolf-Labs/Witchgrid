@@ -148,6 +148,8 @@ pub enum Handler {
     CreateBench,
     ListBench,
     GetBench,
+    Mcp,
+    McpGet,
     /// A v0.9.7 route that a later Rust slice owns.
     NotInSlice,
 }
@@ -191,8 +193,8 @@ pub const ROUTES: &[Route] = &[
     prefix("*", "/api/nodes/", Control, NodeSubresource),
     route("GET", "/healthz", Public, Health),
     route("GET", "/metrics", Read, Metrics),
-    route("POST", "/mcp", Control, NotInSlice),
-    route("GET", "/mcp", Control, NotInSlice),
+    route("POST", "/mcp", Control, Mcp),
+    route("GET", "/mcp", Control, McpGet),
     route("POST", "/services", Control, Spawn),
     route("GET", "/services", Control, ListServices),
     route("POST", "/services/stop", Control, StopService),
@@ -328,6 +330,8 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         CreateBench => crate::bench::create(app, req),
         ListBench => crate::bench::list(app),
         GetBench => crate::bench::get(app, req),
+        Mcp => crate::mcp::handle(app, req).await,
+        McpGet => Ok(crate::mcp::handle_get()),
         NotInSlice => Ok(not_in_slice(route)),
     };
     result.unwrap_or_else(|Internal(error)| {
@@ -486,6 +490,8 @@ mod tests {
             ("GET", "/api/bench", Read, ListBench),
             ("GET", "/api/bench/x", Read, GetBench),
             ("GET", "/api/bench/", Read, GetBench),
+            ("POST", "/mcp", Control, Mcp),
+            ("GET", "/mcp", Control, McpGet),
         ] {
             let route = find_route(method, path).unwrap();
             assert_eq!(
@@ -496,6 +502,8 @@ mod tests {
         }
         assert!(find_route("POST", "/api/settings").is_none());
         assert!(find_route("PUT", "/api/bench").is_none());
+        assert!(find_route("PUT", "/mcp").is_none());
+        assert!(find_route("GET", "/mcp?x=1").is_none());
         assert!(find_route("GET", "/metrics?x=1").is_none());
         assert_eq!(find_route("GET", "/ui/bench").unwrap().handler, NotInSlice);
         assert_eq!(find_route("GET", "/catalog").unwrap().handler, NotInSlice);
