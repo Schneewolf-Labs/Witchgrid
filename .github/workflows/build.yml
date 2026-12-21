@@ -616,7 +616,9 @@ jobs:
           - { suite: 'hemlock_parity:3', artifact: hemlock_parity-3, timeout: 45 }
           - { suite: 'hemlock_parity:4', artifact: hemlock_parity-4, timeout: 45 }
           - { suite: inspect_parity, artifact: inspect_parity, timeout: 20 }
-          - { suite: cp_parity, artifact: cp_parity, timeout: 40 }
+          # cp_parity took 39.5 min green and was cancelled at 40 min once
+          # McpSdkClient joined it (run 50915360568); 60 leaves headroom.
+          - { suite: cp_parity, artifact: cp_parity, timeout: 60 }
           - { suite: fleet_interop, artifact: fleet_interop, timeout: 45 }
           - { suite: dashboard_browser, artifact: dashboard_browser, timeout: 45 }
     env:
