@@ -54,6 +54,62 @@ pub fn spawn(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
 
+/// A forked child parked in a new process group of its own (same session),
+/// for signal-0 group probes when the agent's own group has no live leader.
+/// SIGKILLed and reaped on drop, so it never outlives the probe.
+pub(crate) struct ProbeChild(libc::pid_t);
+
+impl ProbeChild {
+    pub(crate) fn spawn() -> io::Result<Self> {
+        // SAFETY: after fork the child calls only async-signal-safe functions
+        // (setpgid, pause) and never returns into Rust code, so it touches no
+        // allocator, lock or Rust state even when the parent is multithreaded.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if pid == 0 {
+            // SAFETY: see above; the parent SIGKILLs this child, pause() only
+            // sleeps until a signal arrives and signal 0 delivers none.
+            unsafe {
+                libc::setpgid(0, 0);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let child = Self(pid);
+        // Also set from the parent so the new group exists before any probe,
+        // whichever of the two calls runs first.
+        // SAFETY: pid is the agent's own unreaped, not yet exec'd child.
+        if unsafe { libc::setpgid(pid, pid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(child)
+    }
+
+    pub(crate) fn pid(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for ProbeChild {
+    fn drop(&mut self) {
+        // SAFETY: self.0 is the agent's own child and is reaped only below,
+        // so its PID cannot have been recycled; signalling it is exact.
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+        loop {
+            // SAFETY: waits for that specific child; a null status pointer
+            // is allowed.
+            if unsafe { libc::waitpid(self.0, std::ptr::null_mut(), 0) } >= 0
+                || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+            {
+                break;
+            }
+        }
+    }
+}
+
 pub fn wait_gone(group: &Group, child: &mut Option<Child>, duration: Duration) -> io::Result<bool> {
     // A representable Duration can still overflow an absolute Instant deadline.
     let start = Instant::now();

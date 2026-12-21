@@ -8204,6 +8204,73 @@ class StartupConfigRelease(unittest.TestCase):
         rust = self.run_failure("rust", {"WITCHGRID_HEARTBEAT_SECONDS": "0"})
         self.assertEqual((rust["exit"], rust["files"]), (1, []))
 
+    def run_leaderless(self, lab, engine):
+        """Start `engine` as `setsid sh -c '"$BIN" >log 2>&1 & exit 0'` does
+        (`nohup agent &` over ssh, cron/@reboot): the agent runs in a group
+        whose leader, the shell, has exited. The background subshell execs
+        the agent only once that shell is reaped, so the leader is gone for
+        the whole startup instead of racing it. Returns (pid, pgid, log)."""
+        lab.agent_port = available_port()
+        env = lab.env() | {
+            "WITCHGRID_CP_URL": f"http://127.0.0.1:{lab.cp_port}",
+            "WITCHGRID_AGENT_URL": f"http://127.0.0.1:{lab.agent_port}",
+            "WITCHGRID_AGENT_HOST": "127.0.0.1", "WITCHGRID_AGENT_PORT": str(lab.agent_port),
+            "WITCHGRID_NODE_ID": NODE, "WITCHGRID_HEARTBEAT_SECONDS": "1",
+            "WITCHGRID_DATA_DIR": str(lab.root / "state"),
+            "WITCHGRID_LOCAL_SERVICES": str(lab.root / "declarations"),
+            "WITCHGRID_MODEL_DIR": str(lab.root / "models"),
+        }
+        log = lab.root / f"leaderless-{engine}.log"
+        pidfile = lab.root / f"leaderless-{engine}.pid"
+        lab.logs.append(log)
+        # Builtins only: the fixture PATH has no sleep. The wait is a few ms.
+        script = ('leader=$$; (while kill -0 "$leader" 2>/dev/null; do :; done; '
+                  'exec "$0" >"$1" 2>&1) </dev/null >/dev/null 2>&1 & echo $! >"$2"; exit 0')
+        binary = lab.oracle if engine == "hemlock" else RUST
+        shell = subprocess.Popen(["/usr/bin/setsid", "/bin/sh", "-c", script, binary, log, pidfile],
+                                 env=env, cwd=lab.root, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertEqual(shell.wait(timeout=10), 0)
+        pid = int(pidfile.read_text())
+        return pid, shell.pid, log
+
+    def test_agent_starts_after_its_group_leader_exits(self):
+        # Decided parity (found 2026-12-21): the Rust preflight used to refuse
+        # to start without a live leader of its own process group; v0.9.7
+        # starts. Both must answer /healthz identically and register.
+        results = {}
+        for engine in ("hemlock", "rust"):
+            with self.subTest(engine=engine), fixture() as lab:
+                pid, leader, log = self.run_leaderless(lab, engine)
+                pidfd = os.pidfd_open(pid)
+                try:
+                    # Pin the agent: it must be the exec'd binary in the
+                    # shell's (now leaderless) group, not a recycled PID.
+                    with open(f"/proc/{pid}/stat", "rb") as raw:
+                        fields = raw.read().rsplit(b")", 1)[1].split()
+                    self.assertEqual(int(fields[2]), leader)
+                    self.assertFalse(Path(f"/proc/{leader}").exists())
+
+                    def health():
+                        if select.select([pidfd], [], [], 0)[0]:
+                            raise AssertionError(f"{engine} exited early: {log.read_text(errors='replace')}")
+                        return request(lab.agent_port, "GET", "/healthz", timeout=1)[0] == 200
+
+                    deadline(health)
+                    url = f"http://127.0.0.1:{lab.agent_port}"
+                    deadline(lambda: any(r.get("agent_url") == url for r in lab.server.registrations))
+                    results[engine] = request(lab.agent_port, "GET", "/healthz", raw_response=True)
+                    self.assertNotIn("runtime process capability preflight", log.read_text(errors="replace"))
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+                    if not select.select([pidfd], [], [], 8)[0]:
+                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                        select.select([pidfd], [], [], 8)
+                    os.close(pidfd)
+        self.assertEqual(results["rust"], results["hemlock"])
+        self.assertEqual(results["rust"], (200, b'{"status":"ok"}'))
+
     def run_netns(self, root, engine, env, *, cwd="cwd"):
         spec = {"binary": self.binary(root, engine), "cwd": str(root / cwd),
                 "var_lib": str(root / "var-lib"), "path": str(root / "bin"),

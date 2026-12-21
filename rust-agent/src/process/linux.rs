@@ -116,43 +116,20 @@ pub struct ProcessCapabilities {
 
 impl ProcessCapabilities {
     pub fn preflight() -> io::Result<Self> {
-        let (boot, pgid, leader) = probe_proc_identity()
+        let identity = probe_proc_identity()
             .map_err(|error| preflight_error("procfs identity access", error))?;
-        let pidfd = open_pidfd(pgid).map_err(|error| preflight_error("pidfd_open", error))?;
-        // The proc directory pins the inspected identity across pidfd_open.
-        // A vanished leader must not let a recycled PID pass the probe.
-        let current = stat(&proc_path(&leader))
-            .map_err(|error| preflight_error("procfs group leader recheck", error))?;
-        if current.pgid != pgid || !current.live() {
-            return Err(preflight_error("procfs group leader recheck", bad_proc()));
-        }
-        let group_check = "pidfd_send_signal process-group signal 0";
-        let probed = if force_pgid_fallback() {
-            Err(io::Error::from_raw_os_error(libc::EINVAL))
-        } else {
-            send_group_signal(&pidfd, 0)
-        };
-        let mode = match probed {
-            Ok(()) => GroupSignal::PidfdGroup,
-            // EINVAL here can only mean an unknown flag (signal 0, null
-            // info and a fresh pidfd are valid) if the same call without
-            // the group flag succeeds. Anything else fails as before.
-            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
-                send_signal(&pidfd, 0).map_err(|_| preflight_error(group_check, error))?;
-                // Exercise the fallback's kill(-pgid) on the agent's own group.
-                // SAFETY: signal 0 delivers nothing; pgid > 0 was verified above.
-                if unsafe { libc::kill(-pgid, 0) } != 0 {
-                    return Err(preflight_error(
-                        "kill process-group signal 0",
-                        io::Error::last_os_error(),
-                    ));
-                }
-                GroupSignal::KillPgidVerified
-            }
-            Err(error) => return Err(preflight_error(group_check, error)),
+        let mode = match leader_pidfd(&identity)? {
+            Some(pidfd) => leader_mode(&pidfd, identity.pgid)?,
+            // Started by a shell that has since exited (`nohup agent &` over
+            // ssh, cron/@reboot, `sh -c 'agent & exit'`): the group has no
+            // leader to probe. The agent's own pgid/session stay untouched.
+            None => leaderless_mode(&identity)?,
         };
         let group_signal = *GROUP_SIGNAL.get_or_init(|| mode);
-        Ok(Self { boot, group_signal })
+        Ok(Self {
+            boot: identity.boot,
+            group_signal,
+        })
     }
 
     pub fn group_signal(&self) -> GroupSignal {
@@ -175,7 +152,18 @@ fn preflight_error(check: &str, error: io::Error) -> io::Error {
     )
 }
 
-fn probe_proc_identity() -> io::Result<(Boot, i32, File)> {
+const GROUP_CHECK: &str = "pidfd_send_signal process-group signal 0";
+
+struct Identity {
+    boot: Boot,
+    pgid: i32,
+    session: i32,
+    /// The pinned `/proc/<pgid>` of a live leader of the agent's group, or
+    /// `None` when that leader has exited (absent or a zombie).
+    leader: Option<File>,
+}
+
+fn probe_proc_identity() -> io::Result<Identity> {
     let pid = std::process::id();
     // SAFETY: getpgrp takes no arguments and queries the calling process.
     let pgid = unsafe { libc::getpgrp() };
@@ -207,14 +195,132 @@ fn probe_proc_identity() -> io::Result<(Boot, i32, File)> {
 
     // A process-group pidfd signal needs the group's leader PID. When the
     // agent is a member, use the leader of its own group with signal 0 only.
-    let leader = File::open(format!("/proc/{pgid}"))?;
-    let leader_stat = stat(&proc_path(&leader))?;
-    if leader_stat.pgid != pgid || leader_stat.session != own_stat.session || !leader_stat.live() {
-        return Err(refused(
-            "cannot verify a live leader of the agent's process group",
+    // The agent holds `pgid` as its PGID, so the number cannot be recycled
+    // while it runs: an absent `/proc/<pgid>` is the exited leader.
+    let leader = match File::open(format!("/proc/{pgid}")) {
+        Ok(leader) => Some(leader),
+        Err(error) if absent(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let leader = match leader.map(|dir| (stat(&proc_path(&dir)), dir)) {
+        None => None,
+        Some((Err(error), _)) if absent(&error) => None,
+        Some((Err(error), _)) => return Err(error),
+        Some((Ok(leader_stat), _))
+            if leader_stat.pgid != pgid || leader_stat.session != own_stat.session =>
+        {
+            return Err(refused(
+                "cannot verify the leader of the agent's process group",
+            ));
+        }
+        Some((Ok(leader_stat), _)) if !leader_stat.live() => None,
+        Some((Ok(_), dir)) => Some(dir),
+    };
+    Ok(Identity {
+        boot: Boot::read()?,
+        pgid,
+        session: own_stat.session,
+        leader,
+    })
+}
+
+/// A pidfd for the live leader of the agent's group, or `None` when the
+/// leader exits before or while the pidfd is opened.
+fn leader_pidfd(identity: &Identity) -> io::Result<Option<OwnedFd>> {
+    let Some(leader) = &identity.leader else {
+        return Ok(None);
+    };
+    let pidfd = match open_pidfd(identity.pgid) {
+        Ok(pidfd) => pidfd,
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+        Err(error) => return Err(preflight_error("pidfd_open", error)),
+    };
+    // The proc directory pins the inspected identity across pidfd_open.
+    // A vanished leader must not let a recycled PID pass the probe: the
+    // pidfd is used only if the pinned leader is still live afterwards.
+    let recheck = "procfs group leader recheck";
+    match stat(&proc_path(leader)) {
+        Ok(current) if current.pgid != identity.pgid => Err(preflight_error(recheck, bad_proc())),
+        Ok(current) if current.live() => Ok(Some(pidfd)),
+        Ok(_) => Ok(None),
+        Err(error) if absent(&error) => Ok(None),
+        Err(error) => Err(preflight_error(recheck, error)),
+    }
+}
+
+fn probe_group_flag(pidfd: &OwnedFd) -> io::Result<()> {
+    if force_pgid_fallback() {
+        Err(io::Error::from_raw_os_error(libc::EINVAL))
+    } else {
+        send_group_signal(pidfd, 0)
+    }
+}
+
+/// The mode, probed through the live leader of the agent's own group.
+fn leader_mode(pidfd: &OwnedFd, pgid: i32) -> io::Result<GroupSignal> {
+    match probe_group_flag(pidfd) {
+        Ok(()) => Ok(GroupSignal::PidfdGroup),
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+            fallback_mode(pidfd, pgid, error)
+        }
+        Err(error) => Err(preflight_error(GROUP_CHECK, error)),
+    }
+}
+
+/// EINVAL from the group probe can only mean an unknown flag (signal 0,
+/// null info and a fresh pidfd are valid) if the same call without the
+/// group flag succeeds. Anything else fails as before. Then exercise the
+/// fallback's kill(-pgid) on the agent's own group, which needs no leader.
+fn fallback_mode(pidfd: &OwnedFd, pgid: i32, flag_error: io::Error) -> io::Result<GroupSignal> {
+    send_signal(pidfd, 0).map_err(|_| preflight_error(GROUP_CHECK, flag_error))?;
+    // SAFETY: signal 0 delivers nothing; pgid > 0 is the agent's own group
+    // (verified by probe_proc_identity), which the agent keeps alive.
+    if unsafe { libc::kill(-pgid, 0) } != 0 {
+        return Err(preflight_error(
+            "kill process-group signal 0",
+            io::Error::last_os_error(),
         ));
     }
-    Ok((Boot::read()?, pgid, leader))
+    Ok(GroupSignal::KillPgidVerified)
+}
+
+/// The mode when the agent's group has no live leader. The flag is probed
+/// on the agent's own pidfd first: the agent leads no group, so a kernel
+/// with `PIDFD_SIGNAL_PROCESS_GROUP` answers ESRCH and one without it
+/// EINVAL (then the fallback is verified exactly as with a leader, without
+/// forking). ESRCH proves only that the flag is known, so delivery is then
+/// proven with signal 0 to a helper child parked in its own new group.
+fn leaderless_mode(identity: &Identity) -> io::Result<GroupSignal> {
+    let own = open_pidfd(std::process::id() as i32)
+        .map_err(|error| preflight_error("pidfd_open", error))?;
+    match probe_group_flag(&own) {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+            fallback_mode(&own, identity.pgid, error)
+        }
+        Ok(()) => helper_mode(identity.session),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => helper_mode(identity.session),
+        Err(error) => Err(preflight_error(GROUP_CHECK, error)),
+    }
+}
+
+fn helper_mode(session: i32) -> io::Result<GroupSignal> {
+    let check = "process-group probe helper";
+    let helper = super::ProbeChild::spawn().map_err(|error| preflight_error(check, error))?;
+    let pid = helper.pid();
+    // The helper is the agent's unreaped child, so its PID cannot be
+    // recycled until `helper` is dropped; the checks below confirm it is the
+    // session-local group leader the probe needs.
+    let dir = File::open(format!("/proc/{pid}")).map_err(|error| preflight_error(check, error))?;
+    let initial = stat(&proc_path(&dir)).map_err(|error| preflight_error(check, error))?;
+    if initial.pgid != pid || initial.session != session || !initial.live() {
+        return Err(preflight_error(
+            check,
+            refused("helper is not a live process-group leader in the agent's session"),
+        ));
+    }
+    let pidfd = open_pidfd(pid).map_err(|error| preflight_error("pidfd_open", error))?;
+    send_group_signal(&pidfd, 0).map_err(|error| preflight_error(GROUP_CHECK, error))?;
+    Ok(GroupSignal::PidfdGroup)
 }
 
 fn bad_proc() -> io::Error {

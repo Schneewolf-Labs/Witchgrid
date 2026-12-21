@@ -329,6 +329,8 @@ impl ProcessCapabilities {
     /// Exercise every identity source the backend relies on against the
     /// agent itself and its group leader, then send signal 0 to the
     /// agent's group through the same verified path as service signals.
+    /// When that leader has exited, the signal goes to a helper child's
+    /// group instead (the verified path needs a live leader).
     pub fn preflight() -> io::Result<Self> {
         let check = |what: &str, error: io::Error| {
             io::Error::new(
@@ -346,15 +348,33 @@ impl ProcessCapabilities {
                 refused("cannot verify the agent's current process group"),
             ));
         }
-        let leader = bsdinfo(pgid).map_err(|e| check("group leader proc_pidinfo", e))?;
-        let same_session = session(pgid).map_err(|e| check("getsid", e))?
-            == session(0).map_err(|e| check("getsid", e))?;
-        if leader.pgid != pgid || !leader.live() || !same_session {
-            return Err(check(
-                "group leader",
-                refused("cannot verify a live leader of the agent's process group"),
-            ));
-        }
+        let own_session = session(0).map_err(|e| check("getsid", e))?;
+        // The agent holds `pgid` as its PGID, so XNU cannot reuse the number
+        // while it runs: an absent leader is one that exited, as when the
+        // agent was started by a shell that has since exited (`nohup agent
+        // &` over ssh, `sh -c 'agent & exit'`). The agent's own group and
+        // session are left as they are either way.
+        let leader = match bsdinfo(pgid) {
+            Ok(leader) => Some(leader),
+            Err(error) if absent(&error) => None,
+            Err(error) => return Err(check("group leader proc_pidinfo", error)),
+        };
+        let leader = match leader {
+            Some(leader) if leader.live() => match session(pgid) {
+                Ok(sid) if leader.pgid == pgid && sid == own_session => Some(leader),
+                Ok(_) => {
+                    return Err(check(
+                        "group leader",
+                        refused("cannot verify the leader of the agent's process group"),
+                    ));
+                }
+                Err(error) if absent(&error) => None,
+                Err(error) => return Err(check("getsid", error)),
+            },
+            // Exited (a zombie, whose PGID XNU may no longer report, or
+            // already reaped).
+            _ => None,
+        };
         let parsed = procargs(pid).map_err(|e| check("KERN_PROCARGS2", e))?;
         parse_procargs2(&parsed).ok_or_else(|| check("KERN_PROCARGS2", bad_data("layout")))?;
         executable_path(pid).map_err(|e| check("proc_pidpath", e))?;
@@ -367,14 +387,18 @@ impl ProcessCapabilities {
             }
         }
         port_has_listener(0).map_err(|e| check("netstat", e))?;
-        let group = Group {
-            pid: pgid,
-            ticks: leader.start_us,
+        let signalled = match leader {
+            Some(leader) => Group {
+                pid: pgid,
+                ticks: leader.start_us,
+            }
+            .signal(0),
+            // A leaderless group is never signalled as a bare PGID (see the
+            // module docs), so prove the verified path on a helper child
+            // parked in a new group of its own instead.
+            None => helper_group_signal(own_session),
         };
-        if !group
-            .signal(0)
-            .map_err(|e| check("verified group signal 0", e))?
-        {
+        if !signalled.map_err(|e| check("verified group signal 0", e))? {
             return Err(check("verified group signal 0", refused("group vanished")));
         }
         Ok(Self(
@@ -390,6 +414,25 @@ impl ProcessCapabilities {
     pub fn into_boot(self) -> Boot {
         self.0
     }
+}
+
+/// Signal 0 through the verified `Group` path to a helper child leading a
+/// new process group in the agent's session; the helper is killed and
+/// reaped on return. Its PID cannot be reused while it is unreaped.
+fn helper_group_signal(own_session: i32) -> io::Result<bool> {
+    let helper = super::ProbeChild::spawn()?;
+    let pid = helper.pid();
+    let info = bsdinfo(pid)?;
+    if info.pgid != pid || !info.live() || session(pid)? != own_session {
+        return Err(refused(
+            "helper is not a live process-group leader in the agent's session",
+        ));
+    }
+    Group {
+        pid,
+        ticks: info.start_us,
+    }
+    .signal(0)
 }
 
 /// SIGTERM one process the agent did not spawn, after checking that every

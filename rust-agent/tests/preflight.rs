@@ -262,3 +262,180 @@ fn denied_procfs_access_fails_before_side_effects() {
         false,
     );
 }
+
+/// Seccomp filter for the group-leader fixtures: terminate on the first
+/// socket (the HTTP bind follows the preflight's log line), allow the rest,
+/// including fork for the shell and the preflight's probe helper.
+fn socket_kill_filter() -> Vec<libc::sock_filter> {
+    let mut filters = vec![instruction(
+        libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
+        0,
+        0,
+        0,
+    )];
+    for number in [libc::SYS_socket, libc::SYS_bind, libc::SYS_listen] {
+        filters.push(instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            0,
+            1,
+            number as u32,
+        ));
+        filters.push(instruction(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            0,
+            libc::SECCOMP_RET_KILL_PROCESS,
+        ));
+    }
+    filters.push(instruction(
+        libc::BPF_RET | libc::BPF_K,
+        0,
+        0,
+        libc::SECCOMP_RET_ALLOW,
+    ));
+    filters
+}
+
+/// The agent's startup in a fresh process group led by `/bin/sh`.
+/// - `leader_exits = false`: sh stays alive as the leader and waits.
+/// - `leader_exits = true`: a background subshell waits until sh has exited
+///   and been reaped, then execs the agent, so the agent's group has no
+///   leader for the whole preflight (`setsid sh -c 'agent & exit'`).
+///
+/// Returns the agent's stderr and its wait status (it dies with SIGSYS at
+/// the HTTP bind).
+fn run_in_group(name: &str, leader_exits: bool, force_fallback: bool) -> (String, i32) {
+    let (_fixture, paths) = fixture(name);
+    let log = paths.home.parent().unwrap().join("agent.log");
+    let script = if leader_exits {
+        r#"leader=$$
+(while kill -0 "$leader" 2>/dev/null; do sleep 0.01; done; exec "$0" 2>"$1") >/dev/null &
+echo $!
+exit 0"#
+    } else {
+        r#"echo $$; "$0" 2>"$1"; status=$?; exit "$status""#
+    };
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_witchgrid-rust-agent"))
+        .arg(&log)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &paths.home)
+        .env("WITCHGRID_DATA_DIR", &paths.data)
+        .env("WITCHGRID_LOCAL_SERVICES", &paths.declarations)
+        .env("WITCHGRID_NODE_ID", "offline-preflight-test")
+        .env("WITCHGRID_CP_URL", "http://127.0.0.1:9")
+        .env("WITCHGRID_AGENT_URL", "http://127.0.0.1:9")
+        .env("WITCHGRID_AGENT_HOST", "127.0.0.1")
+        .env("WITCHGRID_AGENT_PORT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        // The background subshell must not hold a pipe `output()` reads.
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    if force_fallback {
+        cmd.env("WITCHGRID_RUST_FORCE_PGID_FALLBACK", "1");
+    }
+    let filters = socket_kill_filter();
+    // SAFETY: as in run_filtered: prctl syscalls only, the BPF array outlives
+    // the call and the kernel copies it.
+    unsafe {
+        cmd.pre_exec(move || {
+            let zero = 0 as libc::c_ulong;
+            let program = libc::sock_fprog {
+                len: filters.len() as u16,
+                filter: filters.as_ptr().cast_mut(),
+            };
+            if libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as libc::c_ulong,
+                zero,
+                zero,
+                zero,
+            ) != 0
+                || libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                    &program as *const libc::sock_fprog,
+                    zero,
+                    zero,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let status = if leader_exits {
+        // The orphaned agent is re-parented to this test process so its
+        // exit status can be collected. Only the specific PID is waited for.
+        // SAFETY: prctl with integer arguments only.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+            0
+        );
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        let agent: libc::pid_t = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut status = 0;
+        // SAFETY: waits for one specific descendant; status is a valid out pointer.
+        assert_eq!(unsafe { libc::waitpid(agent, &mut status, 0) }, agent);
+        status
+    } else {
+        let output = cmd.output().unwrap();
+        let leader: i32 = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(leader > 1);
+        // sh reports the agent's SIGSYS death as 128 + SIGSYS.
+        assert_eq!(output.status.code(), Some(128 + libc::SIGSYS));
+        libc::SIGSYS
+    };
+    let stderr = fs::read_to_string(&log).unwrap();
+    assert!(fs::read_dir(&paths.data).unwrap().next().is_none());
+    (stderr, status)
+}
+
+fn group_signal_line(stderr: &str) -> &str {
+    assert!(
+        !stderr.contains("runtime process capability preflight"),
+        "{stderr}"
+    );
+    stderr
+        .lines()
+        .find(|line| line.starts_with("[agent] process-group signalling: "))
+        .unwrap_or_else(|| panic!("no group-signal line: {stderr}"))
+}
+
+/// An agent whose process group leader has exited (started by a shell that
+/// then exited: `nohup agent &` over ssh, cron/@reboot, `sh -c 'agent &
+/// exit'`) passes the preflight and selects the same group-signal mode as
+/// with a live leader, for both the detected and the forced fallback mode.
+#[test]
+fn leaderless_group_selects_the_same_mode_as_a_live_leader() {
+    for force_fallback in [false, true] {
+        let suffix = if force_fallback { "-fallback" } else { "" };
+        let (live, live_status) = run_in_group(&format!("live{suffix}"), false, force_fallback);
+        let (orphan, orphan_status) =
+            run_in_group(&format!("orphan{suffix}"), true, force_fallback);
+        assert_eq!(live_status, libc::SIGSYS);
+        // SIGSYS at the bind: the preflight passed and startup continued.
+        assert!(libc::WIFSIGNALED(orphan_status), "{orphan}");
+        assert_eq!(libc::WTERMSIG(orphan_status), libc::SIGSYS, "{orphan}");
+        assert_eq!(group_signal_line(&orphan), group_signal_line(&live));
+        if force_fallback {
+            assert!(
+                group_signal_line(&orphan).contains("verified kill(-pgid) fallback"),
+                "{orphan}"
+            );
+        }
+    }
+}
