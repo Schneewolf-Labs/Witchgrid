@@ -59,6 +59,64 @@ cargo build --offline --locked
 
 `cargo test` runs the unit tests and `tests/cp_integration.rs`. The integration tests start the CP in process on `127.0.0.1:0`, with fake agents and workloads on loopback and the database in a private temporary directory.
 
+## Release package
+
+From `rust-cp/` (Linux x86-64, Rust 1.94.0, system `libsqlite3-dev` + `pkg-config`):
+
+```sh
+scripts/package.sh OUT_DIR               # honors CARGO_TARGET_DIR (default target/release-package)
+scripts/check-reproducible.sh            # two clean builds, one from a copied tree: identical SHA256SUMS
+scripts/check-glibc-floor.sh BINARY      # newest GLIBC_ symbol <= 2.35, NEEDED allow-list
+scripts/verify-units.sh                  # unit == release unit except ExecStart; systemd-analyze verify
+python3 -I scripts/gen-dependencies.py --check   # DEPENDENCIES.md current, licenses allowed
+cargo deny --locked check licenses bans sources
+```
+
+`package.sh` writes `witchgrid-rust-cp-<version>-linux-x86_64.tar.gz` and its `SHA256SUMS`. The tarball holds `bin/witchgrid-rust-cp`, `systemd/witchgrid-cp.service` (the release's `scripts/witchgrid-cp.service` with only `ExecStart` changed, to the launcher), `witchgrid-rust-cp.sh` (the `docs/operations.md` launcher with the binary path changed), this README, `DEPENDENCIES.md` and an inner `SHA256SUMS`. The build is reproducible from the same commit and toolchain whatever the checkout path, `CARGO_HOME` or target directory: the binary embeds `../dashboard` and `../assets`, so the copied tree keeps `rust-cp/` beside them. Runtime needs on the CP host: glibc ≥ 2.35, `libsqlite3.so.0` (linked, `NEEDED`, unlike the release which `dlopen()`s it) and `curl` on `PATH` for the HuggingFace routes. The CI jobs `rust-cp (linux-x86_64)` (all of the above, artifact upload except on tags) and `rust-cp (macos-arm64)` (fmt, build, clippy, tests) mirror the Rust agent's.
+
+## Install, upgrade and rollback
+
+The Rust CP is a drop-in for the v0.9.7 CP: same environment, same `witchgrid.db` (it creates no table, column or row the release does not), same port and routes. Upgrading and rolling back are therefore a binary swap under the same unit, with no migration step. Agents and their inference services are not involved: a CP restart only interrupts heartbeats (agents retry) and CP-routed requests for the seconds the CP is down; workloads keep answering on their own ports. These steps follow the install layout of `docs/operations.md` (CP user `nbeerbower`, binaries in `$HOME`, working directory and DB in `~/witchgrid`, env in `~/.witchgrid/cp.env`). They are written from the differential evidence below and were not executed under a real systemd here. The warning at the top still applies: switching a production CP is an operator decision this runbook does not make.
+
+**Upgrade (v0.9.7 → Rust).**
+
+1. Check the package and keep the release binary where it is (`~/witchgrid-cp` stays the rollback target):
+   ```sh
+   sha256sum -c SHA256SUMS
+   tar -xzf witchgrid-rust-cp-<version>-linux-x86_64.tar.gz && cd witchgrid-rust-cp-<version>-linux-x86_64
+   sha256sum -c SHA256SUMS
+   ```
+2. Install the binary and launcher atomically (`mv`, never `cp` over a running binary):
+   ```sh
+   install -m 0755 bin/witchgrid-rust-cp ~/witchgrid-rust-cp.new && mv -f ~/witchgrid-rust-cp.new ~/witchgrid-rust-cp
+   install -m 0755 witchgrid-rust-cp.sh ~/witchgrid-rust-cp.sh
+   ```
+3. Back up the database. Either take the most recent backup-loop file (`db_backup_*` settings), or after step 5's stop copy `~/witchgrid/witchgrid.db` (plus `-wal`/`-shm` if present) aside.
+4. Keep the release unit and install the Rust one under the same name, so the user, working directory, DB, port and journal identifier stay the same:
+   ```sh
+   cp /etc/systemd/system/witchgrid-cp.service ~/witchgrid/witchgrid-cp.service.v0.9.7
+   sudo install -m 0644 systemd/witchgrid-cp.service /etc/systemd/system/witchgrid-cp.service
+   ```
+5. `sudo systemctl daemon-reload && sudo systemctl restart witchgrid-cp`. The stop sends SIGTERM; the release checkpoints the WAL and exits, then the Rust CP opens the same file on the same port.
+6. Verify: `journalctl -u witchgrid-cp` shows `witchgrid control plane 0.9.7 (rust)` and no `creating NEW database` line; `curl -s http://127.0.0.1:8765/healthz` answers `{"status":"ok","version":"0.9.7"}` (the wire version is the release's); `GET /nodes` lists the fleet as before and agents re-register within a heartbeat; `GET /resolve/<profile>` points at the same running services.
+
+**Rollback (Rust → v0.9.7, same DB).** Put the release unit back and restart; nothing else changes:
+
+```sh
+sudo install -m 0644 ~/witchgrid/witchgrid-cp.service.v0.9.7 /etc/systemd/system/witchgrid-cp.service
+sudo systemctl daemon-reload && sudo systemctl restart witchgrid-cp
+```
+
+Everything the Rust CP wrote (nodes, profiles and versions, pins, aliases, settings, layout and bench runs, measured VRAM, HF cards) is read back by the release unchanged. Restore the step 3 backup only if the database itself is damaged; it loses what was written since.
+
+**Evidence** (`tests/cp_parity.py`, against the pinned v0.9.7 binary, loopback fakes; see [PARITY.md](PARITY.md#rows) "Persistence and rollback"):
+
+- `CpSwap.test_upgrade_hemlock_to_rust`, `CpSwap.test_rollback_rust_to_hemlock`: stop, then start the other engine on the same DB and port. Workloads answer during the gap, the new CP sends no agent request while booting and no spawn or stop afterwards, and `/v1/llama` and `/resolve` reach the same services; equal to a same-engine restart.
+- `Handoff.test_hemlock_db_opens_in_rust`, `Handoff.test_rust_db_opens_in_hemlock`, `Handoff.test_hemlock_rust_hemlock_round_trip`: populated databases (including work in flight at shutdown) give identical reads, rows and schema in either direction and after upgrade-write-rollback.
+- `WalRecovery.*` (a killed CP's `-wal`/`-shm`), `BackupRestore.*` (a backup-loop file as the primary DB), `LegacySchema.*` (databases from every older release schema).
+
+**Caveats.** A layout apply interrupted by the restart stays `running` and blocks new applies for 2 h, and a bench interrupted within 10 minutes of the restart is never reaped; both engines do this (release defects, [PARITY.md](PARITY.md)). Only the CP is swapped here; the Rust agent has its own installer (`rust-agent/scripts/install-agent.sh`). Not exercised: a real systemd restart, a real fleet, macOS (no CP service template; the macOS job only builds and tests).
+
 ## Differential parity suite
 
 `tests/cp_parity.py` runs the v0.9.7 Hemlock CP release binary and the Rust CP against the same fake agents, fake workloads and request sequences. It compares status codes, the `content-type`, `www-authenticate`, `x-witchgrid-unreachable`, `x-witchgrid-stale` and `connection` headers, normalized JSON bodies (ports, timestamps and transport-error text are normalized) and SQLite rows. The `HfDiscovery` and `PullHf` classes put a fake `curl` first on both CPs' `PATH` (it records its argv and serves canned answers; the suite asserts it shadows any real curl), so no request reaches huggingface.co. The `LlamaProxy` class also compares the exact request bytes each fake workload received, SSE event sequences with their flush timing, readiness probe counts and the fake agents' request logs. It takes a few minutes longer than the rest, mostly the real 60 s auto-spawn readiness budget. `Metrics`, `State`, `Events`, `Bench` and `Backup` cover the observability slice; `Bench` (about 5 minutes, the real 120 s bench readiness budget) and `Backup` (about 4.5 minutes, two one-minute passes per engine) are the slowest classes. `Mcp` byte-compares JSON-RPC envelopes and replays a client exchange calling every tool.

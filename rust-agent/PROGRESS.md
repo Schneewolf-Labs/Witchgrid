@@ -3917,3 +3917,12 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Mutation check: dropping one `nodes` migration or moving the reaper threshold in `src/db.rs` fails `LegacySchema.test_v0_1_0` / `Handoff` (reverted).
 - Checks: fmt rc=0, clippy -D warnings clean, cargo test ×2 101+38 green; parity `Handoff LegacySchema WalRecovery BackupRestore CpSwap Database Routing` 22/22 OK twice (228.8 s, 229.3 s).
 - No release defect or new difference found; limits in rust-cp/PARITY.md "Not done". Open: CP packaging and install/rollback runbook (stage 2).
+
+## Rust CP: release packaging (2026-12-20)
+- `rust-cp/scripts/{package.sh,check-reproducible.sh,check-glibc-floor.sh,verify-units.sh,gen-dependencies.py}`, `deny.toml`, `DEPENDENCIES.md`, `packaging/{witchgrid-cp.service,witchgrid-rust-cp.sh}`, mirroring rust-agent; scripts honor `CARGO_TARGET_DIR`.
+- Tarball: `bin/witchgrid-rust-cp`, the release unit with only `ExecStart` changed (checked by `verify-units.sh`), the launcher, README, DEPENDENCIES.md, inner `SHA256SUMS`.
+- Finding: the binary `include_bytes!`es `../dashboard/*` and `../assets/logo.svg`, so the copied-tree build copies those beside `rust-cp/`; `package.sh` also remaps the repo root.
+- Results: two `package.sh` runs and the copied-tree build give identical SHA256SUMS; newest `GLIBC_2.34`; NEEDED libsqlite3/libgcc_s/libc/ld-linux; `gen-dependencies.py --check` and `cargo deny` clean (64 packages, none flagged).
+- CI: `rust-cp (linux-x86_64)` (fmt, clippy, test, shellcheck, units, deps/licenses, package, glibc, reproducibility, artifact) and `rust-cp (macos-arm64)` (fmt, build, clippy, test); existing jobs byte-identical; YAML parsed, Actions not run, shellcheck not installed locally.
+- Runbook: `rust-cp/README.md` "Install, upgrade and rollback" (unit swap, same DB and port, rollback to v0.9.7), evidence `CpSwap`/`Handoff`; systemctl not run.
+
