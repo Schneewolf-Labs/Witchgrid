@@ -68,12 +68,27 @@ standard library only. The tests:
   no-op under htmx 2.0.4, identical on both CPs).
 - Pico (`test_real_pico_stylesheet_applies_on_both_cps`): the stylesheet
   answers 200 text/css and Pico-only custom properties are in effect.
+- `EventsReconnect` (A15): on every page the CP is SIGKILLed while the
+  page streams /events and restarted on the same port and DB; the page's
+  EventSource retries and reopens, pushes, toasts and polls resume.
+- `ActionErrors` (A14 part 2): UI actions whose agent, workload, node or
+  input fails; writes with their statuses, agent requests, dialogs, state
+  and DOM compared.
+- `ProtectedReads` (A14 part 3): read-auth on, every page and a few actions
+  without and with a bearer (Network.setExtraHTTPHeaders).
+- `PackagedBinary` (A14 part 4): the release Rust CP copied alone into a
+  temp dir (WITCHGRID_RUST_CP_RELEASE_BIN, set by scripts/ci-oracle.sh).
+- `FirefoxPages` (A14 part 1): the 8 pages in headless Firefox
+  (/usr/bin/firefox) over WebDriver BiDi, through a loopback-only proxy
+  (see the Firefox section below); fails, not skips, without Firefox.
 
 Normalized, and nothing else: CP, fake and workload ports (to their names),
 the lab root, `YYYY-MM-DD HH:MM:SS` timestamps, `<n>s ago` ages, displayed
 clock times and htmx's transient classes (all tests); in action records
 also bench run ids (random), the bench wall-clock total and testPrompt's
-measured `ms wall`. Not compared, because they repeat on timers whatever
+measured `ms wall`; in ActionErrors dialogs the transport detail after
+`agent unreachable: ` (rust-cp/PARITY.md difference 6, as cp_parity.py
+normalizes it). Not compared, because they repeat on timers whatever
 the CP does: GET /events, each page's 3 s/5 s polls and the catalog
 browser's 15 s reload (CP reads), GET /services and GET /models/transfers
 (agent reads by the /events producer and those polls); agent requests are
@@ -860,10 +875,10 @@ class Fleet:
     for every service a scenario starts, the HF fake (`LoopbackCurl`) and
     the profiles and alias the actions edit."""
 
-    def __init__(self, l):
+    def __init__(self, l, **env):
         self.l = l
         self.curl = cpp.LoopbackCurl(l)
-        l.start(WITCHGRID_STALE_NODE_SECONDS="900", PATH=self.curl.path)
+        l.start(WITCHGRID_STALE_NODE_SECONDS="900", PATH=self.curl.path, **env)
         self.curl.routes(HF_ROUTES)
         self.gpu, self.cpu = DashAgent(l, "gpu-agent"), DashAgent(l, "cpu-agent")
         self.work = {name: ready_workload(l, f"w-{name}") for name in
@@ -1511,7 +1526,7 @@ EXPECTED_WRITES = {
 }
 
 
-def run_scenario(t, f, page, scenario, downloads):
+def run_scenario(t, f, page, scenario, downloads, *, statuses=False):
     l = f.l
     fakes = [f.gpu.fake, f.cpu.fake]
     t.goto(page)
@@ -1542,6 +1557,8 @@ def run_scenario(t, f, page, scenario, downloads):
               **requests, "agents": agents, "workloads": {k: v for k, v in workloads.items() if v},
               "downloads": files, "state": cp_state(l), "dom": normalize_action_dom(l, t.dom()),
               "exercised": [list(k) for k in exercised]}
+    if statuses:
+        record["write_statuses"] = write_statuses(l, events)
     return record, elapsed, seen_paths
 
 
@@ -1572,6 +1589,193 @@ def interactions(engine, vendor):
                 paths |= seen
             records.append({"cdn_requests": sorted(set(cdn.server.seen))})
             return records, timings, paths
+        finally:
+            if chrome is not None:
+                chrome.close()
+            cdn.close()
+
+
+# ── UI actions that fail (A14 part 2) ─────────────────────────────────────
+#
+# A fresh Fleet plus a node `ghost` whose agent is down (with an unmanaged
+# process and auto-restart off) and a HuggingFace search the fake curl
+# fails as a DNS error. Each scenario arms one fault (agent 500s, an
+# upstream 500, an unreachable agent, bad input) and drives the UI exactly
+# like the happy-path scenarios. Compared as there, plus the HTTP status of
+# every CP write the page made.
+
+def error_fleet(l):
+    f = Fleet(l)
+    dead = cpp.available_port()
+    l.names[dead] = "dead"
+    f.check(l.call("POST", "/register", cpp.register_body(
+        "ghost", f"http://127.0.0.1:{dead}", agent_version="0.9.7", auto_restart=False,
+        hardware={"gpus": [{"index": 0, "name": "RTX G", "total_mb": 8192, "free_mb": 6000}], "cpu_cores": 4},
+        unmanaged_processes=[{"pid": 5151, "process_name": "ghostproc", "vram_mb": 256, "gpu_index": 0,
+                              "ports": [7777], "cmdline": "ghostproc --serve", "owner_uid": 1000,
+                              "owner_name": "nb"}])))
+    cpp.order_registrations(l, "gpu", "cpu", "ghost")
+    f.curl.routes([{"match": "search=broken", "stdout": "",
+                    "stderr": "curl: (6) Could not resolve host: huggingface.co\n", "exit": 6}] + HF_ROUTES)
+    return f
+
+
+def e_spawn_agent_500(t, f):
+    f.gpu.fake.set("/services", 500, {"error": "spawn exploded: CUDA out of memory"}, method="POST")
+    a_index_spawn_form(t, f)
+
+
+def e_stop_agent_500(t, f):
+    f.gpu.fake.set("/services/stop", 500, {"error": "kill failed: EPERM"}, method="POST")
+    a_index_services_stop(t, f)
+
+
+def e_kill_unreachable_agent(t, f):
+    t.click("summary.proc-summary", within="details.proc-unmanaged", within_has="ghostproc")
+    t.click("button.row-action-danger", within="details.proc-unmanaged", within_has="ghostproc", text="kill")
+
+
+def e_auto_restart_unreachable_agent(t, f):
+    t.click("button.row-action", within="details.node-card", within_has="ghost-host", text="enable auto-restart")
+
+
+def e_node_install_500(t, f):
+    f.cpu.fake.set("/llama_cpp/install", 500, {"error": "download failed: 404 from github"})
+    t.click("button.row-action", within="details.node-card", within_has="cpu-host", text="options")
+    t.fill("input[x-model=installTag]", "b9999")
+    t.click("button", within=".modal-backdrop", text="install build")
+    time.sleep(1.5)
+    t.click("button.row-action", within=".modal-backdrop", text="cancel")
+
+
+def e_profile_without_name(t, f):
+    t.click("button.row-action", text="+ blank profile")
+    t.fill("input[x-model=default_port]", "18350")
+    t.click("button", within=".modal-backdrop", text="save")
+    time.sleep(1.0)
+    t.click("button.row-action", within=".modal-backdrop", text="cancel")
+
+
+def e_alias_colliding_with_a_profile(t, f):
+    t.fill("#al-name", "quick-a")          # an existing profile's name
+    t.fill("#al-target", "chat-mahou")
+    t.click("button[type=submit]", within="form.spawn")
+
+
+def e_settings_bad_value(t, f):
+    t.fill("#bk", "-5")
+    t.click("button[type=submit]", within="form.spawn", within_has="interval")
+
+
+def e_settings_import_bad_json(t, f):
+    path = f.l.root / "broken-config.json"
+    path.write_text("{not json")
+    t.upload("input[type=file]", path)
+
+
+def e_hf_search_unreachable(t, f):
+    t.click("button.tab-btn", text="huggingface")
+    t.fill("#hfq", "broken")
+    t.click("button[type=submit]", within="form.spawn")
+    time.sleep(1.0)
+
+
+def e_scan_dirs_500(t, f):
+    f.gpu.fake.set("/scan-dirs", 500, {"error": "rescan failed: permission denied"}, method="POST")
+    a_catalog_scan_dirs(t, f)
+
+
+def e_bench_spawn_fails(t, f):
+    a_bench(t, f)    # the gpu agent still answers POST /services with 500 (e_spawn_agent_500)
+
+
+def e_prompt_upstream_500(t, f):
+    f.work["chat"].act = cpp.json_act(500, b'{"error":"model crashed"}')
+    a_utilities_prompt(t, f)
+
+
+ERROR_SCENARIOS = [
+    ("/", e_spawn_agent_500), ("/", e_stop_agent_500), ("/", e_kill_unreachable_agent),
+    ("/", e_auto_restart_unreachable_agent), ("/", e_node_install_500),
+    ("/profiles", e_profile_without_name), ("/profiles", e_alias_colliding_with_a_profile),
+    ("/settings", e_settings_bad_value), ("/settings", e_settings_import_bad_json),
+    ("/catalog", e_hf_search_unreachable), ("/catalog", e_scan_dirs_500),
+    ("/bench", e_bench_spawn_fails), ("/utilities", e_prompt_upstream_500),
+]
+ERROR_WRITES = {
+    "e_spawn_agent_500": [PREVIEW, SPAWN], "e_stop_agent_500": [("POST", "/services/stop")],
+    "e_kill_unreachable_agent": [("POST", "/unmanaged/kill")],
+    "e_auto_restart_unreachable_agent": [("PUT", "/api/nodes/ghost/auto-restart")],
+    "e_node_install_500": [("POST", "/api/nodes/cpu/llama_cpp/install")],
+    # profileEditor.save() stops at `name required`, and keep = -5 fails the
+    # input's min="1", so the browser never submits: no write on either CP.
+    "e_profile_without_name": [], "e_alias_colliding_with_a_profile": [("PUT", "/api/profile-aliases")],
+    "e_settings_bad_value": [], "e_settings_import_bad_json": [],
+    "e_hf_search_unreachable": [("POST", "/api/hf/search")],
+    "e_scan_dirs_500": [("POST", "/api/scan-dirs"), ("POST", "/api/scan-dirs")],
+    "e_bench_spawn_fails": [("POST", "/api/bench")],
+    "e_prompt_upstream_500": [("POST", "/v1/llama/chat-mahou/completion")],
+}
+
+
+# The status of each write, as v0.9.7 answers it (pinned from the release run).
+ERROR_STATUSES = {
+    "e_spawn_agent_500": [["POST", "/api/placement_preview", 200], ["POST", "/services", 500]],
+    "e_stop_agent_500": [["POST", "/services/stop", 500]],
+    "e_kill_unreachable_agent": [["POST", "/unmanaged/kill", 502]],
+    "e_auto_restart_unreachable_agent": [["PUT", "/api/nodes/ghost/auto-restart", 502]],
+    "e_node_install_500": [["POST", "/api/nodes/cpu/llama_cpp/install", 500]],
+    "e_profile_without_name": [],
+    "e_alias_colliding_with_a_profile": [["PUT", "/api/profile-aliases", 422]],
+    "e_settings_bad_value": [],
+    "e_settings_import_bad_json": [],
+    "e_hf_search_unreachable": [["POST", "/api/hf/search", 502]],
+    "e_scan_dirs_500": [["POST", "/api/scan-dirs", 200], ["POST", "/api/scan-dirs", 500]],
+    "e_bench_spawn_fails": [["POST", "/api/bench", 202]],
+    "e_prompt_upstream_500": [["POST", "/v1/llama/chat-mahou/completion", 500]],
+}
+
+# rust-cp/PARITY.md difference 6: the transport error text differs (v0.9.7
+# "HTTP request failed or timed out", Rust the connect error); cp_parity.py
+# normalizes `agent unreachable: …` the same way.
+TRANSPORT_ERROR = re.compile(r'(agent unreachable: )[^"\\]*')
+
+
+def write_statuses(l, events):
+    """[method, path, status] of every CP write in `events`, in order."""
+    sent, out = {}, []
+    for event in events:
+        params = event.get("params", {})
+        if event.get("method") == "Network.requestWillBeSent":
+            request = params["request"]
+            parts = urlsplit(request["url"])
+            if parts.hostname == "127.0.0.1" and parts.port == l.port and request["method"] != "GET":
+                sent[params["requestId"]] = len(out)
+                out.append([request["method"], parts.path, None])
+        elif event.get("method") == "Network.responseReceived" and params.get("requestId") in sent:
+            out[sent[params["requestId"]]][2] = params["response"]["status"]
+        elif event.get("method") == "Network.loadingFailed" and params.get("requestId") in sent:
+            out[sent[params["requestId"]]][2] = "failed"
+    return out
+
+
+def error_interactions(engine, vendor):
+    with cpp.lab(engine) as l:
+        cdn = Cdn(l.root, vendor)
+        chrome = None
+        try:
+            fleet = error_fleet(l)
+            chrome = Chrome(l.root, cdn.port)
+            downloads = l.root / "downloads"
+            tab = Tab(chrome, l, downloads)
+            records = []
+            for page, scenario in ERROR_SCENARIOS:
+                record, _, _ = run_scenario(tab, fleet, page, scenario, downloads, statuses=True)
+                record.pop("exercised")
+                record["dialogs"] = [TRANSPORT_ERROR.sub(r"\1<transport error>", d) for d in record["dialogs"]]
+                records.append(record)
+            records.append({"cdn_requests": sorted(set(cdn.server.seen))})
+            return records
         finally:
             if chrome is not None:
                 chrome.close()
@@ -1697,6 +1901,105 @@ def sse_pushes(engine, vendor):
                                     "pushed": sse[-1] if sse else None,
                                     "refreshed": sorted(set(requests["reads"]) & set(LIVE_PANELS)),
                                     "toast": toast in dom, "dom": dom})
+            return records
+        finally:
+            if chrome is not None:
+                chrome.close()
+            cdn.close()
+
+
+# ── read-auth on, in the browser (A14 part 3) ─────────────────────────────
+
+BEARER = {"Authorization": f"Bearer {cpp.SECRET}"}
+PROTECTED_ENV = {"WITCHGRID_SHARED_SECRET": cpp.SECRET, "WITCHGRID_AUTH_PROTECT_READ": "1"}
+
+
+def with_bearer(l):
+    """The harness's own CP calls (fleet setup, state reads) carry the
+    bearer; the browser's do only where a test adds it."""
+    call = l.call
+
+    def authed(method, path, body=None, headers=None, **kwargs):
+        return call(method, path, body, {**BEARER, **(headers or {})}, **kwargs)
+    l.call = authed
+
+
+def p_settings_save(t, f):
+    t.fill("#bd", "./bk-protected")
+    t.fill("#bk", "5")
+    t.click("button[type=submit]", within="form.spawn", within_has="interval")
+
+
+def p_profile_create(t, f):
+    t.click("button.row-action", text="+ blank profile")
+    t.fill("input[x-model=name]", "hand-made-p")
+    t.fill("input[x-model=default_port]", "18340")
+    t.fill("input[x-model=context]", "4096")
+    t.click("a", within=".modal-backdrop", text="use raw path instead →")
+    t.fill("input[x-model=default_model]", "/m/hand-p.gguf")
+    t.click("button", within=".modal-backdrop", text="save")
+
+
+PROTECTED_SCENARIOS = {
+    "anonymous": [("/settings", p_settings_save), ("/profiles", p_profile_create)],
+    "bearer": [("/settings", p_settings_save), ("/profiles", p_profile_create), ("/", a_index_services_stop)],
+}
+PROTECTED_WRITES = {"p_settings_save": [SETTINGS], "p_profile_create": [PROFILE],
+                    "a_index_services_stop": [("POST", "/services/stop")]}
+
+
+# Reproduced release dashboard behaviour (the Rust CP serves the same page
+# bytes): without a bearer deployFlow.init() stores the 401 bodies
+# ({"error": ...}) as its catalog and node lists without checking r.ok, and
+# an Alpine expression then reads `.length` of a field those objects lack.
+PROTECTED_EXCEPTIONS = {
+    ("anonymous", "/deploy"): ["Uncaught TypeError: Cannot read properties of undefined (reading 'length')"],
+}
+
+
+def cp_statuses(l, events):
+    out = {}
+    for event in events:
+        if event.get("method") == "Network.responseReceived":
+            parts = urlsplit(event["params"]["response"]["url"])
+            if parts.hostname == "127.0.0.1" and parts.port == l.port:
+                out.setdefault(parts.path, set()).add(event["params"]["response"]["status"])
+    return {path: sorted(statuses) for path, statuses in sorted(out.items())}
+
+
+def protected_reads(engine, vendor):
+    with cpp.lab(engine) as l:
+        cdn = Cdn(l.root, vendor)
+        chrome = None
+        try:
+            with_bearer(l)
+            fleet = Fleet(l, **PROTECTED_ENV)
+            chrome = Chrome(l.root, cdn.port)
+            records = [{"state_before": cp_state(l)}]
+            for mode in ("anonymous", "bearer"):
+                downloads = l.root / f"downloads-{mode}"
+                tab = Tab(chrome, l, downloads)
+                tab.send("Page.addScriptToEvaluateOnNewDocument", {"source": EVENTSOURCE_WATCH})
+                if mode == "bearer":
+                    tab.send("Network.setExtraHTTPHeaders", {"headers": BEARER})
+                for page in PAGES:
+                    tab.goto(page, settle=6)
+                    events = tab.drain()
+                    requests, _ = split_requests(l, events, set())
+                    sources = json.loads(tab.js(EVENTSOURCES))
+                    source = sources[0] if sources else {}
+                    records.append({"mode": mode, "page": page, "statuses": cp_statuses(l, events),
+                                    "eventsource": {k: source.get(k) for k in ("url", "readyState", "opens")}
+                                    | {"errors": int(bool(source.get("errors"))),
+                                       "states": int(bool(source.get("states")))},
+                                    "left_loopback": requests["left_loopback"], "exceptions": requests["exceptions"],
+                                    "dom": normalize_action_dom(l, tab.dom())})
+                tab.exercised()
+                for page, scenario in PROTECTED_SCENARIOS[mode]:
+                    record, _, _ = run_scenario(tab, fleet, page, scenario, downloads)
+                    record.pop("exercised")
+                    records.append({"mode": mode, **record})
+                tab.close()
             return records
         finally:
             if chrome is not None:
@@ -2446,6 +2749,62 @@ class DashboardBrowser(unittest.TestCase):
         self.assertEqual(records["rust"], records["hemlock"])
 
 
+class ProtectedReads(unittest.TestCase):
+    maxDiff = None
+
+    def test_protected_reads_in_the_browser_with_and_without_the_bearer(self):
+        """A14 part 3. WITCHGRID_SHARED_SECRET + WITCHGRID_AUTH_PROTECT_READ=1.
+        Every page in headless Chrome first without a bearer (the dashboard
+        never sends one), then with `Authorization: Bearer` added to every
+        request (Network.setExtraHTTPHeaders, as an auth-injecting proxy
+        would): the statuses of every CP path the page requested, whether
+        its EventSource ends CLOSED (401 is fatal to an EventSource) or
+        streams, the DOM, and UI actions (settings save, blank-profile
+        create, and with the bearer a service stop) with their writes,
+        agent requests and CP state. Equal on both CPs; without the bearer
+        pages are 200 and every read and write is 401 and changes nothing."""
+        vendor = require_browser_run(self)
+        records = on_both(protected_reads, vendor)
+        show_differences(records)
+        for engine in cpp.ENGINES:
+            by_mode = {}
+            for record in records[engine][1:]:
+                by_mode.setdefault(record["mode"], []).append(record)
+            self.assertEqual(sorted(by_mode), ["anonymous", "bearer"], engine)
+            for mode, recs in by_mode.items():
+                for record in recs:
+                    where = (engine, mode, record.get("page"), record.get("scenario"))
+                    self.assertEqual(record["left_loopback"], [], where)
+                    self.assertEqual(record["exceptions"], PROTECTED_EXCEPTIONS.get((mode, record.get("page")), [])
+                                     if "page" in record else [], where)
+                    if "scenario" in record:
+                        self.assertEqual([(w["method"], w["path"]) for w in record["writes"]],
+                                         PROTECTED_WRITES[record["scenario"]], where)
+                        continue
+                    for path, statuses in record["statuses"].items():
+                        if path == "/favicon.ico":
+                            continue  # Chrome's own probe, no route on either CP; compared, not asserted
+                        public = path in cpp.ASSET_FILES or path == "/healthz"   # Public tier on both
+                        want = [200] if public or mode == "bearer" else [401]
+                        self.assertEqual(statuses, want, (where, path))
+                    self.assertIn("/events", record["statuses"], where)
+                    source = record["eventsource"]
+                    if mode == "anonymous":
+                        self.assertEqual((source["readyState"], source["opens"], source["states"]), (2, 0, 0), where)
+                    else:
+                        self.assertEqual((source["readyState"], source["opens"], source["errors"]), (1, 1, 0), where)
+                        self.assertGreaterEqual(source["states"], 1, where)
+            anonymous = [r for r in by_mode["anonymous"] if "scenario" in r]
+            self.assertTrue(anonymous, engine)
+            for record in anonymous:
+                self.assertEqual(record["state"], records[engine][0]["state_before"], (engine, record["scenario"]))
+                self.assertEqual(record["agents"], {"gpu-agent": [], "cpu-agent": []}, (engine, record["scenario"]))
+            bearer = {r["scenario"]: r for r in by_mode["bearer"] if "scenario" in r}
+            self.assertIn("hand-made-p", json.dumps(bearer["p_profile_create"]["state"]["/api/profiles"]))
+            self.assertNotIn("hand-made-p", json.dumps(records[engine][0]["state_before"]["/api/profiles"]))
+        self.assertEqual(records["rust"], records["hemlock"])
+
+
 class EventsReconnect(unittest.TestCase):
     maxDiff = None
 
@@ -2485,6 +2844,41 @@ class EventsReconnect(unittest.TestCase):
                     self.assertEqual(phase["state_events"], 1, (where, phase["phase"]))
                     self.assertTrue(phase["toast"], (where, phase["phase"]))
                     self.assertEqual(phase["left_loopback"], [], (where, phase["phase"]))
+        self.assertEqual(records["rust"], records["hemlock"])
+
+
+class ActionErrors(unittest.TestCase):
+    maxDiff = None
+
+    def test_ui_action_error_branches_match_on_both_cps(self):
+        """A14 part 2. Thirteen UI actions that fail: the agent answers 500
+        (spawn, stop, llama.cpp install, scan dirs, a bench's spawn), the
+        workload answers 500 (test prompt), the node's agent is down (kill,
+        auto-restart), the input is bad (profile without a name, alias named
+        like a profile, a negative backup keep, an import file that is
+        not JSON) and HuggingFace is unreachable (curl exit 6). Per action:
+        the CP writes the page made, in order, with their HTTP statuses,
+        CP reads, agent and workload requests, dialogs, CP state afterwards
+        and the normalized DOM. Equal on both CPs; loopback only."""
+        vendor = require_browser_run(self)
+        records = on_both(error_interactions, vendor)
+        show_differences(records)
+        for record in records["hemlock"]:
+            if "scenario" in record:
+                print(json.dumps({"scenario": record["scenario"], "write_statuses": record["write_statuses"],
+                                  "dialogs": record["dialogs"], "exceptions": record["exceptions"]}), flush=True)
+        for engine in cpp.ENGINES:
+            scenarios = [r for r in records[engine] if "scenario" in r]
+            self.assertEqual([r["scenario"] for r in scenarios], [s.__name__ for _, s in ERROR_SCENARIOS])
+            for record in scenarios:
+                where = (engine, record["scenario"])
+                self.assertEqual(record["left_loopback"], [], where)
+                self.assertEqual([(w["method"], w["path"]) for w in record["writes"]],
+                                 ERROR_WRITES[record["scenario"]], where)
+                self.assertEqual([tuple(w[:2]) for w in record["write_statuses"]],
+                                 ERROR_WRITES[record["scenario"]], where)
+                self.assertEqual(record["write_statuses"], ERROR_STATUSES[record["scenario"]], where)
+                self.assertEqual(record["exceptions"], [], where)
         self.assertEqual(records["rust"], records["hemlock"])
 
 
