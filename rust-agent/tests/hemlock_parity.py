@@ -1239,6 +1239,14 @@ class LongGraceRelease(unittest.TestCase):
                         self.assertFalse((lab.root / "work/drained").exists())
                     # The slower worker needs KILL even after the client goes away.
                     deadline(lambda: not any(lab.marker_alive(rec) for _, rec in lab.markers()), limit=6)
+                    # With the client gone there is no response to wait for, and
+                    # the Rust stop worker notices the empty group on its next
+                    # 20 ms wait_gone poll, then takes the request gate to
+                    # finish; until then the row lists as "stopping". Measured
+                    # (kill(-pgid) fallback, the CI mode): the listing empties
+                    # 12-36 ms after the last process dies (v0.9.7: ~1 ms). Wait
+                    # for that, bounded at 2 s, then check everything as before.
+                    deadline(lambda: lab.call("GET", "/services") == (200, []), limit=2)
                     self.check_stopped(lab, record, killed=grace < drain)
                     self.assertEqual(lab.row(record["id"])["stopped_at"], row["stopped_at"])
 
