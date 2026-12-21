@@ -13,6 +13,9 @@ This development-branch crate is the Rust replacement for the control plane (CP)
 - Settings and config: `GET`/`PUT /api/settings` (the `cp_settings` table, seeded with the release defaults) and `GET /api/config`.
 - Models: `GET /api/capabilities`, `GET /api/catalog`, `POST /models/distribute`, `GET /api/transfers`.
 - HuggingFace: `POST /api/hf/search`, `/api/hf/files`, `/api/hf/card` (with the 14-day `hf_card_cache`), `/api/hf/discover` and `POST /models/pull_hf`.
+- Observability: `GET /metrics` (Prometheus text from the registry), `GET /api/state` and the `GET /events` SSE feed.
+- Bench: `POST /api/bench`, `GET /api/bench`, `GET /api/bench/{id}` with the background bench task, plus the startup reaper for stale `running` rows.
+- The SQLite auto-backup loop driven by the `db_backup_*` settings (`VACUUM INTO`, stamps, pruning).
 
 Every other v0.9.7 route keeps its auth tier and returns `501 {"error":"not implemented in witchgrid-rust-cp","route":…}`. Scope, evidence and deviations are in [PARITY.md](PARITY.md). It is not ready for production. Run it only against disposable state.
 
@@ -37,7 +40,7 @@ The environment matches v0.9.7:
 
 The HuggingFace routes run `curl` from `PATH` exactly as v0.9.7 does (`curl -sSL --max-time 30 -w "\n%{http_code}" <url>`, no shell, no token), so `curl` must be installed for them. Its output is capped at 64 MiB.
 
-The database opens with `busy_timeout=5000`, `journal_mode=WAL` and `synchronous=NORMAL`, as in v0.9.7. The CP creates every release table except `bench_runs`, with DDL copied verbatim from the release, plus the release's additive `ALTER`s. It seeds the 6 default settings and the 17 default profiles byte-for-byte as the release stores them (`src/default_profiles.json`, captured from a fresh release database) using insert-or-ignore. The release CP can open a Rust-created file and creates its remaining tables itself. The reverse also works. SIGTERM or SIGINT runs `PRAGMA wal_checkpoint(TRUNCATE)` and exits 0.
+The database opens with `busy_timeout=5000`, `journal_mode=WAL` and `synchronous=NORMAL`, as in v0.9.7. The CP creates every release table, with DDL copied verbatim from the release, plus the release's additive `ALTER`s. It seeds the 6 default settings and the 17 default profiles byte-for-byte as the release stores them (`src/default_profiles.json`, captured from a fresh release database) using insert-or-ignore. The release CP can open a Rust-created file, and the reverse also works. SIGTERM or SIGINT runs `PRAGMA wal_checkpoint(TRUNCATE)` and exits 0.
 
 Rust and Cargo 1.94.0 were tested. Every dependency is already in `rust-agent`'s `Cargo.lock` at the same version, so the build works offline. `http-body` (axum's own dependency) is named directly only to implement the streamed response body. SQLite is linked from the system library, as in `rust-agent`.
 
@@ -56,7 +59,7 @@ cargo build --offline --locked
 
 ## Differential parity suite
 
-`tests/cp_parity.py` runs the v0.9.7 Hemlock CP release binary and the Rust CP against the same fake agents, fake workloads and request sequences. It compares status codes, the `content-type`, `www-authenticate`, `x-witchgrid-unreachable`, `x-witchgrid-stale` and `connection` headers, normalized JSON bodies (ports, timestamps and transport-error text are normalized) and SQLite rows. The `HfDiscovery` and `PullHf` classes put a fake `curl` first on both CPs' `PATH` (it records its argv and serves canned answers; the suite asserts it shadows any real curl), so no request reaches huggingface.co. The `LlamaProxy` class also compares the exact request bytes each fake workload received, SSE event sequences with their flush timing, readiness probe counts and the fake agents' request logs. It takes a few minutes longer than the rest, mostly the real 60 s auto-spawn readiness budget.
+`tests/cp_parity.py` runs the v0.9.7 Hemlock CP release binary and the Rust CP against the same fake agents, fake workloads and request sequences. It compares status codes, the `content-type`, `www-authenticate`, `x-witchgrid-unreachable`, `x-witchgrid-stale` and `connection` headers, normalized JSON bodies (ports, timestamps and transport-error text are normalized) and SQLite rows. The `HfDiscovery` and `PullHf` classes put a fake `curl` first on both CPs' `PATH` (it records its argv and serves canned answers; the suite asserts it shadows any real curl), so no request reaches huggingface.co. The `LlamaProxy` class also compares the exact request bytes each fake workload received, SSE event sequences with their flush timing, readiness probe counts and the fake agents' request logs. It takes a few minutes longer than the rest, mostly the real 60 s auto-spawn readiness budget. `Metrics`, `State`, `Events`, `Bench` and `Backup` cover the observability slice; `Bench` (about 5 minutes, the real 120 s bench readiness budget) and `Backup` (about 4.5 minutes, two one-minute passes per engine) are the slowest classes.
 
 **Oracle.** The oracle is the `witchgrid-cp-linux-x86_64` asset from the [v0.9.7 release](https://github.com/Schneewolf-Labs/Witchgrid/releases/tag/v0.9.7) (commit `bf54c615694463ba42e10b794ae2649388003ecb`, built by CI with Hemlock 2.16.0). Its pinned SHA-256 is:
 
@@ -91,6 +94,6 @@ The release CP calls `curl` and `sh` for its `/services` fan-out, so `PATH` must
 - Outbound CP→agent calls support `http://` only. A registered `https://` agent URL is accepted, as in v0.9.7, but calls to it fail. They show up as unreachable or as a 502.
 - `/register` does not refresh `profile_vram.est_mb` (the release's GGUF estimate for the measured profile). That value belongs to the placement slice.
 - The HF routes read at most 64 MiB of curl output; the release reads any amount, with a scan whose time grows quadratically (over 5 minutes for 1 MiB).
-- The `db_backup_*` settings are stored and served, but the backup loop is not ported, so nothing acts on them.
+- `/metrics` escapes label values and a failing bench completion stops the spawned service; the release does neither (safety deviations in [PARITY.md](PARITY.md)).
 - Request bodies larger than 32 MiB are refused with 413. The release has no limit.
 - See [PARITY.md](PARITY.md) for every observed difference and what is explicitly not done.

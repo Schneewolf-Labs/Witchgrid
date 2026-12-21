@@ -3885,3 +3885,11 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - c90c740 (test): `cp_parity.py` `Settings`, `Catalog`, `Distribute`, `HfDiscovery` (2), `PullHf` with a fake `curl` first on `PATH`; `Database` now also compares `cp_settings`/`hf_card_cache` DDL. 9/9 OK. 5 integration tests.
 - Settings read at runtime in v0.9.7: only `hf_trusted_authors` (discover, wired) and `db_backup_*` (backup loop, not ported, so unwired).
 - Open: `/ui/*` catalog/transfers/missing fragments, MCP `list_catalog`, backup loop, real HF/agent pulls.
+
+## Rust CP: observability, bench and DB backup (2026-12-20)
+- a9ae9dc (feat): `rust-cp/src/metrics.rs` (`/metrics`), `events.rs` (`/api/state`, `/events` SSE), `bench.rs` (bench routes + `bench_task`), `backup.rs` (`db_backup_loop`), `bench_runs` DDL + startup reaper in `db.rs`. No new crates.
+- 8b28017 (fix): bench text cells served up to the first NUL, as the release reads SQLite text through a C string.
+- b061d4b (test): `cp_parity.py` `Metrics`, `State`, `Events`, `Bench` (3), `Backup` against the pinned v0.9.7 CP, all OK; `Database` now includes `bench_runs`. 7 integration tests (`Tuning` shortens SSE/bench/backup timers).
+- Checks: fmt rc=0, clippy --all-targets -D warnings clean, cargo test ×2 85+33 green.
+- Safety deviations: metric labels escaped (rust-cp difference 22); failing bench completions stop the spawned service (25). Reproduced: bench rows stuck `queued`/`spawning`, backup loop dies on an unparsable setting, foreign `witchgrid.db.bak.*` entries prune fresh backups.
+- Open: `/ui/bench` and dashboard, MCP, real-agent/real-workload benches.
