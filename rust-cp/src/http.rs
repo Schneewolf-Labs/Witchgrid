@@ -29,6 +29,8 @@ pub struct Reply {
     pub raw: Option<Vec<u8>>,
     /// A streamed body (`write_response`'s `stream_upstream` branch).
     pub stream: Option<crate::llama::SseBody>,
+    /// `stream` is the `/events` feed (`handle_events` preamble headers).
+    pub events: bool,
 }
 
 impl Reply {
@@ -39,6 +41,7 @@ impl Reply {
             body: body.into(),
             raw: None,
             stream: None,
+            events: false,
         }
     }
 
@@ -56,6 +59,15 @@ impl Reply {
         Reply {
             stream: Some(body),
             ..Self::json(status, "")
+        }
+    }
+
+    /// The `/events` stream: 200 with the release's SSE preamble headers.
+    pub fn event_stream(body: crate::llama::SseBody) -> Self {
+        Reply {
+            stream: Some(body),
+            events: true,
+            ..Self::json(200, "")
         }
     }
 
@@ -130,6 +142,12 @@ pub enum Handler {
     HfDiscover,
     PullHf,
     ListTransfers,
+    Metrics,
+    Events,
+    State,
+    CreateBench,
+    ListBench,
+    GetBench,
     /// A v0.9.7 route that a later Rust slice owns.
     NotInSlice,
 }
@@ -172,7 +190,7 @@ pub const ROUTES: &[Route] = &[
     prefix("PATCH", "/api/nodes/", Control, PatchNode),
     prefix("*", "/api/nodes/", Control, NodeSubresource),
     route("GET", "/healthz", Public, Health),
-    route("GET", "/metrics", Read, NotInSlice),
+    route("GET", "/metrics", Read, Metrics),
     route("POST", "/mcp", Control, NotInSlice),
     route("GET", "/mcp", Control, NotInSlice),
     route("POST", "/services", Control, Spawn),
@@ -197,8 +215,8 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/ui/layout", Read, NotInSlice),
     route("GET", "/ui/profiles", Read, NotInSlice),
     route("GET", "/ui/capabilities", Read, NotInSlice),
-    route("GET", "/events", Read, NotInSlice),
-    route("GET", "/api/state", Read, NotInSlice),
+    route("GET", "/events", Read, Events),
+    route("GET", "/api/state", Read, State),
     prefix("GET", "/api/ready/", Read, Ready),
     route("GET", "/api/capabilities", Read, ListCapabilities),
     route("GET", "/api/profiles", Read, ListProfiles),
@@ -228,9 +246,9 @@ pub const ROUTES: &[Route] = &[
     route("POST", "/api/layout/apply", Control, ApplyLayout),
     prefix("GET", "/api/layout/runs/", Read, LayoutRun),
     route("GET", "/api/transfers", Read, ListTransfers),
-    route("POST", "/api/bench", Control, NotInSlice),
-    route("GET", "/api/bench", Read, NotInSlice),
-    prefix("GET", "/api/bench/", Read, NotInSlice),
+    route("POST", "/api/bench", Control, CreateBench),
+    route("GET", "/api/bench", Read, ListBench),
+    prefix("GET", "/api/bench/", Read, GetBench),
     route("GET", "/ui/bench", Read, NotInSlice),
     route("GET", "/ui/transfers", Read, NotInSlice),
     route("GET", "/ui/missing", Read, NotInSlice),
@@ -304,6 +322,12 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         HfDiscover => crate::hf::discover(app, req).await,
         PullHf => crate::hf::pull_hf(app, req).await,
         ListTransfers => crate::models::list_transfers(app).await,
+        Metrics => crate::metrics::handle(app),
+        Events => Ok(crate::events::handle_events(app)),
+        State => crate::events::handle_state(app).await,
+        CreateBench => crate::bench::create(app, req),
+        ListBench => crate::bench::list(app),
+        GetBench => crate::bench::get(app, req),
         NotInSlice => Ok(not_in_slice(route)),
     };
     result.unwrap_or_else(|Internal(error)| {
@@ -353,6 +377,18 @@ pub async fn entry(app: Arc<App>, request: Request<Body>) -> Response<Body> {
 /// handler set one, explicit length, and `connection: close`.
 pub fn into_response(reply: Reply) -> Response<Body> {
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if reply.events
+        && let Some(stream) = reply.stream
+    {
+        let built = Response::builder()
+            .status(status)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .header("connection", "keep-alive")
+            .header("x-accel-buffering", "no")
+            .body(Body::new(stream));
+        return built.unwrap_or_else(|_| internal_response());
+    }
     if let Some(stream) = reply.stream {
         let built = Response::builder()
             .status(status)
@@ -443,6 +479,13 @@ mod tests {
             ("POST", "/api/hf/discover", Control, HfDiscover),
             ("POST", "/models/pull_hf", Control, PullHf),
             ("GET", "/api/transfers", Read, ListTransfers),
+            ("GET", "/metrics", Read, Metrics),
+            ("GET", "/events", Read, Events),
+            ("GET", "/api/state", Read, State),
+            ("POST", "/api/bench", Control, CreateBench),
+            ("GET", "/api/bench", Read, ListBench),
+            ("GET", "/api/bench/x", Read, GetBench),
+            ("GET", "/api/bench/", Read, GetBench),
         ] {
             let route = find_route(method, path).unwrap();
             assert_eq!(
@@ -452,6 +495,9 @@ mod tests {
             );
         }
         assert!(find_route("POST", "/api/settings").is_none());
+        assert!(find_route("PUT", "/api/bench").is_none());
+        assert!(find_route("GET", "/metrics?x=1").is_none());
+        assert_eq!(find_route("GET", "/ui/bench").unwrap().handler, NotInSlice);
         assert_eq!(find_route("GET", "/catalog").unwrap().handler, NotInSlice);
         assert_eq!(
             find_route("GET", "/ui/catalog").unwrap().handler,

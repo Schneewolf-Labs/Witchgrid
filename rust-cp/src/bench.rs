@@ -1,0 +1,756 @@
+//! Bench runs, following v0.9.7 `cp/cp.hml` (`handle_create_bench`,
+//! `handle_list_bench`, `handle_get_bench`, `bench_row_to_obj`,
+//! `bench_task`, `median`, `fetch_node_build_hash`,
+//! `estimate_vram_from_ingredients_or_path`; the startup reaper is
+//! [`crate::db::reap_stale_bench_runs`]).
+//!
+//! `POST /api/bench` inserts a `queued` row and starts a detached task that
+//! resolves the model on the target node, picks a GPU subset, spawns the
+//! profile there through the agent (`pick_port`, `cp_post_json`), waits for
+//! `/health` (120 probes), fires `repetitions` sequential `/completion`
+//! requests, stops the service and records the medians. Spawn, port and
+//! readiness reuse the placement and inference-proxy code paths
+//! (`placement::pick_port`, `llama::spawn_payload`,
+//! `llama::wait_for_service_ready`, `llama::buffered_exchange` with the
+//! libwebsockets request head).
+//!
+//! The task reproduces the release's typed-parameter conversions and its
+//! failure points: where v0.9.7 throws inside the task, the row is left in
+//! the status it had (`queued`, `spawning` or `running`).
+//!
+//! Safety deviation: when the release throws during the repetitions (a 2xx
+//! completion that is not a JSON object, a `content` that is not a string,
+//! …), its task dies with the spawned service still running, and the
+//! agent's watchdog keeps that service alive indefinitely. The Rust task
+//! stops the service before giving up; the row is left `running` exactly as
+//! in the release.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use rusqlite::types::Value as Sql;
+use serde_json::Value;
+
+use crate::App;
+use crate::hjson::{self, HValue};
+use crate::hrt;
+use crate::http::{Reply, Req};
+use crate::hval::{self, HResult, Internal};
+use crate::llama;
+use crate::placement::{self, pick_gpu_subset, pick_port};
+use crate::profiles::fetch_profile_by_name;
+use crate::registry::{extract_host, lookup_agent};
+use crate::rpc;
+
+/// `BENCH_REQUEST_TIMEOUT_MS`.
+pub const BENCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// `estimate_vram_from_ingredients_or_path` fallback: `1.5 * 8000.0`.
+pub const FALLBACK_ESTIMATE_MB: f64 = 1.5 * 8000.0;
+/// The libwebsockets transport failure text the release records.
+pub const TRANSPORT_FAILURE: &str = "HTTP request failed or timed out";
+const EXCERPT_CHARS: usize = 500;
+
+const COLUMNS: &str = "id, node_id, profile_name, build_hash, prompt, n_predict, \
+     repetitions, ttft_ms_median, tok_per_sec_median, total_ms_median, \
+     tokens_predicted_median, output_excerpt, status, error, \
+     started_at, completed_at";
+
+const KEYS: [&str; 16] = [
+    "id",
+    "node_id",
+    "profile_name",
+    "build_hash",
+    "prompt",
+    "n_predict",
+    "repetitions",
+    "ttft_ms_median",
+    "tok_per_sec_median",
+    "total_ms_median",
+    "tokens_predicted_median",
+    "output_excerpt",
+    "status",
+    "error",
+    "started_at",
+    "completed_at",
+];
+
+fn bind(value: &HValue) -> HResult<Sql> {
+    hval::bind(&value.to_serde())
+}
+
+// ── Hemlock conversions ───────────────────────────────────────────────
+
+/// Passing a value to a `string`-typed parameter: scalars become their
+/// `"" + v` text (`true` → `"true"`, `5` → `"5"`).
+pub fn to_string_param(value: &HValue) -> Result<String, String> {
+    match value {
+        HValue::Arr(_) | HValue::Obj(_) | HValue::Null => Err(format!(
+            "Cannot convert {} to string via type annotation",
+            hrt::type_name(value)
+        )),
+        other => Ok(other.concat_text()),
+    }
+}
+
+/// Passing a value to an `i32`-typed parameter: integers in range, floats
+/// truncated, booleans as 0/1. Strings (even `"7"`) and out-of-range
+/// numbers throw.
+pub fn to_i32_param(value: &HValue) -> Result<i64, String> {
+    let n = match value {
+        HValue::Int(i) => *i,
+        HValue::Float(f) if f.is_finite() => f.trunc() as i64,
+        HValue::Bool(b) => i64::from(*b),
+        other => {
+            return Err(format!(
+                "Cannot convert {} to i32 via type annotation.",
+                hrt::type_name(other)
+            ));
+        }
+    };
+    i32::try_from(n)
+        .map(i64::from)
+        .map_err(|_| format!("Value {n} out of range for i32"))
+}
+
+/// Explicit `i32(v)`: strings are parsed, the result must fit an i32.
+pub fn to_i32(value: &HValue) -> Result<i64, String> {
+    let n = hval::to_i64(&value.to_serde()).map_err(|Internal(e)| e)?;
+    i32::try_from(n)
+        .map(i64::from)
+        .map_err(|_| format!("Value {n} out of range for i32"))
+}
+
+/// Explicit `f64(v)`.
+pub fn to_f64(value: &HValue) -> Result<f64, String> {
+    crate::gguf::to_f64(&value.to_serde()).map_err(|Internal(e)| e)
+}
+
+/// A numeric operand of `>`; anything else throws.
+fn number(value: &HValue) -> Result<f64, String> {
+    match value {
+        HValue::Int(i) => Ok(*i as f64),
+        HValue::Float(f) => Ok(*f),
+        other => Err(format!("Cannot compare {}", hrt::type_name(other))),
+    }
+}
+
+/// `median(xs)`: sorted numerically; the middle value, the mean of the two
+/// middle values, or 0 for an empty list.
+pub fn median(xs: &[HValue]) -> Result<f64, String> {
+    if xs.is_empty() {
+        return Ok(0.0);
+    }
+    let mut values = xs.iter().map(to_f64).collect::<Result<Vec<_>, _>>()?;
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    let mid = n / 2;
+    Ok(if n % 2 == 1 {
+        values[mid]
+    } else {
+        (values[mid - 1] + values[mid]) / 2.0
+    })
+}
+
+/// The first rep's `content`, cut to 500 characters.
+pub fn excerpt(content: &HValue) -> Result<String, String> {
+    match content {
+        HValue::Str(text) => Ok(text.chars().take(EXCERPT_CHARS).collect()),
+        other => Err(format!(
+            "excerpt: content of type {} is not a string",
+            hrt::type_name(other)
+        )),
+    }
+}
+
+// ── handlers ──────────────────────────────────────────────────────────
+
+/// `POST /api/bench {target_node, profile_name, prompt, n_predict?, repetitions?}`.
+pub fn create(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let Ok(payload) = hjson::parse_str(&req.body) else {
+        return Ok(Reply::json(400, r#"{"error":"bad json"}"#));
+    };
+    let get = |key: &str| hrt::opt(&payload, key).map(|v| v.cloned());
+    let target_node = get("target_node").map_err(Internal)?;
+    let profile_name = get("profile_name").map_err(Internal)?;
+    let prompt = get("prompt").map_err(Internal)?;
+    let n_predict = get("n_predict")
+        .map_err(Internal)?
+        .unwrap_or(HValue::Int(100));
+    let repetitions = get("repetitions")
+        .map_err(Internal)?
+        .unwrap_or(HValue::Int(3));
+    let (Some(target_node), Some(profile_name), Some(prompt)) = (target_node, profile_name, prompt)
+    else {
+        return Ok(Reply::json(
+            400,
+            r#"{"error":"target_node, profile_name, prompt required"}"#,
+        ));
+    };
+    let id = {
+        let db = app.db();
+        let id: String = db.query_row("select hex(randomblob(8)) as id", [], |r| r.get(0))?;
+        let now = crate::db::iso_now(&db)?;
+        db.execute(
+            "insert into bench_runs \
+             (id, node_id, profile_name, prompt, n_predict, repetitions, status, started_at) \
+             values (?, ?, ?, ?, ?, ?, 'queued', ?)",
+            (
+                &id,
+                bind(&target_node)?,
+                bind(&profile_name)?,
+                bind(&prompt)?,
+                bind(&n_predict)?,
+                bind(&repetitions)?,
+                &now,
+            ),
+        )?;
+        id
+    };
+    let task_app = Arc::clone(app);
+    let task_id = id.clone();
+    let args = (
+        to_string_param(&target_node),
+        to_string_param(&profile_name),
+        to_string_param(&prompt),
+        to_i32_param(&n_predict),
+        to_i32_param(&repetitions),
+    );
+    tokio::spawn(async move {
+        let outcome = match args {
+            (Ok(node), Ok(profile), Ok(prompt), Ok(n_predict), Ok(reps)) => {
+                let run = Run {
+                    app: task_app,
+                    id: task_id.clone(),
+                    node,
+                    profile,
+                    prompt,
+                    n_predict,
+                    repetitions: reps,
+                };
+                run.execute().await
+            }
+            (a, b, c, d, e) => Err([a.err(), b.err(), c.err(), d.err(), e.err()]
+                .into_iter()
+                .flatten()
+                .next()
+                .unwrap_or_default()),
+        };
+        if let Err(error) = outcome {
+            eprintln!("Uncaught exception in bench task {task_id}: {error}");
+        }
+    });
+    let body = HValue::Obj(vec![
+        ("bench_id".into(), HValue::Str(id)),
+        ("target_node".into(), target_node),
+        ("profile_name".into(), profile_name),
+    ]);
+    Ok(Reply::json(202, body.stringify()))
+}
+
+fn row_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<HValue> {
+    let mut fields = Vec::with_capacity(KEYS.len());
+    for (i, key) in KEYS.iter().enumerate() {
+        fields.push((
+            (*key).to_owned(),
+            crate::settings::sql_value(row.get::<_, Sql>(i)?),
+        ));
+    }
+    Ok(HValue::Obj(fields))
+}
+
+/// `GET /api/bench`: the 100 most recent runs.
+pub fn list(app: &Arc<App>) -> HResult<Reply> {
+    let db = app.db();
+    let mut statement = db.prepare(&format!(
+        "select {COLUMNS} from bench_runs order by started_at desc limit 100"
+    ))?;
+    let rows = statement
+        .query_map([], row_object)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Reply::json(200, HValue::Arr(rows).stringify()))
+}
+
+/// `GET /api/bench/{id}`: the id is the raw remainder of the target.
+pub fn get(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let id = req.path.get("/api/bench/".len()..).unwrap_or("");
+    if id.is_empty() {
+        return Ok(Reply::json(400, r#"{"error":"bench id required"}"#));
+    }
+    let db = app.db();
+    let mut statement = db.prepare(&format!("select {COLUMNS} from bench_runs where id = ?"))?;
+    let rows = statement
+        .query_map([id], row_object)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(match rows.into_iter().next() {
+        Some(row) => Reply::json(200, row.stringify()),
+        None => Reply::json(
+            404,
+            HValue::Obj(vec![(
+                "error".into(),
+                HValue::Str(format!("no such bench: {id}")),
+            )])
+            .stringify(),
+        ),
+    })
+}
+
+// ── the task ──────────────────────────────────────────────────────────
+
+struct Run {
+    app: Arc<App>,
+    id: String,
+    node: String,
+    profile: String,
+    prompt: String,
+    n_predict: i64,
+    repetitions: i64,
+}
+
+/// Per-rep samples.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct Samples {
+    pub ttft: Vec<HValue>,
+    pub total: Vec<HValue>,
+    pub tokens: Vec<HValue>,
+    pub toksec: Vec<HValue>,
+    pub first_output: Option<String>,
+}
+
+/// The four medians recorded on completion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Medians {
+    pub ttft: f64,
+    pub toksec: f64,
+    pub total: f64,
+    pub tokens: i64,
+}
+
+impl Samples {
+    /// Fold one successful (2xx) completion answer into the samples, as
+    /// the release's loop body does. `Err` is where the release throws.
+    pub fn record(&mut self, body: &HValue, t_total_ms: i64) -> Result<(), String> {
+        let timings = hrt::opt(body, "timings")?.cloned();
+        let predicted_n = hrt::opt(body, "tokens_predicted")?
+            .cloned()
+            .unwrap_or(HValue::Int(0));
+        let timings = timings.unwrap_or(HValue::Null);
+        let predicted_ms = hrt::opt(&timings, "predicted_ms")?
+            .cloned()
+            .unwrap_or(HValue::Float(t_total_ms as f64));
+        let prompt_ms = hrt::opt(&timings, "prompt_ms")?
+            .cloned()
+            .unwrap_or(HValue::Float(0.0));
+        self.ttft.push(HValue::Int(to_i32(&prompt_ms)?));
+        self.total.push(HValue::Int(t_total_ms));
+        self.tokens.push(predicted_n.clone());
+        if number(&predicted_ms)? > 0.0 && number(&predicted_n)? > 0.0 {
+            let rate = to_f64(&predicted_n)? * 1000.0 / number(&predicted_ms)?;
+            self.toksec.push(HValue::Float(rate));
+        }
+        if self.first_output.is_none() {
+            let content = hrt::opt(body, "content")?
+                .cloned()
+                .unwrap_or(HValue::Str(String::new()));
+            self.first_output = Some(excerpt(&content)?);
+        }
+        Ok(())
+    }
+
+    pub fn medians(&self) -> Result<Medians, String> {
+        let tokens = median(&self.tokens)?;
+        Ok(Medians {
+            ttft: median(&self.ttft)?,
+            toksec: if self.toksec.is_empty() {
+                0.0
+            } else {
+                median(&self.toksec)?
+            },
+            total: median(&self.total)?,
+            tokens: to_i32(&HValue::Float(tokens))?,
+        })
+    }
+}
+
+fn e(error: Internal) -> String {
+    error.0
+}
+
+impl Run {
+    fn set_error(&self, message: &str) -> Result<(), String> {
+        self.app
+            .db()
+            .execute(
+                "update bench_runs set status='error', error=? where id=?",
+                (message, &self.id),
+            )
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    /// The release's `bench_task`. `Err` is an exception that ends the task.
+    async fn execute(self) -> Result<(), String> {
+        let name = Value::String(self.profile.clone());
+        let stored = fetch_profile_by_name(&self.app.db(), &name).map_err(e)?;
+        let Some(profile_h) = stored else {
+            return self.set_error(&format!("unknown profile: {}", self.profile));
+        };
+        let profile = profile_h.to_serde();
+        let node_key = Sql::Text(self.node.clone());
+        let agent_url = lookup_agent(&self.app.db(), &node_key).map_err(e)?;
+        let Some(agent_url) = agent_url else {
+            return self.set_error(&format!("no agent for node: {}", self.node));
+        };
+
+        let (model, gpus, split) = {
+            let db = self.app.db();
+            let model = resolve_model(&db, &profile, &self.node).map_err(e)?;
+            let Some(model) = model else {
+                drop(db);
+                return self.set_error(&format!(
+                    "no model resolvable for profile {} on node {}",
+                    self.profile, self.node
+                ));
+            };
+            let placed = pick_gpus(&db, &profile, &self.node).map_err(e)?;
+            (model, placed.0, placed.1)
+        };
+        let Some(gpus) = gpus else {
+            return self.set_error(&format!(
+                "bench: no GPU subset on {} fits this profile",
+                self.node
+            ));
+        };
+
+        let build_hash = fetch_node_build_hash(&self.app.db(), &self.node)?;
+        self.app
+            .db()
+            .execute(
+                "update bench_runs set status='spawning', build_hash=? where id=?",
+                (bind(&build_hash).map_err(e)?, &self.id),
+            )
+            .map_err(|err| err.to_string())?;
+
+        let default_port = hval::req(&profile, "default_port").map_err(e)?.clone();
+        let port = pick_port(&self.app, &agent_url, &default_port)
+            .await
+            .map_err(e)?;
+        let payload =
+            llama::spawn_payload(&self.profile, profile_h, Some(&model), &port, &gpus, &split);
+        let spawned = rpc::post_json(&self.app, &format!("{agent_url}/services"), &payload).await;
+        let response = match spawned {
+            Err(_) => return self.set_error(&format!("spawn failed: {TRANSPORT_FAILURE}")),
+            Ok(r) if !rpc::is_2xx(&r) => {
+                return self.set_error(&format!("spawn HTTP {}: {}", r.status, r.body));
+            }
+            Ok(r) => r,
+        };
+        let svc = hjson::parse_str(&response.body)?;
+        let svc_id = match &svc {
+            HValue::Obj(_) => svc
+                .get("id")
+                .cloned()
+                .ok_or_else(|| "Object has no field 'id'".to_owned())?,
+            other => return Err(hrt::property_error("id", hrt::type_name(other))),
+        };
+        let host = extract_host(&agent_url).to_owned();
+        let iterations = self.app.tuning.bench_ready_iterations;
+        if !llama::wait_for_service_ready(&host, &port, "/health", iterations).await {
+            self.stop(&agent_url, &svc_id).await;
+            return self.set_error(&format!("service didn't become ready in {iterations}s"));
+        }
+        self.app
+            .db()
+            .execute(
+                "update bench_runs set status='running' where id=?",
+                [&self.id],
+            )
+            .map_err(|err| err.to_string())?;
+
+        let samples = match self.repetitions(&host, &port).await {
+            Ok(samples) => samples,
+            Err(error) => {
+                // Safety deviation: the release dies here with the service
+                // still running. Stop it; the row stays `running`.
+                self.stop(&agent_url, &svc_id).await;
+                return Err(error);
+            }
+        };
+        self.stop(&agent_url, &svc_id).await;
+        let medians = samples.medians()?;
+        let db = self.app.db();
+        let now = crate::db::iso_now(&db).map_err(|err| err.to_string())?;
+        db.execute(
+            "update bench_runs \
+             set status='complete', ttft_ms_median=?, tok_per_sec_median=?, \
+             total_ms_median=?, tokens_predicted_median=?, output_excerpt=?, \
+             completed_at=? \
+             where id=?",
+            (
+                medians.ttft,
+                medians.toksec,
+                medians.total,
+                medians.tokens,
+                samples.first_output.unwrap_or_default(),
+                now,
+                &self.id,
+            ),
+        )
+        .map_err(|err| err.to_string())?;
+        println!(
+            "[bench] {} complete: median {} tok/s on {}",
+            self.id, medians.toksec as i64, self.node
+        );
+        Ok(())
+    }
+
+    /// `cp_post_json(<agent>/services/stop, {id})`, errors ignored.
+    async fn stop(&self, agent_url: &str, svc_id: &HValue) {
+        let body = HValue::Obj(vec![("id".into(), svc_id.clone())]);
+        let _ = rpc::post_json(&self.app, &format!("{agent_url}/services/stop"), &body).await;
+    }
+
+    async fn repetitions(&self, host: &str, port: &Value) -> Result<Samples, String> {
+        let url = format!("http://{host}:{}/completion", hval::concat(port));
+        let body = HValue::Obj(vec![
+            ("prompt".into(), HValue::Str(self.prompt.clone())),
+            ("n_predict".into(), HValue::Int(self.n_predict)),
+            ("stream".into(), HValue::Bool(false)),
+        ])
+        .stringify();
+        let head = llama::upstream_head("POST", "/completion", host, body.len(), false);
+        let mut samples = Samples::default();
+        let mut r = 0;
+        while r < self.repetitions {
+            r += 1;
+            let t0 = Instant::now();
+            let answer = tokio::time::timeout(
+                BENCH_REQUEST_TIMEOUT,
+                llama::buffered_exchange(&url, &head, body.as_bytes(), "POST"),
+            )
+            .await;
+            let Ok(Some((status, bytes))) = answer else {
+                eprintln!(
+                    "[bench {}] rep {} failed: {TRANSPORT_FAILURE}",
+                    self.id,
+                    r - 1
+                );
+                continue;
+            };
+            let t_total = i64::try_from(t0.elapsed().as_millis()).unwrap_or(i64::MAX);
+            if !(200..300).contains(&status) {
+                eprintln!("[bench {}] rep {} HTTP {status}", self.id, r - 1);
+                continue;
+            }
+            let text = String::from_utf8_lossy(llama::c_string(&bytes)).into_owned();
+            let parsed = hjson::parse_str(&text)?;
+            samples.record(&parsed, t_total)?;
+        }
+        Ok(samples)
+    }
+}
+
+/// The model for the target: the profile's `model_alias` in that node's
+/// catalog, else `default_model`.
+fn resolve_model(db: &Connection, profile: &Value, node: &str) -> HResult<Option<Value>> {
+    let mut model = None;
+    if let Some(alias) = hval::opt(profile, "model_alias")? {
+        let rows = placement::rows(
+            db,
+            "select path from node_models where node_id = ? and alias = ?",
+            vec![Sql::Text(node.to_owned()), hval::bind(alias)?],
+        )?;
+        if let Some(row) = rows.first() {
+            model = Some(hval::req(row, "path")?.clone());
+        }
+    }
+    if model.as_ref().is_none_or(Value::is_null) {
+        model = hval::opt(profile, "default_model")?.cloned();
+    }
+    Ok(model)
+}
+
+/// The GPU subset on the target (`None` when nothing fits or the node has
+/// no row) and its tensor split (only for more than one GPU).
+fn pick_gpus(db: &Connection, profile: &Value, node: &str) -> HResult<(Option<Value>, Value)> {
+    let rows = placement::rows(
+        db,
+        "select hardware_json from nodes where node_id = ?",
+        vec![Sql::Text(node.to_owned())],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok((None, Value::Null));
+    };
+    let hw_text = hval::concat(hval::req(row, "hardware_json")?);
+    let hw = hjson::parse_str(&hw_text).map_err(Internal)?.to_serde();
+    let gpus = hval::opt(&hw, "gpus")?
+        .cloned()
+        .unwrap_or(Value::Array(Vec::new()));
+    let est = estimate_or_fallback(db, profile, node)?;
+    Ok(match pick_gpu_subset(&gpus, est)? {
+        Some(subset) => {
+            let split = if subset.indices.len() > 1 {
+                Value::Array(subset.tensor_split)
+            } else {
+                Value::Null
+            };
+            (Some(Value::Array(subset.indices)), split)
+        }
+        None => (None, Value::Null),
+    })
+}
+
+/// `estimate_vram_from_ingredients_or_path`.
+fn estimate_or_fallback(db: &Connection, profile: &Value, node: &str) -> HResult<f64> {
+    if let Some(alias) = hval::opt(profile, "model_alias")? {
+        let rows = placement::rows(
+            db,
+            "select size_mb, architecture, n_layers, n_heads, n_kv_heads, embedding_length \
+             from node_models where node_id = ? and alias = ?",
+            vec![Sql::Text(node.to_owned()), hval::bind(alias)?],
+        )?;
+        if let Some(row) = rows.first() {
+            let (context, kv) = crate::gguf::profile_context_and_kv(profile)?;
+            return Ok(crate::gguf::estimate_from_ingredients(row, context, &kv)?.total_mb);
+        }
+    }
+    Ok(FALLBACK_ESTIMATE_MB)
+}
+
+/// `fetch_node_build_hash`: `runtime_json.llama_server.build_hash`.
+fn fetch_node_build_hash(db: &Connection, node: &str) -> Result<HValue, String> {
+    let rows = placement::rows(
+        db,
+        "select runtime_json from nodes where node_id = ?",
+        vec![Sql::Text(node.to_owned())],
+    )
+    .map_err(e)?;
+    let Some(text) = rows
+        .first()
+        .and_then(|r| r.get("runtime_json"))
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(HValue::Null);
+    };
+    let runtime = hjson::parse_str(&hval::concat(text))?;
+    let server = hrt::opt(&runtime, "llama_server")?.cloned();
+    match server {
+        None => Ok(HValue::Null),
+        Some(server) => Ok(hrt::opt(&server, "build_hash")?
+            .cloned()
+            .unwrap_or(HValue::Null)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn h(text: &str) -> HValue {
+        hjson::parse_str(text).unwrap()
+    }
+
+    #[test]
+    fn typed_parameter_conversions_follow_the_release() {
+        assert_eq!(to_i32_param(&h("7")), Ok(7));
+        assert_eq!(to_i32_param(&h("2.9")), Ok(2));
+        assert_eq!(to_i32_param(&h("true")), Ok(1));
+        assert!(to_i32_param(&h("\"7\"")).is_err());
+        assert!(to_i32_param(&h("3000000000")).is_err());
+        assert_eq!(to_string_param(&h("5")).unwrap(), "5");
+        assert_eq!(to_string_param(&h("true")).unwrap(), "true");
+        assert_eq!(to_string_param(&h("1.5")).unwrap(), "1.5");
+        assert_eq!(to_string_param(&h("\"p\"")).unwrap(), "p");
+        assert_eq!(to_i32(&h("\"4\"")), Ok(4));
+        assert_eq!(to_i32(&h("12.7")), Ok(12));
+    }
+
+    #[test]
+    fn medians_sort_numerically_and_average_the_middle_pair() {
+        assert_eq!(median(&[]), Ok(0.0));
+        assert_eq!(median(&[h("12"), h("3"), h("100")]), Ok(12.0));
+        assert_eq!(median(&[h("10"), h("5.5"), h("20")]), Ok(10.0));
+        assert_eq!(median(&[h("1"), h("0"), h("1"), h("0")]), Ok(0.5));
+        assert_eq!(median(&[h("\"3\"")]), Ok(3.0));
+        assert!(median(&[h("[1]")]).is_err());
+    }
+
+    #[test]
+    fn samples_record_timings_fallbacks_and_excerpts() {
+        let mut s = Samples::default();
+        for (body, ms) in [
+            (
+                r#"{"content":"hello","tokens_predicted":10,"timings":{"prompt_ms":12.7,"predicted_ms":500.0}}"#,
+                3,
+            ),
+            (
+                r#"{"content":"x","tokens_predicted":20,"timings":{"prompt_ms":3,"predicted_ms":1000}}"#,
+                5,
+            ),
+            (
+                r#"{"content":"y","tokens_predicted":5.5,"timings":{"prompt_ms":100.9,"predicted_ms":250}}"#,
+                1,
+            ),
+        ] {
+            s.record(&h(body), ms).unwrap();
+        }
+        assert_eq!(s.first_output.as_deref(), Some("hello"));
+        assert_eq!(
+            s.medians().unwrap(),
+            Medians {
+                ttft: 12.0,
+                toksec: 20.0,
+                total: 3.0,
+                tokens: 10
+            }
+        );
+
+        // No timings: wall clock for predicted_ms, 0 for prompt_ms.
+        let mut s = Samples::default();
+        s.record(&h(r#"{"tokens_predicted":4}"#), 200).unwrap();
+        assert_eq!(s.toksec, vec![HValue::Float(20.0)]);
+        assert_eq!(s.first_output.as_deref(), Some(""));
+        // Strings go through explicit i32()/f64(); a zero rate is skipped.
+        let mut s = Samples::default();
+        let long = "é".repeat(600);
+        s.record(
+            &h(&format!(
+                r#"{{"content":"{long}","tokens_predicted":"3","timings":{{"prompt_ms":"4","predicted_ms":0}}}}"#
+            )),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            s.first_output.as_ref().map(|t| t.chars().count()),
+            Some(500)
+        );
+        assert_eq!(
+            s.medians().unwrap(),
+            Medians {
+                ttft: 4.0,
+                toksec: 0.0,
+                total: 1.0,
+                tokens: 3
+            }
+        );
+        // Shapes the release throws on.
+        for bad in [
+            "[1]",
+            r#"{"content":5,"tokens_predicted":3}"#,
+            r#"{"timings":[1]}"#,
+            r#"{"tokens_predicted":1,"timings":{"predicted_ms":"5"}}"#,
+        ] {
+            assert!(Samples::default().record(&h(bad), 1).is_err(), "{bad}");
+        }
+        // Empty runs record zeros.
+        assert_eq!(
+            Samples::default().medians().unwrap(),
+            Medians {
+                ttft: 0.0,
+                toksec: 0.0,
+                total: 0.0,
+                tokens: 0
+            }
+        );
+    }
+}

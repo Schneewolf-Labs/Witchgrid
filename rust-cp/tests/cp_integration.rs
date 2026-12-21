@@ -252,14 +252,16 @@ async fn health_unknown_routes_and_out_of_slice_routes() {
             "{method} {path}"
         );
     }
-    // Profiles and layout are served now (17 seeded defaults); bench is
-    // still a later slice and keeps its 501.
+    // Profiles, layout and bench are served now (17 seeded defaults, no
+    // runs); the dashboard fragments are still a later slice and keep 501.
     let r = get(cp.port, "/api/profiles").await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json().as_object().map(|m| m.len()), Some(17));
     let r = get(cp.port, "/api/bench").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "[]"));
+    let r = get(cp.port, "/ui/bench").await;
     assert_eq!(r.status, 501);
-    assert_eq!(r.json()["route"], "/api/bench");
+    assert_eq!(r.json()["route"], "/ui/bench");
 }
 
 #[tokio::test]

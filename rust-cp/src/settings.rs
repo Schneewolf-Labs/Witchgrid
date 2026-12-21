@@ -3,7 +3,7 @@
 //! `handle_get_config`, `SETTING_KEYS_ALLOWED`, `handle_update_settings`).
 //!
 //! Values are stored as text. In v0.9.7 only two consumers read a setting
-//! at runtime: the DB backup loop (`db_backup_*`, not ported) and
+//! at runtime: the DB backup loop (`db_backup_*`, [`crate::backup`]) and
 //! `POST /api/hf/discover` (`hf_trusted_authors`, read per request through
 //! [`setting_get`]). Every other knob (stale window, measure uptime, auth,
 //! bind) is environment-only and read at startup by [`crate::config`].

@@ -6,12 +6,17 @@
 //! the placement preview, the owner-agent proxies, the `/v1/llama`
 //! inference proxy with auto-spawn, declarative layout, settings and
 //! config, capabilities, the model catalog, distribution, transfers and
-//! HuggingFace discovery and pulls. See `PARITY.md` for scope and evidence.
+//! HuggingFace discovery and pulls, `/metrics`, `/api/state` and the
+//! `/events` stream, bench runs and the DB backup loop. See `PARITY.md` for
+//! scope and evidence.
 
 pub mod auth;
+pub mod backup;
+pub mod bench;
 pub mod client;
 pub mod config;
 pub mod db;
+pub mod events;
 pub mod fingerprint;
 pub mod gguf;
 pub mod hf;
@@ -23,6 +28,7 @@ pub mod layout;
 pub mod layout_api;
 pub mod llama;
 pub mod lora_share;
+pub mod metrics;
 pub mod models;
 pub mod placement;
 pub mod profile_vram;
@@ -34,7 +40,9 @@ pub mod services;
 pub mod settings;
 
 use std::future::Future;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -44,15 +52,49 @@ use tokio::net::TcpListener;
 
 use crate::config::Config;
 
+/// Release constants that tests shorten. Production always uses
+/// [`Tuning::default`], the v0.9.7 values.
+#[derive(Debug, Clone, Copy)]
+pub struct Tuning {
+    /// `SSE_POLL_SECONDS` (2 s): `/events` re-snapshot period.
+    pub sse_poll: Duration,
+    /// `SSE_KEEPALIVE_TICKS` (8): unchanged ticks before `: keepalive`.
+    pub sse_keepalive_ticks: u32,
+    /// `BENCH_READY_TIMEOUT_SECONDS` (120): readiness probe iterations.
+    pub bench_ready_iterations: i64,
+    /// One "minute" of the backup loop (60 s).
+    pub backup_minute: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            sse_poll: Duration::from_secs(2),
+            sse_keepalive_ticks: 8,
+            bench_ready_iterations: 120,
+            backup_minute: Duration::from_secs(60),
+        }
+    }
+}
+
 pub struct App {
     pub config: Config,
+    pub tuning: Tuning,
+    /// Live `/events` producer tasks (each ends when its client goes away).
+    pub sse_streams: AtomicUsize,
     db: Mutex<Connection>,
 }
 
 impl App {
     pub fn new(config: Config, db: Connection) -> Arc<Self> {
+        Self::with_tuning(config, db, Tuning::default())
+    }
+
+    pub fn with_tuning(config: Config, db: Connection, tuning: Tuning) -> Arc<Self> {
         Arc::new(App {
             config,
+            tuning,
+            sse_streams: AtomicUsize::new(0),
             db: Mutex::new(db),
         })
     }

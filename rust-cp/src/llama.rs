@@ -165,7 +165,7 @@ fn unreachable_reply(url: &str, failure: &str) -> Reply {
 
 /// The whole upstream answer, or `None` for the release's 502. A body cut
 /// short by the upstream is returned as received, as the release does.
-async fn buffered_exchange(
+pub(crate) async fn buffered_exchange(
     url: &str,
     head: &str,
     body: &[u8],
@@ -206,6 +206,11 @@ impl std::fmt::Debug for SseBody {
 }
 
 impl SseBody {
+    /// A body fed by another task; it ends when `tx` is dropped.
+    pub fn from_channel(rx: mpsc::Receiver<Bytes>) -> Self {
+        SseBody { rx }
+    }
+
     pub fn pump(mut upstream: Upstream) -> Self {
         let (tx, rx) = mpsc::channel::<Bytes>(1);
         tokio::spawn(async move {
@@ -462,7 +467,7 @@ fn gpu_csv(gpus: &Value) -> String {
     }
 }
 
-fn spawn_payload(
+pub(crate) fn spawn_payload(
     profile_name: &str,
     profile: HValue,
     model: Option<&Value>,

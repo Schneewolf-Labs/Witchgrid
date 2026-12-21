@@ -2,9 +2,9 @@
 //!
 //! The DDL below is copied verbatim from `cp/cp.hml::init_db` for the tables
 //! the ported routes read or write, so either implementation can open a file
-//! the other created. The bench table (`bench_runs`, a later slice) is left
-//! for the release CP to create when it next opens the file; it uses
-//! `create table if not exists` throughout.
+//! the other created, including `bench_runs`, which is reaped at startup as
+//! in the release (`reap_stale_bench_runs`). It uses `create table if not
+//! exists` throughout.
 
 use std::path::Path;
 use std::time::Duration;
@@ -91,6 +91,24 @@ const SCHEMA: &[&str] = &[
      observed_at text not null,\
      primary key (node_id, pid)\
      )",
+    "create table if not exists bench_runs (\
+     id text primary key,\
+     node_id text not null,\
+     profile_name text not null,\
+     build_hash text,\
+     prompt text not null,\
+     n_predict integer not null,\
+     repetitions integer not null,\
+     ttft_ms_median real,\
+     tok_per_sec_median real,\
+     total_ms_median real,\
+     tokens_predicted_median integer,\
+     output_excerpt text,\
+     status text not null,\
+     error text,\
+     started_at text not null,\
+     completed_at text\
+     )",
     "create table if not exists profiles (\
      name text primary key,\
      profile_json text not null,\
@@ -156,7 +174,34 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
         let _ = db.execute_batch(migration);
     }
     seed_default_profiles(db)?;
-    seed_default_settings(db)
+    seed_default_settings(db)?;
+    reap_stale_bench_runs(db)
+}
+
+/// `reap_stale_bench_runs`: a run still `running` ten minutes after it
+/// started was orphaned by a CP restart; mark it errored. Queued and
+/// spawning rows are left alone, as in the release.
+pub fn reap_stale_bench_runs(db: &Connection) -> rusqlite::Result<()> {
+    let stale: i64 = db.query_row(
+        "select count(*) as n from bench_runs \
+         where status = 'running' \
+         and started_at < datetime('now', '-10 minutes')",
+        [],
+        |row| row.get(0),
+    )?;
+    if stale > 0 {
+        db.execute(
+            "update bench_runs \
+             set status = 'error', \
+                 error = 'crashed mid-run during CP restart', \
+                 completed_at = datetime('now') \
+             where status = 'running' \
+             and started_at < datetime('now', '-10 minutes')",
+            [],
+        )?;
+        println!("[cp] reaped {stale} stale bench_runs row(s)");
+    }
+    Ok(())
 }
 
 /// `seed_default_settings`: release keys, values and order, insert-or-ignore

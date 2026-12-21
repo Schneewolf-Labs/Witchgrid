@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use witchgrid_rust_cp::config::{Config, WITCHGRID_VERSION};
-use witchgrid_rust_cp::{App, db, serve};
+use witchgrid_rust_cp::{App, backup, db, serve};
 
 fn log_auth(config: &Config) {
     let auth = &config.auth;
@@ -82,7 +82,10 @@ async fn run(config: Config) -> Result<(), String> {
             _ = interrupt.recv() => println!("[cp] signal 2 — checkpointing WAL and exiting"),
         }
     };
-    serve(App::new(config, connection), listener, shutdown)
+    let app = App::new(config, connection);
+    // Detached, as in the release: a no-op until db_backup_interval_min > 0.
+    tokio::spawn(backup::run(std::sync::Arc::clone(&app)));
+    serve(app, listener, shutdown)
         .await
         .map_err(|e| e.to_string())
 }
