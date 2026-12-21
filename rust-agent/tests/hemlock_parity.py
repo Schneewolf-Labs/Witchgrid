@@ -6003,6 +6003,40 @@ class TakeoverRelease(unittest.TestCase):
         "exec": "#!/bin/sh\nexec {engine} \"$@\"\n",
     }
 
+    # v0.9.7 reconcile_services_locked, after a respawn whose child died
+    # within SPAWN_FAILURE_GRACE_SECONDS: printed once the row's
+    # restart_count is updated. The pid is the spawned leader (the duplicate
+    # wrapper shell), the pgid in that attempt's launch record.
+    RELEASE_ATTEMPT_DONE = re.compile(
+        r"^\[watchdog\] failed to restart chat \(attempt \d+\): spawn died immediately \(pid (\d+) exited",
+        re.MULTILINE)
+
+    def settle_release_attempts(self, lab, leader, owner):
+        """Wait until the current v0.9.7 owner has finished one respawn
+        attempt and every attempt launched so far (by any owner) is finished.
+
+        A v0.9.7 attempt is a launch record (the duplicate engine starts
+        and dies on the bound port) followed, SPAWN_FAILURE_GRACE_SECONDS
+        (2 s) later, by the restart_count bump and the line above. A view
+        taken inside those 2 s sees one more spawn than restarts. A fixed
+        sleep also lets a variable number of attempts in, and the
+        crash-loop guard parks the row as 'failed' at the sixth. After the
+        owner's first completed attempt, its heartbeat_loop sleeps a full
+        interval (1 s) before the next tick, so the view and the handoff
+        that follow land while no attempt is in flight. That covers the
+        current owner; a kill also loses nothing, because every earlier
+        attempt is finished."""
+        if owner != "hemlock":
+            return
+
+        def settled():
+            done = {int(pid) for path in lab.logs
+                    for pid in self.RELEASE_ATTEMPT_DONE.findall(path.read_text(errors="replace"))}
+            mine = self.RELEASE_ATTEMPT_DONE.findall(lab.logs[-1].read_text(errors="replace"))
+            launched = {r["pgid"] for r in launch_records(lab).values() if r["pgid"] != leader}
+            return bool(mine) and launched <= done
+        deadline(settled, limit=30)
+
     @staticmethod
     def adopt_wrapper(pid):
         """The wrapper is reparented to this (subreaper) test process when its
@@ -6065,6 +6099,12 @@ class TakeoverRelease(unittest.TestCase):
                     "health": request(port, "GET", "/health")[0],
                 })
 
+            # A v0.9.7 owner of a non-exec wrapper respawns it every tick
+            # (see assert_child_wrapper_steps); views are taken only between
+            # its attempts.
+            settle = wrapper == "child"
+            if settle:
+                self.settle_release_attempts(lab, leader, owners[0])
             steps = [view()]
             for owner in owners[1:]:
                 if hard:
@@ -6076,7 +6116,10 @@ class TakeoverRelease(unittest.TestCase):
                 self.assertEqual(request(port, "GET", "/health")[0], 200)  # no owner at all
                 self.adopt_wrapper(leader)
                 lab.agent(owner, heartbeat_seconds=1)
-                time.sleep(2.5)  # several watchdog ticks
+                if settle and owner == "hemlock":
+                    self.settle_release_attempts(lab, leader, owner)
+                else:
+                    time.sleep(2.5)  # several watchdog ticks
                 steps.append(view())
             status, report = request(lab.agent_port, "POST", "/services/stop",
                                      {"id": body["id"], "grace_s": 2, "report": True}, timeout=30)
