@@ -1553,9 +1553,29 @@ fn boot_and_heartbeat_payloads_carry_probed_inventory_and_measurements() {
     let agent = lab.agent.take().unwrap();
     let state: crate::Shared = std::sync::Arc::new(tokio::sync::Mutex::new(agent));
     let beat = runtime.block_on(crate::live::heartbeat(&state, json!({"node_id": "n"})));
-    for key in ["role", "unmanaged_processes", "service_vram", "gpu_usage"] {
+    for key in ["role", "unmanaged_processes", "gpu_usage"] {
         assert_eq!(beat[key], boot[key], "{key}");
     }
+    // service_vram rows carry a live uptime_s, which may tick across a
+    // second boundary between the two collections: every other field must
+    // be identical, and uptime may only move forward.
+    let uptime = |row: &Value| row["uptime_s"].as_u64().expect("uptime_s is a number");
+    let without_uptime = |rows: &Value| {
+        let mut rows = rows.clone();
+        for row in rows.as_array_mut().expect("service_vram is an array") {
+            row.as_object_mut().expect("row object").remove("uptime_s");
+        }
+        rows
+    };
+    assert_eq!(
+        without_uptime(&beat["service_vram"]),
+        without_uptime(&boot["service_vram"]),
+        "service_vram"
+    );
+    assert!(
+        uptime(&beat["service_vram"][0]) >= uptime(&boot["service_vram"][0]),
+        "uptime_s went backwards"
+    );
     script("nvidia-smi", "exit 9".into());
     let failed = runtime.block_on(crate::live::heartbeat(&state, json!({"node_id": "n"})));
     assert_eq!(failed["role"], "cpu");
