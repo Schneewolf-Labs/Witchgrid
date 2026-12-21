@@ -3908,3 +3908,12 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Reproduced: `/ui/profiles` 500 for any intent-only profile (no legacy `context`); one incomplete GPU/disk/service/transfer entry 500s the whole `/ui/nodes`, `/ui/services` or `/ui/transfers`.
 - Checks: fmt rc=0, clippy --all-targets -D warnings clean, cargo test ×2 101+38 green; `cp_parity.py DashboardPages UiFragments Mcp` 9/9 OK (26.7 s). Stage 1 hashes above updated after the rebase onto 595d091.
 - Open: a real-browser run (dashboard JS, HTMX, Alpine, SSE refresh never executed), the packaged CP without source files, real-agent runs.
+
+## Rust CP: persistence and rollback (2026-12-20)
+- d070ed6 (test): `cp_parity.py` `Handoff` (3), `LegacySchema` (9), `WalRecovery` (2), `BackupRestore` (2), `CpSwap` (2) compare "A→B" with "A→A" on byte copies of one DB: reads, fake-agent traffic, full `sqlite_master`/columns/rows dump, preserved tables byte for byte. No `rust-cp/src` change was needed.
+- Directions: v0.9.7→Rust, Rust→v0.9.7, v0.9.7→Rust (with writes)→v0.9.7; legacy DDL from every tag whose `init_db` differs (`tests/legacy_schemas.json`, checked against the tags).
+- Pending work at shutdown: bench `running` >10 min reaped, younger `running` and `spawning` kept, a mid-run layout apply stays `running` and blocks applies (409) for 2 h, identically in both engines.
+- Harness: `Lab.start(port=…)`; `LoopbackCurl` passes 127.0.0.1 to the real curl because the release's agent fan-out shells out to curl.
+- Mutation check: dropping one `nodes` migration or moving the reaper threshold in `src/db.rs` fails `LegacySchema.test_v0_1_0` / `Handoff` (reverted).
+- Checks: fmt rc=0, clippy -D warnings clean, cargo test ×2 101+38 green; parity `Handoff LegacySchema WalRecovery BackupRestore CpSwap Database Routing` 22/22 OK twice (228.8 s, 229.3 s).
+- No release defect or new difference found; limits in rust-cp/PARITY.md "Not done". Open: CP packaging and install/rollback runbook (stage 2).
