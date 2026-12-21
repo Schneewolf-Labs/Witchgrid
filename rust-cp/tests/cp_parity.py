@@ -1284,7 +1284,8 @@ class Proxies(Differential):
 class Database(unittest.TestCase):
     maxDiff = None
     SLICE_TABLES = ("nodes", "profile_vram", "node_services_cache", "layout_runs", "node_models",
-                    "node_samples", "node_unmanaged_procs", "profiles", "profile_aliases")
+                    "node_samples", "node_unmanaged_procs", "profiles", "profile_aliases",
+                    "cp_settings", "hf_card_cache")
 
     def snapshot(self, l):
         with l.db() as db:
@@ -2350,6 +2351,435 @@ class ProfileVram(Differential):
             steps.append(l.call("POST", "/api/placement_preview", {"profile_name": "chat"}))
             steps.append(scrub(vram_rows()))
             steps.append(agent_logs(l, a.fake))
+            return steps
+        self.run_both(scenario)
+
+
+# ── settings, catalog, distribution and HuggingFace ──────────────────
+
+FAKE_CURL = r"""#!/usr/bin/python3 -I
+import json, sys
+from pathlib import Path
+here = Path(__file__).resolve().parent
+args = sys.argv[1:]
+with open(here / "argv.log", "a") as log:
+    log.write(json.dumps(args) + "\n")
+routes = json.loads((here / "routes.json").read_text())
+url = args[-1] if args else ""
+fmt = args[args.index("-w") + 1] if "-w" in args else ""
+route = next((r for r in routes if r.get("match", "") in url), {"status": 404, "body": "{}"})
+if "stderr" in route:
+    sys.stderr.write(route["stderr"])
+out = sys.stdout
+if route.get("pad"):
+    chunk = " " * (1 << 20)
+    for _ in range(route["pad"]):
+        out.write(chunk)
+if "stdout" in route:
+    out.write(route["stdout"])
+else:
+    out.write(route.get("body", "") + fmt.replace("%{http_code}", str(route.get("status", 200))))
+out.flush()
+sys.exit(route.get("exit", 0))
+"""
+
+
+class FakeCurl:
+    """A fake `curl` first on the CP's PATH. It records its argv and answers
+    from routes: the first route whose `match` is a substring of the URL
+    (its last argument). `body` + `status` are written as
+    `-w "\n%{http_code}"` would; `stdout`, `stderr`, `exit` and `pad`
+    (MiB of leading spaces) give raw control. Nothing reaches the network."""
+
+    def __init__(self, l):
+        self.dir = l.root / "fakebin"
+        self.dir.mkdir(mode=0o700)
+        script = self.dir / "curl"
+        script.write_text(FAKE_CURL)
+        script.chmod(0o700)
+        self.routes([])
+        # Hard guard: the CPs must find this script, never a real curl.
+        if shutil.which("curl", path=self.path) != str(script):
+            raise AssertionError(f"fake curl does not shadow curl on {self.path}")
+
+    @property
+    def path(self):
+        return f"{self.dir}:/usr/bin:/bin"
+
+    def routes(self, routes):
+        (self.dir / "routes.json").write_text(json.dumps(routes))
+
+    def argv(self):
+        log = self.dir / "argv.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def transport_error(step, prefix):
+    """The transport failure text differs (Hemlock's HTTP client vs Rust's);
+    keep the prefix, mask the rest."""
+    error = (step.get("body") or {}).get("error", "") if isinstance(step.get("body"), dict) else ""
+    if error.startswith(prefix):
+        step["body"]["error"] = prefix + "<transport error>"
+    return step
+
+
+SETTINGS_ROWS = ("settings", "select key, value, typeof(value) as t, updated_at from cp_settings order by rowid")
+
+
+class Settings(Differential):
+    def test_seed_list_update_config_and_restart(self):
+        def scenario(l, _):
+            env = {"WITCHGRID_SHARED_SECRET": SECRET, "WITCHGRID_AUTH_PROTECT_INFERENCE": "1"}
+            l.start(**env)
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            steps = [tables(l, SETTINGS_ROWS), l.call("GET", "/api/settings"), l.call("GET", "/api/config"),
+                     l.call("PUT", "/api/settings", {"db_backup_keep": "1"}),
+                     l.call("PUT", "/api/settings", {"db_backup_keep": "1", "_auth_token": "wrong"})]
+            for body in (
+                '{"hf_trusted_authors":" Other , ,x","db_backup_keep":5,"bogus":1,'
+                '"db_backup_dir":{"a":[1,2.5]},"db_backup_interval_min":null}',
+                '{"db_backup_keep":true,"db_backup_dir":1.5,"db_backup_interval_min":[1,"a"]}',
+                '{"db_backup_keep":"1","db_backup_keep":"2","db_backup_last_at":"x"}',
+                '{"db_backup_interval_min":-1e400,"db_backup_dir":"\\u00e9\\n"}',
+                "{}", "[1]", "", "x", '"s"', "5", "null", "true",
+                f'{{"_auth_token":"{SECRET}","hf_trusted_authors":"a"}}',
+            ):
+                steps.append(l.call("PUT", "/api/settings", body, bearer))
+            steps += [l.call("GET", "/api/settings"), l.call("GET", "/api/config"), tables(l, SETTINGS_ROWS),
+                      l.call("POST", "/api/settings", "{}", bearer), l.call("GET", "/api/settings?x=1")]
+            # Edits survive a restart: seeding is insert-or-ignore.
+            l.stop()
+            l.start(WITCHGRID_STALE_NODE_SECONDS="33")
+            steps += [tables(l, SETTINGS_ROWS), l.call("GET", "/api/config"),
+                      l.call("PUT", "/api/settings", {"db_backup_keep": "9"})]
+            l.stop()
+            l.start(WITCHGRID_SHARED_SECRET=SECRET, WITCHGRID_AUTH_PROTECT_READ="yes")
+            steps += [l.call("GET", "/api/settings"), l.call("GET", "/api/config"),
+                      l.call("GET", "/api/catalog"), l.call("GET", "/api/transfers"),
+                      l.call("GET", "/api/capabilities"),
+                      l.call("GET", "/api/config", headers=bearer)]
+            return steps
+        self.run_both(scenario)
+
+
+class Catalog(Differential):
+    def test_catalog_capabilities_and_transfers(self):
+        def scenario(l, _):
+            l.start(WITCHGRID_SHARED_SECRET=SECRET)
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            a, b, c, stale = l.fake("a"), l.fake("b"), l.fake("c"), l.fake("stale")
+            dead = available_port()
+            l.names[dead] = "dead"
+            steps = [l.call("GET", "/api/catalog"), l.call("GET", "/api/capabilities"),
+                     l.call("GET", "/api/transfers")]
+            for node, url, models in (
+                ("n1", a.url, [catalog_entry("b", "/m/b1.gguf", 21, claimed_context=8192, general_name="B",
+                                             source_url="https://hf.co/x"),
+                               catalog_entry("a", "/m/a.gguf", 10)]),
+                ("n2", b.url, [{"alias": "b", "path": "/m/b2.gguf", "size_mb": 20}]),
+                ("n3", c.url, []),
+                ("dead", f"http://127.0.0.1:{dead}", [{"alias": "z", "path": "/z", "size_mb": 1}]),
+                ("old", stale.url, [{"alias": "a", "path": "/old/a.gguf", "size_mb": 9}]),
+                ("nourl", None, [{"alias": "y", "path": "/y", "size_mb": 2}]),
+            ):
+                steps.append(l.call("POST", "/register", register_body(node, url, models=models), bearer))
+            l.execute("update nodes set last_seen_at = datetime('now', '-1 hour') where node_id = 'old'")
+            a.set("/capabilities", 200, {"llama-server": {"--ctx-size": {"short": "-c", "longs": ["--ctx-size"],
+                                                                         "value": "N", "description": "ctx"}},
+                                         "sd-server": {}})
+            b.set("/capabilities", 500, {"error": "x"})
+            c.set("/capabilities", 200, "not json")
+            stale.set("/capabilities", 200, {"never": True})
+            a.set("/models/transfers", 200, [{"id": "t1", "state": "running", "bytes": 5},
+                                             {"id": "t2", "node_id": "spoof"}])
+            b.set("/models/transfers", 200, [{"id": "t3"}, "s", {"id": "t4"}])
+            c.set("/models/transfers", 200, {"k": {"id": "t5"}})
+            stale.set("/models/transfers", 200, [{"id": "t9"}])
+            steps += [l.call("GET", "/api/catalog"), l.call("GET", "/api/capabilities"),
+                      l.call("GET", "/api/transfers")]
+            for body in ([7, None, {"id": "t6"}], "not json", 5, [], {"id": "solo"}, "\"str\""):
+                c.set("/models/transfers", 200, body)
+                steps.append(l.call("GET", "/api/transfers"))
+            c.set("/models/transfers", 404, [{"id": "x"}])
+            c.set("/capabilities", 200, [1, 2])
+            steps += [l.call("GET", "/api/transfers"), l.call("GET", "/api/capabilities"),
+                      l.call("GET", "/api/catalog?x=1"), l.call("POST", "/api/catalog")]
+            steps.append(agent_logs(l, a, b, c, stale))
+            return steps
+        self.run_both(scenario)
+
+
+class Distribute(Differential):
+    def test_sources_validation_and_agent_replies(self):
+        def scenario(l, _):
+            l.start(WITCHGRID_SHARED_SECRET=SECRET)
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            peer, target, old = l.fake("peer"), l.fake("target"), l.fake("old")
+            dead = available_port()
+            l.names[dead] = "dead"
+            steps = []
+            for node, url, models in (
+                ("peer", peer.url, [{"alias": "m", "path": "/m/m.gguf", "size_mb": 1},
+                                    {"alias": "both", "path": "/m/both.gguf", "size_mb": 1}]),
+                ("target", target.url, [{"alias": "own", "path": "/m/own.gguf", "size_mb": 1}]),
+                ("old", old.url, [{"alias": "gone", "path": "/m/gone.gguf", "size_mb": 1}]),
+                ("dead", f"http://127.0.0.1:{dead}", []),
+                ("nourl", None, []),
+            ):
+                steps.append(l.call("POST", "/register", register_body(node, url, models=models), bearer))
+            l.execute("update nodes set last_seen_at = datetime('now', '-1 hour') where node_id = 'old'")
+            for name, profile in (
+                ("hf-a", {"binary": "llama-server", "model_alias": "hfm",
+                          "hf_source": {"repo": "o/n", "file": "q.gguf", "extra": 1}}),
+                ("hf-b", {"binary": "llama-server", "model_alias": "both",
+                          "hf_source": {"repo": "o/b", "file": "b.gguf"}}),
+                ("hf-c", {"binary": "llama-server", "model_alias": "hfm",
+                          "hf_source": {"repo": "o/second", "file": "s.gguf"}}),
+                ("hf-own", {"binary": "llama-server", "model_alias": "own",
+                            "hf_source": {"repo": "o/own", "file": "own.gguf"}}),
+            ):
+                steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": profile}, bearer))
+            target.set("/models/pull", 202, {"transfer_id": "t1", "source": "agent"})
+            for body in (
+                {"alias": "m", "target_node": "target"},
+                {"alias": "hfm", "target_node": "target"},
+                {"alias": "both", "target_node": "target"},
+                {"alias": "both", "target_node": "target", "source_kind": "huggingface"},
+                {"alias": "both", "target_node": "target", "source_kind": "peer"},
+                {"alias": "hfm", "target_node": "target", "source_kind": "peer"},
+                {"alias": "own", "target_node": "target"},
+                {"alias": "gone", "target_node": "target"},
+                {"alias": "nothing", "target_node": "target"},
+                {"alias": "nothing", "target_node": "target", "source_kind": "huggingface"},
+                {"alias": "m", "target_node": "target", "source_kind": "ftp"},
+                {"alias": "m", "target_node": "target", "source_kind": 5},
+                {"alias": "m", "target_node": "peer"},
+                {"alias": "m"}, {"target_node": "target"}, {"alias": None, "target_node": "target"},
+                {"alias": "a/b", "target_node": "target"}, {"alias": "a..b", "target_node": "target"},
+                {"alias": "-a", "target_node": "target"}, {"alias": "", "target_node": "target"},
+                {"alias": "a" * 129, "target_node": "target"}, {"alias": [], "target_node": "target"},
+                {"alias": {}, "target_node": "target"}, {"alias": 5, "target_node": "target"},
+                {"alias": "m", "target_node": "ghost"}, {"alias": "m", "target_node": 5},
+                {"alias": "m", "target_node": True}, {"alias": "m", "target_node": []},
+                {"alias": "m", "target_node": "nourl"},
+                "", "nope", "[1]", "null",
+            ):
+                steps.append(l.call("POST", "/models/distribute", body, bearer))
+            steps.append(transport_error(
+                l.call("POST", "/models/distribute", {"alias": "m", "target_node": "dead"}, bearer),
+                "target agent unreachable: "))
+            for status, reply in ((409, "busy"), (500, {"error": "disk full"}), (204, ""),
+                                  (200, "not json"), (200, [1, 2]), (201, {"a": 1, "target_node": "x"}),
+                                  (200, "5"), (200, "null"), (200, '"s"'), (200, "")):
+                target.set("/models/pull", status, reply)
+                steps.append(l.call("POST", "/models/distribute", {"alias": "m", "target_node": "target"},
+                                    bearer))
+            steps.append(l.call("POST", "/models/distribute", {"alias": "m", "target_node": "target"}))
+            steps.append(agent_logs(l, peer, target, old))
+            return steps
+        self.run_both(scenario)
+
+
+class HfDiscovery(Differential):
+    def routes(self):
+        tree = [{"type": "file", "path": "a/Q4-00001-of-00002.gguf", "size": 10},
+                {"type": "directory", "path": "x.gguf"}, {"type": "file", "path": "README.md"},
+                {"type": "file", "path": "b.GGUF"}, {"type": "file", "path": "c.gguf", "size": None},
+                {"type": "file"}, {"path": "d.gguf"}, None]
+        readme = ("---\nlicense: mit\n---\n# Title\n\n![logo](https://huggingface.co/o/n/resolve/main/x.PNG?raw=1 "
+                  "\"t\")\n<img src='https://evil.com/a.png'>\n| table row long enough to be skipped by the "
+                  "picker |\n  This <b>model</b> is a fine-tuned quantization with plenty of text to pass. \n")
+        return [
+            {"match": "search=err", "stdout": "partial-out", "stderr": "curl: (6) Could not resolve host\n",
+             "exit": 6},
+            {"match": "search=timeout", "stdout": "", "stderr": "curl: (28) timed out", "exit": 28},
+            {"match": "search=badjson", "body": "not json", "status": 200},
+            {"match": "search=trail", "body": "[] x", "status": 200},
+            {"match": "search=empty", "body": "", "status": 200},
+            {"match": "search=obj", "body": '{"a":{"id":"x"},"b":{"id":"y"}}', "status": 200},
+            {"match": "search=ints", "body": "[1]", "status": 200},
+            {"match": "search=big", "body": "[3000000000]", "status": 200},
+            {"match": "search=float", "body": "[1.5]", "status": 200},
+            {"match": "search=bool", "body": "[true]", "status": 200},
+            {"match": "search=nest", "body": "[[1]]", "status": 200},
+            {"match": "search=strs", "body": '["s"]', "status": 200},
+            {"match": "search=text", "body": '"ab"', "status": 200},
+            {"match": "search=num", "body": "5", "status": 200},
+            {"match": "search=nul", "body": "null", "status": 200},
+            {"match": "search=nonl", "stdout": "[]"},
+            {"match": "search=s500", "body": '{"error":"x"}', "status": 500},
+            {"match": "search=s404", "body": "Not Found", "status": 404},
+            {"match": "search=sabc", "stdout": "[]\nabc"},
+            {"match": "search=spaces", "stdout": "[]\n 200 \n"},
+            {"match": "search=multi", "stdout": '[\n{"id":"q"}\n]\n200'},
+            {"match": "search=types", "body": '[{"id":7,"downloads":null,"likes":"x","lastModified":5},'
+                                              '{"id":"d","id":"e"},null,{}]', "status": 200},
+            {"match": "search=", "body": json.dumps([{"id": "a/b", "downloads": 5, "likes": 1,
+                                                      "lastModified": "2024-01-01T00:00:00.000Z",
+                                                      "private": False}, {"id": "c/d"}]), "status": 200},
+            {"match": "/api/models/o/n/tree/main", "body": json.dumps(tree), "status": 200},
+            {"match": "/api/models/o/bad/tree/main", "body": '[{"type":"file","path":5}]', "status": 200},
+            {"match": "/api/models/o/down/tree/main", "body": "gone", "status": 410},
+            {"match": "/api/models/o/fail/tree/main", "stdout": "x", "exit": 7},
+            {"match": "/api/models/o/n", "status": 200, "body": json.dumps(
+                {"id": "o/n", "downloads": 12, "likes": 3, "pipeline_tag": "text-generation",
+                 "tags": ["gguf", "license:apache-2.0", "a", "b", 5, "c", "d", "e", "f", "g", "h", "i"]})},
+            {"match": "huggingface.co/o/n/raw/main/README.md", "body": readme, "status": 200},
+            {"match": "/api/models/o/m", "status": 200, "body": json.dumps({"tags": "xy"})},
+            {"match": "huggingface.co/o/m/raw/main/README.md", "status": 200,
+             "body": "ünï intro " * 3 + "\n<img src=\"/assets/pic.jpg\" alt=x>\n![a](rel/b.svg)\n"
+                     + "é" * 200 + " Some words here to make it long enough.\r\n"},
+            {"match": "/api/models/o/f", "stdout": "", "exit": 7},
+            {"match": "huggingface.co/o/f/raw", "body": "nf", "status": 404},
+            {"match": "/api/models/o/arr", "body": "[1]", "status": 200},
+            {"match": "/api/models/o/tagnum", "body": '{"tags":5}', "status": 200},
+            {"match": "/api/models/o/badmeta", "body": "oops", "status": 200},
+            {"match": "/api/models/o/nullmeta", "body": "null", "status": 200},
+            {"match": "huggingface.co/q/long/raw", "body": "  " + "ü" * 300 + "\n", "status": 200},
+            {"match": "huggingface.co/q/tags/raw", "status": 200,
+             "body": "\t\x0b" + "x" * 39 + "\n<a>" + "z" * 50 + "\na<b " + "w" * 50
+                     + "> visible text >> that is long enough to be picked ok"},
+            {"match": "huggingface.co/q/imgs/raw", "status": 200,
+             "body": "<img src=\"https://huggingface.co.evil.com/a.png\"> ![x](https://huggingface.co/a.gif)"},
+            {"match": "huggingface.co/q/cdn/raw", "status": 200,
+             "body": "![](https://cdn-lfs.huggingface.co:443/a/b.webp) ![x](http://huggingface.co/a.png)"},
+            {"match": "huggingface.co/q/space/raw", "status": 200,
+             "body": "<img src=x.png> ![x]( https://huggingface.co/q.jpeg )\n---\nThe front matter marker "
+                     "is not at the start so this line counts."},
+            {"match": "huggingface.co/q/fm/raw", "status": 200,
+             "body": "---\nno end\nThis line is long enough to be the summary of the model card text."},
+            {"match": "/api/models/q/", "body": "{}", "status": 200},
+            {"match": "sort=likes", "status": 200, "body": json.dumps(
+                [{"id": "Bartowski/x", "downloads": 3, "likes": 2, "lastModified": "t"}, {"id": "/y"},
+                 {"id": "noslash"}, {}, {"id": "ÉCOLE/b"}, {"id": "école/a"}])},
+            {"match": "sort=downloads", "body": "[]", "status": 503},
+            {"match": "sort=createdAt", "body": '[{"id":5}]', "status": 200},
+            {"match": "author=fail", "stdout": "", "exit": 35},
+            {"match": "filter=gguf", "status": 200, "body": json.dumps(
+                [{"id": "bartowski/a", "downloads": 1}, {"id": "other/b", "likes": 4}])},
+        ]
+
+    def test_search_files_card_and_discover(self):
+        def scenario(l, _):
+            curl = FakeCurl(l)
+            l.start(WITCHGRID_SHARED_SECRET=SECRET, PATH=curl.path)
+            curl.routes(self.routes())
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            steps = []
+            call = lambda path, body, headers=bearer: steps.append(l.call("POST", path, body, headers))
+            for q in ("hello", "a b+c&d/é~*!'()_.-%", "err", "timeout", "badjson", "trail", "empty", "obj",
+                      "ints", "big", "float", "bool", "nest", "strs", "text", "num", "nul", "nonl", "s500",
+                      "s404", "sabc", "spaces", "multi", "types"):
+                call("/api/hf/search", {"q": q})
+            for body in ({}, {"q": ""}, {"q": None}, {"q": 5}, {"q": []}, {"q": {}}, "", "nope", "[1]", "null"):
+                call("/api/hf/search", body)
+            call("/api/hf/search", {"q": "x"}, {})
+            for repo in ("o/n", "o/bad", "o/down", "o/fail", "o/.n", "", "org", "-o/n", "o/..", "./n", "/n",
+                         "o/n/x", "o/n?x", "o/n é", "o/" + "n" * 119, "o/" + "n" * 118, None, 5, [], {}, ["a"],
+                         True):
+                call("/api/hf/files", {"repo": repo})
+            call("/api/hf/files", "")
+            for repo in ("o/n", "o/n", "o/m", "o/f", "o/arr", "o/tagnum", "o/badmeta", "o/nullmeta",
+                         "q/long", "q/tags", "q/imgs", "q/cdn", "q/space", "q/fm", "x", "5", None, 5, []):
+                call("/api/hf/card", {"repo": repo})
+            call("/api/hf/card", "{}")
+            # A cached card older than 14 days is fetched again.
+            l.execute("update hf_card_cache set fetched_at = datetime('now', '-15 days') where repo = 'o/m'")
+            l.execute("update hf_card_cache set fetched_at = datetime('now', '-13 days') where repo = 'o/f'")
+            call("/api/hf/card", {"repo": "o/m"})
+            call("/api/hf/card", {"repo": "o/f"})
+            steps.append(tables(l, ("cards", "select repo, card_json, fetched_at from hf_card_cache "
+                                             "order by repo")))
+            for body in ({}, {"sort": "newest"}, {"sort": "likes"}, {"sort": "downloads"},
+                         {"sort": "bogus", "author": "TheBloke"}, {"sort": 5}, {"author": ""},
+                         {"author": "a b"}, {"author": "a" * 61}, {"author": "x.y_z-1"}, {"author": "fail"},
+                         {"author": []}, {"author": {}}, {"author": 5}, "", "[1]"):
+                call("/api/hf/discover", body)
+            steps.append(l.call("PUT", "/api/settings", {"hf_trusted_authors": "ÉCOLE, BARTOWSKI ,,other"},
+                                bearer))
+            call("/api/hf/discover", {"sort": "likes"})
+            call("/api/hf/discover", {})
+            steps.append({"curl_argv": curl.argv()})
+            return steps
+        self.run_both(scenario)
+
+    def test_curl_output_scan_time_and_size_bound(self):
+        """SAFETY DEVIATION: v0.9.7 `hf_get` finds the status line by calling
+        `substr(i, 1)` on every character of curl's output, which is
+        quadratic (measured: 16 KiB 0.1 s, 64 KiB 1.7 s, 128 KiB 6.8 s,
+        1 MiB not answered within 300 s) and buffers without limit. Rust
+        scans once and stops at 64 MiB. At 128 KiB both answer the same
+        body; the oracle needs seconds, Rust milliseconds. The 64 MiB cap is
+        asserted for Rust only: the oracle would need weeks for that input."""
+        def scenario(l, extra):
+            curl = FakeCurl(l)
+            l.start(PATH=curl.path)
+            pad = " " * (128 << 10)
+            curl.routes([{"match": "search=huge", "pad": 65, "body": "[]", "status": 200},
+                         {"match": "search=", "stdout": pad + '[{"id":"o/n"}]\n200'}])
+            started = time.monotonic()
+            step = l.call("POST", "/api/hf/search", {"q": "wide"}, timeout=120)
+            extra["elapsed"] = time.monotonic() - started
+            argv = curl.argv()
+            if l.engine == "rust":
+                extra["huge"] = l.call("POST", "/api/hf/search", {"q": "huge"}, timeout=120)
+            return [step, {"curl_argv": argv}]
+        _, extras = self.run_both(scenario)
+        print(json.dumps({"scan_seconds": {k: round(v["elapsed"], 3) for k, v in extras.items()}}), flush=True)
+        self.assertGreater(extras["hemlock"]["elapsed"], 2.0)
+        self.assertLess(extras["rust"]["elapsed"], 1.5)
+        self.assertEqual((extras["rust"]["huge"]["status"], extras["rust"]["huge"]["body"]),
+                         (502, {"error": "HF unreachable: curl output exceeds 64 MiB"}))
+
+
+class PullHf(Differential):
+    def test_validation_aliases_and_agent_replies(self):
+        def scenario(l, _):
+            curl = FakeCurl(l)
+            l.start(WITCHGRID_SHARED_SECRET=SECRET, PATH=curl.path)
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            target = l.fake("target")
+            dead = available_port()
+            l.names[dead] = "dead"
+            steps = [l.call("POST", "/register", register_body("target", target.url), bearer),
+                     l.call("POST", "/register", register_body("dead", f"http://127.0.0.1:{dead}"), bearer),
+                     l.call("POST", "/register", register_body("nourl", None), bearer),
+                     l.call("POST", "/register", register_body("old", target.url), bearer)]
+            l.execute("update nodes set last_seen_at = datetime('now', '-1 hour') where node_id = 'old'")
+            target.set("/models/pull", 202, {"transfer_id": "t1", "alias": "agent-side"})
+            ok = {"repo": "o/n", "file": "f.gguf", "target_node": "target"}
+            for body in (
+                ok,
+                {**ok, "file": "dir/Q4_K_M-00001-of-00003.gguf"},
+                {**ok, "file": "Q.GGUF", "alias": ""},
+                {**ok, "file": "A-00002-of-00003.gguf"},
+                {**ok, "file": "-00001-of-2.gguf"},
+                {**ok, "alias": "Custom.Alias_1"},
+                {**ok, "alias": None},
+                {**ok, "target_node": "old"},
+                {**ok, "extra": True, "source": "ignored"},
+                {"file": "f.gguf", "target_node": "target"}, {"repo": "o/n", "target_node": "target"},
+                {"repo": "o/n", "file": "f.gguf"}, {**ok, "repo": None},
+                {**ok, "repo": "o"}, {**ok, "repo": "o/.."}, {**ok, "repo": []}, {**ok, "repo": 5},
+                {**ok, "file": "../f.gguf"}, {**ok, "file": "-f.gguf"}, {**ok, "file": "a b.gguf"},
+                {**ok, "file": ""}, {**ok, "file": "f" * 257}, {**ok, "file": []}, {**ok, "file": {}},
+                {**ok, "file": "x/.gguf"}, {**ok, "alias": "a/b"}, {**ok, "alias": "a..b"},
+                {**ok, "alias": "-a"}, {**ok, "alias": "a" * 129}, {**ok, "alias": []}, {**ok, "alias": 5},
+                {**ok, "target_node": "ghost"}, {**ok, "target_node": 5}, {**ok, "target_node": True},
+                {**ok, "target_node": []}, {**ok, "target_node": "nourl"},
+                "", "nope", "[1]", "null", "5",
+            ):
+                steps.append(l.call("POST", "/models/pull_hf", body, bearer))
+            steps.append(transport_error(l.call("POST", "/models/pull_hf", {**ok, "target_node": "dead"}, bearer),
+                                         "target agent unreachable: "))
+            for status, reply in ((409, "busy"), (500, {"error": "disk full"}), (204, ""), (200, "not json"),
+                                  (200, [1, 2]), (200, []), (201, {"alias": "x", "target_node": "y", "k": 1}),
+                                  (200, "5"), (200, "null"), (200, '"s"')):
+                target.set("/models/pull", status, reply)
+                steps.append(l.call("POST", "/models/pull_hf", ok, bearer))
+            steps.append(l.call("POST", "/models/pull_hf", ok))
+            steps.append(agent_logs(l, target))
+            steps.append({"curl_argv": curl.argv()})
             return steps
         self.run_both(scenario)
 
