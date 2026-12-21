@@ -419,11 +419,18 @@ fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
         if size == 0 {
             return Ok(Some(out));
         }
-        if data.len() < size + 2 {
+        // `size + 2` wraps for a size near usize::MAX (release builds have
+        // no overflow checks) and the slice below then panics; no chunk
+        // can be larger than the whole response cap anyway.
+        let end = size
+            .checked_add(2)
+            .filter(|_| size <= MAX_RESPONSE_BYTES)
+            .ok_or("chunk too large")?;
+        if data.len() < end {
             return Ok(None);
         }
         out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        data = &data[end..];
     }
 }
 
@@ -707,6 +714,34 @@ impl Upstream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_chunk_sizes_are_refused_not_wrapped() {
+        // Review r31 L-chunk: `ffffffffffffffff + 2` wrapped to 1.
+        assert_eq!(
+            decode_chunked(b"ffffffffffffffff\r\nx").unwrap_err(),
+            "chunk too large"
+        );
+        assert_eq!(
+            decode_chunked(b"fffffffffffffffe\r\nxyz\r\n0\r\n\r\n").unwrap_err(),
+            "chunk too large"
+        );
+        let over = format!("{:x}\r\n", MAX_RESPONSE_BYTES + 1);
+        assert_eq!(
+            decode_chunked(over.as_bytes()).unwrap_err(),
+            "chunk too large"
+        );
+        // A complete response through `parse_response` gets the error too.
+        let response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nx";
+        assert!(parse_response(response, "GET", true).is_err());
+        // Ordinary chunks still decode.
+        assert_eq!(
+            decode_chunked(b"3\r\nabc\r\n0\r\n\r\n").unwrap(),
+            Some(b"abc".to_vec())
+        );
+        assert_eq!(decode_chunked(b"3\r\nab").unwrap(), None);
+    }
 
     #[test]
     fn upstream_framing_from_headers() {
