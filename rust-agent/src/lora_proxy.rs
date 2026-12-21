@@ -40,6 +40,22 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(1800);
 const MAX_HEADER_BYTES: usize = 65536;
 const MAX_BODY_BYTES: usize = 67_108_864;
+/// Chunk extensions plus trailer lines (with their CRLFs) per request.
+/// Nothing on a member port uses either; 64 KiB matches the head cap.
+const MAX_CHUNK_META_BYTES: usize = 65536;
+/// Every byte read for one request: head, body and chunk framing. The body
+/// keeps the proxy's 64 MiB cap (the same one Content-Length gets, sized
+/// for base64 media in generation bodies); framing gets 1/8 of that on top,
+/// which 4 KiB chunks need only 0.2% of. With `Reader` dropping consumed
+/// bytes this bounds a connection's memory at about 2× the body cap.
+const MAX_REQUEST_BYTES: usize = MAX_HEADER_BYTES + MAX_BODY_BYTES + MAX_BODY_BYTES / 8;
+/// Reading one request, head to last chunk, must finish within this. The
+/// per-read `CLIENT_TIMEOUT` alone lets a client drip a byte a minute
+/// forever. 300 s still carries the 64 MiB body cap at ~250 KiB/s.
+#[cfg(not(test))]
+const REQUEST_DEADLINE: Duration = Duration::from_secs(300);
+#[cfg(test)]
+const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 const HOP_BY_HOP: [&[u8]; 10] = [
     b"connection",
     b"keep-alive",
@@ -253,22 +269,34 @@ struct Reader<'a> {
     buf: Vec<u8>,
     pos: usize,
     eof: bool,
+    /// Bytes read from the client for this request so far.
+    total: usize,
 }
 
 impl Reader<'_> {
-    async fn fill(&mut self) -> bool {
+    /// Read more. Ok(false): the client closed or went quiet. Consumed
+    /// bytes are dropped first, so `buf` holds only what is still unread.
+    async fn fill(&mut self) -> Result<bool, String> {
         if self.eof {
-            return false;
+            return Ok(false);
+        }
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
         }
         let mut chunk = vec![0; READ_CHUNK];
         match timeout(CLIENT_TIMEOUT, self.stream.read(&mut chunk)).await {
             Ok(Ok(n)) if n > 0 => {
+                self.total += n;
+                if self.total > MAX_REQUEST_BYTES {
+                    return Err("request too large".to_owned());
+                }
                 self.buf.extend_from_slice(&chunk[..n]);
-                true
+                Ok(true)
             }
             _ => {
                 self.eof = true;
-                false
+                Ok(false)
             }
         }
     }
@@ -283,19 +311,19 @@ impl Reader<'_> {
             if self.buf.len() - self.pos > MAX_HEADER_BYTES {
                 return Err("line too long".to_owned());
             }
-            if !self.fill().await {
+            if !self.fill().await? {
                 return Ok(None);
             }
         }
     }
 
-    async fn need(&mut self, n: usize) -> bool {
+    async fn need(&mut self, n: usize) -> Result<bool, String> {
         while self.buf.len() - self.pos < n {
-            if !self.fill().await {
-                return false;
+            if !self.fill().await? {
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -349,12 +377,13 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String>
         buf: Vec::with_capacity(16384),
         pos: 0,
         eof: false,
+        total: 0,
     };
     let head_end = loop {
         if let Some(at) = find(&rd.buf, b"\r\n\r\n") {
             break at;
         }
-        if rd.buf.len() > MAX_HEADER_BYTES || !rd.fill().await {
+        if rd.buf.len() > MAX_HEADER_BYTES || !rd.fill().await? {
             return Ok(None);
         }
     };
@@ -405,25 +434,42 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String>
     }
     if chunked {
         request.has_body = true;
+        // Chunk extensions and trailers are read and dropped; they count
+        // against MAX_CHUNK_META_BYTES so neither can grow without bound.
+        let mut meta = 0usize;
+        let mut add_meta = |n: usize| {
+            meta = meta.saturating_add(n);
+            if meta > MAX_CHUNK_META_BYTES {
+                Err("chunk extensions or trailers too large".to_owned())
+            } else {
+                Ok(())
+            }
+        };
         loop {
             let Some(size_line) = rd.line().await? else {
                 return Ok(None);
             };
-            let digits = size_line.split(|&b| b == b';').next().unwrap_or_default();
+            let mut parts = size_line.splitn(2, |&b| b == b';');
+            let digits = parts.next().unwrap_or_default();
+            add_meta(parts.next().map_or(0, <[u8]>::len))?;
             let size = parse_hex(trim(digits))?;
             if size == 0 {
                 // Trailers until the blank line.
-                while let Some(trailer) = rd.line().await? {
+                loop {
+                    let Some(trailer) = rd.line().await? else {
+                        return Ok(None);
+                    };
                     if trailer.is_empty() {
                         break;
                     }
+                    add_meta(trailer.len() + 2)?;
                 }
                 break;
             }
             if request.body.len().saturating_add(size) > MAX_BODY_BYTES {
                 return Err("body too large".to_owned());
             }
-            if !rd.need(size + 2).await {
+            if !rd.need(size + 2).await? {
                 return Ok(None);
             }
             request
@@ -439,7 +485,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String>
         request.has_body = true;
         if n > 0 {
             let n = n as usize;
-            if !rd.need(n).await {
+            if !rd.need(n).await? {
                 return Ok(None);
             }
             request.body.extend_from_slice(&rd.buf[rd.pos..rd.pos + n]);
@@ -596,10 +642,12 @@ fn split_crlf(bytes: &[u8]) -> Vec<&[u8]> {
 }
 
 async fn handle_one(mut client: TcpStream, member: &Arc<Member>) -> io::Result<()> {
-    let request = match read_request(&mut client).await {
-        Ok(Some(request)) => request,
-        Ok(None) => return Ok(()),
-        Err(error) => {
+    // A request that is not fully read by the deadline is dropped: the
+    // connection closes without a response.
+    let request = match timeout(REQUEST_DEADLINE, read_request(&mut client)).await {
+        Err(_) | Ok(Ok(None)) => return Ok(()),
+        Ok(Ok(Some(request))) => request,
+        Ok(Err(error)) => {
             let _ = simple_response(&mut client, 400, "Bad Request", &error_body(&error)).await;
             return Ok(());
         }

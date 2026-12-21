@@ -491,3 +491,79 @@ async fn percent_encoded_paths_are_refused_before_the_upstream() {
     assert!(seen[0].0.starts_with("POST /tokenize%zz+x?q=%2D HTTP/1.1"));
     r.task.abort();
 }
+
+/// Review r31 M2: the chunked reader is bounded in body, extension and
+/// trailer bytes, and the whole request has a read deadline.
+#[tokio::test]
+async fn chunked_bodies_extensions_trailers_and_slow_clients_are_bounded() {
+    let r = running(MEMBER).await;
+    let chunked = b"POST /tokenize HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    // An oversized chunked body: 65 chunks of 1 MiB → the proxy's 400.
+    let mut client = TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+    client.write_all(chunked).await.unwrap();
+    let data = vec![b'x'; 1 << 20];
+    for _ in 0..65 {
+        let frame = [b"100000\r\n".as_slice(), &data, b"\r\n"].concat();
+        if client.write_all(&frame).await.is_err() {
+            break;
+        }
+    }
+    let mut got = Vec::new();
+    let _ = client.read_to_end(&mut got).await;
+    assert!(got.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+    assert_eq!(body_of(&got), r#"{"error":"body too large"}"#);
+
+    // Huge trailer section, made of short lines.
+    let trailer = b"a: b\r\n".repeat(MAX_CHUNK_META_BYTES / 6 + 1);
+    let request = [chunked.as_slice(), b"1\r\nX\r\n0\r\n", &trailer, b"\r\n"].concat();
+    let got = send(r.port, &request).await;
+    assert!(got.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+    assert_eq!(
+        body_of(&got),
+        r#"{"error":"chunk extensions or trailers too large"}"#
+    );
+    // Repeated big chunk extensions.
+    let ext = vec![b'e'; 60000];
+    let mut request = chunked.to_vec();
+    for _ in 0..3 {
+        request.extend_from_slice(&[b"1;".as_slice(), &ext, b"\r\nX\r\n"].concat());
+    }
+    let got = send(r.port, &request).await;
+    assert_eq!(
+        body_of(&got),
+        r#"{"error":"chunk extensions or trailers too large"}"#
+    );
+    // Small extensions and trailers still pass, and none of the above did.
+    let request = [chunked.as_slice(), b"2;name=v\r\nok\r\n0\r\nX-T: 1\r\n\r\n"].concat();
+    assert_eq!(body_of(&send(r.port, &request).await), "ok");
+    {
+        let seen = r.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, b"ok");
+    }
+
+    // Slow drip: one byte well inside the per-read timeout, forever.
+    let mut client = TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+    client.write_all(chunked).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let mut got = Vec::new();
+    let closed = loop {
+        if client.write_all(b"1\r\nX\r\n").await.is_err() {
+            break true;
+        }
+        let mut byte = [0; 1];
+        match timeout(Duration::from_millis(200), client.read(&mut byte)).await {
+            Ok(Ok(0) | Err(_)) => break true,
+            Ok(Ok(n)) => got.extend_from_slice(&byte[..n]),
+            Err(_) => {}
+        }
+        if started.elapsed() > REQUEST_DEADLINE * 3 {
+            break false;
+        }
+    };
+    assert!(closed, "a dripping client was never cut off");
+    assert!(got.is_empty(), "no response for a timed-out request");
+    assert!(started.elapsed() >= REQUEST_DEADLINE);
+    assert_eq!(r.seen.lock().unwrap().len(), 1);
+    r.task.abort();
+}
