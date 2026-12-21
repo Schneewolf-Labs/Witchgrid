@@ -327,7 +327,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
-        # rusqlite links the system libsqlite3 (part of macOS).
+        # rusqlite builds its bundled SQLite (3.55.0) with the runner's C compiler.
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
           rustup override set "$RUST_TOOLCHAIN"
@@ -369,12 +369,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install build deps
-        # libsqlite3-dev + pkg-config: rusqlite links the SYSTEM libsqlite3
-        # (no bundled copy; see rust-agent/DEPENDENCIES.md). gcc builds the
-        # fake engines; shellcheck lints the packaging scripts.
+        # No SQLite package: rusqlite's `bundled` feature compiles SQLite
+        # 3.55.0 into the binary (see rust-agent/DEPENDENCIES.md). gcc builds
+        # it and the fake engines; shellcheck lints the packaging scripts.
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev pkg-config shellcheck
+          sudo apt-get install -y shellcheck
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
         run: |
@@ -468,7 +468,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
-        # rusqlite links the system libsqlite3 (part of macOS).
+        # rusqlite builds its bundled SQLite (3.55.0) with the runner's C compiler.
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
           rustup override set "$RUST_TOOLCHAIN"
@@ -503,12 +503,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install build deps
-        # libsqlite3-dev + pkg-config: rusqlite links the SYSTEM libsqlite3
-        # (no bundled copy; see rust-cp/DEPENDENCIES.md). shellcheck lints
-        # the packaging scripts.
+        # No SQLite package: rusqlite's `bundled` feature compiles SQLite
+        # 3.55.0 into the binary with gcc (see rust-cp/DEPENDENCIES.md).
+        # shellcheck lints the packaging scripts.
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev pkg-config shellcheck
+          sudo apt-get install -y shellcheck
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
         run: |
