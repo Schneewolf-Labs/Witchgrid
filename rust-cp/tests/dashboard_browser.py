@@ -1,36 +1,84 @@
 #!/usr/bin/python3
 """Real-browser dashboard run: headless Chrome against the v0.9.7 CP and the
-Rust CP, same fake agents, post-JavaScript DOM compared page by page.
+Rust CP, same fake agents; page loads, every user action, the 30 s polls,
+/events pushes and the real Pico stylesheet compared between the two.
 
 Every dashboard page loads htmx 2.0.4 and alpinejs 3.14.3 from unpkg.com
-(and Pico from cdn.jsdelivr.net). This suite never touches the network:
+and Pico 2 from cdn.jsdelivr.net. This suite never touches the network:
 Chrome resolves only 127.0.0.1 (`--host-resolver-rules`, everything else
 NOTFOUND); unpkg.com and cdn.jsdelivr.net are mapped to a loopback HTTPS
 server with a throwaway self-signed certificate (openssl CLI, temp dir;
 `--ignore-certificate-errors`) that serves the libraries from
 WITCHGRID_DASHBOARD_VENDOR_DIR:
 
-  <vendor>/htmx.org@2.0.4/dist/htmx.min.js           (unpkg.com/htmx.org@2.0.4)
-  <vendor>/alpinejs@3.14.3/dist/cdn.min.js           (unpkg.com/alpinejs@3.14.3/dist/cdn.min.js)
-  <vendor>/@picocss/pico@2/css/pico.min.css          (optional; empty CSS otherwise)
+  <vendor>/htmx.org@2.0.4/dist/htmx.min.js       (unpkg.com/htmx.org@2.0.4)
+  <vendor>/alpinejs@3.14.3/dist/cdn.min.js       (unpkg.com/alpinejs@3.14.3/dist/cdn.min.js)
+  <vendor>/@picocss/pico@2/css/pico.min.css      (cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css)
 
-Each library file must contain its exact version string. Without the
-variable the HTMX/Alpine comparison skips; the suite never downloads them.
-The verified files (sha256 of each, cross-checked against the npm registry
-tarball) are listed in rust-agent/PROGRESS.md under "vendored htmx/Alpine
-browser run". `test_pages_without_the_cdn_libraries_match` always runs:
-the stand-in answers 404, and the DOM after each page's own scripts and
-dashboard.js is compared (no htmx, no polling).
+Each file must contain its exact version string (Pico: 2.1.1, the release
+the pages' `@2` alias resolves to). Without the variable the browser tests
+skip; the suite never downloads them. The verified files (sha256 of each,
+cross-checked against the npm registry tarball) are listed in
+rust-agent/PROGRESS.md under "vendored htmx/Alpine browser run".
+`test_pages_without_the_cdn_libraries_match` always runs: the stand-in
+answers 404, and the DOM after each page's own scripts and dashboard.js is
+compared (no htmx, no polling). `test_action_inventory_matches_the_pages`
+always runs too (static).
 
 Chrome (/usr/bin/google-chrome, `--headless=new`, private
 `--user-data-dir`) is driven over CDP on `--remote-debugging-pipe` with the
-standard library only. For every page: navigate, let HTMX load and poll
-(the 3 s and 5 s fragments fire at least twice), then record the
-normalized DOM (ports, the lab root, timestamps and `<n>s ago` ages;
-htmx's transient classes dropped), the CP paths the page requested (set,
-plus whether each polled fragment was requested more than once), every
-request that left loopback (must be none) and JavaScript exceptions. The
-two CPs must produce identical records.
+standard library only. The tests:
+
+- Page loads (`test_pages_render_and_poll_the_same_on_both_cps`): for every
+  page, navigate, let HTMX load and poll (the 3 s and 5 s fragments fire at
+  least twice), then record the normalized DOM, the CP paths requested (set,
+  plus whether each fast-polled fragment was requested more than once),
+  every request that left loopback (must be none) and JavaScript
+  exceptions.
+- Actions (`test_every_dashboard_action_matches_on_both_cps`): both CPs
+  run against the same stateful fake agents (`DashAgent`: spawn, stop,
+  logs, settings, llama.cpp installs, kill, scan dirs, model delete and
+  pull, transfers), healthy fake workloads and a fake `curl` that answers
+  HuggingFace and hands loopback URLs to the real curl (the release's agent
+  fan-out shells out to it). Each scenario in `SCENARIOS` loads its page and
+  drives controls like a user: fill inputs and selects (input + change
+  events), click (confirm() dialogs accepted over CDP
+  Page.handleJavaScriptDialog, alerts recorded), press Escape, upload a
+  file (DOM.setFileInputFiles), download (Browser.setDownloadBehavior). No
+  route is called directly. Compared per scenario: the CP writes the page
+  made (method, path, body, in order, also checked against
+  `EXPECTED_WRITES`) and the set of CP reads; the requests each fake agent
+  and workload received; dialogs; downloaded files; CP state afterwards
+  (`STATE_PATHS` and the bench rows); the normalized DOM. The inventory
+  (`PAGE_ACTIONS`, `FRAGMENT_ACTIONS`) is hard-coded and must equal a scan
+  of dashboard/*.html and the release's fragment renderers (cp/dashboard.hml);
+  an instrumentation script records which handler attributes actually
+  received an event, and every inventoried action not in `EXCLUDED_ACTIONS`
+  (with its asserted reason) must have been exercised, on both CPs. Every
+  fetch() literal in the pages must have been requested.
+- Polling (`test_thirty_second_polls_refresh_the_same_on_both_cps`): 34 s
+  on /, /profiles, /deploy and /settings with a mid-page change only the
+  30 s refresh can show; each `every 30s` fragment is requested exactly once
+  after load, no /events frame arrives, the DOM changes (/settings polls
+  nothing and stays as loaded).
+- /events (`test_events_pushes_refresh_the_same_on_both_cps`): on every
+  page, a node registers, a service fails, recovers, stops and recovers; each is
+  exactly one `state` frame and raises the matching toast (the live panels
+  are not re-requested: the release's htmx.trigger(panel, 'load') is a
+  no-op under htmx 2.0.4, identical on both CPs).
+- Pico (`test_real_pico_stylesheet_applies_on_both_cps`): the stylesheet
+  answers 200 text/css and Pico-only custom properties are in effect.
+
+Normalized, and nothing else: CP, fake and workload ports (to their names),
+the lab root, `YYYY-MM-DD HH:MM:SS` timestamps, `<n>s ago` ages, displayed
+clock times and htmx's transient classes (all tests); in action records
+also bench run ids (random), the bench wall-clock total and testPrompt's
+measured `ms wall`. Not compared, because they repeat on timers whatever
+the CP does: GET /events, each page's 3 s/5 s polls and the catalog
+browser's 15 s reload (CP reads), GET /services and GET /models/transfers
+(agent reads by the /events producer and those polls); agent requests are
+compared as a multiset (concurrent fan-out has no order). The two CPs must
+produce identical records.
 
 Run (both oracles as for cp_parity.py; Linux only, loopback only):
   env -i HOME="$(mktemp -d)" PATH=/usr/bin:/bin LANG=C \\
@@ -38,6 +86,7 @@ Run (both oracles as for cp_parity.py; Linux only, loopback only):
     /usr/bin/python3 -I rust-cp/tests/dashboard_browser.py
 """
 
+import base64
 import contextlib
 import importlib.util
 import json
@@ -50,6 +99,7 @@ import sys
 import threading
 import time
 import unittest
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -75,10 +125,12 @@ VENDOR = {
     ("unpkg.com", "/htmx.org@2.0.4"): ("htmx.org@2.0.4/dist/htmx.min.js", "2.0.4", "application/javascript"),
     ("unpkg.com", "/alpinejs@3.14.3/dist/cdn.min.js"): ("alpinejs@3.14.3/dist/cdn.min.js", "3.14.3",
                                                         "application/javascript"),
+    # Every page links the major-version alias @2; the vendored file must be
+    # the 2.1.1 release it resolved to.
+    ("cdn.jsdelivr.net", "/npm/@picocss/pico@2/css/pico.min.css"): ("@picocss/pico@2/css/pico.min.css", "2.1.1",
+                                                                    "text/css"),
 }
-OPTIONAL = {
-    ("cdn.jsdelivr.net", "/npm/@picocss/pico@2/css/pico.min.css"): ("@picocss/pico@2/css/pico.min.css", "text/css"),
-}
+PICO_HREF = "https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css"
 PAGES = ("/", "/catalog", "/transfers", "/profiles", "/bench", "/utilities", "/deploy", "/settings")
 SETTLE_S = 11  # every page: two 5 s polls (and three 3 s polls) after load
 POLLED_FAST = re.compile(r'hx-get="([^"]+)"[^>]*hx-trigger="load, every [35]s"')
@@ -117,10 +169,6 @@ class CdnHandler(BaseHTTPRequestHandler):
         elif (host, path) in VENDOR:
             name, _, ctype = VENDOR[(host, path)]
             body = (server.vendor / name).read_bytes()
-        elif (host, path) in OPTIONAL:
-            name, ctype = OPTIONAL[(host, path)]
-            file = server.vendor / name
-            body = file.read_bytes() if file.is_file() else b""
         status = 200 if body is not None else 404
         body = body if body is not None else b"not vendored"
         self.send_response(status)
@@ -192,9 +240,25 @@ class Chrome:
         self.next_id = 0
         self.replies = {}
         self.events = []
+        # session → [{type, message}] of every JavaScript dialog opened there.
+        # Each one is accepted (confirm → OK) by the reader thread as it opens.
+        self.dialogs = {}
         self.cond = threading.Condition()
+        self.write_lock = threading.Lock()
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
+
+    def post(self, method, params=None, session=None):
+        """Send without waiting for the reply (the reply is still recorded)."""
+        with self.cond:
+            self.next_id += 1
+            ident = self.next_id
+        message = {"id": ident, "method": method, "params": params or {}}
+        if session:
+            message["sessionId"] = session
+        with self.write_lock:
+            os.write(self.to_chrome, json.dumps(message).encode() + b"\0")
+        return ident
 
     def read(self):
         buffer = b""
@@ -212,21 +276,21 @@ class Chrome:
             while b"\0" in buffer:
                 raw, buffer = buffer.split(b"\0", 1)
                 message = json.loads(raw)
+                dialog = message.get("method") == "Page.javascriptDialogOpening"
                 with self.cond:
                     if "id" in message:
                         self.replies[message["id"]] = message
                     else:
                         self.events.append(message)
+                    if dialog:
+                        self.dialogs.setdefault(message.get("sessionId"), []).append(
+                            {"type": message["params"]["type"], "message": message["params"]["message"]})
                     self.cond.notify_all()
+                if dialog:
+                    self.post("Page.handleJavaScriptDialog", {"accept": True}, message.get("sessionId"))
 
     def send(self, method, params=None, session=None, *, timeout=30):
-        with self.cond:
-            self.next_id += 1
-            ident = self.next_id
-        message = {"id": ident, "method": method, "params": params or {}}
-        if session:
-            message["sessionId"] = session
-        os.write(self.to_chrome, json.dumps(message).encode() + b"\0")
+        ident = self.post(method, params, session)
         expires = time.monotonic() + timeout
         with self.cond:
             while ident not in self.replies:
@@ -349,6 +413,1309 @@ def browse(engine, vendor, settle_s=SETTLE_S):
             cdn.close()
 
 
+# ── the action inventory ──────────────────────────────────────────────────
+#
+# Every event handler the dashboard pages carry, keyed as
+# (file, enclosing x-data, tag, attribute, handler, x-model). The enclosing
+# x-data is the element's own x-data if it has one, else the nearest
+# ancestor's; x-model only tells the two deploy selects that share
+# `@change="refreshPreview()"` apart. `scan_page_handlers` rebuilds this from
+# dashboard/*.html; the two must be equal, so a new handler fails the suite
+# until it is listed here and driven by a scenario below.
+PAGE_ACTIONS = {
+    "bench.html": [
+        ("benchPage()", "form", "@submit.prevent", "run()", None),
+        ("testPrompt()", "form", "@submit.prevent", "send()", None),
+        ("themeToggle()", "button", "@click", "toggle()", None),
+    ],
+    "catalog.html": [
+        ("catalogBrowser()", "button", "@click", "askDelete(m.alias, on.node_id, on.path)", None),
+        ("catalogBrowser()", "button", "@click", "cancelDelete()", None),
+        ("catalogBrowser()", "button", "@click", "confirmDelete()", None),
+        ("catalogBrowser()", "button", "@click", "distribute(m)", None),
+        ("catalogBrowser()", "button", "@click", "findQuants(m)", None),
+        ("catalogBrowser()", "button", "@click", "saveScanDirs()", None),
+        ("catalogBrowser()", "button", "@click", "spawnModel(m)", None),
+        ("catalogBrowser()", "details", "@toggle", "$event.target.open && loadModelCard(m)", None),
+        ("catalogBrowser()", "div", "@click.self", "cancelDelete()", None),
+        ("catalogBrowser()", "select", "@change", "loadScanDirs()", "sd.node"),
+        ("hfPull()", "button", "@click", "discover()", None),
+        ("hfPull()", "button", "@click", "loadFiles(r.id)", None),
+        ("hfPull()", "button", "@click", "pull(f)", None),
+        ("hfPull()", "form", "@submit.prevent", "search()", None),
+        ("themeToggle()", "button", "@click", "toggle()", None),
+        ("{ tab: 'catalog' }", "button", "@click", "tab='catalog'", None),
+        ("{ tab: 'catalog' }", "button", "@click", "tab='hf'", None),
+        ("{ tab: 'catalog' }", "button", "@click", "tab='missing'", None),
+        ("{ tab: 'catalog' }", "button", "@click", "tab='transfers'", None),
+        ("{ tab: 'catalog' }", "div", "@wg-find-quants.window", "tab='hf'", None),
+    ],
+    "deploy.html": [
+        ("deployFlow()", "button", "@click", "spawn()", None),
+        ("deployFlow()", "select", "@change", "onAliasChange()", "alias"),
+        ("deployFlow()", "select", "@change", "onNodeChange()", "node"),
+        ("deployFlow()", "select", "@change", "refreshPreview()", "device"),
+        ("deployFlow()", "select", "@change", "refreshPreview()", "profile"),
+        ("themeToggle()", "button", "@click", "toggle()", None),
+    ],
+    "index.html": [
+        ("connectModal()", "button", "@click", "close()", None),
+        ("connectModal()", "button", "@click", "copyText(b.code, $event.target)", None),
+        ("connectModal()", "div", "@click.self", "close()", None),
+        ("connectModal()", "div", "@keydown.escape.window", "close()", None),
+        ("healthBanner()", "button", "@click", "logs(d)", None),
+        ("healthBanner()", "button", "@click", "stop(d)", None),
+        ("nodeEditor()", "button", "@click", "activate(inst.tag)", None),
+        ("nodeEditor()", "button", "@click", "cancel()", None),
+        ("nodeEditor()", "button", "@click", "installNew()", None),
+        ("nodeEditor()", "button", "@click", "save()", None),
+        ("nodeEditor()", "div", "@click.self", "cancel()", None),
+        ("serviceLogModal()", "button", "@click", "close()", None),
+        ("serviceLogModal()", "button", "@click", "refresh()", None),
+        ("serviceLogModal()", "div", "@click.self", "close()", None),
+        ("spawnForm()", "form", "@submit.prevent", "submit()", None),
+        ("spawnForm()", "select", "@change", "onProfileChange()", "profileName"),
+        ("themeToggle()", "button", "@click", "toggle()", None),
+    ],
+    "profiles.html": [
+        ("aliasEditor()", "button", "@click", "remove(a.alias_name)", None),
+        ("aliasEditor()", "form", "@submit.prevent", "add()", None),
+        ("profileEditor()", "a", "@click.prevent", "useRawPath = false; default_model = ''", None),
+        ("profileEditor()", "a", "@click.prevent", "useRawPath = true", None),
+        ("profileEditor()", "button", "@click", "addIntent()", None),
+        ("profileEditor()", "button", "@click", "cancel()", None),
+        ("profileEditor()", "button", "@click", "removeIntent(i)", None),
+        ("profileEditor()", "button", "@click", "save()", None),
+        ("profileEditor()", "button", "@click", "toggleQuick(t)", None),
+        ("profileEditor()", "button", "onclick", "newProfile()", None),
+        ("profileEditor()", "button", "onclick", "newProfileWizard()", None),
+        ("profileEditor()", "div", "@click.self", "cancel()", None),
+        ("profileEditor()", "select", "@change", "onIntentKeyChange(i, $event.target.value)", None),
+        ("profileWizard()", "a", "@click.prevent", "useRaw=!useRaw", None),
+        ("profileWizard()", "button", "@click", "back()", None),
+        ("profileWizard()", "button", "@click", "cancel()", None),
+        ("profileWizard()", "button", "@click", "create()", None),
+        ("profileWizard()", "button", "@click", "next()", None),
+        ("profileWizard()", "button", "@click", "openAdvanced()", None),
+        ("profileWizard()", "button", "@click", "pickUseCase(uc)", None),
+        ("profileWizard()", "div", "@click.self", "cancel()", None),
+        ("themeToggle()", "button", "@click", "toggle()", None),
+    ],
+    "settings.html": [
+        ("settingsPage()", "button", "@click", "exportConfig()", None),
+        ("settingsPage()", "form", "@submit.prevent", "save()", None),
+        ("settingsPage()", "form", "@submit.prevent", "saveTrusted()", None),
+        ("settingsPage()", "input", "@change", "importConfig($event)", None),
+        ("themeToggle()", "button", "@click", "toggle()", None),
+    ],
+    "transfers.html": [
+        ("themeToggle()", "button", "@click", "toggle()", None),
+    ],
+}
+# `onclick` handlers inside the `/ui/*` fragments the CP renders, keyed as
+# (fragment, function). `scan_fragment_handlers` rebuilds this from the
+# release's renderers (cp/dashboard.hml, unchanged since v0.9.7). The two
+# inline copy controls are keyed by their select-id prefix.
+FRAGMENT_ACTIONS = {
+    ("/ui/nodes", "toggleAutoRestart"), ("/ui/nodes", "editNode"), ("/ui/nodes", "showConnect"),
+    ("/ui/nodes", "showServiceLog"), ("/ui/nodes", "stopService"), ("/ui/nodes", "adoptUnmanaged"),
+    ("/ui/nodes", "killUnmanaged"), ("/ui/services", "showServiceLog"), ("/ui/services", "stopService"),
+    ("/ui/profiles", "editProfile"), ("/ui/profiles", "deleteProfile"), ("/ui/catalog", "distribute:tgt"),
+    ("/ui/missing", "distribute:miss"),
+}
+# Handlers the suite does not drive, with the reason; each reason is
+# asserted (`test_action_inventory_matches_the_pages`).
+EXCLUDED_ACTIONS = {
+    ("/ui/catalog", "distribute:tgt"): "rendered only by GET /ui/catalog, which no dashboard page loads "
+                                       "(no hx-get=\"/ui/catalog\" in dashboard/*.html); the catalog page uses "
+                                       "its own Alpine catalogBrowser() copy control instead",
+}
+EVENT_ATTR = re.compile(r"^(@|x-on:|on(click|change|submit|input|toggle)$)")
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+
+
+class HandlerScanner(HTMLParser):
+    def __init__(self, file):
+        super().__init__(convert_charrefs=True)
+        self.file, self.stack, self.found, self.hx = file, [], set(), []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        own = a.get("x-data")
+        enclosing = own if own is not None else next((x for _, x in reversed(self.stack) if x is not None), None)
+        for name, value in attrs:
+            if value and EVENT_ATTR.match(name):
+                self.found.add((self.file, enclosing, tag, name, value, a.get("x-model")))
+            if name.startswith("hx-"):
+                self.hx.append((name, value))
+        if tag not in VOID_TAGS:
+            self.stack.append((tag, own))
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index][0] == tag:
+                del self.stack[index:]
+                return
+
+
+def scan_pages():
+    """(handler keys, every hx-* attribute) over dashboard/*.html."""
+    found, hx = set(), {}
+    for page in sorted((cpp.CRATE.parent / "dashboard").glob("*.html")):
+        scanner = HandlerScanner(page.name)
+        scanner.feed(page.read_text())
+        found |= scanner.found
+        hx[page.name] = scanner.hx
+    return found, hx
+
+
+def scan_fragment_handlers():
+    """(fragment, function) for every onclick= the release's renderers emit."""
+    source = (cpp.CRATE.parent / "cp/dashboard.hml").read_text()
+    variables = dict(re.findall(r'let (\w+_js)\s*=\s*"((?:event\.\w+\(\);)*\w+)\(', source))
+    found = set()
+    for match in re.finditer(r'onclick=\\"', source):
+        render = re.findall(r"\bfn render_(\w+)\(", source[:match.start()])[-1]
+        rest = source[match.end():match.end() + 200]
+        variable = re.match(r'"\s*\+\s*(\w+_js)\b', rest)
+        code = variables[variable.group(1)] + "(" if variable else rest
+        code = re.sub(r"^(event\.\w+\(\);)+", "", code)
+        copy = re.match(r'"\s*\+\s*"let s=document\.getElementById\(\'([a-z]+)-', rest)
+        name = f"distribute:{copy.group(1)}" if copy else re.match(r"(\w+)\(", code).group(1)
+        found.add((f"/ui/{render}", name))
+    return found
+
+
+def page_keys():
+    return {(file,) + key for file, keys in PAGE_ACTIONS.items() for key in keys}
+
+
+# The CP paths the pages fetch() (string literal prefixes); each must be
+# requested at least once by the interaction run.
+FETCH_LITERAL = re.compile(r"fetch\(\s*'([^']+)'")
+
+
+def fetch_literals():
+    found = set()
+    for file in sorted((cpp.CRATE.parent / "dashboard").glob("*.*")):
+        if file.suffix in (".html", ".js"):
+            found |= set(FETCH_LITERAL.findall(file.read_text()))
+    found |= set(FETCH_LITERAL.findall((cpp.CRATE.parent / "cp/dashboard.hml").read_text().replace("\\'", "'")))
+    return found
+
+
+# ── stateful fakes ────────────────────────────────────────────────────────
+
+# Full llama-server timings: without predicted_ms the bench recorder falls
+# back to the wall-clock duration, which for a sub-millisecond fake is 0 or
+# 1 ms depending on clock granularity (cp_parity.py Bench covers that path).
+COMPLETION = (b'{"content":"thunder rolls over hills","tokens_predicted":8,'
+              b'"timings":{"prompt_ms":12.5,"predicted_ms":189.3,"predicted_per_second":42.25}}')
+
+
+class DashAgent:
+    """A stateful fake agent for every agent route the dashboard reaches:
+    GET/POST /services, /services/stop, /services/log/{id}, PUT /settings,
+    /llama_cpp/{installed,flavor,install,activate}, /unmanaged/kill,
+    GET/POST /scan-dirs, /models/delete, /models/pull, /models/transfers,
+    /capabilities, /port_check. Every request is recorded (Fake.log)."""
+
+    def __init__(self, l, name):
+        self.fake = l.fake(name)
+        self.name = name
+        self.lock = threading.Lock()
+        self.services, self.transfers, self.count = [], [], 0
+        self.scan_extra = ["/mnt/extra"]
+        self.installs = [{"tag": "b4000", "path": "/opt/llama/b4000", "is_current": True, "has_binary": True},
+                         {"tag": "b3900", "path": "/opt/llama/b3900", "is_current": False, "has_binary": True}]
+        self.capabilities = {"llama-server": {
+            "ctx-size": {"short": "-c", "longs": ["--ctx-size"], "value": "N", "description": "context size"},
+            "flash-attn": {"short": "-fa", "longs": ["--flash-attn"], "value": "[on|off|auto]",
+                           "description": "flash attention"},
+            "gpu-layers": {"short": "-ngl", "longs": ["--gpu-layers"], "value": "N", "description": "offload"}}}
+        f = self.fake
+        f.answer("/services", lambda _: (200, self.locked(lambda: self.services)), method="GET")
+        f.answer("/services", self.spawn, method="POST")
+        f.answer("/services/stop", self.stop, method="POST")
+        f.answer("/settings", lambda body: (200, {"auto_restart": json.loads(body).get("auto_restart")}), method="PUT")
+        f.answer("/llama_cpp/installed", lambda _: (200, self.locked(lambda: {
+            "installed": self.installs, "current_path": next(i["path"] for i in self.installs if i["is_current"])})))
+        f.set("/llama_cpp/flavor", 200, {"flavor": "ubuntu-x64"})
+        f.answer("/llama_cpp/install", self.install)
+        f.answer("/llama_cpp/activate", self.activate)
+        f.answer("/unmanaged/kill", lambda body: (200, {"ok": True, "pid": json.loads(body).get("pid"),
+                                                       "signal": "TERM"}))
+        f.answer("/scan-dirs", lambda _: (200, self.locked(lambda: {"canonical": "/models",
+                                                                    "extra": self.scan_extra})), method="GET")
+        f.answer("/scan-dirs", self.save_scan_dirs, method="POST")
+        f.answer("/models/delete", lambda body: (200, {"deleted": True, "path": json.loads(body).get("path")}))
+        f.answer("/models/pull", self.pull)
+        f.answer("/models/transfers", lambda _: (200, self.locked(lambda: self.transfers)))
+        f.answer("/capabilities", lambda _: (200, self.locked(lambda: self.capabilities)))
+        f.answer("/port_check", cpp.port_check)
+
+    @property
+    def url(self):
+        return self.fake.url
+
+    def locked(self, read):
+        with self.lock:
+            return json.loads(json.dumps(read()))
+
+    def listed(self, entry):
+        with self.lock:
+            self.services.append(entry)
+        self.fake.set(f"/services/log/{entry['id']}", 200, f"[{entry['id']}] loading model\n[{entry['id']}] ready\n")
+
+    def update(self, sid, **fields):
+        with self.lock:
+            next(s for s in self.services if s["id"] == sid).update(fields)
+
+    def spawn(self, text):
+        body = json.loads(text)
+        with self.lock:
+            self.count += 1
+            sid = f"{self.name}-{body['profile_name']}-{self.count}"
+            entry = {"id": sid, "profile": body["profile_name"], "port": body["port"], "alive": True,
+                     "state": "running", "pid": 7000 + self.count, "gpus": body.get("gpus") or [],
+                     "model_path": body.get("model"), "started_at": "2026-12-20 11:00:00",
+                     "profile_version": body["profile"].get("__version")}
+            self.services.append(entry)
+        return 200, {"id": sid, "port": body["port"], "state": "starting"}
+
+    def stop(self, text):
+        wanted = json.loads(text).get("id")
+        with self.lock:
+            for entry in self.services:
+                if entry["id"] == wanted:
+                    self.services.remove(entry)
+                    return 200, {"found": True, "gone": True, "id": wanted, "signal": "TERM"}
+        return 404, {"error": "not found"}
+
+    def install(self, text):
+        tag = json.loads(text).get("tag")
+        with self.lock:
+            self.installs.append({"tag": tag, "path": f"/opt/llama/{tag}", "is_current": False, "has_binary": False})
+        return 202, {"install_id": f"{self.name}-install-{tag}", "status": "queued"}
+
+    def activate(self, text):
+        tag = json.loads(text).get("tag")
+        with self.lock:
+            for entry in self.installs:
+                entry["is_current"] = entry["tag"] == tag
+        return 200, {"current_path": f"/opt/llama/{tag}/llama-server"}
+
+    def save_scan_dirs(self, text):
+        with self.lock:
+            self.scan_extra = json.loads(text).get("extra") or []
+            return 200, {"canonical": "/models", "extra": self.scan_extra, "count": 2 + len(self.scan_extra)}
+
+    def pull(self, text):
+        body = json.loads(text)
+        with self.lock:
+            self.count += 1
+            tid = f"{self.name}-t{self.count}"
+            self.transfers.append({"id": tid, "alias": body.get("alias"), "status": "downloading",
+                                   "bytes_downloaded": 1048576, "bytes_total": 4194304,
+                                   "source_kind": (body.get("source") or {}).get("kind", "other"),
+                                   "started_at": "2026-12-20 11:00:00"})
+        return 202, {"transfer_id": tid, "alias": body.get("alias"), "status": "queued"}
+
+
+def ready_workload(l, name):
+    w = cpp.workload(l, name)
+    w.ready_in(0)
+    w.act = cpp.json_act(200, COMPLETION)
+    return w
+
+
+MAHOU_SOURCE = "https://huggingface.co/flammen/Mahou-GGUF/resolve/main/mahou.gguf"
+HF_ROUTES = [
+    {"match": "/api/models/bartowski/Mahou-GGUF/tree/main", "status": 200, "body": json.dumps([
+        {"type": "file", "path": "Mahou-Q4_K_M.gguf", "size": 7340032000},
+        {"type": "file", "path": "Mahou-Q8_0.gguf", "size": 13002342400},
+        {"type": "file", "path": "README.md", "size": 120}])},
+    {"match": "/api/models/bartowski/Mahou-GGUF", "status": 200, "body": json.dumps(
+        {"id": "bartowski/Mahou-GGUF", "downloads": 12345, "likes": 67, "pipeline_tag": "text-generation",
+         "tags": ["gguf", "license:apache-2.0", "mistral"]})},
+    {"match": "huggingface.co/bartowski/Mahou-GGUF/raw/main/README.md", "status": 200,
+     "body": "---\nlicense: apache-2.0\n---\n# Mahou\n\nMahou is a conversational roleplay model, quantized to GGUF "
+             "for llama.cpp servers.\n"},
+    {"match": "/api/models/flammen/Mahou-GGUF", "status": 200, "body": json.dumps(
+        {"id": "flammen/Mahou-GGUF", "downloads": 321, "likes": 9, "tags": ["gguf"]})},
+    {"match": "huggingface.co/flammen/Mahou-GGUF/raw/main/README.md", "status": 200,
+     "body": "# Mahou GGUF\n\nThe original Mahou release, converted by the lab for its own inference fleet.\n"},
+    {"match": "search=", "status": 200, "body": json.dumps([
+        {"id": "bartowski/Mahou-GGUF", "downloads": 12345, "likes": 67},
+        {"id": "someone/Mahou-1.5-GGUF", "downloads": 7, "likes": 1}])},
+    {"match": "filter=gguf&sort=", "status": 200, "body": json.dumps([
+        {"id": "bartowski/Phoenix-GGUF", "downloads": 99, "likes": 3},
+        {"id": "unsloth/Other-GGUF", "downloads": 5, "likes": 2}])},
+]
+PHOENIX_PROFILE = {"binary": "llama-server", "intent": {"context": 4096, "gpu_layers": 99}, "extra_flags": [],
+                   "context": 4096, "kv_type": "f16", "model_alias": "phoenix"}
+
+
+def gpu_register(gpu, *, free0=12000, temp=61, llama_vram=2048):
+    return cpp.register_body(
+        "gpu", gpu.url, role="gpu", agent_version="0.9.7", auto_restart=True,
+        runtime={"llama_server": {"version": "b4000", "build_hash": "abc123"}},
+        hardware={"gpus": [{"index": 0, "name": "RTX A", "total_mb": 24576, "free_mb": free0, "temp_c": temp,
+                            "util_pct": 40},
+                           {"index": 1, "name": "RTX B", "total_mb": 16384, "free_mb": 16000, "temp_c": 45}],
+                  "cpu_cores": 16, "cpu_temp_c": 50, "ram_total_mb": 64000, "ram_free_mb": 32000,
+                  "disks": [{"path": "/models", "role": "canonical", "total_mb": 100000, "free_mb": 60000}]},
+        models=[cpp.catalog_entry("mahou", "/m/mahou.gguf", 7340, general_name="Mahou 1.5 Q4_K_M",
+                                  source_url=MAHOU_SOURCE, claimed_context=32768),
+                cpp.catalog_entry("phoenix", "/m/phoenix.gguf", 4100)],
+        unmanaged_processes=[
+            {"pid": 4242, "process_name": "llama-server", "vram_mb": llama_vram, "gpu_index": 0, "ports": [9999],
+             "cmdline": "/opt/llama/llama-server -m /m/stray.Q4_K_M.gguf -c 8192 -ngl 99 -fa on -np 1 --port 9999",
+             "owner_uid": 1000, "owner_name": "nb"},
+            {"pid": 4343, "process_name": "python", "vram_mb": 512, "gpu_index": 1, "ports": [7860],
+             "cmdline": "python app.py", "owner_uid": 1000, "owner_name": "nb"}],
+        service_vram=[{"id": "gpu-chat", "profile": "chat-mahou", "port": 0, "state": "running",
+                       "vram_mb": {"0": 9000}, "vram_total_mb": 9000, "uptime_s": 500, "gpus": [0]}],
+        gpu_usage=[{"index": 0, "used_mb": 12576}, {"index": 1, "used_mb": 384}])
+
+
+def cpu_register(cpu):
+    return cpp.register_body(
+        "cpu", cpu.url, agent_version="0.9.7", auto_restart=False,
+        hardware={"cpu_cores": 8, "ram_total_mb": 32000, "ram_free_mb": 20000},
+        models=[cpp.catalog_entry("mahou", "/data/mahou.gguf", 7340, general_name="Mahou 1.5 Q4_K_M",
+                                  source_url=MAHOU_SOURCE)])
+
+
+class Fleet:
+    """Two stateful agents (`gpu` with two cards, `cpu`), healthy workloads
+    for every service a scenario starts, the HF fake (`LoopbackCurl`) and
+    the profiles and alias the actions edit."""
+
+    def __init__(self, l):
+        self.l = l
+        self.curl = cpp.LoopbackCurl(l)
+        l.start(WITCHGRID_STALE_NODE_SECONDS="900", PATH=self.curl.path)
+        self.curl.routes(HF_ROUTES)
+        self.gpu, self.cpu = DashAgent(l, "gpu-agent"), DashAgent(l, "cpu-agent")
+        self.work = {name: ready_workload(l, f"w-{name}") for name in
+                     ("chat", "embed", "quick", "deploy", "catalog", "bench")}
+        for body in (gpu_register(self.gpu), cpu_register(self.cpu)):
+            self.check(l.call("POST", "/register", body))
+        cpp.order_registrations(l, "gpu", "cpu")
+        self.gpu.listed({"id": "gpu-chat", "profile": "chat-mahou", "port": self.work["chat"].port, "alive": True,
+                         "state": "running", "pid": 901, "gpus": [0], "model_path": "/m/mahou.gguf",
+                         "started_at": "2026-12-20 10:00:00", "profile_version": 1, "restart_count": 0})
+        self.gpu.listed({"id": "gpu-designer", "profile": "designer-cpu", "port": 18081, "alive": False,
+                         "state": "failed", "pid": None, "gpus": [], "model_path": "/m/phoenix.gguf",
+                         "started_at": "2026-12-20 10:00:00", "exit_code": 1, "restart_count": 5})
+        self.gpu.listed({"id": "gpu-embed", "profile": "embed-nomic", "port": self.work["embed"].port,
+                         "alive": True, "state": "running", "pid": 903, "gpus": [1], "model_path": "/m/nomic.gguf",
+                         "started_at": "2026-12-20 10:00:00", "profile_version": 1})
+        for name, port in (("quick-a", "quick"), ("deploy-b", "deploy"), ("catalog-c", "catalog"),
+                           ("bench-d", "bench")):
+            self.profile(name, dict(PHOENIX_PROFILE, default_port=self.work[port].port))
+        self.profile("editme", dict(PHOENIX_PROFILE, default_port=18310))
+        self.profile("doomed", dict(PHOENIX_PROFILE, default_port=18311))
+        self.check(l.call("PUT", "/api/profile-aliases", {"alias_name": "old-alias", "target_profile": "chat-mahou"}))
+
+    def profile(self, name, profile):
+        self.check(self.l.call("POST", "/api/profiles", {"name": name, "profile": profile}))
+
+    @staticmethod
+    def check(step):
+        if step["status"] >= 300:
+            raise AssertionError(f"fleet setup failed: {step}")
+
+
+# ── a tab driven over CDP ─────────────────────────────────────────────────
+
+# Installed before any page script: a capture-phase listener that records,
+# in sessionStorage (it survives the reloads several actions cause), every
+# handler attribute an event reaches, walking up as the event bubbles (and
+# stopping at `.stop`, skipping `.self` unless the element is the target).
+# The suite's coverage check reads these records: an action counts as
+# exercised only if its handler attribute actually received the event.
+INSTRUMENT = r"""
+(() => {
+  const KEY = 'wg-exercised';
+  const save = (rec) => { try {
+    const all = JSON.parse(sessionStorage.getItem(KEY) || '[]'); all.push(rec);
+    sessionStorage.setItem(KEY, JSON.stringify(all)); } catch (e) {} };
+  const owner = (el) => { const c = el.closest('[x-data]'); return c ? c.getAttribute('x-data') : null; };
+  const fn = (code) => {
+    const c = code.replace(/^(event\.\w+\(\);)+/, '');
+    const copy = c.match(/^let s=document\.getElementById\('([a-z]+)-/);
+    if (copy) return 'distribute:' + copy[1];
+    const m = c.match(/^(\w+)\(/); return m ? m[1] : c; };
+  const note = (el, name, value) => {
+    const frag = el.closest('[hx-get]');
+    if (name === 'onclick' && frag) save({fragment: frag.getAttribute('hx-get'), fn: fn(value)});
+    else save({page: location.pathname, xdata: owner(el), tag: el.tagName.toLowerCase(), attr: name, value,
+               xmodel: el.getAttribute('x-model')}); };
+  const matches = (name, type) => !name.includes('.window') && (name === '@' + type ||
+    name.startsWith('@' + type + '.') || name === 'x-on:' + type || name === 'on' + type);
+  const walk = (event) => {
+    for (let el = event.target; el && el.nodeType === 1; el = el.parentElement) {
+      let stop = false;
+      for (const a of [...el.attributes]) {
+        if (!matches(a.name, event.type)) continue;
+        if (a.name.includes('.stop')) stop = true;
+        if (a.name.includes('.self') && el !== event.target) continue;
+        if (a.value) note(el, a.name, a.value);
+      }
+      if (stop || !event.bubbles) break;
+    }
+  };
+  for (const type of ['click', 'change', 'submit', 'toggle', 'input']) window.addEventListener(type, walk, true);
+  const windowScoped = (name) => document.querySelectorAll('*').forEach((el) => {
+    for (const a of [...el.attributes]) if (a.name === name) note(el, a.name, a.value); });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') windowScoped('@keydown.escape.window'); }, true);
+  window.addEventListener('wg-find-quants', () => windowScoped('@wg-find-quants.window'), true);
+})();
+"""
+# Find the n-th visible element matching `css` (optionally inside the n-th
+# visible `within` whose text contains `within_has`, and with exact `text`
+# or containing `has`), then act on it like a user: click (deferred, so a
+# confirm() it opens does not block the evaluation), or set a value and fire
+# input + change (a select only counts once the option exists).
+FIND = r"""
+(spec) => {
+  const visible = (e) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+  let scopes = [document];
+  if (spec.within) {
+    scopes = [...document.querySelectorAll(spec.within)].filter(visible)
+      .filter((e) => spec.within_has == null || e.textContent.includes(spec.within_has));
+    if (!scopes.length) return {ok: false, why: 'no visible ' + spec.within};
+    scopes = [scopes[spec.within_index || 0]];
+  }
+  let els = [...scopes[0].querySelectorAll(spec.css)].filter(visible);
+  if (spec.text != null) els = els.filter((e) => e.textContent.trim() === spec.text);
+  if (spec.has != null) els = els.filter((e) => e.textContent.includes(spec.has));
+  const el = els[spec.index || 0];
+  if (!el) return {ok: false, why: 'no visible ' + spec.css + ' (' + els.length + ' candidates)'};
+  if (el.disabled) return {ok: false, why: 'disabled'};
+  if (spec.op === 'click') {
+    el.scrollIntoView({block: 'center'});
+    setTimeout(() => el.click(), 0);
+  } else {
+    el.focus();
+    el.value = spec.value;
+    if (el.tagName === 'SELECT' && el.value !== spec.value) return {ok: false, why: 'no option ' + spec.value};
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+  }
+  return {ok: true};
+}
+"""
+LOAD_SETTLE_S = 3.0     # page load: htmx fragments, Alpine init, first /events snapshot and its refresh
+STEP_PAUSE_S = 0.6      # after every UI step
+ACTION_SETTLE_S = 4.5   # after the last step: > two 2 s /events ticks, so pushes the action caused land
+MAX_ACTION_S = 27       # every action ends before the pages' 30 s polls fire
+
+
+class Tab:
+    def __init__(self, chrome, l, downloads):
+        self.chrome, self.l = chrome, l
+        self.target = chrome.send("Target.createTarget", {"url": "about:blank"})["targetId"]
+        self.session = chrome.send("Target.attachToTarget", {"targetId": self.target, "flatten": True})["sessionId"]
+        for domain in ("Network", "Page", "Runtime", "DOM"):
+            self.send(f"{domain}.enable")
+        self.send("Page.addScriptToEvaluateOnNewDocument", {"source": INSTRUMENT})
+        downloads.mkdir(mode=0o700, exist_ok=True)
+        chrome.send("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(downloads)})
+
+    def send(self, method, params=None):
+        return self.chrome.send(method, params, self.session)
+
+    def goto(self, path, settle=LOAD_SETTLE_S):
+        self.send("Page.navigate", {"url": f"http://127.0.0.1:{self.l.port}{path}"})
+        time.sleep(settle)
+
+    def js(self, expression, *, attempts=20):
+        """Evaluate, retrying while a navigation replaces the context."""
+        for attempt in range(attempts):
+            try:
+                reply = self.send("Runtime.evaluate", {"expression": expression, "returnByValue": True,
+                                                       "awaitPromise": True})
+            except AssertionError as exc:
+                if "context" not in str(exc).lower() or attempt == attempts - 1:
+                    raise
+                time.sleep(0.25)
+                continue
+            if "exceptionDetails" in reply:
+                details = reply["exceptionDetails"]
+                text = details.get("exception", {}).get("description") or details.get("text")
+                if "context" in str(text).lower() and attempt < attempts - 1:
+                    time.sleep(0.25)
+                    continue
+                raise AssertionError(f"page script failed: {text}")
+            return reply["result"].get("value")
+        raise AssertionError("unreachable")
+
+    def act(self, spec, *, timeout=10, pause=STEP_PAUSE_S):
+        expires = time.monotonic() + timeout
+        while True:
+            result = self.js(f"({FIND})({json.dumps(spec)})")
+            if result and result.get("ok"):
+                time.sleep(pause)
+                return
+            if time.monotonic() > expires:
+                raise AssertionError(f"{spec}: {result}")
+            time.sleep(0.2)
+
+    def click(self, css, **spec):
+        self.act(dict(spec, css=css, op="click"))
+
+    def fill(self, css, value, **spec):
+        self.act(dict(spec, css=css, op="fill", value=str(value)))
+
+    def key(self, key, code, vk):
+        for kind in ("keyDown", "keyUp"):
+            self.send("Input.dispatchKeyEvent", {"type": kind, "key": key, "code": code,
+                                                 "windowsVirtualKeyCode": vk})
+        time.sleep(STEP_PAUSE_S)
+
+    def upload(self, css, path):
+        handle = self.send("Runtime.evaluate", {"expression": f"document.querySelector({json.dumps(css)})"})
+        self.send("DOM.setFileInputFiles", {"files": [str(path)], "objectId": handle["result"]["objectId"]})
+        time.sleep(STEP_PAUSE_S)
+
+    def dom(self):
+        return self.js("document.documentElement.outerHTML")
+
+    def exercised(self):
+        raw = self.js("(() => { const v = sessionStorage.getItem('wg-exercised') || '[]';"
+                      " sessionStorage.removeItem('wg-exercised'); return v; })()")
+        return json.loads(raw)
+
+    def drain(self):
+        return self.chrome.drain(self.session)
+
+    def dialogs(self):
+        with self.chrome.cond:
+            return self.chrome.dialogs.pop(self.session, [])
+
+    def close(self):
+        self.chrome.send("Target.closeTarget", {"targetId": self.target})
+
+
+def exercised_key(record):
+    if "fragment" in record:
+        return (record["fragment"], record["fn"])
+    file = Path(cpp.ASSET_FILES[record["page"]]).name
+    return (file, record["xdata"], record["tag"], record["attr"], record["value"], record["xmodel"])
+
+
+# ── normalization (each documented) ───────────────────────────────────────
+
+BENCH_ID_TEXT = re.compile(r"\b[0-9A-F]{16}\b")          # bench run ids (random)
+WALL_MS = re.compile(r">\d+</span>ms wall")               # testPrompt's measured round trip
+BENCH_TOTAL = re.compile(r"<code>\d+ ms</code>")          # bench total_ms_median (wall clock)
+
+
+def normalize_action_dom(l, dom):
+    text = normalize_dom(l, dom)
+    text = BENCH_ID_TEXT.sub("<bench-id>", text)
+    text = WALL_MS.sub("><n></span>ms wall", text)
+    return BENCH_TOTAL.sub("<code><n> ms</code>", text)
+
+
+def request_body(request):
+    raw = request.get("postData")
+    if raw is None and request.get("postDataEntries"):
+        raw = b"".join(base64.b64decode(e.get("bytes", "")) for e in request["postDataEntries"]).decode()
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {"<raw>": raw}
+
+
+def split_requests(l, events, page_background):
+    """CP requests in `events`: writes (non-GET, in order, with bodies) and
+    the set of GET paths, minus the page's periodic background reads (its
+    3 s/5 s polls and the catalog browser's 15 s reload) and /events."""
+    writes, reads, outside, exceptions, sse = [], set(), [], [], []
+    for event in events:
+        method = event.get("method")
+        params = event.get("params", {})
+        if method == "Network.requestWillBeSent":
+            request = params["request"]
+            parts = urlsplit(request["url"])
+            if parts.scheme in ("data", "about", "blob") or parts.hostname in ("unpkg.com", "cdn.jsdelivr.net"):
+                continue
+            if parts.hostname != "127.0.0.1" or parts.port != l.port:
+                outside.append(request["url"])
+                continue
+            path = parts.path + (f"?{parts.query}" if parts.query else "")
+            if request["method"] == "GET":
+                if path != "/events" and path not in page_background:
+                    reads.add(path)
+            else:
+                writes.append({"method": request["method"], "path": path,
+                               "body": cpp.scrub_bench(l.normalize(request_body(request)))})
+        elif method == "Runtime.exceptionThrown":
+            details = params["exceptionDetails"]
+            exceptions.append(normalize_dom(l, str(details.get("exception", {}).get("description")
+                                                   or details.get("text"))))
+        elif method == "Network.eventSourceMessageReceived" and params.get("eventName") == "state":
+            sse.append(l.normalize(json.loads(params["data"])))
+    return {"writes": writes, "reads": sorted(reads), "left_loopback": outside, "exceptions": exceptions}, sse
+
+
+# Agent reads that the /events producer (every 2 s), /api/state and the
+# 3 s/5 s /ui/transfers polls repeat on their own: whether one lands in an
+# action's window is timing, not behavior. Everything else an agent receives
+# is compared, as a multiset (concurrent fan-out requests have no order).
+AGENT_BACKGROUND = {("GET", "/services"), ("GET", "/models/transfers")}
+STATE_PATHS = ("/nodes", "/services", "/api/profiles", "/api/profile-aliases", "/api/settings", "/api/catalog",
+               "/api/transfers")
+BENCH_STATE = ("bench_runs", "select node_id, profile_name, build_hash, prompt, n_predict, repetitions, "
+                             "ttft_ms_median, tok_per_sec_median, tokens_predicted_median, output_excerpt, status, "
+                             "error from bench_runs order by started_at, rowid")
+
+
+def cp_state(l):
+    state = {path: l.call("GET", path)["body"] for path in STATE_PATHS}
+    state.update(cpp.tables(l, BENCH_STATE))
+    return state
+
+
+def page_background(page):
+    file = (cpp.CRATE.parent / cpp.ASSET_FILES[page]).read_text()
+    paths = set(POLLED_FAST.findall(file))
+    if page == "/catalog":
+        paths |= {"/api/catalog", "/nodes", "/api/profiles"}   # catalogBrowser's setInterval(load, 15000)
+    return paths
+
+
+# ── the scenarios: each drives one page's controls like a user ────────────
+#
+# Each runs on a freshly loaded page (so the 30 s polls never fire inside
+# it), in this order, against state left by the ones before.
+
+def a_index_banner_logs(t, f):
+    t.click("button.theme-toggle")
+    t.click("button.row-action", within=".health-banner", text="logs")
+    time.sleep(1.5)
+    t.click("button.row-action", within=".modal-backdrop", text="refresh")
+    t.click("button", within=".modal-backdrop", text="close")
+
+
+def a_index_services_logs(t, f):
+    t.click("button.row-action", within="tr", within_has="embed-nomic", text="logs")
+    time.sleep(1.5)
+    t.click(".modal-backdrop")
+
+
+def a_index_node_card_logs(t, f):
+    t.click("summary.proc-summary", within="details.proc-item", within_has="embed-nomic")
+    t.click("button.row-action", within="details.proc-item", within_has="embed-nomic", text="logs")
+    time.sleep(1.5)
+    t.click("button", within=".modal-backdrop", text="close")
+
+
+def a_index_connect(t, f):
+    t.click("button.proc-connect", within="details.proc-item", within_has="chat-mahou")
+    t.click("button.connect-copy")
+    time.sleep(1.5)
+    t.click("button", within=".modal-backdrop", text="close")
+    t.click("button.proc-connect", within="details.proc-item", within_has="chat-mahou")
+    t.key("Escape", "Escape", 27)
+    t.click("button.proc-connect", within="details.proc-item", within_has="chat-mahou")
+    t.click(".modal-backdrop")
+
+
+def a_index_banner_stop(t, f):
+    t.click("button.row-action-danger", within=".health-banner", text="stop")
+
+
+def a_index_services_stop(t, f):
+    t.click("button.row-action-danger", within="tr", within_has="embed-nomic", text="stop")
+
+
+def a_index_auto_restart(t, f):
+    t.click("button.row-action", within="details.node-card", within_has="gpu-host", text="disable auto-restart")
+    time.sleep(1.5)
+    t.click("button.row-action", within="details.node-card", within_has="cpu-host", text="enable auto-restart")
+
+
+def a_index_node_editor(t, f):
+    t.click("button.row-action", within="details.node-card", within_has="cpu-host", text="options")
+    t.click("button.row-action", within=".modal-backdrop", text="activate")
+    time.sleep(1.0)
+    t.fill("input[x-model=installTag]", "b5000")
+    t.click("button", within=".modal-backdrop", text="install build")
+    time.sleep(1.0)
+    t.click("input[type=radio][value=draining]")
+    t.click("button", within=".modal-backdrop", text="save state")
+    time.sleep(1.0)
+    t.click("button.row-action", within="details.node-card", within_has="gpu-host", text="options")
+    t.click("button.row-action", within=".modal-backdrop", text="cancel")
+    t.click("button.row-action", within="details.node-card", within_has="gpu-host", text="options")
+    t.click(".modal-backdrop")
+
+
+def a_index_kill(t, f):
+    t.click("summary.proc-summary", within="details.proc-unmanaged", within_has="python")
+    t.click("button.row-action-danger", within="details.proc-unmanaged", within_has="python", text="kill")
+
+
+def a_index_spawn_form(t, f):
+    t.click("details.ov-collapse > summary")
+    t.fill("#prof", "quick-a")
+    time.sleep(1.0)
+    t.fill("#sp-node", "gpu")
+    t.fill("#sp-gpus", "0")
+    t.fill("#sp-port", f.work["quick"].port)
+    t.click("button[type=submit]", within="form.spawn")
+
+
+def a_index_node_card_stop(t, f):
+    t.click("summary.proc-summary", within="details.proc-item", within_has="quick-a")
+    t.click("button.row-action-danger", within="details.proc-item", within_has="quick-a", text="stop")
+
+
+def a_index_adopt(t, f):
+    t.click("summary.proc-summary", within="details.proc-unmanaged", within_has="llama-server")
+    t.click("button.row-action", within="details.proc-unmanaged", within_has="llama-server", text="adopt as profile")
+    time.sleep(LOAD_SETTLE_S)
+    t.click("button", within=".modal-backdrop", text="save")
+
+
+def a_profiles_wizard(t, f):
+    t.click("button.theme-toggle")
+    t.click("button.row-action", text="✨ guided setup")
+    t.click("button", within=".modal-backdrop", text="cancel")
+    t.click("button.row-action", text="✨ guided setup")
+    t.click(".modal-backdrop")
+    t.click("button.row-action", text="✨ guided setup")
+    t.click("button.wiz-card", has="Chat / Roleplay")
+    t.click("button", within=".modal-backdrop", text="next →")
+    t.fill("select[x-model=alias]", "phoenix")
+    t.click("a", within=".modal-backdrop", text="use a raw path instead →")
+    t.click("a", within=".modal-backdrop", text="← back to catalog picker")
+    t.click("button", within=".modal-backdrop", text="next →")
+    t.click("button.row-action", within=".modal-backdrop", text="← back")
+    t.click("button", within=".modal-backdrop", text="next →")
+    t.fill("input[x-model=name]", "phoenix-rp", within=".modal-backdrop")
+    t.fill("input[x-model=context]", "8192", within=".modal-backdrop")
+    t.click("button", within=".modal-backdrop", text="create profile")
+
+
+def a_profiles_wizard_advanced(t, f):
+    t.click("button.row-action", text="✨ guided setup")
+    t.click("button.wiz-card", has="Image generation")
+    t.click("button", within=".modal-backdrop", text="next →")
+    t.click("a", within=".modal-backdrop", text="use a raw path instead →")
+    t.fill("input[x-model=rawPath]", "/m/sd-turbo.gguf")
+    t.click("button", within=".modal-backdrop", text="next →")
+    t.click("button.row-action", within=".modal-backdrop", text="customize (advanced)…")
+    t.click("button", within=".modal-backdrop", text="save")
+
+
+def a_profiles_blank_editor(t, f):
+    t.click("button.row-action", text="+ blank profile")
+    t.click("button.row-action", within=".modal-backdrop", text="cancel")
+    t.click("button.row-action", text="+ blank profile")
+    t.click(".modal-backdrop")
+    t.click("button.row-action", text="+ blank profile")
+    t.fill("input[x-model=name]", "hand-made")
+    t.fill("input[x-model=default_port]", "18320")
+    t.fill("input[x-model=context]", "8192")
+    t.fill("select[x-model=kv_type]", "q8_0")
+    t.fill("select[x-model=default_device]", "cpu")
+    t.click("a", within=".modal-backdrop", text="use raw path instead →")
+    t.fill("input[x-model=default_model]", "/m/hand.gguf")
+    t.click("a", within=".modal-backdrop", text="← back to catalog picker")
+    t.fill("select[x-model=model_alias]", "phoenix")
+    t.fill("input[x-model=hf_repo]", "org/hand-GGUF")
+    t.fill("input[x-model=hf_file]", "hand.Q4_K_M.gguf")
+    t.click("button.chip", has="flash attention")
+    t.click("button.chip", has="q4 KV cache")
+    t.click("button.chip", has="flash attention")
+    t.click("button.row-action", within=".modal-backdrop", text="+ intent")
+    t.fill(".intent-row > select:first-child", "parallel_slots", index=2)
+    t.fill(".intent-row input[type=number]", "2")
+    t.click(".intent-row button.row-action-danger", index=1)
+    t.fill("textarea[x-model=extra_flags]", "--no-mmap\n--jinja")
+    t.click("button", within=".modal-backdrop", text="save")
+
+
+def a_profiles_edit(t, f):
+    t.click("button.row-action", within="tr", within_has="editme", text="edit")
+    time.sleep(1.0)
+    t.fill("input[x-model=context]", "16384")
+    t.click("button", within=".modal-backdrop", text="save")
+
+
+def a_profiles_delete(t, f):
+    t.click("button.row-action-danger", within="tr", within_has="doomed", text="delete")
+
+
+def a_profiles_alias_add(t, f):
+    t.fill("#al-name", "flame-chat")
+    t.fill("#al-target", "chat-mahou")
+    t.click("button[type=submit]", within="form.spawn")
+
+
+def a_profiles_alias_remove(t, f):
+    t.click("button.row-action-danger", within="tr", within_has="old-alias", text="delete")
+
+
+def a_catalog_tabs(t, f):
+    t.click("button.theme-toggle")
+    for tab in ("huggingface", "transfers", "missing", "catalog"):
+        t.click("button.tab-btn", text=tab)
+
+
+def a_catalog_card_and_quants(t, f):
+    t.click("summary.proc-summary", within="details.proc-item", within_has="mahou")
+    time.sleep(1.5)
+    t.click("button.row-action", within="details.proc-item", within_has="mahou",
+            text="⊕ find other quants / sources")
+
+
+def a_catalog_hf_pull_and_profile(t, f):
+    t.click("button.tab-btn", text="huggingface")
+    t.fill("#hfq", "mahou")
+    t.click("button[type=submit]", within="form.spawn")
+    time.sleep(1.0)
+    t.click("button.row-action", within="tr", within_has="bartowski/Mahou-GGUF", text="list files")
+    time.sleep(1.5)
+    t.fill("select", "cpu", within="tr", within_has="Mahou-Q4_K_M.gguf")
+    t.click("button.row-action", within="tr", within_has="Mahou-Q4_K_M.gguf", text="pull")
+    time.sleep(1.0)
+    # The hand-off to the profile editor (/profiles?prefill_alias=...) is a
+    # 404 on v0.9.7: page routes match exact paths only (reproduced).
+    t.click("a.row-action", has="+ create profile for")
+
+
+def a_catalog_discover(t, f):
+    t.click("button.tab-btn", text="huggingface")
+    t.fill("select[x-model=discoverSort]", "likes")
+    t.fill("select[x-model=discoverAuthor]", "bartowski")
+    t.click("button.row-action", text="discover")
+
+
+def a_catalog_spawn_and_copy(t, f):
+    t.click("summary.proc-summary", within="details.proc-item", within_has="phoenix")
+    t.fill("select", "catalog-c", within="details.proc-item", within_has="phoenix")
+    t.click("button.row-action", within="details.proc-item", within_has="phoenix", text="spawn")
+    time.sleep(2.0)
+    t.fill("select[x-model]", "cpu", within=".detail-wide", within_has="copy to")
+    t.click("button.row-action", within=".detail-wide", within_has="copy to", text="pull")
+
+
+def a_catalog_delete(t, f):
+    t.click("summary.proc-summary", within="details.proc-item", within_has="mahou")
+    t.click("button.row-action-danger", within=".catalog-node", within_has="cpu", text="delete")
+    t.click("button.row-action", within=".modal-backdrop", text="cancel")
+    t.click("button.row-action-danger", within=".catalog-node", within_has="cpu", text="delete")
+    t.click(".modal-backdrop")
+    t.click("button.row-action-danger", within=".catalog-node", within_has="cpu", text="delete")
+    t.click("button.row-action-danger", within=".modal-backdrop", text="delete")
+
+
+def a_catalog_scan_dirs(t, f):
+    t.click("summary", has="scan directories")
+    t.fill("select[x-model='sd.node']", "gpu")
+    time.sleep(1.0)
+    t.fill("textarea[x-model='sd.extra']", "/mnt/extra\n/srv/gguf")
+    t.click("button", text="save + rescan")
+
+
+def a_catalog_missing_pull(t, f):
+    t.click("button.tab-btn", text="missing")
+    t.fill("select", "cpu", within=".distribute-row")
+    t.click("button.secondary", within=".distribute-row", text="pull from HF")
+
+
+def a_deploy(t, f):
+    t.click("button.theme-toggle")
+    t.fill("select[x-model=alias]", "phoenix")
+    t.fill("select[x-model=node]", "gpu")
+    t.fill("select[x-model=profile]", "deploy-b")
+    time.sleep(1.0)
+    t.fill("select[x-model=device]", "cpu")
+    time.sleep(1.0)
+    t.fill("select[x-model=device]", "auto")
+    time.sleep(1.0)
+    t.click("button", within=".deploy-step", within_has="spawn", text="spawn")
+
+
+def a_settings_backup(t, f):
+    t.click("button.theme-toggle")
+    t.fill("#bd", "./bk-dash")
+    t.fill("#bk", "7")
+    t.click("button[type=submit]", within="form.spawn", within_has="interval")
+
+
+def a_settings_trusted(t, f):
+    t.fill("#ta", " bartowski, unsloth ,, TheBloke ")
+    t.click("button[type=submit]", within="form.spawn", within_has="trusted authors")
+
+
+def a_settings_import(t, f):
+    path = f.l.root / "import-config.json"
+    path.write_text(json.dumps({"settings": {"db_backup_keep": "9", "db_backup_dir": "./bk-import",
+                                             "unknown_key": "x"}}))
+    t.upload("input[type=file]", path)
+
+
+def a_settings_export(t, f):
+    t.click("button.row-action", text="⇩ export config")
+
+
+def a_transfers(t, f):
+    t.click("button.theme-toggle")
+
+
+def a_bench(t, f):
+    t.click("button.theme-toggle")
+    t.fill("#bn", "gpu")
+    t.fill("#bp", "bench-d")
+    t.fill("#bnp", "16")
+    t.fill("#bre", "2")
+    t.click("button[type=submit]", text="run bench")
+    time.sleep(3.0)    # the run spawns, waits for /health, completes twice, stops; then a 5 s /ui/bench poll
+
+
+def a_utilities_prompt(t, f):
+    t.fill("#tp-prof", "chat-mahou")
+    t.fill("#tp-np", "8")
+    t.click("button[type=submit]", text="send")
+
+
+SCENARIOS = [
+    ("/", a_index_banner_logs), ("/", a_index_services_logs), ("/", a_index_node_card_logs),
+    ("/", a_index_connect), ("/", a_index_banner_stop), ("/", a_index_services_stop),
+    ("/", a_index_auto_restart), ("/", a_index_node_editor), ("/", a_index_kill), ("/", a_index_spawn_form),
+    ("/", a_index_node_card_stop), ("/", a_index_adopt),
+    ("/profiles", a_profiles_wizard), ("/profiles", a_profiles_wizard_advanced),
+    ("/profiles", a_profiles_blank_editor), ("/profiles", a_profiles_edit), ("/profiles", a_profiles_delete),
+    ("/profiles", a_profiles_alias_add), ("/profiles", a_profiles_alias_remove),
+    ("/catalog", a_catalog_tabs), ("/catalog", a_catalog_card_and_quants),
+    ("/catalog", a_catalog_hf_pull_and_profile), ("/catalog", a_catalog_discover),
+    ("/catalog", a_catalog_spawn_and_copy), ("/catalog", a_catalog_delete), ("/catalog", a_catalog_scan_dirs),
+    ("/catalog", a_catalog_missing_pull),
+    ("/deploy", a_deploy),
+    ("/settings", a_settings_backup), ("/settings", a_settings_trusted), ("/settings", a_settings_import),
+    ("/settings", a_settings_export),
+    ("/transfers", a_transfers), ("/bench", a_bench), ("/utilities", a_utilities_prompt),
+]
+
+
+# The CP writes each scenario must cause, in order (from the page code), so
+# a run where both CPs fail the same way does not pass as parity.
+PREVIEW, SPAWN, PROFILE = ("POST", "/api/placement_preview"), ("POST", "/services"), ("POST", "/api/profiles")
+SETTINGS = ("PUT", "/api/settings")
+EXPECTED_WRITES = {
+    "a_index_banner_logs": [], "a_index_services_logs": [], "a_index_node_card_logs": [], "a_index_connect": [],
+    "a_index_banner_stop": [("POST", "/services/stop")], "a_index_services_stop": [("POST", "/services/stop")],
+    "a_index_auto_restart": [("PUT", "/api/nodes/gpu/auto-restart"), ("PUT", "/api/nodes/cpu/auto-restart")],
+    "a_index_node_editor": [("POST", "/api/nodes/cpu/llama_cpp/activate"), ("POST", "/api/nodes/cpu/llama_cpp/install"),
+                            ("PATCH", "/api/nodes/cpu")],
+    "a_index_kill": [("POST", "/unmanaged/kill")],
+    "a_index_spawn_form": [PREVIEW, SPAWN], "a_index_node_card_stop": [("POST", "/services/stop")],
+    "a_index_adopt": [PROFILE],
+    "a_profiles_wizard": [PROFILE], "a_profiles_wizard_advanced": [PROFILE], "a_profiles_blank_editor": [PROFILE],
+    "a_profiles_edit": [("PUT", "/api/profiles/editme")], "a_profiles_delete": [("DELETE", "/api/profiles/doomed")],
+    "a_profiles_alias_add": [("PUT", "/api/profile-aliases")],
+    "a_profiles_alias_remove": [("DELETE", "/api/profile-aliases/old-alias")],
+    "a_catalog_tabs": [],
+    "a_catalog_card_and_quants": [("POST", "/api/hf/card"), ("POST", "/api/hf/search")],
+    "a_catalog_hf_pull_and_profile": [("POST", "/api/hf/search"), ("POST", "/api/hf/card"), ("POST", "/api/hf/files"),
+                                      ("POST", "/models/pull_hf")],
+    "a_catalog_discover": [("POST", "/api/hf/discover")],
+    "a_catalog_spawn_and_copy": [SPAWN, ("POST", "/models/distribute")],
+    "a_catalog_delete": [("POST", "/api/hf/card"), ("POST", "/models/delete")],
+    "a_catalog_scan_dirs": [("POST", "/api/scan-dirs"), ("POST", "/api/scan-dirs")],
+    "a_catalog_missing_pull": [("POST", "/models/distribute")],
+    "a_deploy": [PREVIEW, PREVIEW, PREVIEW, SPAWN],
+    "a_settings_backup": [SETTINGS], "a_settings_trusted": [SETTINGS], "a_settings_import": [SETTINGS],
+    "a_settings_export": [],
+    "a_transfers": [], "a_bench": [("POST", "/api/bench")],
+    "a_utilities_prompt": [("POST", "/v1/llama/chat-mahou/completion")],
+}
+
+
+def run_scenario(t, f, page, scenario, downloads):
+    l = f.l
+    fakes = [f.gpu.fake, f.cpu.fake]
+    t.goto(page)
+    seen_paths = cp_paths(l, t.drain())
+    t.exercised()
+    t.dialogs()
+    marks = [len(x.log()) for x in fakes]
+    work_marks = {name: len(w.seen()) for name, w in f.work.items()}
+    started = time.monotonic()
+    scenario(t, f)
+    time.sleep(ACTION_SETTLE_S)
+    elapsed = time.monotonic() - started + LOAD_SETTLE_S
+    events = t.drain()
+    seen_paths |= cp_paths(l, events)
+    requests, _ = split_requests(l, events, page_background(page))
+    agents = {}
+    for fake, mark in zip(fakes, marks):
+        seen = [r for r in fake.log()[mark:] if (r["method"], r["path"]) not in AGENT_BACKGROUND]
+        agents[fake.name] = sorted((json.dumps(cpp.scrub_bench(l.normalize(r)), sort_keys=True) for r in seen))
+    workloads = {name: [normalize_dom(l, r) for r in w.seen()[work_marks[name]:]] for name, w in f.work.items()}
+    files = {}
+    for file in sorted(downloads.glob("*")):
+        files[file.name] = l.normalize(json.loads(file.read_text()))
+        file.unlink()
+    exercised = sorted({exercised_key(r) for r in t.exercised()})
+    record = {"scenario": scenario.__name__, "page": page, "dialogs": [normalize_dom(l, json.dumps(d))
+                                                                       for d in t.dialogs()],
+              **requests, "agents": agents, "workloads": {k: v for k, v in workloads.items() if v},
+              "downloads": files, "state": cp_state(l), "dom": normalize_action_dom(l, t.dom()),
+              "exercised": [list(k) for k in exercised]}
+    return record, elapsed, seen_paths
+
+
+def cp_paths(l, events):
+    out = set()
+    for event in events:
+        if event.get("method") == "Network.requestWillBeSent":
+            parts = urlsplit(event["params"]["request"]["url"])
+            if parts.hostname == "127.0.0.1" and parts.port == l.port:
+                out.add(parts.path)
+    return out
+
+
+def interactions(engine, vendor):
+    with cpp.lab(engine) as l:
+        cdn = Cdn(l.root, vendor)
+        chrome = tab = None
+        try:
+            fleet = Fleet(l)
+            chrome = Chrome(l.root, cdn.port)
+            downloads = l.root / "downloads"
+            tab = Tab(chrome, l, downloads)
+            records, timings, paths = [], {}, set()
+            for page, scenario in SCENARIOS:
+                record, elapsed, seen = run_scenario(tab, fleet, page, scenario, downloads)
+                records.append(record)
+                timings[scenario.__name__] = elapsed
+                paths |= seen
+            records.append({"cdn_requests": sorted(set(cdn.server.seen))})
+            return records, timings, paths
+        finally:
+            if chrome is not None:
+                chrome.close()
+            cdn.close()
+
+
+# ── polling: stay past the 30 s period ────────────────────────────────────
+
+POLLED_SLOW = re.compile(r'hx-get="([^"]+)"[^>]*hx-trigger="load, every 30s"')
+POLL_PAGES = ("/", "/profiles", "/deploy", "/settings")
+POLL_MARK_S = 5      # load, Alpine init, the first /events snapshot and its refresh are done by then
+POLL_CHANGE_S = 9    # state changes the next 30 s poll shows but no /events snapshot carries
+POLL_STAY_S = 34
+
+
+def slow_polls(page):
+    return sorted(set(POLLED_SLOW.findall((cpp.CRATE.parent / cpp.ASSET_FILES[page]).read_text())))
+
+
+def poll_change(f, page):
+    """A change only the 30 s refresh can show: /events snapshots carry each
+    service's id, profile, node, port, alive, device and state and each
+    node's id, role and liveness, none of which changes here."""
+    l = f.l
+    if page == "/":
+        f.check(l.call("POST", "/register", gpu_register(f.gpu, free0=9000, temp=77, llama_vram=4096)))
+        f.gpu.update("gpu-chat", model_path="/m/mahou-polled-a.gguf", pid=911)
+    elif page == "/profiles":
+        f.profile("polled-in", dict(PHOENIX_PROFILE, default_port=18330))
+        with f.cpu.lock:
+            f.cpu.capabilities["llama-server"]["polled-flag"] = {"short": "-pf", "longs": ["--polled-flag"],
+                                                                 "value": None, "description": "added mid-page"}
+    elif page == "/deploy":
+        f.check(l.call("POST", "/register", gpu_register(f.gpu, free0=7000, temp=79)))
+        f.gpu.update("gpu-chat", model_path="/m/mahou-polled-b.gguf")
+    else:
+        f.check(l.call("PUT", "/api/settings", {"db_backup_keep": "11"}))
+
+
+def polling(engine, vendor):
+    with cpp.lab(engine) as l:
+        cdn = Cdn(l.root, vendor)
+        chrome = tab = None
+        try:
+            fleet = Fleet(l)
+            chrome = Chrome(l.root, cdn.port)
+            tab = Tab(chrome, l, l.root / "downloads")
+            records = []
+            for page in POLL_PAGES:
+                tab.goto(page, settle=0)
+                loaded = time.monotonic()
+                time.sleep(POLL_MARK_S)
+                tab.drain()
+                before = normalize_action_dom(l, tab.dom())
+                time.sleep(max(0.0, loaded + POLL_CHANGE_S - time.monotonic()))
+                poll_change(fleet, page)
+                time.sleep(max(0.0, loaded + POLL_STAY_S - time.monotonic()))
+                events = tab.drain()
+                counts = {}
+                for event in events:
+                    if event.get("method") == "Network.requestWillBeSent":
+                        parts = urlsplit(event["params"]["request"]["url"])
+                        if parts.hostname == "127.0.0.1" and parts.port == l.port:
+                            counts[parts.path] = counts.get(parts.path, 0) + 1
+                _, sse = split_requests(l, events, set())
+                after = normalize_action_dom(l, tab.dom())
+                records.append({"page": page, "requests_after_load": dict(sorted(counts.items())),
+                                "state_events": len(sse), "dom_changed": after != before, "dom": after})
+            return records
+        finally:
+            if chrome is not None:
+                chrome.close()
+            cdn.close()
+
+
+# ── /events: pushes the pages react to ────────────────────────────────────
+
+LIVE_PANELS = ("/ui/services", "/ui/nodes", "/ui/stats")   # refreshLivePanels() in dashboard.js
+# refreshLivePanels() calls htmx.trigger(panel, 'load'), but htmx 2.0.4 fires
+# a `load` trigger once at element init and registers no listener for it, so
+# the call requests nothing: on v0.9.7 (and the Rust CP, which serves the
+# same assets) a push raises toasts and updates the health banner, and the
+# panels catch up at their 30 s poll. Asserted as observed (reproduced
+# release defect in PARITY.md).
+LIVE_REFRESH_AFTER_PUSH = []
+SSE_WAIT_S = 4.5     # > two 2 s producer ticks
+
+
+def sse_pushes(engine, vendor):
+    with cpp.lab(engine) as l:
+        cdn = Cdn(l.root, vendor)
+        chrome = tab = None
+        try:
+            fleet = Fleet(l)
+            chrome = Chrome(l.root, cdn.port)
+            tab = Tab(chrome, l, l.root / "downloads")
+            records = []
+            for index, page in enumerate(PAGES):
+                tab.goto(page, settle=4)
+                phases = (
+                    ("node registered", f"Node online: late-{index}",
+                     lambda: fleet.check(l.call("POST", "/register", cpp.register_body(f"late-{index}", None)))),
+                    # diffToasts: `state: failed` reads as a crash loop,
+                    # any other dead state as plain "down".
+                    ("service failed", "✗ Service failed (crash-loop): chat-mahou on gpu",
+                     lambda: fleet.gpu.update("gpu-chat", alive=False, state="failed")),
+                    ("service recovered", "✓ Service recovered: chat-mahou on gpu",
+                     lambda: fleet.gpu.update("gpu-chat", alive=True, state="running")),
+                    ("service down", "⚠ Service down: chat-mahou on gpu",
+                     lambda: fleet.gpu.update("gpu-chat", alive=False, state="stopped")),
+                    ("service back", "✓ Service recovered: chat-mahou on gpu",
+                     lambda: fleet.gpu.update("gpu-chat", alive=True, state="running")),
+                )
+                for name, toast, change in phases:
+                    # Toasts from the previous phase would still be fading out.
+                    tab.js("document.getElementById('wg-toasts')?.remove()")
+                    tab.drain()
+                    change()
+                    time.sleep(SSE_WAIT_S)
+                    requests, sse = split_requests(l, tab.drain(), page_background(page))
+                    dom = normalize_action_dom(l, tab.dom())
+                    records.append({"page": page, "phase": name, "state_events": len(sse),
+                                    "pushed": sse[-1] if sse else None,
+                                    "refreshed": sorted(set(requests["reads"]) & set(LIVE_PANELS)),
+                                    "toast": toast in dom, "dom": dom})
+            return records
+        finally:
+            if chrome is not None:
+                chrome.close()
+            cdn.close()
+
+
+def pico_pages(engine, vendor):
+    with cpp.lab(engine) as l:
+        cdn = Cdn(l.root, vendor)
+        chrome = None
+        try:
+            l.start()
+            chrome = Chrome(l.root, cdn.port)
+            records = []
+            probe = ("JSON.stringify({link: [...document.querySelectorAll('link[rel=stylesheet]')].map(e => e.href),"
+                     " spacing: getComputedStyle(document.documentElement).getPropertyValue('--pico-spacing').trim(),"
+                     " sans: getComputedStyle(document.documentElement)"
+                     ".getPropertyValue('--pico-font-family-sans-serif').trim().split(',')[0],"
+                     " radius: getComputedStyle(document.documentElement)"
+                     ".getPropertyValue('--pico-border-radius').trim()})")
+            for page in PAGES:
+                target = chrome.send("Target.createTarget", {"url": "about:blank"})["targetId"]
+                session = chrome.send("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+                try:
+                    chrome.send("Network.enable", session=session)
+                    chrome.send("Runtime.enable", session=session)
+                    chrome.send("Page.navigate", {"url": f"http://127.0.0.1:{l.port}{page}"}, session)
+                    time.sleep(2.5)
+                    value = chrome.send("Runtime.evaluate", {"expression": probe, "returnByValue": True},
+                                        session)["result"]["value"]
+                    statuses = sorted({(e["params"]["response"]["url"], e["params"]["response"]["status"],
+                                        e["params"]["response"]["mimeType"])
+                                       for e in chrome.drain(session)
+                                       if e.get("method") == "Network.responseReceived"
+                                       and "pico" in e["params"]["response"]["url"]})
+                    computed = json.loads(value)
+                    computed["link"] = [h.replace(f"http://127.0.0.1:{l.port}/", "<cp>/") for h in computed["link"]]
+                    records.append({"page": page, "computed": computed,
+                                    "pico_responses": [list(s) for s in statuses]})
+                finally:
+                    chrome.send("Target.closeTarget", {"targetId": target})
+            return records
+        finally:
+            if chrome is not None:
+                chrome.close()
+            cdn.close()
+
+
+def on_both(run, *args):
+    """Run `run(engine, *args)` for both engines at once (each has its own
+    CP, fakes and Chrome); re-raise the first failure."""
+    results, errors = {}, {}
+
+    def one(engine):
+        try:
+            results[engine] = run(engine, *args)
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
+            errors[engine] = exc
+    threads = [threading.Thread(target=one, args=(engine,)) for engine in cpp.ENGINES]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for engine in cpp.ENGINES:
+        if engine in errors:
+            raise AssertionError(f"{engine} run failed: {errors[engine]!r}") from errors[engine]
+    return results
+
+
+def require_browser_run(case):
+    vendor = vendor_dir()
+    if vendor is None:
+        case.skipTest(f"{VENDOR_ENV} is not set: point it at a directory holding htmx 2.0.4, alpinejs 3.14.3 and "
+                      "Pico 2.1.1 (loaded from unpkg.com and cdn.jsdelivr.net by every dashboard page); the suite "
+                      "does not download them")
+    if not CHROME.is_file():
+        case.skipTest(f"{CHROME} not installed")
+    return vendor
+
+
+def show_differences(records):
+    for index, (rust, hemlock) in enumerate(zip(records["rust"], records["hemlock"])):
+        if rust != hemlock:
+            print(json.dumps({"step": index, "rust": rust, "hemlock": hemlock}, sort_keys=True), flush=True)
+
+
 class DashboardBrowser(unittest.TestCase):
     maxDiff = None
 
@@ -391,6 +1758,120 @@ class DashboardBrowser(unittest.TestCase):
                 self.assertTrue(all(record["fast_polls_repeated"].values()), (record["page"],
                                                                               record["fast_polls_repeated"]))
         self.compare(records)
+
+    def test_action_inventory_matches_the_pages(self):
+        """The hard-coded inventory is exactly what the files contain: every
+        event handler in dashboard/*.html and every onclick the release's
+        fragment renderers emit. All hx-* attributes are polled hx-gets (no
+        hx-post/put/delete exists), and each exclusion's reason holds."""
+        found, hx = scan_pages()
+        self.assertEqual(sorted(found, key=repr), sorted(page_keys(), key=repr))
+        self.assertEqual(scan_fragment_handlers(), FRAGMENT_ACTIONS)
+        loaded = set()
+        for file, attributes in hx.items():
+            for name, value in attributes:
+                self.assertIn(name, ("hx-get", "hx-trigger"), (file, name, value))
+                if name == "hx-trigger":
+                    self.assertRegex(value, r"^load, every \d+s$", file)
+                else:
+                    loaded.add(value)
+        self.assertTrue(set(EXCLUDED_ACTIONS) <= FRAGMENT_ACTIONS | page_keys())
+        self.assertNotIn("/ui/catalog", loaded, EXCLUDED_ACTIONS[("/ui/catalog", "distribute:tgt")])
+        for fragment, _ in FRAGMENT_ACTIONS - set(EXCLUDED_ACTIONS):
+            self.assertIn(fragment, loaded)
+        # No page offers declarative layout: nothing fetches /api/layout.
+        self.assertFalse([f for f in fetch_literals() if f.startswith("/api/layout")])
+
+    def test_every_dashboard_action_matches_on_both_cps(self):
+        """Drives every handler in the inventory through the UI (fill,
+        click, confirm dialogs accepted) on the v0.9.7 CP and the Rust CP,
+        against the same stateful fake agents, and compares per action: the
+        CP writes the page made (method, path, body, in order) and the set of
+        CP reads, the requests each fake agent and workload received, every
+        dialog, downloaded files, CP state afterwards (GET /nodes, /services,
+        /api/profiles, /api/profile-aliases, /api/settings, /api/catalog,
+        /api/transfers and the bench rows) and the normalized DOM."""
+        vendor = require_browser_run(self)
+        results = on_both(interactions, vendor)
+        records = {engine: results[engine][0] for engine in cpp.ENGINES}
+        show_differences(records)
+        for engine in cpp.ENGINES:
+            _, timings, paths = results[engine]
+            print(json.dumps({"engine": engine, "action_seconds": {k: round(v, 1) for k, v in timings.items()}}),
+                  flush=True)
+            for name, seconds in timings.items():
+                self.assertLess(seconds, MAX_ACTION_S, (engine, name))
+            exercised = {tuple(k) for r in records[engine] if "exercised" in r for k in r["exercised"]}
+            missing = (page_keys() | FRAGMENT_ACTIONS) - set(EXCLUDED_ACTIONS) - exercised
+            self.assertEqual(sorted(missing, key=repr), [], engine)
+            for literal in sorted(fetch_literals()):
+                self.assertTrue(any(p.startswith(literal) for p in paths), (engine, literal))
+            for record in records[engine]:
+                if "scenario" in record:
+                    self.assertEqual(record["left_loopback"], [], record["scenario"])
+                    self.assertEqual(record["exceptions"], [], record["scenario"])
+                    self.assertEqual([(w["method"], w["path"]) for w in record["writes"]],
+                                     EXPECTED_WRITES[record["scenario"]], (engine, record["scenario"]))
+        self.assertEqual(records["rust"], records["hemlock"])
+
+    def test_thirty_second_polls_refresh_the_same_on_both_cps(self):
+        """Stays 34 s on /, /profiles, /deploy and /settings. At 9 s the
+        harness changes state that only the 30 s refresh shows (heartbeat
+        hardware and measured VRAM, a listed service's model and pid, a new
+        profile, a new capability, a setting), never anything an /events
+        snapshot carries. Between 5 s and 34 s each page must request each of
+        its `every 30s` fragments exactly once, nothing else, receive no
+        /events state frame, and end with a changed DOM; /settings polls
+        nothing and its DOM stays as loaded. Both CPs must agree."""
+        vendor = require_browser_run(self)
+        records = on_both(polling, vendor)
+        show_differences(records)
+        for engine in cpp.ENGINES:
+            self.assertEqual([r["page"] for r in records[engine]], list(POLL_PAGES))
+            for record in records[engine]:
+                expected = {path: 1 for path in slow_polls(record["page"])}
+                self.assertEqual(record["requests_after_load"], expected, (engine, record["page"]))
+                self.assertEqual(record["state_events"], 0, (engine, record["page"]))
+                self.assertEqual(record["dom_changed"], bool(expected), (engine, record["page"]))
+        self.assertEqual(records["rust"], records["hemlock"])
+
+    def test_events_pushes_refresh_the_same_on_both_cps(self):
+        """On every page (each runs dashboard.js, which subscribes to
+        /events): register a node, let a listed service fail (crash loop),
+        recover, go down (stopped), recover.
+        Each change must reach the page as exactly one `state` frame and
+        raise the matching toast; the live panels are not re-requested (see
+        LIVE_REFRESH_AFTER_PUSH: the release's htmx.trigger(panel, 'load')
+        is a no-op under htmx 2.0.4). The pushed snapshot and the DOM
+        afterwards must be equal on both CPs."""
+        vendor = require_browser_run(self)
+        records = on_both(sse_pushes, vendor)
+        show_differences(records)
+        for engine in cpp.ENGINES:
+            self.assertEqual(len(records[engine]), 5 * len(PAGES))
+            for record in records[engine]:
+                where = (engine, record["page"], record["phase"])
+                self.assertEqual(record["state_events"], 1, where)
+                self.assertEqual(record["refreshed"], LIVE_REFRESH_AFTER_PUSH, where)
+                self.assertTrue(record["toast"], where)
+        self.assertEqual(records["rust"], records["hemlock"])
+
+    def test_real_pico_stylesheet_applies_on_both_cps(self):
+        """Every page links Pico from cdn.jsdelivr.net (mapped to the vendored
+        2.1.1 file): the stylesheet answers 200 text/css and the custom
+        properties only Pico defines (dashboard/styles.css overrides colors,
+        not these) are in effect on both CPs."""
+        vendor = require_browser_run(self)
+        records = on_both(pico_pages, vendor)
+        show_differences(records)
+        for engine in cpp.ENGINES:
+            for record in records[engine]:
+                self.assertIn(PICO_HREF, record["computed"]["link"], record["page"])
+                self.assertEqual(record["computed"]["spacing"], "1rem", (engine, record["page"]))
+                self.assertEqual(record["computed"]["radius"], "0.25rem", (engine, record["page"]))
+                self.assertEqual(record["computed"]["sans"], "system-ui", (engine, record["page"]))
+                self.assertEqual(record["pico_responses"], [[PICO_HREF, 200, "text/css"]], (engine, record["page"]))
+        self.assertEqual(records["rust"], records["hemlock"])
 
 
 if __name__ == "__main__":
