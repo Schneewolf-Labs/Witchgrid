@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::{Result, Shared, run};
+use crate::{Result, Shared, run_ungated};
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, Uri, header};
 use hyper_util::client::legacy::Client;
@@ -53,7 +53,7 @@ impl Registration<Infallible> {
         loop {
             // The release sleeps before each heartbeat, including after failures.
             sleep(interval).await;
-            let payload = match run(state.clone(), |agent| agent.registration()).await {
+            let payload = match run_ungated(state.clone(), |agent| agent.registration()).await {
                 Ok(payload) => Some(crate::live::heartbeat(&state, payload).await),
                 Err(_) => None,
             };

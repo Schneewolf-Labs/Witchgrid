@@ -11,7 +11,7 @@
 //! degrades instead (see PARITY "Observed mismatches").
 
 use crate::supervisor::{Supervisor, failed_measurement};
-use crate::{Shared, run};
+use crate::{Shared, run, run_ungated};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -109,7 +109,8 @@ pub async fn boot(agent: &mut Supervisor, mut payload: Value, env_extra: Vec<Str
 
 /// One heartbeat's inventory. Never fails: every step degrades.
 pub async fn heartbeat(state: &Shared, mut payload: Value) -> Value {
-    let Ok(snapshot) = run(state.clone(), |agent| Ok(snapshot(agent, Phase::Heartbeat))).await
+    let Ok(snapshot) =
+        run_ungated(state.clone(), |agent| Ok(snapshot(agent, Phase::Heartbeat))).await
     else {
         merge(&mut payload, None, failed_measurement());
         return payload;
@@ -119,7 +120,7 @@ pub async fn heartbeat(state: &Shared, mut payload: Value) -> Value {
         Some(found) => {
             let gpus = found.gpus().to_vec();
             let apps = std::mem::replace(&mut found.apps, Ok(Vec::new()));
-            run(state.clone(), move |agent| Ok(agent.measure(&gpus, &apps)))
+            run_ungated(state.clone(), move |agent| Ok(agent.measure(&gpus, &apps)))
                 .await
                 .unwrap_or_else(|_| failed_measurement())
         }

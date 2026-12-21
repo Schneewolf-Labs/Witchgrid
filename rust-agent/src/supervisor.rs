@@ -212,6 +212,53 @@ enum LaunchKind {
     },
 }
 
+/// Outcome of `Supervisor::begin_start`.
+pub enum Begun {
+    /// Completed under the supervisor (a shared-LoRA join).
+    Done(Value),
+    /// Launched and unpublished: wait, then `finish_spawn`.
+    Pending(Box<PendingSpawn<'static>>),
+}
+
+/// A launched, unpublished service between `begin_spawn` and
+/// `finish_spawn`. Its readiness wait reads only its own process group.
+pub struct PendingSpawn<'a> {
+    launch: Launch,
+    recovery: Option<Recovery<'a>>,
+    managed: Managed,
+    pid: i32,
+    id: String,
+    started_at: String,
+    log_path: PathBuf,
+    model: String,
+    argv: Vec<String>,
+    tensor_split: Option<String>,
+    failed_status: StatusCode,
+    ready: Result<()>,
+}
+
+impl PendingSpawn<'_> {
+    /// v0.9.7's 2 s spawn check: the leader must stay alive. Needs no
+    /// supervisor state, so callers may run it without the supervisor lock.
+    pub fn wait(&mut self) {
+        let status = self.failed_status;
+        let until = Instant::now() + SPAWN_CHECK;
+        self.ready = loop {
+            match self.managed.group.leader_live() {
+                Err(error) => {
+                    break Err(ApiError::new(status, format!("spawn failed: {error}")));
+                }
+                Ok(false) => {
+                    let message = died_message(self.pid, &self.log_path);
+                    break Err(ApiError::new(StatusCode::BAD_GATEWAY, message));
+                }
+                Ok(true) if Instant::now() >= until => break Ok(()),
+                Ok(true) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+    }
+}
+
 struct Recovery<'a> {
     previous: &'a Row,
     restarts: u32,
@@ -437,7 +484,24 @@ impl Supervisor {
         Ok(Some(pin))
     }
 
+    /// `POST /services` with the readiness wait inline (tests, and any
+    /// caller that holds the supervisor for the whole start).
+    #[cfg(test)]
     pub fn start(&mut self, payload: Start) -> Result<Value> {
+        match self.begin_start(payload)? {
+            Begun::Done(value) => Ok(value),
+            Begun::Pending(mut pending) => {
+                pending.wait();
+                self.finish_spawn(*pending)
+            }
+        }
+    }
+
+    /// Everything of a start up to and including the launch. A
+    /// `Begun::Pending` launch has not been published; the caller runs
+    /// `PendingSpawn::wait` (which needs no supervisor) and then
+    /// `finish_spawn`. See `main.rs` `start` for the lock invariant.
+    pub fn begin_start(&mut self, payload: Start) -> Result<Begun> {
         // v0.9.7 `make_handlers.create`: a missing or null profile is the
         // same 400 as a missing model.
         let Some(profile) = payload.profile else {
@@ -494,7 +558,9 @@ impl Supervisor {
         if declaration.is_none() && crate::lora_share::is_sharing_profile(&profile.value) {
             let model = payload.model.expect("checked above");
             let tensor_split = payload.tensor_split.map(|split| split.stored);
-            return self.join_shared(&name, profile, model, port, gpus, tensor_split);
+            return self
+                .join_shared(&name, profile, model, port, gpus, tensor_split)
+                .map(Begun::Done);
         }
         let kind = match declaration {
             Some(declaration) => LaunchKind::Local(declaration),
@@ -522,7 +588,8 @@ impl Supervisor {
             port,
             gpus,
         };
-        self.spawn(launch, None)
+        self.begin_spawn(launch, None)
+            .map(|pending| Begun::Pending(Box::new(pending)))
     }
 
     /// Plan a llama/sd launch against the boot capability maps.
@@ -802,7 +869,20 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Launch, readiness check and publication back to back, holding the
+    /// supervisor throughout (watchdog recovery and shared servers).
     fn spawn(&mut self, launch: Launch, recovery: Option<Recovery<'_>>) -> Result<Value> {
+        let mut pending = self.begin_spawn(launch, recovery)?;
+        pending.wait();
+        self.finish_spawn(pending)
+    }
+
+    /// Start a launch and return it unpublished.
+    fn begin_spawn<'a>(
+        &mut self,
+        launch: Launch,
+        recovery: Option<Recovery<'a>>,
+    ) -> Result<PendingSpawn<'a>> {
         let local = matches!(launch.kind, LaunchKind::Local(_));
         self.check_placement(launch.port, recovery.as_ref().map(|r| r.previous))?;
         let cpu = cpu_only(&launch.profile);
@@ -860,22 +940,45 @@ impl Supervisor {
             process::abort_owned_launch(&mut child);
             return Err(spawn_failed(error));
         }
-        let mut managed = Managed {
+        let managed = Managed {
             group,
             child: Some(child),
         };
+        Ok(PendingSpawn {
+            launch,
+            recovery,
+            managed,
+            pid,
+            id,
+            started_at,
+            log_path,
+            model,
+            argv,
+            tensor_split,
+            failed_status,
+            ready: Ok(()),
+        })
+    }
+
+    /// Publish a launched service whose readiness wait has run, or roll it
+    /// back when the wait (or publication) failed.
+    pub fn finish_spawn(&mut self, pending: PendingSpawn<'_>) -> Result<Value> {
+        let PendingSpawn {
+            launch,
+            recovery,
+            mut managed,
+            pid,
+            id,
+            started_at,
+            log_path,
+            model,
+            argv,
+            tensor_split,
+            failed_status: _,
+            ready,
+        } = pending;
         let result = (|| {
-            let until = Instant::now() + SPAWN_CHECK;
-            loop {
-                if !managed.group.leader_live().map_err(spawn_failed)? {
-                    let message = died_message(pid, &log_path);
-                    return Err(ApiError::new(StatusCode::BAD_GATEWAY, message));
-                }
-                if Instant::now() >= until {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            ready?;
             let log = log_path
                 .to_str()
                 .ok_or_else(|| ApiError::bad("log path must be UTF-8"))?;

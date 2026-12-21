@@ -1913,3 +1913,61 @@ fn concurrent_creates_on_one_port_one_wins_the_other_409() {
     assert_eq!(list[0]["id"], won[0]["id"]);
     assert_eq!(lab.agent().managed.len(), 1);
 }
+
+/// v0.9.7's heartbeat runs independently of a spawn. A start holds the
+/// request gate but not the supervisor during its 2 s readiness wait
+/// (`crate::REQUESTS`), so a heartbeat built meanwhile completes at once,
+/// while a gated request still waits for the start to publish.
+#[test]
+fn heartbeat_is_not_blocked_by_a_start_readiness_wait() {
+    let mut lab = Lab::new();
+    fs::create_dir(lab.root.join("slow")).unwrap();
+    lab.declare("slow", PORT, "ignore", "slow");
+    let state: crate::Shared =
+        std::sync::Arc::new(tokio::sync::Mutex::new(lab.agent.take().unwrap()));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let started = runtime.spawn(crate::start_service(
+        state.clone(),
+        start("slow", PORT, &[]),
+    ));
+    let (row, listed) = runtime.block_on(async {
+        // Well inside the 2 s readiness wait.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!started.is_finished(), "start still in its readiness wait");
+        let clock = std::time::Instant::now();
+        let beat = crate::live::heartbeat(&state, json!({"node_id": "n"})).await;
+        let registration = crate::run_ungated(state.clone(), |agent| agent.registration())
+            .await
+            .unwrap();
+        let took = clock.elapsed();
+        assert!(
+            took < Duration::from_millis(1000),
+            "heartbeat waited {took:?}"
+        );
+        assert!(!started.is_finished(), "heartbeat finished during the wait");
+        assert_eq!(beat["node_id"], "n");
+        assert_eq!(registration["node_id"], "offline-fixture");
+        // As in v0.9.7, the unpublished launch is not measured yet.
+        assert!(
+            beat["service_vram"]
+                .as_array()
+                .is_none_or(|rows| rows.is_empty()),
+            "{beat}"
+        );
+        // Every other request still waits for the start (start serialization).
+        let gated = tokio::spawn(crate::run(state.clone(), Supervisor::list));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!gated.is_finished(), "a gated request ran during the start");
+        let row = started.await.unwrap().unwrap();
+        (row, gated.await.unwrap().unwrap())
+    });
+    let rows = listed.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["id"], row["id"]);
+    assert_eq!(rows[0]["alive"], true);
+    lab.agent = Some(std::sync::Arc::try_unwrap(state).ok().unwrap().into_inner());
+    assert_eq!(lab.read_ready("slow")["device"], "slow");
+}

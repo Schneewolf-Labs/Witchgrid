@@ -150,6 +150,8 @@ pub async fn install(state: Shared, kind: Kind, body: Bytes) -> Result<Response,
     // The job runs off the request; each row update takes the agent lock briefly.
     tokio::task::spawn_blocking(move || {
         let mut sink = |step: Step| {
+            // Gate first, as everywhere but the heartbeat (`crate::REQUESTS`).
+            let _gate = crate::REQUESTS.blocking_lock();
             let mut agent = state.blocking_lock();
             let (_, db) = agent.catalog();
             if let Err(e) = common::apply_step(&db.0, kind, &job_id, &step) {

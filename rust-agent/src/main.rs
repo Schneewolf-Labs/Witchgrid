@@ -35,7 +35,7 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use supervisor::{ApiError, Start, Stop, Supervisor};
+use supervisor::{ApiError, Begun, Start, Stop, Supervisor};
 use tokio::sync::Mutex;
 
 type Shared = Arc<Mutex<Supervisor>>;
@@ -73,7 +73,37 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for WriteJson<T> {
     }
 }
 
+/// Request gate. Lock order: `REQUESTS`, then the supervisor. Every
+/// request, the watchdog and every other supervisor user takes the gate
+/// wherever it takes the supervisor (`run`, and the stop phases), so they
+/// exclude each other exactly as the supervisor lock alone did. The one
+/// exception is the heartbeat (`run_ungated`): it takes only the
+/// supervisor. A start keeps the gate but releases the supervisor during
+/// its 2 s readiness wait, so the heartbeat (as in v0.9.7, whose heartbeat
+/// is independent of a spawn) is not delayed by it, while every other
+/// request still waits for the start to publish or fail. During that wait
+/// the launch is unpublished, so the heartbeat reports the state before it,
+/// as v0.9.7 does.
+static REQUESTS: Mutex<()> = Mutex::const_new(());
+
 async fn run<T: Send + 'static>(
+    state: Shared,
+    operation: impl FnOnce(&mut Supervisor) -> std::result::Result<T, ApiError> + Send + 'static,
+) -> std::result::Result<T, ApiError> {
+    let gate = REQUESTS.lock().await;
+    let mut agent = state.lock_owned().await;
+    // The gate moves with the operation: a dropped request future must not
+    // release it while the operation still runs.
+    tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        operation(&mut agent)
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+
+/// The heartbeat's supervisor access: no request gate (see `REQUESTS`).
+async fn run_ungated<T: Send + 'static>(
     state: Shared,
     operation: impl FnOnce(&mut Supervisor) -> std::result::Result<T, ApiError> + Send + 'static,
 ) -> std::result::Result<T, ApiError> {
@@ -81,6 +111,26 @@ async fn run<T: Send + 'static>(
     tokio::task::spawn_blocking(move || operation(&mut agent))
         .await
         .map_err(ApiError::internal)?
+}
+
+/// `POST /services`: launch under the supervisor, run the readiness wait
+/// holding only the request gate, then publish under the supervisor.
+async fn start_service(state: Shared, payload: Start) -> std::result::Result<Value, ApiError> {
+    let gate = REQUESTS.lock().await;
+    let mut agent = state.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        match agent.begin_start(payload)? {
+            Begun::Done(value) => Ok(value),
+            Begun::Pending(mut pending) => {
+                drop(agent);
+                pending.wait();
+                state.blocking_lock().finish_spawn(*pending)
+            }
+        }
+    })
+    .await
+    .map_err(ApiError::internal)?
 }
 
 async fn healthz(method: Method, uri: Uri) -> impl IntoResponse {
@@ -98,7 +148,7 @@ async fn start(
     State(state): State<Shared>,
     WriteJson(payload): WriteJson<Start>,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
-    run(state, |agent| agent.start(payload))
+    start_service(state, payload)
         .await
         .map(|row| (StatusCode::CREATED, Json(wire::service(&row))))
 }
@@ -143,12 +193,16 @@ async fn stop(
     let payload: Value = serde_json::from_str(payload.get()).map_err(ApiError::internal)?;
     let payload = Stop::from_value(&payload)?;
     let requested = payload.report;
+    let gate = REQUESTS.lock().await;
     let mut agent = state.clone().lock_owned().await;
     // A disconnect must not cancel the wait or its cleanup after intent commits.
+    // The gate is held with the supervisor only (see `REQUESTS`).
     let report = tokio::task::spawn_blocking(move || {
         let mut stop = agent.begin_stop(payload)?;
         drop(agent);
+        drop(gate);
         stop.terminate();
+        let _gate = REQUESTS.blocking_lock();
         state.blocking_lock().finish_stop(stop)
     })
     .await
