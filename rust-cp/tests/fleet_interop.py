@@ -37,6 +37,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -71,7 +72,14 @@ CELLS = {
 BASELINE = "cp-hemlock/agents-hemlock"
 HEARTBEAT_S = 1
 MODEL_BYTES = 600 * 1048576
-STALE_S = 4
+# Stale window for the CP. The Rust agent serializes its heartbeat behind
+# the supervisor mutex, which a spawn holds through its 2 s readiness check,
+# so its heartbeat age at the CP reaches about 5 s during a spawn (v0.9.7
+# agents: about 2 s). With 4 s, a Rust node intermittently read "not live"
+# and /api/layout/plan answered 400 (rust-agent/PARITY.md, observed
+# difference "heartbeat behind spawn"). HeartbeatMonitor asserts every gap
+# stays below this window for both engines.
+STALE_S = 10
 CP_ENV = {"WITCHGRID_STALE_NODE_SECONDS": str(STALE_S), "WITCHGRID_MEASURE_MIN_UPTIME_S": "1"}
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d+)?Z?")
 AGE = re.compile(r"\b\d+(\.\d+)?\s?(s|m|h|d)( ago)?\b")
@@ -407,6 +415,41 @@ def wait(check, message, limit=30):
         return agp.deadline(check, limit=limit)
     except AssertionError as exc:
         raise AssertionError(f"{message}: {exc}") from None
+
+
+class HeartbeatMonitor:
+    """Worst age of each node's last_seen_at at the CP, sampled every 0.1 s
+    while every agent is meant to be up."""
+
+    def __init__(self, c):
+        self.c = c
+        self.worst = {}
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self.sample, daemon=True)
+
+    def sample(self):
+        while not self.stop_event.wait(0.1):
+            with contextlib.suppress(sqlite3.Error):
+                with self.c.cp.db() as db:
+                    for row in db.execute("select node_id, (julianday('now') - julianday(last_seen_at)) "
+                                          "* 86400 as age from nodes"):
+                        node = row["node_id"]
+                        self.worst[node] = max(self.worst.get(node, 0.0), row["age"])
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop_event.set()
+        self.thread.join(timeout=5)
+        engines = {name: node.engine for name, node in self.c.nodes.items()}
+        print(json.dumps({"heartbeat_worst_age_s": {n: [engines.get(n), round(a, 2)]
+                                                    for n, a in self.worst.items()}}), flush=True)
+        if exc[0] is None:
+            late = {n: a for n, a in self.worst.items() if a >= STALE_S - 1}
+            must(not late, f"heartbeat age within {STALE_S - 1} s of the stale window: {late}")
+        return False
 
 
 class Run:
@@ -822,7 +865,11 @@ class Run:
                  self.logs_and_stop, self.autospawn, self.layout, lambda: (self.swap_agent(), self.swap_cp()),
                  self.agent_down]
         self.c.start(SECRET)
-        for step in steps[:through]:
+        # Steps 1-8 keep every agent and the CP up: monitor heartbeats there.
+        with HeartbeatMonitor(self.c):
+            for step in steps[:min(through, 8)]:
+                step()
+        for step in steps[8:through]:
             step()
         return self.steps
 
@@ -873,13 +920,14 @@ class Matrix(unittest.TestCase):
         self.check("cp-hemlock/agents-rust")
 
     def test_cp_rust_agents_rust(self):
-        self.skipTest("not yet run green in this suite (priority 3: Rust CP x Rust agents)")
+        self.check("cp-rust/agents-rust")
 
     def test_cp_v097_agents_mixed(self):
-        self.skipTest("not yet run green in this suite (priority 3: mixed agents)")
+        # node-a: v0.9.7 agent, node-b: Rust agent (CELLS).
+        self.check("cp-hemlock/agents-mixed")
 
     def test_cp_rust_agents_mixed(self):
-        self.skipTest("not yet run green in this suite (priority 3: mixed agents)")
+        self.check("cp-rust/agents-mixed")
 
 
 class Gaps(unittest.TestCase):
