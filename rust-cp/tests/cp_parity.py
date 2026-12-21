@@ -1139,6 +1139,14 @@ class Preview(Differential):
         """Above 16 GPUs the Rust CP selects without enumerating 2^n masks;
         the answer (smallest set, most headroom, first mask on ties) must
         not change."""
+        # v0.9.7 enumerates every GPU mask, so its previews here are slow but
+        # finite. Measured on the pinned oracle (24-core x86-64 Linux, 3
+        # runs, user CPU = wall time): p-m-g17 0.3 s, p-x-g17 1.7 s, p-m-g20
+        # 2.8 s, p-x-g20 18.5-18.8 s, which is just under the 20 s default
+        # and over it on a CI runner. 100 s per preview call is 5x the
+        # slowest measurement. Both engines get the same budget.
+        preview_timeout = 100
+
         def scenario(l, _):
             l.start()
             a = l.fake("a")
@@ -1155,7 +1163,8 @@ class Preview(Differential):
                     steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": {
                         "binary": "llama-server", "intent": {"gpu_layers": 99}, "context": 8192,
                         "kv_type": "q8_0", "default_port": 18080, "model_alias": alias}}))
-                    steps.append(l.call("POST", "/api/placement_preview", {"profile_name": name}))
+                    steps.append(l.call("POST", "/api/placement_preview", {"profile_name": name},
+                                        timeout=preview_timeout))
             return steps
         self.run_both(scenario)
 
