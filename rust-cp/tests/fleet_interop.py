@@ -27,6 +27,7 @@ helpers. It cannot run in CI: it needs both pinned release binaries.
 
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -979,6 +980,145 @@ class Matrix(unittest.TestCase):
 
     def test_cp_rust_agents_mixed(self):
         self.check("cp-rust/agents-mixed")
+
+
+# ── model distribution between real agents ───────────────────────────────
+
+# Cells for the peer pull: both CPs with one agent of each kind (node-a
+# v0.9.7, node-b Rust), so each mixed cell pulls Rust<-v0.9.7 and
+# v0.9.7<-Rust; the all-v0.9.7 cell is the baseline and the all-Rust cell
+# the other corner.
+DIST_CELLS = (BASELINE, "cp-hemlock/agents-mixed", "cp-rust/agents-mixed", "cp-rust/agents-rust")
+DIST_MODELS = {"node-a": ("dist-a", 4 * 1048576 + 3), "node-b": ("dist-b", 3 * 1048576 + 129)}
+TRANSFER_STATES = {"queued", "downloading", "complete"}
+
+
+def dist_bytes(alias, pad):
+    """Deterministic, non-sparse model bytes: a GGUF header then a pattern
+    that differs per alias."""
+    seed = alias.encode()
+    block = bytes((i * 7 + seed[-1]) % 256 for i in range(4096))
+    return gguf_bytes() + (block * (pad // len(block) + 1))[:pad]
+
+
+def distribute_cell(label):
+    """Each node pulls the other's model through POST /models/distribute,
+    with /api/transfers polled until both rows complete. Returns the
+    normalized steps plus raw observations for the on-disk checks."""
+    with cell(label) as c:
+        data = {}
+        for name, (alias, pad) in DIST_MODELS.items():
+            data[alias] = dist_bytes(alias, pad)
+            (c.nodes[name].root / f"models/{alias}.gguf").write_bytes(data[alias])
+        c.start(SECRET)
+        wait(lambda: sorted(n["node_id"] for n in c.json("GET", "/nodes")[1]) == list(NODES),
+             "both agents register")
+
+        def advertised(alias, node):
+            catalog = c.json("GET", "/api/catalog")[1]
+            entry = next((e for e in catalog if e.get("alias") == alias), None) if isinstance(catalog, list) \
+                else (catalog or {}).get(alias)
+            return entry is not None and node in json.dumps(entry)
+        for name, (alias, _) in DIST_MODELS.items():
+            wait(lambda: advertised(alias, name), f"{name} advertises {alias}")
+
+        steps = [("unknown-alias", c.call("POST", "/models/distribute",
+                                          {"alias": "dist-none", "target_node": "node-a"}))]
+        snapshots, pulls = [], {}
+        for source, target in (("node-a", "node-b"), ("node-b", "node-a")):
+            alias = DIST_MODELS[source][0]
+            status, reply = c.json("POST", "/models/distribute", {"alias": alias, "target_node": target})
+            must(status == 202, f"{label}: distribute {alias} -> {target}: {status} {reply}")
+            c.ids[reply["transfer_id"]] = f"<transfer:{alias}>"
+            pulls[alias] = (target, reply)
+            steps.append((f"distribute:{alias}->{target}", c.norm(reply)))
+
+        def done():
+            status, rows = c.json("GET", "/api/transfers")
+            must(status == 200 and isinstance(rows, list), f"{label}: /api/transfers {status} {rows}")
+            snapshots.append(rows)
+            mine = {r["alias"]: r for r in rows if r.get("alias") in pulls}
+            return len(mine) == len(pulls) and all(r["status"] == "complete" for r in mine.values()) and mine
+        final = wait(done, "both transfers complete")
+        steps.append(("transfers:final", [c.norm(final[a]) for a in sorted(final)]))
+        # The shape seen while polling: every row of ours has the final row's
+        # keys and a forward state, and the byte counters never exceed the size.
+        shapes, states = set(), set()
+        for rows in snapshots:
+            for row in rows:
+                if row.get("alias") not in pulls:
+                    continue
+                shapes.add(tuple(sorted(row)))
+                states.add(row["status"])
+                size = len(data[row["alias"]])
+                must(0 <= (row.get("bytes_downloaded") or 0) <= size, f"{label}: progress counter {row}")
+        steps.append(("transfers:shapes", sorted(shapes)))
+        steps.append(("transfers:states-forward", states <= TRANSFER_STATES))
+        for alias, (target, _) in pulls.items():
+            wait(lambda: advertised(alias, target), f"{target} advertises pulled {alias}")
+        catalog = c.json("GET", "/api/catalog")[1]
+        entries = catalog if isinstance(catalog, list) else list((catalog or {}).values())
+        steps.append(("catalog", c.norm(sorted((e for e in entries if e.get("alias") in pulls),
+                                               key=lambda e: e["alias"]))))
+        # The pulled alias now has a peer on both nodes: redistribute is 202 or
+        # the agent's own answer, compared as-is.
+        on_disk = {}
+        for alias, (target, reply) in pulls.items():
+            path = c.nodes[target].root / f"models/{alias}.gguf"
+            body = path.read_bytes()
+            on_disk[alias] = {"target": target, "size": len(body),
+                              "sha256": hashlib.sha256(body).hexdigest(),
+                              "want_sha256": hashlib.sha256(data[alias]).hexdigest(),
+                              "target_path": reply.get("target_path") == str(path),
+                              "partials": sorted(p.name for p in path.parent.glob("*.partial"))}
+        steps.append(("on-disk", [(a, {k: v for k, v in on_disk[a].items() if k not in ("sha256", "want_sha256")})
+                                  for a in sorted(on_disk)]))
+        return steps, on_disk, {a: len(d) for a, d in data.items()}
+
+
+class ModelDistribute(unittest.TestCase):
+    """A11: real-agent peer pulls through each CP. Every cell must equal the
+    all-v0.9.7 cell step by step, and the pulled bytes must be identical."""
+    maxDiff = None
+    baseline = None
+
+    @classmethod
+    def base(cls):
+        if ModelDistribute.baseline is None:
+            ModelDistribute.baseline = distribute_cell(BASELINE)
+        return ModelDistribute.baseline
+
+    def check(self, label):
+        steps, on_disk, sizes = distribute_cell(label) if label != BASELINE else self.base()
+        for alias, seen in on_disk.items():
+            with self.subTest(cell=label, alias=alias):
+                self.assertEqual(seen["sha256"], seen["want_sha256"])
+                self.assertEqual(seen["size"], sizes[alias])
+                self.assertTrue(seen["target_path"])
+                self.assertEqual(seen["partials"], [])
+        values = dict(steps)
+        self.assertTrue(values["transfers:states-forward"])
+        self.assertEqual(len(values["transfers:shapes"]), 1, values["transfers:shapes"])
+        for row in values["transfers:final"]:
+            self.assertEqual((row["status"], row["source_kind"], row["bytes_downloaded"]),
+                             ("complete", "peer", row["bytes_total"]))
+        self.assertEqual(values["unknown-alias"]["status"], 422)
+        if label != BASELINE:
+            compare(self, self.base()[0], steps, label)
+        return values
+
+    def test_0_baseline_all_v097(self):
+        values = self.check(BASELINE)
+        self.assertEqual([r["node_id"] for r in values["transfers:final"]], ["node-b", "node-a"])
+
+    def test_cp_v097_agents_mixed(self):
+        self.check("cp-hemlock/agents-mixed")
+
+    def test_cp_rust_agents_mixed(self):
+        self.check("cp-rust/agents-mixed")
+
+    def test_cp_rust_agents_rust(self):
+        self.check("cp-rust/agents-rust")
 
 
 # ── auth at boot ──────────────────────────────────────────────────────────
