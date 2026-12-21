@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use witchgrid_rust_agent::command::{Captured, Limits, capture};
 use witchgrid_rust_agent::macos::{
-    netstat_has_listener, parse_lsof_pids, parse_procargs2, ps_argv,
+    netstat_has_listener, parse_lsof_pids, parse_procargs2, ps_argv, vnode_path,
 };
 
 use super::UnmanagedTerm;
@@ -252,11 +252,13 @@ fn cwd_path(pid: i32) -> io::Result<PathBuf> {
     }
     // SAFETY: filled by the kernel (and zeroed before).
     let info = unsafe { info.assume_init() };
-    let raw = &info.pvi_cdir.vip_path;
-    // SAFETY: c_char and u8 have the same size and alignment.
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), raw.len()) };
-    let path = CStr::from_bytes_until_nul(bytes).map_err(|_| bad_data("unterminated cwd"))?;
-    Ok(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+    // The field is MAXPATHLEN (== PATH_MAX) bytes, which libc spells as
+    // [[c_char; 32]; 32]; vnode_path reads all of it.
+    if std::mem::size_of_val(&info.pvi_cdir.vip_path) != libc::PATH_MAX as usize {
+        return Err(bad_data("vip_path is not MAXPATHLEN bytes"));
+    }
+    let path = vnode_path(&info.pvi_cdir.vip_path).ok_or_else(|| bad_data("unterminated cwd"))?;
+    Ok(PathBuf::from(OsStr::from_bytes(path)))
 }
 
 fn run_tool(program: &str, args: &[&str]) -> io::Result<Captured> {

@@ -241,6 +241,24 @@ pub fn parse_procargs2(raw: &[u8]) -> Option<ProcArgs<'_>> {
     })
 }
 
+/// The path in a `vnode_info_path.vip_path` (`PROC_PIDVNODEPATHINFO`):
+/// NUL-terminated within the whole `MAXPATHLEN` (1024-byte) field.
+///
+/// libc declares the field as `[[c_char; 32]; 32]` rather than
+/// `[c_char; 1024]`, so the outer `len()` is 32 rows, not 1024 bytes; the
+/// path must be read from the flattened field. `None` when there is no NUL
+/// anywhere in the field.
+pub fn vnode_path<const ROW: usize, const ROWS: usize>(
+    raw: &[[std::ffi::c_char; ROW]; ROWS],
+) -> Option<&[u8]> {
+    let flat: &[std::ffi::c_char] = raw.as_flattened();
+    let end = flat.iter().position(|&c| c == 0)?;
+    // SAFETY: c_char and u8 have the same size and alignment, and
+    // `end <= flat.len()` bytes of `flat` are initialised and borrowed for
+    // the lifetime of `raw`.
+    Some(unsafe { std::slice::from_raw_parts(flat.as_ptr().cast::<u8>(), end) })
+}
+
 /// `lsof -t` output: one PID per line. `None` for any malformed line, so
 /// callers fail closed rather than skip evidence.
 pub fn parse_lsof_pids(output: &str) -> Option<Vec<i32>> {
@@ -431,5 +449,33 @@ udp4       0      0  *.9999                 *.*\n";
         ] {
             assert_eq!(netstat_has_listener(netstat, port), listening, "{port}");
         }
+    }
+
+    /// libc's `vnode_info_path.vip_path` shape (`[[c_char; 32]; 32]`).
+    fn vip_path(path: &[u8]) -> [[std::ffi::c_char; 32]; 32] {
+        let mut raw = [[0 as std::ffi::c_char; 32]; 32];
+        for (i, &byte) in path.iter().enumerate() {
+            raw[i / 32][i % 32] = byte as std::ffi::c_char;
+        }
+        raw
+    }
+
+    #[test]
+    fn vnode_path_reads_the_whole_maxpathlen_field() {
+        // Shorter than one 32-byte row.
+        assert_eq!(vnode_path(&vip_path(b"/tmp")), Some(&b"/tmp"[..]));
+        // A CI runner's cwd: longer than one row (the macOS CI failure).
+        let long = b"/Users/runner/work/Witchgrid/Witchgrid/rust-agent";
+        assert!(long.len() > 32);
+        assert_eq!(vnode_path(&vip_path(long)), Some(&long[..]));
+        // Exactly one row: the NUL is the first byte of row two.
+        let row = [b'a'; 32];
+        assert_eq!(vnode_path(&vip_path(&row)), Some(&row[..]));
+        // 1023 bytes + NUL fills the field.
+        let max = [b'b'; 1023];
+        assert_eq!(vnode_path(&vip_path(&max)), Some(&max[..]));
+        // No NUL anywhere in the 1024 bytes: refused.
+        assert_eq!(vnode_path(&vip_path(&[b'c'; 1024])), None);
+        assert_eq!(vnode_path(&vip_path(b"")), Some(&b""[..]));
     }
 }
