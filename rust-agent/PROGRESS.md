@@ -4639,3 +4639,11 @@ Independent maintainer review and isolated replay passed at 2026-12-19T20:36:39Z
 - M3 (rust-cp): route and `Authorization` are decided before the body; unmatched routes read ≤ 64 KiB (404), protected routes without a passing bearer ≤ 4 MiB for `_auth_token` (401).
 - L-chunk (rust-cp): `decode_chunked` refuses sizes above the 64 MiB cap instead of wrapping `size + 2`. L-userinfo (rust-cp difference 34): register refuses `agent_url` userinfo and LAN-checks the connected host.
 - Tested: new unit tests for every case, each checked to fail on 9005af3. fmt, clippy `-D warnings`, `gen-dependencies.py --check` pass in both crates; `cargo test` agent 362 passed / 0 failed (61 ignored), CP 150 passed / 0 failed. Oracle runs: see the commit's report.
+
+## Run 31: CI green and independent review (2026-12-21)
+
+- CI [50894018695](https://github.com/Schneewolf-Labs/Witchgrid/actions/runs/50894018695) at 9005af3: every job green (build, rust-agent, rust-cp on linux-x86_64 and macos-arm64; release skipped). origin/main bf54c61 is an ancestor, so this is the merged-tree run (A1, A2).
+- Oracle job (A3): `hemlock_parity` shards 1-4 45+34+43+42 = 164/164 OK; `cp_parity` 105 OK (1 skip `McpSdkClient`, needs the SDK venv: A23; 1 expected failure); `inspect_parity` 17/17; `fleet_interop` 14/14; `dashboard_browser` 12/12 non-skipped (A14, A15).
+- Local sequential r30 at 8cf3539: `hemlock_parity` 164 OK; fmt, clippy, deps, `cargo test` clean in both crates.
+- [Independent review r31](reviews/independent-review-r31.md): 0 critical, 0 high, 3 medium, 6 low, 8 info. Fixed M1 dd2a793, M2 e9784ee, M3 84ac089, #5 16afc2c, #8 6a85840; lows #4, #6, #7, #9 stay open (A22).
+- At a7a3638: fmt, clippy `-D warnings`, `gen-dependencies.py --check` clean in both crates; `cargo test` agent 362 / CP 150 passed, 0 failed. Targeted oracles: `hemlock_parity` SharedLora{Join,Proxy,Lifecycle,Handoff}Release 5/5, `cp_parity` Auth Registry 8/8. CI 50901000771 on a7a3638 was still running at commit time.
