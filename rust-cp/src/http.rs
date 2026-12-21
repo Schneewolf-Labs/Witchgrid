@@ -373,11 +373,15 @@ pub async fn entry(app: Arc<App>, request: Request<Body>) -> Response<Body> {
         .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned());
     let reply = match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
         Ok(bytes) => {
+            // `parse_request` turns the body into a Hemlock string, which
+            // ends at the first NUL byte: every route sees only the bytes
+            // before it (rust-cp difference 11, matched).
+            let bytes = crate::llama::c_string(&bytes);
             let req = Req {
                 method,
                 path,
                 authorization,
-                body: String::from_utf8_lossy(&bytes).into_owned(),
+                body: String::from_utf8_lossy(bytes).into_owned(),
                 raw: bytes.to_vec(),
             };
             dispatch(&app, &req).await

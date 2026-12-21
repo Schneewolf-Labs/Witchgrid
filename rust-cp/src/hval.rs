@@ -147,6 +147,20 @@ pub fn bind(value: &Value) -> HResult<Sql> {
     })
 }
 
+/// Passing a value to a `string`-typed parameter whose body binds it
+/// (`fetch_profile_by_name(name: string)`, `lookup_agent(node_id:
+/// string)`): an array or object throws the runtime's conversion text
+/// before any query; scalars bind as [`bind`] does.
+pub fn bind_string_param(value: &Value) -> HResult<Sql> {
+    match value {
+        Value::Array(_) | Value::Object(_) => Err(Internal(format!(
+            "Cannot convert {} to string",
+            type_name(value)
+        ))),
+        other => bind(other),
+    }
+}
+
 pub fn bind_opt(value: Option<&Value>) -> HResult<Sql> {
     value.map_or(Ok(Sql::Null), bind)
 }

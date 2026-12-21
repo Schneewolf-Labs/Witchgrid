@@ -82,13 +82,24 @@ fn run_curl(url: &str, search_path: Option<&str>) -> Result<(i32, String), Strin
     if let Some(path) = search_path {
         command.env("PATH", path);
     }
-    let mut child = command
+    let spawned = command
         .args(curl_args(url))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("could not run curl: {e}"))?;
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            // The release's `exec_argv` forks and the child exits 127 when
+            // the exec fails (missing, not executable, bad interpreter, a
+            // directory), with no output: the route reports `curl exit
+            // 127: ` (rust-cp difference 20, matched). The cause goes to
+            // the log only.
+            eprintln!("[hf] could not run curl: {e}");
+            return Ok((127, String::new()));
+        }
+    };
     let mut out = Vec::new();
     let mut too_big = false;
     if let Some(stdout) = child.stdout.take() {

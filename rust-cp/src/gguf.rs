@@ -62,6 +62,17 @@ impl<R: Read> Reader<R> {
         Ok(buf)
     }
 
+    /// `f.read_bytes(n)` whose buffer is never indexed: the release reads
+    /// what is left and carries on, so a file cut inside a skipped value
+    /// is not an error there (rust-cp difference 13, matched). The next
+    /// indexed read past the end fails as usual.
+    fn discard(&mut self, n: usize) -> Result<(), String> {
+        let limit = u64::try_from(n).unwrap_or(u64::MAX);
+        std::io::copy(&mut (&mut self.inner).take(limit), &mut std::io::sink())
+            .map(|_| ())
+            .map_err(|e| format!("gguf: read failed: {e}"))
+    }
+
     fn u32(&mut self) -> Result<i64, String> {
         let b = self.bytes(4)?;
         Ok(i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
@@ -99,11 +110,11 @@ impl<R: Read> Reader<R> {
                 Meta::Int(i64::from(b[0]) | (i64::from(b[1]) << 8))
             }
             GGUF_TYPE_FLOAT32 => {
-                self.bytes(4)?;
+                self.discard(4)?;
                 Meta::Null
             }
             GGUF_TYPE_FLOAT64 => {
-                self.bytes(8)?;
+                self.discard(8)?;
                 Meta::Null
             }
             GGUF_TYPE_STRING => Meta::Str(self.string(max_bytes)?),
@@ -122,7 +133,7 @@ impl<R: Read> Reader<R> {
                     return Err(format!("gguf: string length out of range ({n})"));
                 }
                 if n > 0 {
-                    self.bytes(usize::try_from(n).map_err(|e| e.to_string())?)?;
+                    self.discard(usize::try_from(n).map_err(|e| e.to_string())?)?;
                 }
                 Ok(())
             }
@@ -142,7 +153,7 @@ impl<R: Read> Reader<R> {
                 if size == 0 {
                     return Err(format!("unsupported gguf type for skip: {t}"));
                 }
-                self.bytes(size)?;
+                self.discard(size)?;
                 Ok(())
             }
         }
@@ -395,6 +406,22 @@ mod tests {
         assert_eq!(est.kv_total_mb, 576.0);
         std::fs::write(&path, b"GGUF\x02\0\0\0").unwrap();
         assert!(read_metadata(&path).unwrap_err().contains("version 2"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cut_inside_a_skipped_trailing_value_reads_like_the_release() {
+        let dir = std::env::temp_dir().join(format!("wg-cp-gguf-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.gguf");
+        let full = tiny_gguf();
+        // The last KV is a string array whose last element ("bc") is
+        // skipped without indexing its bytes: a cut there is read as whole.
+        std::fs::write(&path, &full[..full.len() - 2]).unwrap();
+        assert!(read_metadata(&path).is_ok());
+        // One byte earlier the element's length itself is cut: indexed.
+        std::fs::write(&path, &full[..full.len() - 3]).unwrap();
+        assert!(read_metadata(&path).unwrap_err().contains("read failed"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

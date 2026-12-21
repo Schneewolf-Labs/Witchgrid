@@ -2381,14 +2381,10 @@ async fn hf_routes_report_a_missing_curl() {
     let empty = Scratch::new();
     let cp = start_cp_with(AuthConfig::default(), Some(empty.0.display().to_string())).await;
     let r = post(cp.port, "/api/hf/search", &json!({"q": "x"})).await;
-    assert_eq!(r.status, 502);
-    assert!(
-        r.json()["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("HF unreachable: could not run curl:"),
-        "{}",
-        r.body
+    // As the release: the forked child's failed exec is exit 127.
+    assert_eq!(
+        (r.status, r.json()),
+        (502, json!({"error": "HF unreachable: curl exit 127: "}))
     );
 }
 

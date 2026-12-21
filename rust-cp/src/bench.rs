@@ -86,7 +86,7 @@ fn bind(value: &HValue) -> HResult<Sql> {
 pub fn to_string_param(value: &HValue) -> Result<String, String> {
     match value {
         HValue::Arr(_) | HValue::Obj(_) | HValue::Null => Err(format!(
-            "Cannot convert {} to string via type annotation",
+            "Cannot convert {} to string",
             hrt::type_name(value)
         )),
         other => Ok(other.concat_text()),
@@ -95,22 +95,24 @@ pub fn to_string_param(value: &HValue) -> Result<String, String> {
 
 /// Passing a value to an `i32`-typed parameter: integers in range, floats
 /// truncated, booleans as 0/1. Strings (even `"7"`) and out-of-range
-/// numbers throw.
+/// numbers throw, with the runtime's texts (measured on v0.9.7 through
+/// MCP tool errors, rust-cp difference 28).
 pub fn to_i32_param(value: &HValue) -> Result<i64, String> {
     let n = match value {
         HValue::Int(i) => *i,
         HValue::Float(f) if f.is_finite() => f.trunc() as i64,
         HValue::Bool(b) => i64::from(*b),
-        other => {
-            return Err(format!(
-                "Cannot convert {} to i32 via type annotation.",
-                hrt::type_name(other)
-            ));
+        HValue::Str(_) => {
+            return Err(
+                "Cannot convert string to i32 via type annotation. Use i32(\"...\") instead."
+                    .to_owned(),
+            );
         }
+        other => return Err(format!("Cannot convert {} to i32", hrt::type_name(other))),
     };
     i32::try_from(n)
         .map(i64::from)
-        .map_err(|_| format!("Value {n} out of range for i32"))
+        .map_err(|_| format!("Value {n} out of range for i32 [-2147483648, 2147483647]"))
 }
 
 /// Explicit `i32(v)`: strings are parsed, the result must fit an i32.
@@ -674,6 +676,27 @@ mod tests {
         assert_eq!(to_string_param(&h("true")).unwrap(), "true");
         assert_eq!(to_string_param(&h("1.5")).unwrap(), "1.5");
         assert_eq!(to_string_param(&h("\"p\"")).unwrap(), "p");
+        // The runtime's texts, as v0.9.7 MCP tool errors show them.
+        assert_eq!(
+            to_i32_param(&h("\"7\"")).unwrap_err(),
+            "Cannot convert string to i32 via type annotation. Use i32(\"...\") instead."
+        );
+        assert_eq!(
+            to_i32_param(&h("null")).unwrap_err(),
+            "Cannot convert null to i32"
+        );
+        assert_eq!(
+            to_i32_param(&h("[1]")).unwrap_err(),
+            "Cannot convert array to i32"
+        );
+        assert_eq!(
+            to_i32_param(&h("5000000000")).unwrap_err(),
+            "Value 5000000000 out of range for i32 [-2147483648, 2147483647]"
+        );
+        assert_eq!(
+            to_string_param(&h("{}")).unwrap_err(),
+            "Cannot convert object to string"
+        );
         assert_eq!(to_i32(&h("\"4\"")), Ok(4));
         assert_eq!(to_i32(&h("12.7")), Ok(12));
     }

@@ -206,7 +206,7 @@ pub async fn stop_service(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let (Some(id), Some(node_id)) = (id, node_id) else {
         return Ok(Reply::json(400, r#"{"error":"id+node_id required"}"#));
     };
-    let agent_url = lookup_agent(&app.db(), &hval::bind(node_id)?)?;
+    let agent_url = lookup_agent(&app.db(), &hval::bind_string_param(node_id)?)?;
     let Some(agent_url) = agent_url else {
         return Ok(Reply::value(
             404,

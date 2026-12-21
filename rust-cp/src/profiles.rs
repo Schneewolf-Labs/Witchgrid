@@ -62,7 +62,7 @@ pub fn fetch_profile_by_name(db: &Connection, name: &Value) -> HResult<Option<HV
     let row = db
         .query_row(
             "select profile_json, version from profiles where name = ?",
-            [bind(name)?],
+            [crate::hval::bind_string_param(name)?],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Sql>(1)?)),
         )
         .map(Some)

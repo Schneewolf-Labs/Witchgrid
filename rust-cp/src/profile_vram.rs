@@ -37,8 +37,19 @@ pub fn measurement_key(e: &Value) -> HResult<Option<(String, String)>> {
     if profile.starts_with("shared:") {
         let mut parts = Vec::new();
         if let Some(members) = opt(e, "members")? {
-            let Value::Array(members) = members else {
-                return Err(Internal("cannot iterate members".into()));
+            // `for (m in members)`: array elements, object values (stored
+            // key order), string characters (the first property access
+            // throws; "" walks nothing), anything else throws.
+            let members: Vec<&Value> = match members {
+                Value::Array(items) => items.iter().collect(),
+                Value::Object(map) => map.values().collect(),
+                Value::String(text) if text.is_empty() => Vec::new(),
+                Value::String(_) => {
+                    return Err(Internal(
+                        "Property access requires object (from type rune)".into(),
+                    ));
+                }
+                _ => return Err(Internal("for-in requires array, object, or string".into())),
             };
             for m in members {
                 parts.push(format!(

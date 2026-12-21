@@ -707,6 +707,13 @@ pub(crate) async fn pick_port(
     agent_url: &str,
     default_port: &Value,
 ) -> HResult<Value> {
+    // `default_port: i32` is a typed parameter: the conversion runs (and a
+    // string, null, array or object throws) before the body, so before
+    // the agent is asked anything (rust-cp difference 12, matched).
+    let default_port = json!(
+        crate::bench::to_i32_param(&crate::hjson::HValue::from_serde(default_port))
+            .map_err(Internal)?
+    );
     let mut used = HashSet::new();
     let agent_port = extract_port(agent_url)?;
     if agent_port > 0 {
@@ -732,7 +739,7 @@ pub(crate) async fn pick_port(
         }
         port = next_port(&port)?;
     }
-    Ok(default_port.clone())
+    Ok(default_port)
 }
 
 // ── device ────────────────────────────────────────────────────────────

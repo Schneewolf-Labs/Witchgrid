@@ -265,12 +265,7 @@ pub fn register(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             "delete from node_models where node_id = ?",
             vec![node_key.clone()],
         )?;
-        let Value::Array(models) = models else {
-            // The release iterates an empty object without error and then
-            // fails on `models.length`; any non-array ends in a 500.
-            return Err(Internal("Object has no field 'length'".to_owned()));
-        };
-        for m in models {
+        for m in iterate(models)? {
             let mut values = vec![
                 node_key.clone(),
                 bind(field(m, "alias")?)?,
@@ -298,7 +293,14 @@ pub fn register(app: &Arc<App>, req: &Req) -> HResult<Reply> {
                 values,
             )?;
         }
-        catalog_count = models.len();
+        // `models.length` after the walk: an object has no such field (the
+        // walk over its values has already inserted them); an empty string
+        // walks nothing and has length 0.
+        catalog_count = match models {
+            Value::Array(items) => items.len(),
+            Value::String(text) => text.chars().count(),
+            _ => return Err(Internal("Object has no field 'length'".to_owned())),
+        };
     }
 
     // Unmanaged-process ingest: replace-all, one row per pid with memory
@@ -391,14 +393,22 @@ pub fn register(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     Ok(Reply::value(200, &Value::Object(out)))
 }
 
-/// `for (x in v)` over an inventory list. Arrays iterate; an empty object
-/// iterates nothing; other shapes are not produced by any agent and are
-/// treated as handler errors.
+/// `for (x in v)` over an inventory list, as the release runtime walks it:
+/// arrays yield their elements, objects their values (in stored key order,
+/// see rust-cp difference 2), strings their characters (so any property
+/// access on the first one throws; an empty string walks nothing), and
+/// every other type throws.
 fn iterate(value: &Value) -> HResult<Box<dyn Iterator<Item = &Value> + '_>> {
     match value {
         Value::Array(items) => Ok(Box::new(items.iter())),
-        Value::Object(map) if map.is_empty() => Ok(Box::new(std::iter::empty())),
-        _ => Err(Internal("cannot iterate inventory value".to_owned())),
+        Value::Object(map) => Ok(Box::new(map.values())),
+        Value::String(text) if text.is_empty() => Ok(Box::new(std::iter::empty())),
+        Value::String(_) => Err(Internal(
+            "Property access requires object (from type rune)".to_owned(),
+        )),
+        _ => Err(Internal(
+            "for-in requires array, object, or string".to_owned(),
+        )),
     }
 }
 
@@ -632,6 +642,16 @@ pub fn lookup_agent(db: &Connection, node_key: &Sql) -> HResult<Option<String>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_values_are_walked_like_the_release_for_in() {
+        let walk = |v: Value| iterate(&v).map(|it| it.cloned().collect::<Vec<_>>());
+        assert_eq!(walk(json!([1, 2])).unwrap(), vec![json!(1), json!(2)]);
+        assert_eq!(walk(json!({"a": {"x": 1}})).unwrap(), vec![json!({"x": 1})]);
+        assert_eq!(walk(json!("")).unwrap(), Vec::<Value>::new());
+        assert!(walk(json!("ab")).is_err());
+        assert!(walk(json!(5)).is_err());
+    }
 
     #[test]
     fn lan_rules_match_release() {
