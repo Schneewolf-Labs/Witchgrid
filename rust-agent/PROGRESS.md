@@ -3895,8 +3895,16 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - Open: `/ui/bench` and dashboard, MCP, real-agent/real-workload benches.
 
 ## Rust CP: MCP (2026-12-20)
-- 1a29b45 (feat): `rust-cp/src/mcp.rs` serves `POST /mcp` (buffered JSON-RPC: initialize, ping, notifications → 202, tools/list, tools/call) and `GET /mcp` (405, `Allow: POST`), control tier. The 12 tools call the same Rust handlers as their HTTP routes; envelopes use the Hemlock value model; the tool catalog is the release's `tools/list` bytes (`src/mcp_tools.json`). No new crates.
+- 5351aaa (feat): `rust-cp/src/mcp.rs` serves `POST /mcp` (buffered JSON-RPC: initialize, ping, notifications → 202, tools/list, tools/call) and `GET /mcp` (405, `Allow: POST`), control tier. The 12 tools call the same Rust handlers as their HTTP routes; envelopes use the Hemlock value model; the tool catalog is the release's `tools/list` bytes (`src/mcp_tools.json`). No new crates.
 - Measured on the pinned v0.9.7 CP: batches, arrays and other non-objects → 500 `internal`; `null` → `-32600`; `"id": 1e400` → 500; `protocolVersion` echoed whatever its type; thrown tools surface the runtime's text (`hval::type_name` now says `i32`/`i64`/`f64`).
-- f574462 (test): `cp_parity.py Mcp` (70 framing bodies byte-compared, auth under 3 configurations, offline client replay of all 12 tools on the layout fleet with `layout_runs`/`profiles` rows and agent logs): 3/3 OK. 5 unit, 2 integration tests.
+- b54f346 (test): `cp_parity.py Mcp` (70 framing bodies byte-compared, auth under 3 configurations, offline client replay of all 12 tools on the layout fleet with `layout_runs`/`profiles` rows and agent logs): 3/3 OK. 5 unit, 2 integration tests.
 - Checks: fmt rc=0, clippy --all-targets -D warnings clean, cargo test ×2 90+35 green; `Profiles`, `Spawn`, `Layout` golden plans re-run OK after the type-name change.
 - Open: a real MCP client run; thrown-tool texts for unexercised failures (rust-cp difference 28).
+
+## Rust CP: dashboard pages, assets and /ui fragments (2026-12-20)
+- 2b30c8a (feat): `rust-cp/src/dashboard.rs` serves the 8 pages and 3 assets (release bytes = `dashboard/*`, `assets/logo.svg`; `include_bytes!`, SHA-256 pinned; public tier) and ports the `cp/dashboard.hml` renderers; `ui.rs` serves the 10 `/ui/*` fragments (read tier) through the existing services/profiles/models/llama code. Every release route now has a handler (no 501). No new crates.
+- 5936c3d (test): `cp_parity.py` `DashboardPages` (1) and `UiFragments` (6) against the pinned v0.9.7 CP: exact HTML (ports, lab root, timestamps, `<n>s ago` normalized), auth under 3 configurations, touched rows, agent logs. 3 integration tests.
+- Safety deviations (rust-cp differences 29–31), asserted on both sides at 17 sites: strings in numeric slots escaped, `onclick` JavaScript strings JavaScript-escaped, only `http(s)` catalog links.
+- Reproduced: `/ui/profiles` 500 for any intent-only profile (no legacy `context`); one incomplete GPU/disk/service/transfer entry 500s the whole `/ui/nodes`, `/ui/services` or `/ui/transfers`.
+- Checks: fmt rc=0, clippy --all-targets -D warnings clean, cargo test ×2 101+38 green; `cp_parity.py DashboardPages UiFragments Mcp` 9/9 OK (26.7 s). Stage 1 hashes above updated after the rebase onto 595d091.
+- Open: a real-browser run (dashboard JS, HTMX, Alpine, SSE refresh never executed), the packaged CP without source files, real-agent runs.

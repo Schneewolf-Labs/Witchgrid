@@ -17,8 +17,9 @@ This development-branch crate is the Rust replacement for the control plane (CP)
 - Bench: `POST /api/bench`, `GET /api/bench`, `GET /api/bench/{id}` with the background bench task, plus the startup reaper for stale `running` rows.
 - The SQLite auto-backup loop driven by the `db_backup_*` settings (`VACUUM INTO`, stamps, pruning).
 - MCP: `POST /mcp` (buffered JSON-RPC: `initialize`, `ping`, notifications, `tools/list`, `tools/call` of the 12 release tools through the same handlers as the HTTP routes) and `GET /mcp` (405, `Allow: POST`).
+- Dashboard: the pages `GET /`, `/catalog`, `/transfers`, `/profiles`, `/bench`, `/utilities`, `/deploy`, `/settings` and the assets `GET /assets/styles.css`, `/assets/dashboard.js`, `/assets/logo.svg` (public, the release's bytes), and the HTML fragments `GET /ui/nodes`, `/ui/services`, `/ui/layout`, `/ui/profiles`, `/ui/capabilities`, `/ui/catalog`, `/ui/bench`, `/ui/transfers`, `/ui/missing`, `/ui/stats` (read tier).
 
-Every other v0.9.7 route keeps its auth tier and returns `501 {"error":"not implemented in witchgrid-rust-cp","route":…}`. Scope, evidence and deviations are in [PARITY.md](PARITY.md). It is not ready for production. Run it only against disposable state.
+Every route of the v0.9.7 route table is served; there is no `501` placeholder any more. Scope, evidence and deviations are in [PARITY.md](PARITY.md). It is not ready for production. Run it only against disposable state.
 
 ## Running
 
