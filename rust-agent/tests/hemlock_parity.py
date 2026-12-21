@@ -8788,6 +8788,171 @@ class AgentDatabaseRelease(unittest.TestCase):
         self.assertEqual(out["hemlock"][1]["rows"], out["rust"][1]["rows"])
 
 
+    # ── backup/restore drill (operator procedure, docs/operations.md) ──
+    #
+    # docs/operations.md documents restore for the CP only: stop it, copy the
+    # backup over the DB after removing stale -wal/-shm sidecars, start it.
+    # The agent has no backup loop, so the drill is the same cold procedure:
+    # stop the agent, copy witchgrid-agent.db (+ -wal when present), and on
+    # restore stop the agent, delete db/-wal/-shm, copy the backup back.
+
+    DRILL = ("local", "kept", "stopped", "replaced", "later")
+    DB_FILES = ("witchgrid-agent.db", "witchgrid-agent.db-wal", "witchgrid-agent.db-shm")
+
+    def cold_backup(self, lab, target):
+        target.mkdir(mode=0o700)
+        state = lab.root / "state"
+        for name in self.DB_FILES[:2]:
+            if (state / name).exists():
+                shutil.copyfile(state / name, target / name)
+        return sorted(p.name for p in target.iterdir())
+
+    def cold_restore(self, lab, source):
+        state = lab.root / "state"
+        for name in self.DB_FILES:
+            (state / name).unlink(missing_ok=True)
+        for path in source.iterdir():
+            shutil.copyfile(path, state / path.name)
+
+    def backup_drill(self, maker, restorer):
+        """Services + a setting under `maker`, cold backup, mutate (stop one,
+        replace one on its port, start one more, flip the setting), stop,
+        restore, start `restorer`. Returns the normalized outcome."""
+        with fixture() as lab:
+            stage_engines(lab, sd=False)
+            models = lab.root / "models"
+            norm = Normalizer(lab)
+            ports = {label: norm.port(available_port(), label) for label in self.DRILL}
+            lab.declare(ports["local"], "drill")
+            lab.agent(maker, heartbeat_seconds=1)
+
+            def start(label):
+                if label == "local":
+                    status, body = lab.call("POST", "/services", placement(ports["local"], []))
+                else:
+                    status, body = lab.call("POST", "/services", {
+                        "profile_name": label, "port": ports[label], "model": str(models / "plain.gguf"),
+                        "profile": {"binary": "llama-server", "intent": {"context": 4096}}})
+                    wait_launch(lab, body["pid"])
+                self.assertEqual(status, 201, (label, body))
+                norm.ids.setdefault(body["id"], f"<id:{label}>")
+                norm.pids.setdefault(body["pid"], f"<pid:{label}>")
+                return body
+
+            def stop(body):
+                status, report = lab.call("POST", "/services/stop", {"id": body["id"], "grace_s": 2, "report": True})
+                self.assertEqual((status, report["gone"]), (200, True), report)
+
+            created = {label: start(label) for label in ("local", "kept", "stopped", "replaced")}
+            self.assertEqual(lab.call("PUT", "/settings", {"auto_restart": True})[0], 200)
+            lab.handoff()
+            files = self.cold_backup(lab, lab.root / "backup")
+            lab.agent(maker, heartbeat_seconds=1)
+            stop(created["stopped"])
+            stop(created["replaced"])
+            norm.ids.pop(created["replaced"]["id"])
+            replacement = start("replaced")
+            norm.ids[created["replaced"]["id"]] = "<id:replaced>"
+            norm.ids[replacement["id"]] = "<id:replacement>"
+            norm.pids[replacement["pid"]] = "<pid:replacement>"
+            later = start("later")
+            self.assertEqual(lab.call("PUT", "/settings", {"auto_restart": False})[0], 200)
+            mutated = sorted(norm([listing_view(e) for e in lab.call("GET", "/services")[1]]), key=lambda e: e["id"])
+            lab.handoff()
+            launches = len(launch_records(lab))
+            self.cold_restore(lab, lab.root / "backup")
+            lab.agent(restorer, heartbeat_seconds=1)
+            time.sleep(3)  # watchdog ticks over the restored rows
+            status, listing = lab.call("GET", "/services")
+            self.assertEqual(status, 200)
+            new = [r for pid, r in launch_records(lab).items()
+                   if pid not in {b["pid"] for b in (*created.values(), replacement, later)}]
+            respawns = {}
+            for rec in new:
+                port = int(rec["argv"][rec["argv"].index("--port") + 1])
+                label = norm.ports[port].removeprefix("<port:").removesuffix(">")
+                respawns[label] = respawns.get(label, 0) + 1
+            alive = {}
+            for label, body in (*created.items(), ("replacement", replacement), ("later", later)):
+                try:
+                    alive[label] = stat(body["pid"])[0] not in ("Z", "X")
+                except (FileNotFoundError, ProcessLookupError):
+                    alive[label] = False
+            health = {label: request(ports[label], "GET", "/health")[0] if label != "local"
+                      else request(ports[label], "GET", "/inspect")[0] for label in self.DRILL}
+            outcome = {
+                "backup_files": files, "mutated": mutated,
+                "settings": lab.call("GET", "/settings"),
+                "listing": sorted(norm([listing_view(e) for e in listing]), key=lambda e: e["id"]),
+                "rows": sorted(norm(all_rows(lab)), key=lambda r: r["id"]),
+                "respawns": respawns, "alive": alive, "health": health,
+                "launches_before_restore": launches,
+            }
+            kill_marked_fakes(lab)
+            return outcome
+
+    @staticmethod
+    def drill_comparable(outcome):
+        """Everything except the restored row whose port a live replacement
+        holds (the RA:50 decided difference, asserted on its own)."""
+        out = json.loads(json.dumps(outcome))
+        out["respawns"].pop("replaced", None)
+        for key in ("listing", "rows"):
+            for entry in out[key]:
+                if entry["id"] == "<id:replaced>":
+                    entry.pop("restart_count", None)
+        return out
+
+    def assert_replaced_row(self, restorer, outcome):
+        row = next(r for r in outcome["rows"] if r["id"] == "<id:replaced>")
+        listed = next(e for e in outcome["listing"] if e["id"] == "<id:replaced>")
+        # Both list the stale row as running/not alive; the replacement keeps
+        # the port and is never signalled.
+        self.assertEqual((listed["state"], listed["alive"], row["state"]), ("running", False, "running"))
+        self.assertTrue(outcome["alive"]["replacement"])
+        self.assertEqual(outcome["health"]["replaced"], 200)
+        if restorer == "hemlock":
+            # v0.9.7 respawns the stale row onto the occupied port; each
+            # attempt dies on the bound port and counts a restart.
+            self.assertGreaterEqual(outcome["respawns"].get("replaced", 0), 1)
+            self.assertEqual(row["restart_count"], outcome["respawns"]["replaced"])
+        else:
+            # Decided (RA:50): Rust launches nothing over a live listener; its
+            # refused recovery attempts still count restarts.
+            self.assertNotIn("replaced", outcome["respawns"])
+            self.assertGreaterEqual(row["restart_count"], 1)
+
+    def test_backup_restore_drill_same_and_cross_engine(self):
+        """Cold backup and restore of the agent DB, made and restored by each
+        runtime (v0.9.7/v0.9.7, Rust/Rust, v0.9.7/Rust, Rust/v0.9.7). The
+        restored agent lists and runs exactly what the backup recorded:
+        untouched services adopted with the same PID, the service stopped
+        after the backup respawned once on its free port, services started
+        after the backup left running but unlisted, the backup's setting."""
+        base = self.backup_drill("hemlock", "hemlock")
+        self.assertEqual(base["backup_files"], ["witchgrid-agent.db", "witchgrid-agent.db-wal"])
+        self.assertEqual(base["settings"], (200, {"auto_restart": True}))
+        self.assertEqual(base["alive"], {"local": True, "kept": True, "stopped": False, "replaced": False,
+                                         "replacement": True, "later": True})
+        self.assertEqual(set(base["health"].values()), {200})
+        self.assertEqual(base["respawns"].get("stopped"), 1)
+        listed = {e["profile"]: (e["id"], e["pid"], e["state"], e["alive"]) for e in base["listing"]}
+        self.assertEqual(sorted(listed), ["fixture-pinned", "kept", "replaced", "stopped"])
+        self.assertEqual(listed["fixture-pinned"], ("<id:local>", "<pid:local>", "running", True))
+        self.assertEqual(listed["kept"], ("<id:kept>", "<pid:kept>", "running", True))
+        # The respawn is a new row and process on the stopped service's port.
+        self.assertNotEqual(listed["stopped"][:2], ("<id:stopped>", "<pid:stopped>"))
+        self.assertEqual(listed["stopped"][2:], ("running", True))
+        self.assertEqual([r["id"] for r in base["rows"]], [e["id"] for e in base["listing"]])
+        self.assert_replaced_row("hemlock", base)
+        expected = self.drill_comparable(base)
+        for maker, restorer in (("rust", "rust"), ("hemlock", "rust"), ("rust", "hemlock")):
+            with self.subTest(maker=maker, restorer=restorer):
+                outcome = self.backup_drill(maker, restorer)
+                self.assertEqual(self.drill_comparable(outcome), expected)
+                self.assert_replaced_row(restorer, outcome)
+
+
 class AgentDatabaseRobustnessRelease(unittest.TestCase):
     """A pre-existing DB file that is garbage, zero-length, valid but missing
     `services`, or half-migrated, and a WAL left by kill -9: exit status,
