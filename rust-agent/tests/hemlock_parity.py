@@ -42,6 +42,8 @@ JSON_BOUNDARY_CASES = Path(__file__).with_name("json_boundary_cases.json")
 NODE = "offline-fixture"
 INVENTORY_KEYS = ("role", "hardware", "unmanaged_processes", "service_vram", "gpu_usage")
 LITERAL = "space ; $(touch shell-was-used) *"
+TEST_CUDA_ROOT_ENV = "WITCHGRID_TEST_CUDA_ROOT"
+CUDA_ROOT_EXEC = "--cuda-root-exec"
 
 
 def copy_verified_oracle(destination):
@@ -216,6 +218,8 @@ class Fixture:
         self.sentinel = None
         self.sequence = 0
         self.logs = []
+        # Set by stage_install_tools: the fake CUDA root both agents probe.
+        self.cuda_root = None
         for name in ("state", "home", "declarations", "work", "models", "bin", "sentinel"):
             (root / name).mkdir(mode=0o700)
         # Keep process identity checks available, but exclude host inventory tools.
@@ -396,13 +400,23 @@ class Fixture:
         }
         if self.secret is not None:
             env["WITCHGRID_SHARED_SECRET"] = self.secret
+        binary = [executable or (self.oracle if engine == "hemlock" else RUST)]
+        if self.cuda_root is not None:
+            if engine == "rust":
+                env[TEST_CUDA_ROOT_ENV] = str(self.cuda_root)
+            else:
+                # v0.9.7 probes only the fixed /usr/local/cuda/bin/nvcc and
+                # then `which nvcc` on PATH (CUDA_HOME/CUDA_PATH are not read),
+                # so it gets the same root through a private mount namespace.
+                binary = [sys.executable, "-I", str(Path(__file__).resolve()), CUDA_ROOT_EXEC,
+                          str(self.root / "usr-local"), str(binary[0])]
         env.update(extra_env or {})
         self.sequence += 1
         path = self.root / f"{self.sequence}-{engine}.log"
         self.logs.append(path)
         with path.open("wb") as log:
             self.owner = subprocess.Popen(
-                [executable or (self.oracle if engine == "hemlock" else RUST)],
+                binary,
                 env=env, cwd=self.root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 start_new_session=new_session,
             )
@@ -6838,12 +6852,26 @@ INSTALL_ENGINES = {"llama_cpp": "llama-server", "sd_cpp": "sd-server",
                    "whisper_cpp": "whisper-server", "piper_cpp": "piper"}
 INSTALL_ACTIVE = ("queued", "downloading", "extracting", "cloning", "building")
 # Rust-only refusal for tags that are not one directory name (see PARITY.md).
+# Each agent's nvcc under the shared fake CUDA root (see stage_install_tools).
+NVCC_SEEN = {"hemlock": "/usr/local/cuda/bin/nvcc", "rust": "<root>/cuda/bin/nvcc"}
 TAG_SHAPE = "tag must be a string naming one install directory (not empty, '.', '..' or 'current'; no '/')"
 
 
-def stage_install_tools(lab):
+def stage_install_tools(lab, *, nvcc=True):
     """Fakes for every install tool, plus real ln (v0.9.7 flips `current` with
-    `ln -sfn`; Rust renames a symlink in-process) and two fake engine builds."""
+    `ln -sfn`; Rust renames a symlink in-process) and two fake engine builds.
+    Both agents probe a private fake CUDA root (`<root>/cuda`, holding
+    `bin/nvcc` when `nvcc`), never the host's /usr/local/cuda: Rust through
+    WITCHGRID_TEST_CUDA_ROOT, v0.9.7 through /usr/local bind-mounted to
+    `<root>/usr-local` (whose `cuda` links to the same root)."""
+    cuda = lab.root / "cuda"
+    (cuda / "bin").mkdir(parents=True)
+    if nvcc:
+        (cuda / "bin/nvcc").write_text("#!/bin/sh\nexit 0\n")
+        (cuda / "bin/nvcc").chmod(0o700)
+    (lab.root / "usr-local").mkdir()
+    (lab.root / "usr-local/cuda").symlink_to(cuda)
+    lab.cuda_root = cuda
     script = FAKE_TOOL.replace("__LAB__", repr(str(lab.root)))
     for name in INSTALL_TOOLS:
         path = lab.root / "bin" / name
@@ -6879,8 +6907,9 @@ class InstallNormalizer:
     """Install IDs (random per run) by first appearance, SQLite times, and the
     fixture root (temp dir). Nothing else is rewritten."""
 
-    def __init__(self, lab):
+    def __init__(self, lab, nvcc=None):
         self.root = str(lab.root)
+        self.nvcc = nvcc
         self.ids = {}
 
     def __call__(self, value, key=None):
@@ -6893,6 +6922,8 @@ class InstallNormalizer:
         if key in ("id", "install_id") and isinstance(value, str):
             return self.ids.setdefault(value, f"<id:{len(self.ids)}>")
         if isinstance(value, str):
+            if self.nvcc is not None:
+                value = value.replace(self.nvcc, "<nvcc>")
             return value.replace(self.root, "<root>")
         return value
 
@@ -6957,18 +6988,21 @@ class InstallTestCase(unittest.TestCase):
         out["tree"] = install_tree(lab, INSTALL_ENGINES[prefix])
         return norm(out)
 
-    def both(self, run):
-        seen = {}
+    def both(self, run, *, nvcc=True):
+        seen, self.nvcc_hits = {}, {}
         for engine in ("hemlock", "rust"):
             with fixture() as lab:
-                stage_install_tools(lab)
+                stage_install_tools(lab, nvcc=nvcc)
                 lab.agent(engine, heartbeat_seconds=120)
                 tool_records(lab)
-                seen[engine] = run(lab, InstallNormalizer(lab), engine)
+                raw = NVCC_SEEN[engine].replace("<root>", str(lab.root))
+                norm = InstallNormalizer(lab, raw)
+                seen[engine] = run(lab, norm, engine)
+                self.nvcc_hits[engine] = json.dumps(seen[engine], default=str).count("<nvcc>")
         return seen
 
-    def compare(self, run):
-        seen = self.both(run)
+    def compare(self, run, **kw):
+        seen = self.both(run, **kw)
         for key in seen["hemlock"]:
             with self.subTest(case=key):
                 self.assertEqual(seen["rust"][key], seen["hemlock"][key])
@@ -7144,8 +7178,10 @@ class SdInstallRelease(InstallTestCase):
 
 class AudioInstallRelease(InstallTestCase):
     """whisper_cpp and piper_cpp: source builds for every flavor. The CUDA
-    path reads /usr/local/cuda/bin/nvcc on the host (else `which nvcc`, faked
-    to fail): host-dependent, but identical for both agents on one host."""
+    path probes the fake CUDA root (stage_install_tools; `which nvcc` is faked
+    to fail), with and without `bin/nvcc`. With no nvcc, auto-detect then
+    reads the host's /usr/include/vulkan/vulkan.h (identical for both agents
+    on one host)."""
 
     def run_audio(self, lab, norm, engine):
         out = {}
@@ -7177,6 +7213,22 @@ class AudioInstallRelease(InstallTestCase):
         self.assertTrue(rust["piper_cpp:fail-configure"]["row"]["error"].endswith("a working network)"))
         self.assertEqual(rust["caps"]["whisper-server"], {"installed": True})
         self.assertEqual(rust["caps"]["piper"], {"installed": True})
+        # Each agent named its own probe of the fake root (raw paths in NVCC_SEEN).
+        configure = [t["argv"] for t in rust["whisper_cpp:cuda"]["tools"] if t["argv"][:1] == ["-S"]]
+        self.assertEqual(len(configure), 1, rust["whisper_cpp:cuda"]["tools"])
+        self.assertIn("-DCMAKE_CUDA_COMPILER=<nvcc>", configure[0])
+        self.assertEqual(self.nvcc_hits["rust"], self.nvcc_hits["hemlock"])
+        self.assertGreater(self.nvcc_hits["rust"], 0)
+
+    def test_cuda_flavor_without_nvcc_under_the_fake_root(self):
+        rust = self.compare(self.run_audio, nvcc=False)
+        self.assertEqual(self.nvcc_hits, {"hemlock": 0, "rust": 0})
+        # piper builds CPU-only for every flavor; whisper's CUDA job fails.
+        row = rust["whisper_cpp:cuda"]["row"]
+        self.assertEqual(row["status"], "error")
+        self.assertTrue(row["error"].startswith("flavor=cuda but nvcc not found on PATH or /usr/local/cuda/bin"),
+                        row["error"])
+        self.assertNotIn("CMAKE_CUDA_COMPILER", json.dumps(rust))
 
 
 class InstallHandoffRelease(InstallTestCase):
@@ -9471,6 +9523,25 @@ class UpgradeRollbackRelease(unittest.TestCase):
             TakeoverRelease.stop_all(self, lab, created)
 
 
+def cuda_root_exec(usr_local, binary):
+    """Exec `binary` in a private user+mount namespace (same uid/gid) where
+    /usr/local is `usr_local`. Single-threaded on purpose: unshare(CLONE_NEWUSER)
+    refuses a multithreaded caller."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    uid, gid = os.getuid(), os.getgid()
+    if libc.unshare(0x10000000 | 0x00020000) != 0:  # CLONE_NEWUSER | CLONE_NEWNS
+        raise OSError(ctypes.get_errno(), "unshare")
+    Path("/proc/self/setgroups").write_text("deny")
+    Path("/proc/self/uid_map").write_text(f"{uid} {uid} 1")
+    Path("/proc/self/gid_map").write_text(f"{gid} {gid} 1")
+    ms_rec, ms_private, ms_bind = 0x4000, 0x40000, 0x1000
+    if libc.mount(None, b"/", None, ms_rec | ms_private, None) != 0:
+        raise OSError(ctypes.get_errno(), "make / private")
+    if libc.mount(os.fsencode(usr_local), b"/usr/local", None, ms_bind | ms_rec, None) != 0:
+        raise OSError(ctypes.get_errno(), "bind /usr/local")
+    os.execv(binary, [binary])
+
+
 def enable_child_reaping():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
@@ -9481,5 +9552,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == [NETNS_CHILD]:
         print(json.dumps(netns_child(json.load(sys.stdin))))
         sys.exit(0)
+    if sys.argv[1:2] == [CUDA_ROOT_EXEC] and len(sys.argv) == 4:
+        cuda_root_exec(sys.argv[2], sys.argv[3])
     enable_child_reaping()
     unittest.main(verbosity=2)

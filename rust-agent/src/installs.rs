@@ -166,7 +166,7 @@ pub async fn install(state: Shared, kind: Kind, body: Bytes) -> Result<Response,
             &job,
             &job_tag,
             &job_target,
-            &Host::default(),
+            &Host::from_env(),
             &mut SystemTools,
             &mut sink,
         );

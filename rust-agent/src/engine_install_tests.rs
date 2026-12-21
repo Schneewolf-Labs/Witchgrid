@@ -795,3 +795,29 @@ fn system_tools_report_spawn_failure_like_the_release() {
         }
     );
 }
+
+#[test]
+fn test_cuda_root_replaces_only_the_fixed_nvcc_probe() {
+    let default = Host::default();
+    for root in [None, Some(std::ffi::OsString::new())] {
+        let host = Host::with_cuda_root(root);
+        assert_eq!(host.nvcc, default.nvcc);
+        assert_eq!(host.vulkan_header, default.vulkan_header);
+    }
+    assert_eq!(default.nvcc, PathBuf::from("/usr/local/cuda/bin/nvcc"));
+    let lab = Lab::new("cuda-root");
+    let host = Host::with_cuda_root(Some(lab.0.join("cuda").into_os_string()));
+    assert_eq!(host.nvcc, lab.0.join("cuda/bin/nvcc"));
+    assert_eq!(host.vulkan_header, default.vulkan_header);
+    // Absent under the injected root: falls back to `which nvcc`, never the host path.
+    let mut tools = FakeTools::default().answer("which", 1, "", "");
+    assert_eq!(detect_nvcc(&host, &mut tools), None);
+    assert_eq!(tools.calls, [["which", "nvcc"]]);
+    lab.file("cuda/bin/nvcc");
+    let mut tools = FakeTools::default();
+    assert_eq!(
+        detect_nvcc(&host, &mut tools),
+        Some(lab.0.join("cuda/bin/nvcc").to_string_lossy().into_owned())
+    );
+    assert!(tools.calls.is_empty());
+}

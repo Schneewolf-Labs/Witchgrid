@@ -536,6 +536,28 @@ impl Default for Host {
     }
 }
 
+/// Test-only seam: when set and non-empty, the CUDA root whose `bin/nvcc`
+/// replaces the release's fixed `/usr/local/cuda/bin/nvcc` probe, so the
+/// install differential does not read the host's toolkit. Unset (the
+/// production case) keeps the release path. `which nvcc` on PATH is still
+/// the fallback either way, and error texts keep naming /usr/local/cuda/bin.
+pub const TEST_CUDA_ROOT_ENV: &str = "WITCHGRID_TEST_CUDA_ROOT";
+
+impl Host {
+    /// The probes for an install job, honouring [`TEST_CUDA_ROOT_ENV`].
+    pub fn from_env() -> Self {
+        Self::with_cuda_root(std::env::var_os(TEST_CUDA_ROOT_ENV))
+    }
+
+    pub fn with_cuda_root(root: Option<std::ffi::OsString>) -> Self {
+        let mut host = Self::default();
+        if let Some(root) = root.filter(|root| !root.is_empty()) {
+            host.nvcc = PathBuf::from(root).join("bin/nvcc");
+        }
+        host
+    }
+}
+
 pub fn detect_nvcc(host: &Host, tools: &mut dyn Tools) -> Option<String> {
     if host.nvcc.exists() {
         return Some(host.nvcc.to_string_lossy().into_owned());
