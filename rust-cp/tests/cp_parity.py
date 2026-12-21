@@ -137,9 +137,9 @@ class FakeHandler(BaseHTTPRequestHandler):
 class Fake:
     """A fake agent or workload HTTP server with settable routes."""
 
-    def __init__(self, name, tls=None):
+    def __init__(self, name, tls=None, port=0):
         self.name = name
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeHandler)
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), FakeHandler)
         self.server.daemon_threads = True
         self.server.lock = threading.Lock()
         self.server.routes = {}
@@ -1580,8 +1580,8 @@ def raw_exchange(port, method, path, body=b"", headers=b"", *, timeout=120):
 LLAMA_HEADERS = ("content-type", "www-authenticate", "connection", "cache-control")
 
 
-def llama_step(l, method, path, body=b"", headers=b""):
-    status, response_headers, framing, pieces = raw_exchange(l.port, method, path, body, headers)
+def llama_step(l, method, path, body=b"", headers=b"", *, timeout=120):
+    status, response_headers, framing, pieces = raw_exchange(l.port, method, path, body, headers, timeout=timeout)
     data = b"".join(p for _, p in pieces)
     try:
         parsed = l.normalize(json.loads(data)) if data else None
@@ -1893,6 +1893,260 @@ class LlamaProxy(Differential):
             steps.append(agent_logs(l, agent))
             return steps
         self.run_both(scenario)
+
+
+class HangingAgent:
+    """An agent port that accepts connections and never answers. Records
+    each connection's request line, when it was accepted and when the CP
+    gave up on it (seconds since `mark()`)."""
+
+    def __init__(self, port):
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(64)
+        self.lock = threading.Lock()
+        self.conns = []
+        self.open = []
+        self.mark()
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def mark(self):
+        with self.lock:
+            self.t0 = time.monotonic()
+            self.conns = []
+
+    def loop(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with self.lock:
+                record = {"accepted": time.monotonic() - self.t0, "request": None, "closed": None}
+                self.conns.append(record)
+                self.open.append(conn)
+            threading.Thread(target=self.one, args=(conn, record), daemon=True).start()
+
+    def one(self, conn, record):
+        conn.settimeout(600)
+        data = b""
+        try:
+            while True:
+                piece = conn.recv(65536)
+                if not piece:
+                    break
+                data += piece
+                if record["request"] is None and b"\r\n" in data:
+                    record["request"] = data.split(b"\r\n", 1)[0].decode("latin-1")
+        except OSError:
+            pass
+        with self.lock:
+            record["closed"] = time.monotonic() - self.t0
+
+    def timeline(self):
+        """(request line, seconds the CP waited) per connection, rounded."""
+        with self.lock:
+            return [(c["request"], None if c["closed"] is None else round(c["closed"] - c["accepted"]))
+                    for c in self.conns]
+
+    def close(self):
+        # shutdown wakes the accept() blocked in loop(); a bare close leaves
+        # the port bound until it returns.
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            self.sock.close()
+        for conn in self.open:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+
+def outage_fleet(l):
+    """One GPU node whose agent lists a live `chat` service on the workload,
+    with a catalog entry so a cold start can place on it."""
+    l.start()
+    agent = l.fake("agent")
+    work = workload(l, "work")
+    work.ready_in(0)
+    agent.answer("/port_check", port_check)
+    agent.set("/services", 200, [{"id": "s1", "profile": "chat", "alive": True, "port": work.port}], method="GET")
+    agent.set("/services", 200, {"id": "svc-new", "port": work.port}, method="POST")
+    heartbeat = register_body("box", agent.url,
+                              hardware={"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000}]},
+                              models=[catalog_entry("m7", "/models/m7.gguf", 5000)])
+    l.call("POST", "/register", heartbeat)
+    l.call("POST", "/api/profiles", {"name": "chat", "profile": {
+        "binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99}, "context": 8192,
+        "kv_type": "f16", "default_port": work.port, "model_alias": "m7"}})
+    return agent, work, heartbeat
+
+
+def outage_reads(l, label):
+    """What a client sees for `chat`: routing (buffered and streamed), the
+    services listing, resolve and readiness."""
+    steps = []
+    for request, step in (
+        ("buffered", lambda: llama_step(l, "POST", "/v1/llama/chat/x", b"{}")),
+        ("stream", lambda: llama_step(l, "POST", "/v1/llama/chat/x", b'{"stream":true}')),
+        ("services", lambda: l.call("GET", "/services")),
+        ("resolve", lambda: l.call("GET", "/resolve/chat")),
+        ("ready", lambda: l.call("GET", "/api/ready/chat")),
+    ):
+        result = transport_error(step(), "auto-spawn: agent unreachable: ")
+        result["case"] = f"{label}: {request}"
+        steps.append(result)
+    return steps
+
+
+class AgentOutage(Differential):
+    """A10 (1): routing through an agent outage. The workload stays up the
+    whole time; only the agent (the CP's source of truth for what runs
+    where) goes away, hangs, comes back while its node is stale, and
+    heartbeats again."""
+
+    def test_routing_while_the_agent_is_down_hung_stale_and_back(self):
+        def scenario(l, extra):
+            agent, work, heartbeat = outage_fleet(l)
+            steps = outage_reads(l, "live")
+            routed = len(work.seen())
+            # 1. The agent's port is closed; its node is still fresh. The
+            #    CP cannot see the live workload, so it tries a cold start on
+            #    the same agent, which fails; the listing serves the cache.
+            agent.close()
+            steps += outage_reads(l, "agent down")
+            steps.append({"workload_requests_while_down": len(work.seen()) - routed})
+            # 2. The agent accepts and never answers (node kept fresh).
+            hung = HangingAgent(agent.port)
+            try:
+                l.call("POST", "/register", heartbeat)
+                hung.mark()
+                started = time.monotonic()
+                step = transport_error(llama_step(l, "POST", "/v1/llama/chat/x", b"{}", timeout=300),
+                                       "auto-spawn: agent unreachable: ")
+                extra["hung_route_s"] = round(time.monotonic() - started)
+                extra["hung_timeline"] = hung.timeline()
+                step["case"] = "agent hung: buffered"
+                steps.append(step)
+                l.call("POST", "/register", heartbeat)
+                hung.mark()
+                started = time.monotonic()
+                step = l.call("GET", "/services")
+                step.update(case="agent hung: services", within_7s=time.monotonic() - started < 7)
+                steps.append(step)
+            finally:
+                hung.close()
+            # 3. The agent answers again, but the node has not heartbeated
+            #    for longer than the stale window.
+            back = Fake("agent", port=agent.port)
+            l.fakes.append(back)
+            back.answer("/port_check", port_check)
+            back.set("/services", 200, [{"id": "s1", "profile": "chat", "alive": True, "port": work.port}],
+                     method="GET")
+            back.set("/services", 200, {"id": "svc-new", "port": work.port}, method="POST")
+            l.execute("update nodes set last_seen_at = datetime('now', '-91 seconds') where node_id = 'box'")
+            steps += outage_reads(l, "agent back, node stale")
+            # 4. The next heartbeat makes it routable again.
+            l.call("POST", "/register", heartbeat)
+            steps += outage_reads(l, "heartbeat")
+            steps.append({"workload_requests_total": len(work.seen())})
+            steps.append(agent_logs(l, back))
+            return steps
+        extras = self.run_concurrently({"outage": scenario})["outage"]
+        for engine in ENGINES:
+            print(json.dumps({"engine": engine, "hung": extras[engine]}), flush=True)
+        # Kept (C44): with an agent that accepts and never answers, each of
+        # the release's agent RPCs (libwebsockets, 60 s in the source) gives
+        # up after 20 s without response headers, Rust's after the
+        # source's 60 s; the listing probe (curl in the release, 6 s) is the
+        # same. So a cold start through a hung agent fails after ~66 s on
+        # v0.9.7 and ~186 s on Rust, with the same requests in the same order.
+        requests = ["GET /services HTTP/1.1", "GET /services HTTP/1.1", "POST /port_check HTTP/1.1",
+                    "POST /services HTTP/1.1"]
+        self.assertEqual(extras["hemlock"]["hung_timeline"], list(zip(requests, [6, 20, 20, 20])))
+        self.assertEqual(extras["rust"]["hung_timeline"], list(zip(requests, [6, 60, 60, 60])))
+        self.assertTrue(64 <= extras["hemlock"]["hung_route_s"] <= 70, extras["hemlock"])
+        self.assertTrue(184 <= extras["rust"]["hung_route_s"] <= 192, extras["rust"])
+
+
+class SseBackpressure(Differential):
+    """A10 (2), rust-cp difference 17: a streamed (`stream: true`) proxied
+    response whose upstream writes 64 MiB as fast as it can to a client
+    that reads nothing for 6 s and then drains."""
+
+    TOTAL = 64 * 1048576
+
+    def test_slow_client_on_a_fast_stream(self):
+        def rss_mib(pid):
+            with open(f"/proc/{pid}/status") as status:
+                for line in status:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) // 1024
+            return 0
+
+        def scenario(l, extra):
+            l.start()
+            agent = l.fake("agent")
+            work = workload(l, "work")
+            agent.set("/services", 200, [{"profile": "chat", "alive": True, "port": work.port}])
+            steps = [l.call("POST", "/register", register_body("box", agent.url))]
+            event = b"data: " + b"x" * (65536 - 8) + b"\n\n"
+            state = {"sent": 0, "finished": False, "error": None}
+
+            def act(_w, conn):
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                try:
+                    while state["sent"] < self.TOTAL:
+                        conn.sendall(event)
+                        state["sent"] += len(event)
+                    state["finished"] = True
+                except OSError as exc:
+                    state["error"] = exc.__class__.__name__
+            work.act = act
+            baseline = rss_mib(l.proc.pid)
+            sock = socket.create_connection(("127.0.0.1", l.port))
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            sock.settimeout(60)
+            sock.sendall(b"POST /v1/llama/chat/c HTTP/1.1\r\nHost: x\r\nContent-Length: 15\r\n"
+                         b"Connection: close\r\n\r\n{\"stream\":true}")
+            raw = sock.recv(4096)
+            time.sleep(6)
+            extra["stalled"] = {"upstream_sent_mib": state["sent"] // 1048576, "upstream_finished": state["finished"],
+                                "cp_rss_growth_mib": rss_mib(l.proc.pid) - baseline}
+            while True:
+                piece = sock.recv(1 << 20)
+                if not piece:
+                    break
+                raw += piece
+            sock.close()
+            deadline(lambda: state["finished"] or state["error"], limit=30)
+            head, _, body = raw.partition(b"\r\n\r\n")
+            if b"transfer-encoding: chunked" in head.lower():
+                decoded, rest = b"", body
+                while rest:
+                    size_line, _, rest = rest.partition(b"\r\n")
+                    size = int(size_line, 16)
+                    if size == 0:
+                        break
+                    decoded, rest = decoded + rest[:size], rest[size + 2:]
+                body = decoded
+            steps.append({"status": int(head.split(b" ")[1]), "delivered_all": body == event * (self.TOTAL // len(event)),
+                          "upstream_finished": state["finished"], "upstream_error": state["error"]})
+            steps.append(upstream_log(l, work))
+            return steps
+        _, extras = self.run_both(scenario)
+        print(json.dumps({"backpressure": extras}), flush=True)
+        # Kept (C43, safety): the release reads the upstream as fast as it
+        # comes and holds what the client has not taken in memory (the whole
+        # 64 MiB is read during the stall, and the CP grows by about that);
+        # Rust forwards through a one-slot channel, so the upstream waits on
+        # the client (a few MiB of socket buffers) and memory stays flat.
+        self.assertEqual(extras["hemlock"]["stalled"]["upstream_sent_mib"], 64)
+        self.assertTrue(extras["hemlock"]["stalled"]["upstream_finished"])
+        self.assertGreaterEqual(extras["hemlock"]["stalled"]["cp_rss_growth_mib"], 48, extras["hemlock"])
+        self.assertLess(extras["rust"]["stalled"]["upstream_sent_mib"], 16, extras["rust"])
+        self.assertFalse(extras["rust"]["stalled"]["upstream_finished"])
+        self.assertLess(extras["rust"]["stalled"]["cp_rss_growth_mib"], 16, extras["rust"])
 
 
 # ── declarative layout and measured VRAM ─────────────────────────────
