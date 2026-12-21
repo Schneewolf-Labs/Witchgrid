@@ -329,8 +329,9 @@ async fn exchange(
         .map_err(|e| format!("write failed: {e}"))?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
+    let mut parser = ResponseParser::default();
     loop {
-        if let Some(response) = parse_response(&buffer, method, false)? {
+        if let Some(response) = parser.parse(&buffer, method, false)? {
             return Ok(response);
         }
         let n = stream
@@ -338,7 +339,8 @@ async fn exchange(
             .await
             .map_err(|e| format!("read failed: {e}"))?;
         if n == 0 {
-            return parse_response(&buffer, method, true)?
+            return parser
+                .parse(&buffer, method, true)?
                 .ok_or_else(|| "connection closed before a complete response".to_owned());
         }
         if buffer.len() + n > MAX_RESPONSE_BYTES {
@@ -348,15 +350,111 @@ async fn exchange(
     }
 }
 
-/// Parse a buffered response. Returns `None` while more bytes are needed.
+/// Parse a buffered response in one go. Returns `None` while more bytes
+/// are needed.
+#[cfg(test)]
 fn parse_response(buffer: &[u8], method: &str, eof: bool) -> Result<Option<Response>, String> {
-    let Some(header_end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return if eof {
-            Err("malformed response".to_owned())
-        } else {
-            Ok(None)
+    ResponseParser::default().parse(buffer, method, eof)
+}
+
+/// Decode a whole chunked body in one go (`None`: incomplete).
+#[cfg(test)]
+fn decode_chunked(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    Chunked::at(0).advance(data)
+}
+
+/// First `needle` in `buffer[from..]`, as an offset into `buffer`.
+fn find(buffer: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    buffer
+        .get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|at| at + from)
+}
+
+/// How a buffered response's body is delimited.
+#[derive(Debug)]
+enum BodyKind {
+    Empty,
+    Chunked(Chunked),
+    Length(usize),
+    Close,
+}
+
+/// The parsed head of a buffered response.
+#[derive(Debug)]
+struct Head {
+    status: u16,
+    body_start: usize,
+    body: BodyKind,
+}
+
+/// Incremental [`exchange`] response parser (review r31 #6). `exchange`
+/// appends to one buffer and calls [`ResponseParser::parse`] after every
+/// read. The head is parsed once, and a chunked body is decoded from where
+/// the previous call stopped, so a large response costs one pass instead
+/// of one pass per read. Results and error texts are those of parsing the
+/// whole buffer from the start each time.
+#[derive(Debug, Default)]
+struct ResponseParser {
+    /// Where the next header-end search starts.
+    head_scan: usize,
+    head: Option<Head>,
+}
+
+impl ResponseParser {
+    /// `buffer` must only ever grow between calls.
+    fn parse(
+        &mut self,
+        buffer: &[u8],
+        method: &str,
+        eof: bool,
+    ) -> Result<Option<Response>, String> {
+        if self.head.is_none() {
+            let Some(header_end) = find(buffer, self.head_scan, b"\r\n\r\n") else {
+                // A terminator split across reads starts in the last 3 bytes.
+                self.head_scan = buffer.len().saturating_sub(3);
+                return if eof {
+                    Err("malformed response".to_owned())
+                } else {
+                    Ok(None)
+                };
+            };
+            self.head = Some(parse_head(buffer, header_end, method)?);
+        }
+        let Some(head) = self.head.as_mut() else {
+            return Ok(None);
         };
-    };
+        let rest = &buffer[head.body_start..];
+        let body: Vec<u8> = match &mut head.body {
+            BodyKind::Empty => Vec::new(),
+            BodyKind::Chunked(chunks) => match chunks.advance(buffer)? {
+                Some(body) => body,
+                None if eof => return Err("truncated chunked body".to_owned()),
+                None => return Ok(None),
+            },
+            BodyKind::Length(length) => {
+                if rest.len() < *length {
+                    return if eof {
+                        Err("truncated body".to_owned())
+                    } else {
+                        Ok(None)
+                    };
+                }
+                rest[..*length].to_vec()
+            }
+            BodyKind::Close if eof => rest.to_vec(),
+            BodyKind::Close => return Ok(None),
+        };
+        Ok(Some(Response {
+            status: head.status,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        }))
+    }
+}
+
+/// Parse the head ending at `header_end` (the offset of its `\r\n\r\n`).
+fn parse_head(buffer: &[u8], header_end: usize, method: &str) -> Result<Head, String> {
     let head = std::str::from_utf8(&buffer[..header_end]).map_err(|_| "malformed response")?;
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or("");
@@ -384,62 +482,89 @@ fn parse_response(buffer: &[u8], method: &str, eof: bool) -> Result<Option<Respo
             chunked = true;
         }
     }
-    let rest = &buffer[header_end + 4..];
+    let body_start = header_end + 4;
     let no_body =
         method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
-    let body: Vec<u8> = if no_body {
-        Vec::new()
+    let body = if no_body {
+        BodyKind::Empty
     } else if chunked {
-        match decode_chunked(rest)? {
-            Some(body) => body,
-            None if eof => return Err("truncated chunked body".to_owned()),
-            None => return Ok(None),
-        }
+        BodyKind::Chunked(Chunked::at(body_start))
     } else if let Some(length) = length {
-        if rest.len() < length {
-            return if eof {
-                Err("truncated body".to_owned())
-            } else {
-                Ok(None)
-            };
-        }
-        rest[..length].to_vec()
-    } else if eof {
-        rest.to_vec()
+        BodyKind::Length(length)
     } else {
-        return Ok(None);
+        BodyKind::Close
     };
-    Ok(Some(Response {
+    Ok(Head {
         status,
-        body: String::from_utf8_lossy(&body).into_owned(),
-    }))
+        body_start,
+        body,
+    })
 }
 
-fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else {
-            return Ok(None);
-        };
-        let size_text = std::str::from_utf8(&data[..line_end]).map_err(|_| "bad chunk size")?;
-        let size_text = size_text.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|_| "bad chunk size")?;
-        data = &data[line_end + 2..];
-        if size == 0 {
-            return Ok(Some(out));
+/// Incremental chunked-body decoder over a growing buffer.
+#[derive(Debug)]
+struct Chunked {
+    /// Offset of the next undecoded byte (a size line, or chunk data when
+    /// `size` is set).
+    pos: usize,
+    /// Where the next size-line CRLF search starts.
+    scan: usize,
+    /// The current chunk's size, once its size line has been parsed.
+    size: Option<usize>,
+    out: Vec<u8>,
+}
+
+impl Chunked {
+    fn at(pos: usize) -> Self {
+        Chunked {
+            pos,
+            scan: pos,
+            size: None,
+            out: Vec::new(),
         }
-        // `size + 2` wraps for a size near usize::MAX (release builds have
-        // no overflow checks) and the slice below then panics; no chunk
-        // can be larger than the whole response cap anyway.
-        let end = size
-            .checked_add(2)
-            .filter(|_| size <= MAX_RESPONSE_BYTES)
-            .ok_or("chunk too large")?;
-        if data.len() < end {
-            return Ok(None);
+    }
+
+    /// Decode as far as `buffer` allows: the whole body once the last
+    /// chunk is in, `None` while more bytes are needed.
+    fn advance(&mut self, buffer: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        loop {
+            let size = match self.size {
+                Some(size) => size,
+                None => {
+                    let Some(line_end) = find(buffer, self.scan, b"\r\n") else {
+                        // A CRLF split across reads starts at the last byte.
+                        self.scan = buffer.len().saturating_sub(1).max(self.pos);
+                        return Ok(None);
+                    };
+                    let size_text = std::str::from_utf8(&buffer[self.pos..line_end])
+                        .map_err(|_| "bad chunk size")?;
+                    let size_text = size_text.split(';').next().unwrap_or("").trim();
+                    let size =
+                        usize::from_str_radix(size_text, 16).map_err(|_| "bad chunk size")?;
+                    self.pos = line_end + 2;
+                    if size == 0 {
+                        return Ok(Some(std::mem::take(&mut self.out)));
+                    }
+                    // `size + 2` wraps for a size near usize::MAX (release
+                    // builds have no overflow checks) and the slice below
+                    // then panics; no chunk can be larger than the whole
+                    // response cap anyway.
+                    size.checked_add(2)
+                        .filter(|_| size <= MAX_RESPONSE_BYTES)
+                        .ok_or("chunk too large")?;
+                    self.size = Some(size);
+                    size
+                }
+            };
+            if buffer.len() - self.pos < size + 2 {
+                return Ok(None);
+            }
+            self.out
+                .extend_from_slice(&buffer[self.pos..self.pos + size]);
+            self.pos += size + 2;
+            self.scan = self.pos;
+            self.size = None;
         }
-        out.extend_from_slice(&data[..size]);
-        data = &data[end..];
     }
 }
 
@@ -1046,6 +1171,276 @@ bqtg6MtvYW2Vs38AqtVy9y4HakqDOA==
         assert_eq!(
             parse_response(empty, "POST", false).unwrap().unwrap().body,
             ""
+        );
+    }
+
+    // ── review r31 #6: the incremental parser against the old one ─────
+
+    /// The pre-r31-#6 parser, verbatim: re-scans and re-decodes the whole
+    /// buffer on every call. The oracle for the incremental one.
+    /// Parse a buffered response. Returns `None` while more bytes are needed.
+    fn old_parse_response(
+        buffer: &[u8],
+        method: &str,
+        eof: bool,
+    ) -> Result<Option<Response>, String> {
+        let Some(header_end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return if eof {
+                Err("malformed response".to_owned())
+            } else {
+                Ok(None)
+            };
+        };
+        let head = std::str::from_utf8(&buffer[..header_end]).map_err(|_| "malformed response")?;
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let mut parts = status_line.split(' ');
+        if !parts.next().unwrap_or("").starts_with("HTTP/") {
+            return Err("malformed status line".to_owned());
+        }
+        let status: u16 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "malformed status line".to_owned())?;
+        let mut length = None;
+        let mut chunked = false;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.parse::<usize>().map_err(|_| "bad content-length")?);
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+        let rest = &buffer[header_end + 4..];
+        let no_body =
+            method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+        let body: Vec<u8> = if no_body {
+            Vec::new()
+        } else if chunked {
+            match old_decode_chunked(rest)? {
+                Some(body) => body,
+                None if eof => return Err("truncated chunked body".to_owned()),
+                None => return Ok(None),
+            }
+        } else if let Some(length) = length {
+            if rest.len() < length {
+                return if eof {
+                    Err("truncated body".to_owned())
+                } else {
+                    Ok(None)
+                };
+            }
+            rest[..length].to_vec()
+        } else if eof {
+            rest.to_vec()
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Response {
+            status,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        }))
+    }
+
+    fn old_decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let mut out = Vec::new();
+        loop {
+            let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else {
+                return Ok(None);
+            };
+            let size_text = std::str::from_utf8(&data[..line_end]).map_err(|_| "bad chunk size")?;
+            let size_text = size_text.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_text, 16).map_err(|_| "bad chunk size")?;
+            data = &data[line_end + 2..];
+            if size == 0 {
+                return Ok(Some(out));
+            }
+            // `size + 2` wraps for a size near usize::MAX (release builds have
+            // no overflow checks) and the slice below then panics; no chunk
+            // can be larger than the whole response cap anyway.
+            let end = size
+                .checked_add(2)
+                .filter(|_| size <= MAX_RESPONSE_BYTES)
+                .ok_or("chunk too large")?;
+            if data.len() < end {
+                return Ok(None);
+            }
+            out.extend_from_slice(&data[..size]);
+            data = &data[end..];
+        }
+    }
+
+    /// A tiny deterministic generator for split points.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, bound: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % bound.max(1)
+        }
+    }
+
+    fn chunked(head: &str, pieces: &[&[u8]], trailer: &str) -> Vec<u8> {
+        let mut out = head.as_bytes().to_vec();
+        for (n, piece) in pieces.iter().enumerate() {
+            let ext = if n % 3 == 1 { ";ext=1" } else { "" };
+            out.extend_from_slice(format!("{:x}{ext}\r\n", piece.len()).as_bytes());
+            out.extend_from_slice(piece);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(format!("0\r\n{trailer}\r\n").as_bytes());
+        out
+    }
+
+    /// Feed `bytes` to one incremental parser in random-sized reads and
+    /// check that after every read it answers exactly what the old
+    /// whole-buffer parser answers, then the same at EOF.
+    fn agrees(bytes: &[u8], method: &str, seed: u64, max_read: usize) {
+        let mut rng = Lcg(seed);
+        let mut parser = ResponseParser::default();
+        let mut buffer = Vec::new();
+        let mut at = 0;
+        loop {
+            let new = parser.parse(&buffer, method, false);
+            let old = old_parse_response(&buffer, method, false);
+            assert_eq!(
+                new,
+                old,
+                "seed {seed} at {} of {}",
+                buffer.len(),
+                bytes.len()
+            );
+            if !matches!(new, Ok(None)) {
+                return;
+            }
+            if at == bytes.len() {
+                break;
+            }
+            let n = (1 + rng.next(max_read)).min(bytes.len() - at);
+            buffer.extend_from_slice(&bytes[at..at + n]);
+            at += n;
+        }
+        assert_eq!(
+            parser.parse(&buffer, method, true),
+            old_parse_response(&buffer, method, true),
+            "seed {seed} at EOF"
+        );
+    }
+
+    #[test]
+    fn incremental_parse_matches_the_whole_buffer_parse() {
+        let te = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mixed: Vec<Vec<u8>> = (0..40)
+            .map(|n| {
+                (0..(n * 7) % 23 + 1)
+                    .map(|b| b"\r\nab\xff"[b % 5])
+                    .collect()
+            })
+            .collect();
+        let mixed: Vec<&[u8]> = mixed.iter().map(Vec::as_slice).collect();
+        let mut cases: Vec<(Vec<u8>, &str)> = vec![
+            (chunked(te, &mixed, ""), "GET"),
+            (chunked(te, &mixed, "X-T: 1\r\n"), "GET"),
+            (chunked(te, &[&b"x"[..]; 300], ""), "GET"),
+            (chunked(te, &mixed, "")[..400].to_vec(), "GET"),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world+extra".to_vec(),
+                "GET",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello".to_vec(),
+                "GET",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nServer: x\r\n\r\nclose-delimited body".to_vec(),
+                "GET",
+            ),
+            (
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n".to_vec(),
+                "GET",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec(),
+                "HEAD",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n".to_vec(),
+                "GET",
+            ),
+            (b"HTTP/1.1 OK\r\n\r\n".to_vec(), "GET"),
+            (b"FTP/1.1 200 OK\r\n\r\n".to_vec(), "GET"),
+            (b"HTTP/1.1 200 \xff\r\n\r\n".to_vec(), "GET"),
+            (b"HTTP/1.1 200 OK\r\nno terminator".to_vec(), "GET"),
+            (format!("{te}3\r\nabc\r\nzz\r\n").into_bytes(), "GET"),
+            (
+                [format!("{te}3\r\nabc\r\n").as_bytes(), b"\xff\r\n"].concat(),
+                "GET",
+            ),
+            (format!("{te}ffffffffffffffff\r\nx").into_bytes(), "GET"),
+            (
+                format!("{te}{:x}\r\nx", MAX_RESPONSE_BYTES + 1).into_bytes(),
+                "GET",
+            ),
+            (format!("{te}3\r\nab").into_bytes(), "GET"),
+        ];
+        // `\r\n` landing exactly on read boundaries.
+        cases.push((chunked(te, &[b"\r", b"\n", b"\r\n"], ""), "GET"));
+        for (bytes, method) in &cases {
+            for seed in 0..40 {
+                for max_read in [1, 3, 17, 512] {
+                    agrees(bytes, method, seed, max_read);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_chunked_response_decodes_in_one_pass_and_matches() {
+        // 8 MiB in chunks of 1..4096 bytes, fed in 16 KiB reads.
+        let mut rng = Lcg(7);
+        let mut expected = Vec::new();
+        let mut pieces = Vec::new();
+        while expected.len() < 8 * 1024 * 1024 {
+            let piece: Vec<u8> = (0..1 + rng.next(4096))
+                .map(|_| rng.next(256) as u8)
+                .collect();
+            expected.extend_from_slice(&piece);
+            pieces.push(piece);
+        }
+        let pieces: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+        let bytes = chunked(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            &pieces,
+            "",
+        );
+        let mut parser = ResponseParser::default();
+        let mut buffer = Vec::new();
+        let mut response = None;
+        for read in bytes.chunks(16 * 1024) {
+            if let Some(done) = parser.parse(&buffer, "GET", false).unwrap() {
+                response = Some(done);
+                break;
+            }
+            buffer.extend_from_slice(read);
+        }
+        let response = match response {
+            Some(response) => response,
+            None => parser.parse(&buffer, "GET", false).unwrap().unwrap(),
+        };
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, String::from_utf8_lossy(&expected));
+        assert_eq!(
+            Some(response),
+            old_parse_response(&bytes, "GET", false).unwrap()
         );
     }
 }
