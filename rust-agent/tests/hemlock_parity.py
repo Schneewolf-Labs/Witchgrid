@@ -31,7 +31,11 @@ from unittest import mock
 CRATE = Path(__file__).resolve().parents[1]
 ORACLE_ENV = "WITCHGRID_HEMLOCK_ORACLE"
 SHA256 = "9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb"
-RUST = CRATE / "target/debug/witchgrid-rust-agent"
+# WITCHGRID_RUST_AGENT_BIN (absolute path) runs another build of the Rust
+# agent, e.g. target/release/witchgrid-rust-agent; default is the debug build.
+RUST = Path(os.environ.get("WITCHGRID_RUST_AGENT_BIN") or CRATE / "target/debug/witchgrid-rust-agent")
+if not RUST.is_absolute():
+    raise SystemExit(f"WITCHGRID_RUST_AGENT_BIN must be an absolute path, got {RUST}")
 FINGERPRINT_CORPUS = Path(__file__).with_name("fingerprint_corpus.json")
 FINGERPRINT_PROJECTION = Path(__file__).with_name("fingerprint_projection.json")
 FINGERPRINT_KEY_CASES = Path(__file__).with_name("fingerprint_key_cases.json")

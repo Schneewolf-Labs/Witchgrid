@@ -32,7 +32,11 @@ ORACLE_ENV = "WITCHGRID_HEMLOCK_CP_ORACLE"
 # witchgrid-cp-linux-x86_64 from the v0.9.7 release (commit bf54c6156),
 # identical to the release's own SHA256SUMS entry.
 SHA256 = "3c30cf3e3578749263eae400946a9103e5fed34d2a1f8e9112f595fe681259de"
-RUST = CRATE / "target/debug/witchgrid-rust-cp"
+# WITCHGRID_RUST_CP_BIN (absolute path) runs another build of the Rust CP,
+# e.g. target/release/witchgrid-rust-cp; default is the debug build.
+RUST = Path(os.environ.get("WITCHGRID_RUST_CP_BIN") or CRATE / "target/debug/witchgrid-rust-cp")
+if not RUST.is_absolute():
+    raise SystemExit(f"WITCHGRID_RUST_CP_BIN must be an absolute path, got {RUST}")
 ENGINES = ("hemlock", "rust")
 SECRET = "s3cret-parity"
 TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")

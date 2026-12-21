@@ -29,7 +29,9 @@
 # then runs as `setsid --wait env -i HOME=<temp> PATH=/usr/bin:/bin LANG=C
 # /usr/bin/python3 -I <suite>` with the WITCHGRID_HEMLOCK_*_ORACLE paths set.
 # Optional pass-through: WITCHGRID_MCP_CLIENT_PYTHON (cp_parity McpSdkClient),
-# WITCHGRID_RUST_FORCE_PGID_FALLBACK. The output is also written to
+# WITCHGRID_RUST_FORCE_PGID_FALLBACK, and WITCHGRID_RUST_AGENT_BIN /
+# WITCHGRID_RUST_CP_BIN (absolute paths: run the suite against those Rust
+# binaries, e.g. a `cargo build --release --locked` one, instead of debug). The output is also written to
 # ${WITCHGRID_ORACLE_LOG_DIR:-<temp>}/oracle-<suite>.log.
 set -euo pipefail
 
@@ -215,8 +217,17 @@ done
 # ── 3. environment report ───────────────────────────────────────────────
 echo "ci-oracle: kernel $(uname -r)"
 pass_env=()
-for name in WITCHGRID_MCP_CLIENT_PYTHON WITCHGRID_RUST_FORCE_PGID_FALLBACK; do
+for name in WITCHGRID_MCP_CLIENT_PYTHON WITCHGRID_RUST_FORCE_PGID_FALLBACK WITCHGRID_RUST_AGENT_BIN WITCHGRID_RUST_CP_BIN; do
   if [ -n "${!name:-}" ]; then pass_env+=("$name=${!name}"); fi
+done
+for name in WITCHGRID_RUST_AGENT_BIN WITCHGRID_RUST_CP_BIN; do
+  if [ -n "${!name:-}" ]; then
+    if [[ ${!name} != /* ]] || [ ! -x "${!name}" ]; then
+      echo "::error::ci-oracle: $name=${!name} is not an absolute path to an executable" >&2
+      exit 2
+    fi
+    echo "ci-oracle: $name=${!name} (sha256 $(sha256sum -- "${!name}" | cut -c1-16)...)"
+  fi
 done
 if [ "${crates[0]}" = rust-agent ]; then
   # Ask the agent itself: start it inert (loopback, port 0, CP on the
@@ -228,7 +239,7 @@ if [ "${crates[0]}" = rust-agent ]; then
     WITCHGRID_AGENT_HOST=127.0.0.1 WITCHGRID_AGENT_PORT=0 WITCHGRID_NODE_ID=ci-oracle-probe \
     WITCHGRID_DATA_DIR="$probe/data" WITCHGRID_LOCAL_SERVICES="$probe/decl" \
     WITCHGRID_MODEL_DIR="$probe/models" \
-    "$REPO/rust-agent/target/debug/witchgrid-rust-agent" >"$probe/log" 2>&1 </dev/null &
+    "${WITCHGRID_RUST_AGENT_BIN:-$REPO/rust-agent/target/debug/witchgrid-rust-agent}" >"$probe/log" 2>&1 </dev/null &
   probe_pid=$!
   for _ in $(seq 100); do
     grep -q 'process-group signalling:' "$probe/log" && break
