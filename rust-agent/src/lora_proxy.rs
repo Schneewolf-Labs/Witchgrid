@@ -369,6 +369,18 @@ fn parse_hex(digits: &[u8]) -> Result<usize, String> {
     Ok(value)
 }
 
+/// The 400 text for a request head this proxy will not forward: a CR, LF
+/// or NUL inside a line, or a header name that is not a token.
+pub(crate) const INVALID_HEAD: &str = "invalid request head";
+
+/// RFC 9110 `token`: one or more `tchar`.
+fn is_token(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
 /// `read_request`: one request, or None when the client closed or sent a
 /// malformed head. Err carries the text of the release's 400 response.
 async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String> {
@@ -389,7 +401,18 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String>
     };
     let head = rd.buf[..head_end].to_vec();
     rd.pos = head_end + 4;
-    let mut lines = split_crlf(&head).into_iter();
+    // Review r31 #7: the head is split on CRLF only and forwarded nearly
+    // verbatim, so a bare CR or LF (or a NUL) left inside a line could
+    // read as a line break to an upstream that accepts LF endings. Refuse
+    // the request before anything is forwarded.
+    let lines = split_crlf(&head);
+    if lines
+        .iter()
+        .any(|line| line.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)))
+    {
+        return Err(INVALID_HEAD.to_owned());
+    }
+    let mut lines = lines.into_iter();
     let request_line: Vec<&[u8]> = lines
         .next()
         .unwrap_or_default()
@@ -409,6 +432,10 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String>
             })
         })
         .collect();
+    // Every forwarded name must be an RFC 9110 token.
+    if headers.iter().any(|h| !is_token(&h.name)) {
+        return Err(INVALID_HEAD.to_owned());
+    }
     let mut request = Request {
         method: text(request_line[0]),
         target: text(request_line[1]),

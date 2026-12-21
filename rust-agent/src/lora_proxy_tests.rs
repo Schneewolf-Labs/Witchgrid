@@ -492,6 +492,64 @@ async fn percent_encoded_paths_are_refused_before_the_upstream() {
     r.task.abort();
 }
 
+/// Review r31 #7: a head with a CR, LF or NUL inside a line, or a header
+/// name that is not an RFC 9110 token, is a 400 and nothing is forwarded.
+#[tokio::test]
+async fn control_bytes_and_non_token_header_names_are_refused() {
+    let r = running(MEMBER).await;
+    let expected = format!(
+        "{{\"error\":{}}}",
+        serde_json::Value::String(INVALID_HEAD.to_owned())
+    );
+    let heads: [&[u8]; 12] = [
+        // Bare LF smuggling a second header into the value.
+        b"POST /tokenize HTTP/1.1\r\nX-A: a\nContent-Length: 0\r\n\r\n",
+        // Bare LF at the end of a value (trim would hide it).
+        b"POST /tokenize HTTP/1.1\r\nX-A: a\n\r\n\r\n",
+        // Bare LF in a line with no colon.
+        b"POST /tokenize HTTP/1.1\r\njunk\nX-B: b\r\n\r\n",
+        // Bare CR in a value.
+        b"POST /tokenize HTTP/1.1\r\nX-A: a\rX-B: b\r\n\r\n",
+        // NUL in a value and in a name.
+        b"POST /tokenize HTTP/1.1\r\nX-A: a\0b\r\n\r\n",
+        b"POST /tokenize HTTP/1.1\r\nX-\0A: a\r\n\r\n",
+        // Control bytes in the request line.
+        b"POST /tokenize\nX-Evil: 1 HTTP/1.1\r\n\r\n",
+        b"POST /tok\0enize HTTP/1.1\r\n\r\n",
+        // Non-token names.
+        b"POST /tokenize HTTP/1.1\r\nX A: a\r\n\r\n",
+        b"POST /tokenize HTTP/1.1\r\nX(A): a\r\n\r\n",
+        b"POST /tokenize HTTP/1.1\r\nX-\xc3\xa9: a\r\n\r\n",
+        b"POST /tokenize HTTP/1.1\r\nX\"A: a\r\n\r\n",
+    ];
+    for head in heads {
+        let response = send(r.port, head).await;
+        let shown = String::from_utf8_lossy(head);
+        assert!(
+            response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+            "{shown:?}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(body_of(&response), expected, "{shown:?}");
+    }
+    assert!(r.seen.lock().unwrap().is_empty());
+    // Every tchar is a valid name; a tab inside a value is fine.
+    let response = send(
+        r.port,
+        b"POST /tokenize HTTP/1.1\r\nX-!#$%&'*+-.^_`|~09az: a\tb\r\n\r\n",
+    )
+    .await;
+    assert_eq!(body_of(&response), "ok");
+    let seen = r.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].0.contains("\r\nX-!#$%&'*+-.^_`|~09az: a\tb\r\n"),
+        "{}",
+        seen[0].0
+    );
+    r.task.abort();
+}
+
 /// Review r31 M2: the chunked reader is bounded in body, extension and
 /// trailer bytes, and the whole request has a read deadline.
 #[tokio::test]
