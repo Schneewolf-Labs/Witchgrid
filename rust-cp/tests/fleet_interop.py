@@ -26,6 +26,7 @@ helpers. It cannot run in CI: it needs both pinned release binaries.
 """
 
 import contextlib
+import copy
 import importlib.util
 import json
 import os
@@ -931,14 +932,296 @@ class Matrix(unittest.TestCase):
         self.check("cp-rust/agents-mixed")
 
 
-class Gaps(unittest.TestCase):
-    def test_boot_without_secret_and_wrong_secret(self):
-        self.skipTest("not yet implemented in this suite: step 1 without a secret and with a wrong agent "
-                      "secret (the matrix runs with the shared secret on both sides)")
+# ── auth at boot ──────────────────────────────────────────────────────────
 
-    def test_v092_register_compat(self):
-        self.skipTest("not yet implemented in this suite: no v0.9.2 tag or artifact locally; the synthetic "
-                      "v0.9.2-shaped register probe and PARITY analysis are pending")
+# phase: (CP secret, {node: agent secret}). "wrong-agent-secret" keeps
+# node-a on the CP's secret so one cell shows both outcomes side by side.
+AUTH_PHASES = {
+    "no-secret": (None, {"node-a": None, "node-b": None}),
+    "wrong-agent-secret": (SECRET, {"node-a": SECRET, "node-b": "wrong-" + SECRET}),
+}
+# A refused register as each agent logs it: v0.9.7 boot `[agent] CP returned
+# 401: <body>`, v0.9.7 heartbeat `[heartbeat] CP 401: <body>`, Rust agent
+# `[register] CP returned 401` (boot and heartbeat). Success is logged by
+# v0.9.7 only (`[agent] registered OK`), so the outcome compared is the set
+# of refusal statuses.
+REGISTER_REFUSED = re.compile(r"\[(?:agent\] CP returned|heartbeat\] CP|register\] CP returned) (\d{3})\b")
+
+
+def register_refusals(node):
+    statuses = []
+    for path in node.logs:
+        statuses += REGISTER_REFUSED.findall(path.read_text(errors="replace"))
+    return statuses
+
+
+def auth_boot(label, phase):
+    """Boot one cell under an auth phase and record what the CP shows and
+    what each agent was told."""
+    cp_secret, agent_secrets = AUTH_PHASES[phase]
+    with cell(label) as c:
+        c.secret = cp_secret
+        c.start_cp(c.cp_engine, cp_secret)
+        for name, engine in zip(NODES, c.agent_engines):
+            c.nodes[name].start(engine, agent_secrets[name])
+        run = Run(c)
+        accepted = [n for n in NODES if agent_secrets[n] == cp_secret]
+        refused = [n for n in NODES if n not in accepted]
+        wait(lambda: sorted(n["node_id"] for n in run.nodes()) == accepted, f"{phase}: {accepted} register")
+        wait(lambda: all(n.get("runtime") for n in run.nodes()), "runtime advertised")
+        # Boot register plus at least two heartbeats refused.
+        wait(lambda: all(len(register_refusals(c.nodes[n])) >= 3 for n in refused), "refusals logged")
+        time.sleep(2 * HEARTBEAT_S)
+        for age, node in enumerate(accepted):
+            c.cp.execute("update nodes set registered_at = ? where node_id = ?",
+                         (f"2000-01-01 00:00:{59 - age:02d}", node))
+        run.record("nodes", run.node_view())
+        run.record("node-order", [n["node_id"] for n in run.nodes()])
+        run.record("nodes-anonymous", c.call("GET", "/nodes", headers={"Authorization": ""})["status"])
+        run.record("state", c.call("GET", "/api/state"))
+        status, _, headers, data = c.raw("GET", "/services")
+        run.record("services", {"status": status, "unreachable": headers.get("x-witchgrid-unreachable"),
+                                "stale": headers.get("x-witchgrid-stale"), "body": c.norm(json.loads(data))})
+        run.record("metrics", run.metrics_nodes())
+        with c.cp.db() as db:
+            run.record("db-nodes", sorted(r[0] for r in db.execute("select node_id from nodes")))
+        # Every refusal is a 401, and accepted agents were never refused.
+        outcome = {n: sorted(set(register_refusals(c.nodes[n]))) for n in NODES}
+        run.record("agent-register-refusals", outcome)
+        must(outcome == {n: (["401"] if n in refused else []) for n in NODES}, f"{phase} refusals: {outcome}")
+        must([n["node_id"] for n in run.nodes()] == accepted, f"{phase} visibility")
+        return run.steps
+
+
+class AuthBoot(unittest.TestCase):
+    """Boot without a secret on either side, and with node-b's agent on a
+    wrong secret: every cell must show the same nodes, state, /services
+    fan-out, metrics and agent-side register outcome as the all-v0.9.7
+    cell."""
+    maxDiff = None
+
+    def check_phase(self, phase):
+        baseline = auth_boot(BASELINE, phase)
+        for label in CELLS:
+            if label != BASELINE:
+                compare(self, baseline, auth_boot(label, phase), f"{phase} {label}")
+
+    def test_no_secret_anywhere(self):
+        self.check_phase("no-secret")
+
+    def test_wrong_agent_secret(self):
+        self.check_phase("wrong-agent-secret")
+
+
+# ── v0.9.2 peers ──────────────────────────────────────────────────────────
+# No v0.9.2 tag or artifact exists locally; the shapes below are read from
+# the release commit 8122282 ("release: v0.9.2", version.hml 0.9.2):
+# agent/agent.hml register_with_cp + heartbeat_loop, agent/hardware.hml
+# probe/probe_gpus_nvidia, agent/services.hml list_services and the
+# create/stop handlers, cp/cp.hml cp_post_json/cp_get and its agent calls.
+# rust-cp/PARITY.md "v0.9.2 peers" lists the differences.
+
+V092_GPUS = [  # probe_gpus_nvidia: no used_mb (added after v0.9.2)
+    {"index": 0, "name": "Fake GPU", "total_mb": 24576, "free_mb": 20000, "uuid": "GPU-fake-0",
+     "power_draw_w": 100.5, "power_limit_w": 350.0, "temp_c": 45},
+    {"index": 1, "name": "Fake GPU Two", "total_mb": 12288, "free_mb": 12000, "uuid": "GPU-fake-1",
+     "power_draw_w": None, "power_limit_w": None, "temp_c": None},
+]
+
+
+def v092_register(url, *, auto_restart=True):
+    """The v0.9.2 heartbeat body, member order as heartbeat_loop builds it
+    (the CP's `_auth_token` is added by the caller)."""
+    return {
+        "node_id": "old", "hostname": "old-host", "role": "gpu",
+        "hardware": {"role": "gpu", "cpu_cores": 8, "cpu_temp_c": 51, "ram_total_mb": 32000,
+                     "ram_free_mb": 16000, "gpus": copy.deepcopy(V092_GPUS),
+                     "disks": [{"path": "/models", "role": "canonical", "total_mb": 100000, "free_mb": 50000}]},
+        "agent_url": url, "agent_version": "0.9.2",
+        "models": [cpp.catalog_entry("tiny", "/models/tiny.gguf", 600, claimed_context=4096,
+                                     general_name="Tiny", source_url=None)],
+        "runtime": {"llama_server": {"version": "4242", "build_hash": "fakehash"}},
+        "unmanaged_processes": [], "auto_restart": auto_restart,
+    }
+
+
+def v097_register(url):
+    """The same node as a v0.9.7 agent reports it (measured VRAM, per-GPU
+    usage, local services), to check what a downgrade back to a v0.9.2
+    heartbeat leaves behind."""
+    body = v092_register(url)
+    body = {"service_vram": [{"id": "svc-92", "profile": "chat92", "port": 4321, "gpus": [0],
+                              "vram_mb": {"0": 2048}, "vram_total_mb": 2048, "uptime_s": 999,
+                              "profile_fp": "fp-x"}],
+            "gpu_usage": [{"index": 0, "total_mb": 24576, "used_mb": 4576},
+                          {"index": 1, "total_mb": 12288, "used_mb": 288}], **body}
+    for gpu in body["hardware"]["gpus"]:
+        gpu["used_mb"] = gpu["total_mb"] - gpu["free_mb"]
+    body["agent_version"] = "0.9.7"
+    body["local_services"] = [{"name": "tool", "description": "", "port": 9300, "health_path": "/health",
+                               "vram_mb": 0, "startup_timeout_s": 60}]
+    return body
+
+
+def v092_listing(port):
+    """agent/services.hml list_services at v0.9.2: no profile_fp, vram,
+    binary, restart or share fields."""
+    return [{"id": "svc-92", "profile": "chat92", "model_path": "/models/tiny.gguf", "pid": 4242, "port": port,
+             "log_path": "/tmp/witchgrid-svc-92.log", "started_at": "2026-06-17 12:00:00", "profile_version": 1,
+             "device": "gpu", "gpus": [0], "state": "running", "alive": True}]
+
+
+def json_columns(rows):
+    """Parse *_json columns: hardware_json member order differs by engine
+    (rust-cp/PARITY.md difference 2)."""
+    out = []
+    for row in rows:
+        row = dict(row)
+        for key, value in row.items():
+            if key.endswith("_json") and isinstance(value, str):
+                row[key] = json.loads(value)
+        out.append(row)
+    return out
+
+
+class V092PeerCp(cpp.Differential):
+    """A v0.9.2-shaped agent (fake, loopback) against both CPs: register and
+    heartbeats in the v0.9.2 shape, a downgrade from a v0.9.7 heartbeat, the
+    reads that consume them, the layout's missing /vram, and the requests
+    each CP sends that agent (explicit spawn with a model, stop)."""
+
+    def test_v092_register_heartbeat_and_agent_calls(self):
+        def scenario(l, _):
+            bearer = {"Authorization": f"Bearer {SECRET}"}
+            l.start(WITCHGRID_SHARED_SECRET=SECRET, WITCHGRID_STALE_NODE_SECONDS="60")
+            agent = l.fake("v092")
+            work_port = agp.available_port()
+            l.names[work_port] = "workload"
+            agent.set("/services", 200, v092_listing(work_port), method="GET")
+            agent.set("/services", 201, {"id": "svc-92b", "profile": "chat92", "port": work_port, "pid": 4243,
+                                         "gpus": [0], "state": "running"}, method="POST")
+            agent.set("/services/stop", 204, "")
+            agent.set("/capabilities", 200, {"llama_server": {"--port": {"value": True}}, "sd_server": {}})
+            agent.set("/models/transfers", 200, [])
+            steps = []
+
+            def register(body):
+                body = dict(body, _auth_token=SECRET)  # cp_post_json: body token and bearer
+                return l.call("POST", "/register", body, bearer)
+
+            def view():
+                out = {}
+                for path in ("/nodes", "/api/state", "/services", "/api/catalog", "/api/capabilities",
+                             "/api/transfers", "/api/layout"):
+                    out[path] = l.call("GET", path, headers=bearer)
+                status, _, _, data = cpp.request(l.port, "GET", "/metrics", headers=bearer)
+                out["/metrics"] = sorted(ln for ln in data.decode().splitlines()
+                                         if ln.startswith("witchgrid_") and "last_seen" not in ln
+                                         and "ram_free" not in ln and "build_info" not in ln)
+                status, _, _, data = cpp.request(l.port, "GET", "/ui/nodes", headers=bearer)
+                html = AGE.sub("<age>", data.decode())
+                out["/ui/nodes"] = {"status": status, "drift": "drift: agent 0.9.2" in html,
+                                    "ver": "agent 0.9.2" in html, "gpu-names": html.count("Fake GPU Two")}
+                with l.db() as db:
+                    rows = db.execute("select node_id, hostname, role, hardware_json, agent_url, state, "
+                                      "runtime_json, auto_restart, typeof(auto_restart) as ar_type, "
+                                      "agent_version, local_services_json, service_vram_json, gpu_usage_json "
+                                      "from nodes order by node_id")
+                    out["nodes-table"] = json_columns(rows)
+                    out["node_models"] = [dict(r) for r in db.execute(
+                        "select node_id, alias, path, size_mb, claimed_context from node_models")]
+                    out["profile_vram"] = [dict(r) for r in db.execute("select key, node_id from profile_vram")]
+                return l.normalize(out)
+
+            steps.append(register(v092_register(agent.url)))
+            steps.append(register(v092_register(agent.url, auto_restart=None)))  # coalesced, kept 1
+            steps.append(view())
+            # A v0.9.7 heartbeat, then the node downgraded back to v0.9.2.
+            steps.append(register(v097_register(agent.url)))
+            steps.append(view())
+            steps.append(register(v092_register(agent.url)))
+            steps.append(view())
+            profile = {"binary": "llama-server", "intent": {"context": 2048}, "model_alias": "tiny",
+                       "default_port": work_port, "context": 2048, "kv_type": "f16"}
+            steps.append(l.call("POST", "/api/profiles", {"name": "chat92", "profile": profile}, bearer))
+            steps.append(l.call("POST", "/api/layout/plan",
+                                {"desired": [{"profile": "chat92", "node_id": "old", "gpus": [1]}]}, bearer))
+            steps.append(l.call("POST", "/services", {"profile": "chat92", "node_id": "old", "gpus": [0],
+                                                      "model": "/models/tiny.gguf", "port": work_port}, bearer))
+            steps.append(l.call("POST", "/services/stop", {"id": "svc-92", "node_id": "old"}, bearer))
+            steps.append(l.call("GET", "/resolve/chat92", headers=bearer))
+            steps.append(cpp.agent_logs(l, agent))
+            return [cpp.scrub(s) for s in steps]
+        self.run_both(scenario)
+
+
+def v092_cp_requests(engine):
+    """Requests in the exact shape a v0.9.2 CP sends an agent (cp/cp.hml at
+    8122282: POST bodies carry `_auth_token` and the bearer header, GETs
+    the bearer only; explicit spawn always has a model path; stop is
+    `{id}` only), against one real agent."""
+    label = "cp-hemlock/agents-hemlock" if engine == "hemlock" else "cp-hemlock/agents-rust"
+    with cell(label) as c:
+        node = c.nodes["node-a"]
+        c.secret = SECRET
+        node.start(engine, SECRET)  # no CP: its register retries in the background
+        port = c.port("wl-chat92")
+        bearer = {"Authorization": f"Bearer {SECRET}", "Content-Type": "application/json"}
+        out = []
+
+        def send(method, path, body=None):
+            if body is not None:
+                body = dict(body, _auth_token=SECRET)
+            status, _, _, data = cpp.request(node.port, method, path, body,
+                                             bearer if body is not None else {"Authorization": bearer["Authorization"]})
+            try:
+                parsed = json.loads(data) if data else None
+            except ValueError:
+                parsed = data.decode("utf-8", "replace")
+            return status, parsed
+
+        def record(label, status, body, keys=None):
+            if keys is not None and isinstance(body, dict):
+                body = {k: body.get(k, "<absent>") for k in keys}
+            out.append((label, c.norm({"status": status, "body": body})))
+
+        record("port_check", *send("POST", "/port_check", {"port": port}))
+        profile = {"binary": "llama-server", "intent": {"context": 2048, "gpu_layers": 99}, "model_alias": "tiny",
+                   "default_port": port, "context": 2048, "kv_type": "f16", "__name": "chat92", "__version": 1}
+        model = str(node.root / "models/tiny.gguf")
+        status, svc = send("POST", "/services", {"profile_name": "chat92", "profile": profile, "model": model,
+                                                  "port": port, "gpus": [0], "tensor_split": None})
+        must(status == 201, f"{engine}: v0.9.2-shaped spawn {status} {svc}")
+        c.label_service(svc["id"], "chat92#1", svc.get("pid"))
+        record("spawn", status, svc, ("id", "profile", "model_path", "port", "gpus", "state", "alive", "pid"))
+        wait(lambda: port_open(port) == 200, "v0.9.2-spawned workload serves")
+        status, listing = send("GET", "/services")
+        record("list", status, [{k: e.get(k, "<absent>") for k in ("id", "profile", "model_path", "port", "gpus",
+                                                                    "state", "alive", "pid", "profile_version")}
+                                for e in listing])
+        record("settings-put", *send("PUT", "/settings", {"auto_restart": False}))
+        status, settings = send("GET", "/settings")
+        record("settings-get", status, settings, ("auto_restart",))
+        record("capabilities-kinds", 200, sorted(send("GET", "/capabilities")[1]))
+        record("stop", *send("POST", "/services/stop", {"id": svc["id"]}))
+        wait(lambda: port_open(port) is None, "stopped")
+        record("stop-again", *send("POST", "/services/stop", {"id": svc["id"]}))
+        launches = [c.norm_text(json.dumps(r["argv"])) for r in node.launches().values()]
+        out.append(("argv", launches))
+        return out
+
+
+class V092PeerAgent(unittest.TestCase):
+    """What a v0.9.2 CP sends an agent, against the v0.9.7 and Rust agents."""
+    maxDiff = None
+
+    def test_v092_cp_request_shapes(self):
+        hemlock = v092_cp_requests("hemlock")
+        rust = v092_cp_requests("rust")
+        for (label, h), (_, r) in zip(hemlock, rust):
+            if h != r:
+                print(json.dumps({"step": label, "hemlock": h, "rust": r}, sort_keys=True), flush=True)
+        self.assertEqual(rust, hemlock)
 
 
 if __name__ == "__main__":
