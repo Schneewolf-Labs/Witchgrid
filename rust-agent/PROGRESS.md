@@ -4631,3 +4631,11 @@ Separate read-only SQLite byte hashes and row/schema snapshots matched.
 tests passed/60 ignored, formatting and strict locked offline default and
 inventory Clippy passed. [Result](target/witchgrid-list-fingerprint/result.md).
 Independent maintainer review and isolated replay passed at 2026-12-19T20:36:39Z: fmt, strict locked offline default/inventory Clippy, 161 Cargo tests (60 ignored), all 47 source invocations/163 assertions, read-only storage and integrity checks. Evidence: `reviews/witchgrid-list-fingerprint-maintainer-replay.sh` and `reviews/witchgrid-list-fingerprint-maintainer-artifacts/`. Native and merged runtime integration remain unverified.
+
+## Review r31 fixes: member-port paths and framing, CP body/auth order, chunk size, agent_url userinfo (2026-12-21)
+
+- M1: the shared-LoRA member proxy answers 400 for any path that cpp-httplib 0.62.0's `decode_path_component` would change (`lora_share::routed_path` ports it), so `/lora%2Dadapters` and `/v1/chat/completion%73` no longer bypass the 403 or the adapter pin (C11).
+- M2: the member-port reader drops consumed bytes, caps a request at head + 64 MiB body + 8 MiB framing, caps chunk extensions + trailers at 64 KiB, and closes a request not read within 300 s.
+- M3 (rust-cp): route and `Authorization` are decided before the body; unmatched routes read ≤ 64 KiB (404), protected routes without a passing bearer ≤ 4 MiB for `_auth_token` (401).
+- L-chunk (rust-cp): `decode_chunked` refuses sizes above the 64 MiB cap instead of wrapping `size + 2`. L-userinfo (rust-cp difference 34): register refuses `agent_url` userinfo and LAN-checks the connected host.
+- Tested: new unit tests for every case, each checked to fail on 9005af3. fmt, clippy `-D warnings`, `gen-dependencies.py --check` pass in both crates; `cargo test` agent 362 passed / 0 failed (61 ignored), CP 150 passed / 0 failed. Oracle runs: see the commit's report.
