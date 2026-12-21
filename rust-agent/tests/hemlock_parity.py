@@ -4176,13 +4176,13 @@ class PullValidationRelease(TransferTestCase):
                 refused = [self.pull(lab, {"alias": "r", "source": {"kind": "peer", "url": url.format(closed=closed)}})[0]
                            for url in self.RUST_REFUSED]
                 self.assertEqual(refused, [202] * 4 if engine == "hemlock" else [400] * 4)
-                # Intentional difference: Rust has no TLS client. Both accept https.
+                # Both accept https; a refused connect fails identically before any
+                # TLS (HttpsPeerPullRelease covers the TLS cases).
                 status, reply = self.pull(lab, {"alias": "tls", "source": {
                     "kind": "peer", "url": f"https://127.0.0.1:{closed}/x"}})
                 self.assertEqual(status, 202)
                 self.assertEqual(self.settle(lab, reply["transfer_id"])["error"],
-                                 "Streaming HTTP connection failed or timed out" if engine == "hemlock"
-                                 else "https peers are not supported by the Rust agent")
+                                 "Streaming HTTP connection failed or timed out")
                 rows = [r for r in self.transfers(lab) if r["alias"] not in ("r", "tls")]
                 lab.handoff()
                 results.append(self.by_alias(rows))
@@ -4391,6 +4391,266 @@ class PeerDiesRelease(TransferTestCase):
         finally:
             for peer in peers.values():
                 peer.close()
+
+
+def tls_material(directory, kind, *, ip="127.0.0.1"):
+    """Throwaway TLS material from the openssl CLI: (trust bundle, server
+    context). `kind`: "ca" (a CA issuing a CA:FALSE serverAuth leaf for
+    `ip`; the bundle is the CA), "leaf" (that leaf signed by itself,
+    CA:FALSE; its own bundle) or "x509" (`openssl req -x509`, which marks the
+    certificate CA:TRUE, used directly as the server certificate)."""
+    import ssl
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def openssl(*args):
+        subprocess.run(["/usr/bin/openssl", *args], check=True, capture_output=True, cwd=directory,
+                       env={"PATH": "/usr/bin:/bin", "HOME": str(directory)})
+    if kind == "x509":
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "cert.pem",
+                "-days", "1", "-subj", f"/CN={ip}", "-addext", f"subjectAltName=IP:{ip}")
+        bundle = directory / "cert.pem"
+    else:
+        (directory / "leaf.ext").write_text(
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+            f"extendedKeyUsage=serverAuth\nsubjectAltName=IP:{ip}\n")
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "leaf.csr",
+                "-subj", f"/CN={ip}")
+        if kind == "leaf":
+            openssl("x509", "-req", "-in", "leaf.csr", "-signkey", "key.pem", "-days", "1", "-set_serial", "7",
+                    "-extfile", "leaf.ext", "-out", "cert.pem")
+            bundle = directory / "cert.pem"
+        else:
+            openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem",
+                    "-days", "1", "-subj", "/CN=witchgrid-parity-ca", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+            openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "1",
+                    "-set_serial", "7", "-extfile", "leaf.ext", "-out", "cert.pem")
+            bundle = directory / "ca.pem"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
+    return bundle, context
+
+
+class TlsPeer:
+    """A loopback https peer with throwaway certificates. The last path
+    segment picks the answer: `ok` (Content-Length, then close_notify),
+    `missing` (404), `cut-length` (half of a Content-Length body, then a TCP
+    close without close_notify), `cut-close` (close-delimited, half the
+    body, no close_notify) and `clean-close` (close-delimited, whole body,
+    close_notify). Records every request's target and header names."""
+
+    def __init__(self, context, data):
+        self.context, self.data = context, data
+        self.requests, self.handshake_failures, self.handshake_errors = [], 0, []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                raw, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.handle, args=(raw,), daemon=True).start()
+
+    def handle(self, raw):
+        import ssl
+        raw.settimeout(10)
+        try:
+            conn = self.context.wrap_socket(raw, server_side=True)
+        except (ssl.SSLError, OSError) as exc:
+            self.handshake_failures += 1
+            self.handshake_errors.append(getattr(exc, "reason", None) or type(exc).__name__)
+            raw.close()
+            return
+        try:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                head += chunk
+            lines = head.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+            target = lines[0].split(" ")[1]
+            names = sorted(line.split(":", 1)[0].lower() for line in lines[1:] if ":" in line)
+            self.requests.append({"target": target, "headers": names,
+                                  "authorization": any(n == "authorization" for n in names)})
+            mode = target.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+            data, half = self.data, self.data[:len(self.data) // 2]
+            if mode == "missing":
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+            elif mode == "cut-length":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(data) + half)
+                time.sleep(0.2)
+                conn.shutdown(socket.SHUT_RDWR)  # SSLSocket.shutdown sends no close_notify
+                return
+            elif mode == "cut-close":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + half)
+                time.sleep(0.2)
+                conn.shutdown(socket.SHUT_RDWR)
+                return
+            elif mode == "clean-close":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + data)
+            else:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(data) + data)
+            with contextlib.suppress(OSError, ssl.SSLError):
+                conn.unwrap()  # close_notify
+        except (ssl.SSLError, OSError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def close(self):
+        self.sock.close()
+
+
+class HttpsPeerPullRelease(TransferTestCase):
+    """`https://` peer pulls on the pinned v0.9.7 agent and the Rust agent,
+    against loopback fake peers with throwaway certificates."""
+    DATA = bytes(range(256)) * 4096 + b"\x07" * 17  # 1 MiB + 17, not a GGUF
+
+    def run_config(self, engine, material, *, trust=(), secret=None, paths=("ok",), host="127.0.0.1",
+                   tls_root=None):
+        """Boot `engine` with the trust variables in `trust` (names of
+        variables set to the bundle, or (name, value) pairs), pull each path
+        from a fresh TlsPeer and return normalized rows, files and requests."""
+        bundle, context = material
+        env = {}
+        for item in trust:
+            name, value = (item, str(bundle)) if isinstance(item, str) else item
+            env[name] = value
+        peer = TlsPeer(context, self.DATA)
+        try:
+            with fixture(secret=secret) as lab:
+                self.stage_find(lab)
+                self.boot(lab, engine, **env)
+                ids = {}
+                for path in paths:
+                    status, reply = self.pull(lab, {"alias": path, "source": {
+                        "kind": "peer", "url": f"https://{host}:{peer.port}/models/{path}"}})
+                    self.assertEqual(status, 202, reply)
+                    ids[path] = reply["transfer_id"]
+                    self.settle(lab, reply["transfer_id"])
+                rows = {r["alias"]: r for r in self.normal(self.transfers(lab), lab)}
+                if tls_root is not None:
+                    rows = json.loads(json.dumps(rows).replace(str(tls_root), "LAB-TLS"))
+                files = {name: hashlib.sha256((lab.root / "models" / name).read_bytes()).hexdigest()
+                         for name in tree(lab.root / "models")}
+                lab.handoff()
+                logs = b"".join(log.read_bytes() for log in lab.logs)
+                if secret:
+                    token = hashlib.sha256(secret.encode()).hexdigest()
+                    self.assertNotIn(secret.encode(), logs)
+                    self.assertNotIn(token.encode(), logs)
+                    self.assertNotIn(token, json.dumps(rows))
+                requests = [dict(r, target=r["target"].replace(
+                    hashlib.sha256(secret.encode()).hexdigest(), "TOKEN") if secret else r["target"])
+                    for r in peer.requests]
+                return {"rows": {p: {k: rows[p][k] for k in ("status", "error", "bytes_downloaded", "bytes_total")}
+                                 for p in paths},
+                        "files": files, "requests": sorted(requests, key=lambda r: r["target"]),
+                        "handshake_failures": peer.handshake_failures,
+                        "handshake_errors": sorted(set(peer.handshake_errors))}
+        finally:
+            peer.close()
+
+    def characterize(self):
+        out = {}
+        with tempfile.TemporaryDirectory(prefix="witchgrid-tls-", dir="/tmp") as directory:
+            root = Path(directory)
+            ca = tls_material(root / "ca", "ca")
+            leaf = tls_material(root / "leaf", "leaf")
+            x509 = tls_material(root / "x509", "x509")
+            other = tls_material(root / "other", "ca", ip="127.0.0.2")
+            configs = {
+                "untrusted": (ca, (), None, ("ok",)),
+                "ssl_cert_file": (ca, ("SSL_CERT_FILE",), None, ("ok", "missing", "cut-length", "cut-close", "clean-close")),
+                "curl_ca_bundle": (ca, ("CURL_CA_BUNDLE",), None, ("ok",)),
+                "both": (ca, ("SSL_CERT_FILE", "CURL_CA_BUNDLE"), None, ("ok",)),
+                "missing_bundle": (ca, (("SSL_CERT_FILE", str(root / "nope.pem")),), None, ("ok",)),
+                "self_signed_leaf": (leaf, ("SSL_CERT_FILE",), None, ("ok",)),
+                "self_signed_ca_true": (x509, ("SSL_CERT_FILE",), None, ("ok",)),
+                "hostname_mismatch": (other, ("SSL_CERT_FILE",), None, ("ok",)),
+                "secret": (ca, ("SSL_CERT_FILE",), "s3cret-" + secrets.token_hex(8), ("ok", "missing")),
+            }
+            for engine in ("hemlock", "rust"):
+                for name, (material, trust, secret, paths) in configs.items():
+                    out.setdefault(name, {})[engine] = self.run_config(engine, material, trust=trust,
+                                                                       secret=secret, paths=paths, tls_root=root)
+        return out
+
+    def test_release_fails_every_https_pull_rust_verifies_and_completes(self):
+        """Characterized on v0.9.7: every https pull ends at the TLS handshake
+        (the client hangs up; the peer sees EOF, never a request), whatever
+        the trust variables, certificate shape or answer, so no token is sent
+        and nothing is written. Rust (decided deviation, rust-agent/PARITY.md):
+        verified TLS with the Rust CP's trust rule; the same statuses, texts
+        and cleanup as the http path once connected; a truncated body (with or
+        without Content-Length, no close_notify) is an error, never published;
+        refused certificates fail like the release with the reason appended."""
+        seen = self.characterize()
+        print(json.dumps(seen, indent=1, sort_keys=True), flush=True)
+        failed = "Streaming HTTP connection failed or timed out"
+        size = len(self.DATA)
+        digest = hashlib.sha256(self.DATA).hexdigest()
+        for name, engines in seen.items():
+            hemlock, rust = engines["hemlock"], engines["rust"]
+            with self.subTest(config=name):
+                # The release: one handshake failure per pull, nothing else.
+                self.assertEqual(hemlock["requests"], [])
+                self.assertEqual(hemlock["files"], {})
+                self.assertEqual(hemlock["handshake_failures"], len(hemlock["rows"]))
+                for row in hemlock["rows"].values():
+                    self.assertEqual(row, {"status": "error", "error": failed,
+                                           "bytes_downloaded": 0, "bytes_total": 0})
+                self.assertFalse(any(f.endswith(".partial") for f in rust["files"]), rust["files"])
+        refused = {"untrusted": "invalid peer certificate: UnknownIssuer",
+                   "hostname_mismatch": 'invalid peer certificate: certificate not valid for name "127.0.0.1"; '
+                                        "certificate is only valid for IpAddress(127.0.0.2)",
+                   "self_signed_ca_true": "invalid peer certificate: Other(OtherError(CaUsedAsEndEntity))"}
+        for name, reason in refused.items():
+            with self.subTest(config=name):
+                rust = seen[name]["rust"]
+                self.assertEqual((rust["requests"], rust["files"], rust["handshake_failures"]), ([], {}, 1))
+                self.assertEqual(rust["rows"]["ok"], {"status": "error", "bytes_downloaded": 0, "bytes_total": 0,
+                                                      "error": f"{failed}: TLS handshake failed: {reason}"})
+        with self.subTest(config="missing_bundle"):
+            rust = seen["missing_bundle"]["rust"]
+            # Fail closed before connecting: the peer sees no connection at all.
+            self.assertEqual((rust["requests"], rust["files"], rust["handshake_failures"]), ([], {}, 0))
+            self.assertEqual(rust["rows"]["ok"]["status"], "error")
+            self.assertTrue(rust["rows"]["ok"]["error"].startswith(f"{failed}: CA bundle LAB-TLS/nope.pem: "),
+                            rust["rows"]["ok"])
+        complete = {"status": "complete", "error": None, "bytes_downloaded": size, "bytes_total": size}
+        for name in ("ssl_cert_file", "curl_ca_bundle", "both", "self_signed_leaf", "secret"):
+            with self.subTest(config=name):
+                rust = seen[name]["rust"]
+                self.assertEqual(rust["rows"]["ok"], complete)
+                self.assertEqual(rust["files"]["ok.gguf"], digest)
+                self.assertEqual(rust["handshake_failures"], 0)
+        rust = seen["ssl_cert_file"]["rust"]
+        self.assertEqual(rust["rows"]["clean-close"], complete)
+        self.assertEqual(rust["rows"]["missing"], {"status": "error", "bytes_downloaded": 0, "bytes_total": 0,
+                                                   "error": "download_streaming() failed with status 404"})
+        for cut in ("cut-length", "cut-close"):
+            self.assertEqual(rust["rows"][cut]["status"], "error", cut)
+            self.assertTrue(rust["rows"][cut]["error"].startswith("download_streaming() error mid-transfer: "),
+                            rust["rows"][cut])
+        self.assertEqual(sorted(rust["files"]), ["clean-close.gguf", "ok.gguf"])
+        self.assertEqual([r["target"] for r in rust["requests"]],
+                         ["/models/clean-close", "/models/cut-close", "/models/cut-length", "/models/missing",
+                          "/models/ok"])
+        for r in rust["requests"]:
+            self.assertEqual((r["headers"], r["authorization"]), (["host"], False))
+        # The derived credential rides in the query string (as on the http
+        # path: download_streaming cannot attach headers), never a header.
+        secret = seen["secret"]["rust"]
+        self.assertEqual([(r["target"], r["authorization"]) for r in secret["requests"]],
+                         [("/models/missing?token=TOKEN", False), ("/models/ok?token=TOKEN", False)])
+        self.assertEqual(secret["rows"]["missing"]["error"], "download_streaming() failed with status 404")
 
 
 FAKE_HF = """#!/bin/sh

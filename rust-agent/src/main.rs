@@ -18,6 +18,7 @@ mod store;
 mod supervisor;
 #[cfg(test)]
 mod test_exe;
+mod tls;
 mod transfers;
 mod wire;
 

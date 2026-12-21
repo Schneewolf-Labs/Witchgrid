@@ -104,7 +104,9 @@ locks but never builds here).
 - Flagged packages: {", ".join(flagged) if flagged else "none"}.
 - Notable terms: `subtle` is BSD-3-Clause and `matchit` is MIT AND BSD-3-Clause (attribution
   notice required in redistributions); `unicode-ident` carries Unicode-3.0 data
-  terms; `memchr` is taken under MIT. All are permissive and compatible with shipping the binaries.
+  terms; `memchr` is taken under MIT; `ring` is Apache-2.0 AND ISC (both apply) and
+  `rustls-webpki`/`untrusted` are ISC (TLS for https peer pulls, as in `rust-cp`). All are
+  permissive and compatible with shipping the binaries.
 - The crate itself is `publish = false` and declares no `license` field (internal prototype).
 - Sources: crates.io only; no git or path dependencies besides the crate itself.
 - MSRV: `rust-version = "{root_pkg.get('rust_version') or '?'}"` in `Cargo.toml`. Cargo refuses older

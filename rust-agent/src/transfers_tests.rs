@@ -554,9 +554,11 @@ async fn peer_download_streams_publishes_and_cleans_up() {
         download("http://127.0.0.1:1/b", &short).await.unwrap_err(),
         CONNECT_FAILED
     );
+    // https: a refused TCP connect fails before any TLS (see the
+    // `https_peer_*` tests for the TLS cases).
     assert_eq!(
         download("https://127.0.0.1:1/b", &short).await.unwrap_err(),
-        "https peers are not supported by the Rust agent"
+        CONNECT_FAILED
     );
     assert!(!Path::new(&short).exists());
     assert!(!Path::new(&format!("{short}.partial")).exists());
@@ -725,4 +727,443 @@ fn hf_download_argv_errors_and_moves() {
     };
     let bounded = hf_download_with(hf.as_os_str(), quick, &canonical, "o/r", "f", &target);
     assert!(bounded.unwrap_err().contains("Deadline"));
+}
+
+// ── https peers ──────────────────────────────────────────────────────────
+
+/// Throwaway TLS material from the openssl CLI, generated per test run.
+struct Pki(PathBuf);
+
+impl Pki {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "witchgrid-transfers-pki-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let pki = Self(root);
+        pki.openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=wg-test-ca",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ]);
+        pki
+    }
+
+    fn openssl(&self, args: &[&str]) {
+        let out = std::process::Command::new("/usr/bin/openssl")
+            .args(args)
+            .current_dir(&self.0)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.0)
+            .output()
+            .expect("run /usr/bin/openssl");
+        assert!(out.status.success(), "openssl {args:?}: {out:?}");
+    }
+
+    /// A CA:FALSE serverAuth leaf for IP `ip`, issued by the test CA
+    /// (`self_signed`: signed by its own key instead). Returns its name.
+    fn leaf(&self, name: &str, ip: &str, self_signed: bool) -> String {
+        fs::write(
+            self.0.join(format!("{name}.ext")),
+            format!(
+                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n\
+                 extendedKeyUsage=serverAuth\nsubjectAltName=IP:{ip}\n"
+            ),
+        )
+        .unwrap();
+        let (key, csr, ext, pem) = (
+            format!("{name}.key"),
+            format!("{name}.csr"),
+            format!("{name}.ext"),
+            format!("{name}.pem"),
+        );
+        self.openssl(&[
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &key,
+            "-out",
+            &csr,
+            "-subj",
+            &format!("/CN={ip}"),
+        ]);
+        if self_signed {
+            self.openssl(&[
+                "x509",
+                "-req",
+                "-in",
+                &csr,
+                "-signkey",
+                &key,
+                "-days",
+                "1",
+                "-set_serial",
+                "7",
+                "-extfile",
+                &ext,
+                "-out",
+                &pem,
+            ]);
+        } else {
+            self.openssl(&[
+                "x509",
+                "-req",
+                "-in",
+                &csr,
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-days",
+                "1",
+                "-set_serial",
+                "7",
+                "-extfile",
+                &ext,
+                "-out",
+                &pem,
+            ]);
+        }
+        name.to_owned()
+    }
+
+    /// `openssl req -x509`: a self-signed certificate marked CA:TRUE.
+    fn x509(&self, name: &str) -> String {
+        self.openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &format!("{name}.key"),
+            "-out",
+            &format!("{name}.pem"),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ]);
+        name.to_owned()
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn acceptor(&self, name: &str) -> tokio_rustls::TlsAcceptor {
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+        let chain = CertificateDer::pem_file_iter(self.file(&format!("{name}.pem")))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(self.file(&format!("{name}.key"))).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+}
+
+impl Drop for Pki {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A loopback TLS peer: after the request, `head` + `body`, then either a
+/// clean close (`close_notify`) or a TCP close without it. Counts requests.
+async fn tls_peer(
+    acceptor: tokio_rustls::TlsAcceptor,
+    head: String,
+    body: Vec<u8>,
+    close_notify: bool,
+) -> (u16, Arc<AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicU64::new(0));
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let mut buf = [0; 4096];
+            if tls.read(&mut buf).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = tls.write_all(head.as_bytes()).await;
+            let _ = tls.write_all(&body).await;
+            let _ = tls.flush().await;
+            if close_notify {
+                let _ = tls.shutdown().await;
+            } else {
+                let (mut tcp, _) = tls.into_inner();
+                let _ = tcp.shutdown().await;
+            }
+        }
+    });
+    (port, requests)
+}
+
+fn trusting(pki: &Pki, bundle: &str) -> Result<Arc<rustls::ClientConfig>, String> {
+    crate::tls::build_config(Ok(pki.file(bundle)))
+}
+
+fn assert_nothing_published(target: &str) {
+    assert!(!Path::new(target).exists(), "{target} published");
+    assert!(
+        !Path::new(&format!("{target}.partial")).exists(),
+        "{target}.partial left"
+    );
+}
+
+#[tokio::test]
+async fn https_peer_streams_verifies_and_never_publishes_truncation() {
+    let lab = Lab::new("https");
+    let pki = Pki::new("https");
+    let leaf = pki.leaf("leaf", "127.0.0.1", false);
+    let ca = || trusting(&pki, "ca.pem");
+    let client = PeerClient {
+        tls: &ca,
+        connect: Duration::from_secs(10),
+    };
+    let data: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
+    let len = data.len();
+
+    // Content-Length body, close_notify: published.
+    let (port, hits) = tls_peer(
+        pki.acceptor(&leaf),
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"),
+        data.clone(),
+        true,
+    )
+    .await;
+    let target = lab.path("models/ok.gguf");
+    let stats = download_with(
+        &format!("https://127.0.0.1:{port}/models/ok/blob"),
+        &target,
+        &client,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats.bytes, len as u64);
+    assert!(stats.max_write <= 1 << 20, "{stats:?}");
+    assert_eq!(fs::read(&target).unwrap(), data);
+    assert!(!Path::new(&format!("{target}.partial")).exists());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Close-delimited body ended by close_notify: complete.
+    let (port, _) = tls_peer(
+        pki.acceptor(&leaf),
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".into(),
+        data.clone(),
+        true,
+    )
+    .await;
+    let clean = lab.path("models/clean.gguf");
+    download_with(&format!("https://127.0.0.1:{port}/b"), &clean, &client)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&clean).unwrap(), data);
+
+    // Close-delimited body cut by a TCP close without close_notify:
+    // truncation, an error, nothing published.
+    let (port, _) = tls_peer(
+        pki.acceptor(&leaf),
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".into(),
+        data[..len / 2].to_vec(),
+        false,
+    )
+    .await;
+    let cut = lab.path("models/cut.gguf");
+    let error = download_with(&format!("https://127.0.0.1:{port}/b"), &cut, &client)
+        .await
+        .unwrap_err();
+    assert!(
+        error.starts_with("download_streaming() error mid-transfer: "),
+        "{error}"
+    );
+    assert_nothing_published(&cut);
+
+    // Content-Length body cut without close_notify.
+    let (port, _) = tls_peer(
+        pki.acceptor(&leaf),
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"),
+        data[..len / 2].to_vec(),
+        false,
+    )
+    .await;
+    let error = download_with(&format!("https://127.0.0.1:{port}/b"), &cut, &client)
+        .await
+        .unwrap_err();
+    assert!(
+        error.starts_with("download_streaming() error mid-transfer: "),
+        "{error}"
+    );
+    assert_nothing_published(&cut);
+
+    // Non-2xx over TLS: the http path's text.
+    let (port, _) = tls_peer(
+        pki.acceptor(&leaf),
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n".into(),
+        b"no".to_vec(),
+        true,
+    )
+    .await;
+    assert_eq!(
+        download_with(&format!("https://127.0.0.1:{port}/b"), &cut, &client)
+            .await
+            .unwrap_err(),
+        "download_streaming() failed with status 404"
+    );
+    assert_nothing_published(&cut);
+}
+
+#[tokio::test]
+async fn https_peer_refuses_untrusted_mismatched_and_ca_leaf_certificates() {
+    let lab = Lab::new("https-refused");
+    let pki = Pki::new("https-refused");
+    let other = Pki::new("https-other");
+    let leaf = pki.leaf("leaf", "127.0.0.1", false);
+    let wrong_ip = pki.leaf("wrong", "127.0.0.2", false);
+    let self_leaf = pki.leaf("self", "127.0.0.1", true);
+    let ca_leaf = pki.x509("x509");
+    let target = lab.path("models/t.gguf");
+    let body = || {
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n".to_owned(),
+            b"ok".to_vec(),
+        )
+    };
+    let handshake_failed = format!("{CONNECT_FAILED}: TLS handshake failed: ");
+
+    let cases: [(&str, &str, &Pki, &str); 4] = [
+        ("untrusted issuer", &leaf, &other, "ca.pem"),
+        ("host name mismatch", &wrong_ip, &pki, "ca.pem"),
+        (
+            "self-signed CA:TRUE leaf, trusted",
+            &ca_leaf,
+            &pki,
+            "x509.pem",
+        ),
+        (
+            "self-signed CA:FALSE leaf, other trust",
+            &self_leaf,
+            &pki,
+            "ca.pem",
+        ),
+    ];
+    for (label, cert, trust, bundle) in cases {
+        let (head, data) = body();
+        let (port, hits) = tls_peer(pki.acceptor(cert), head, data, true).await;
+        let tls = || trusting(trust, bundle);
+        let client = PeerClient {
+            tls: &tls,
+            connect: Duration::from_secs(10),
+        };
+        let error = download_with(&format!("https://127.0.0.1:{port}/b"), &target, &client)
+            .await
+            .unwrap_err();
+        assert!(error.starts_with(&handshake_failed), "{label}: {error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "{label}: request sent");
+        assert_nothing_published(&target);
+    }
+
+    // A self-signed CA:FALSE leaf trusted directly works.
+    let (head, data) = body();
+    let (port, _) = tls_peer(pki.acceptor(&self_leaf), head, data, true).await;
+    let tls = || trusting(&pki, "self.pem");
+    let client = PeerClient {
+        tls: &tls,
+        connect: Duration::from_secs(10),
+    };
+    download_with(&format!("https://127.0.0.1:{port}/b"), &target, &client)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"ok");
+}
+
+#[tokio::test]
+async fn https_peer_fails_closed_and_bounds_the_handshake() {
+    let lab = Lab::new("https-closed");
+    let target = lab.path("models/t.gguf");
+    // A configured bundle that cannot be loaded: nothing is sent (not even
+    // a TCP connect), and the error names the file.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let missing = lab.path("missing.pem");
+    let tls = || crate::tls::build_config(Ok(PathBuf::from(&missing)));
+    let client = PeerClient {
+        tls: &tls,
+        connect: Duration::from_secs(10),
+    };
+    let error = download_with(&format!("https://127.0.0.1:{port}/b"), &target, &client)
+        .await
+        .unwrap_err();
+    assert!(
+        error.starts_with(&format!("{CONNECT_FAILED}: CA bundle {missing}")),
+        "{error}"
+    );
+    assert_nothing_published(&target);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err(),
+        "a connection was attempted with an unusable trust store"
+    );
+
+    // A peer that accepts TCP but never answers the ClientHello: the
+    // connect budget covers the handshake.
+    let pki = Pki::new("https-stall");
+    let accepted = tokio::spawn(async move {
+        let held = listener.accept().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(held);
+    });
+    let ca = || trusting(&pki, "ca.pem");
+    let client = PeerClient {
+        tls: &ca,
+        connect: Duration::from_millis(300),
+    };
+    let started = std::time::Instant::now();
+    let error = download_with(&format!("https://127.0.0.1:{port}/b"), &target, &client)
+        .await
+        .unwrap_err();
+    assert_eq!(error, CONNECT_FAILED);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_nothing_published(&target);
+    accepted.abort();
 }

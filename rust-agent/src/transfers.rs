@@ -472,10 +472,7 @@ pub fn list(db: &Store) -> rusqlite::Result<Box<RawValue>> {
             or started_at > datetime('now','-1 hour') \
          order by started_at desc",
     )?;
-    let names: Vec<String> = statement
-        .column_names()
-        .map(str::to_owned)
-        .collect();
+    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let mut out = String::from("[");
     let mut rows = statement.query([])?;
     let mut first = true;
@@ -550,18 +547,41 @@ fn lan_addr(ip: IpAddr) -> bool {
 }
 
 const CONNECT_FAILED: &str = "Streaming HTTP connection failed or timed out";
+
+/// A peer connection: plain TCP or TLS over TCP. A TLS peer that closes
+/// without `close_notify` reads as an `UnexpectedEof` error, so a body cut
+/// that way (even a close-delimited one) is never published.
+trait PeerIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PeerIo for T {}
 const RESOLVE_FAILED: &str = "Failed to connect for streaming";
 
-/// Stream `url` into `target.partial`, then rename it over `target`.
+/// How peer connections are made: the TLS client configuration (built
+/// once per process in production) and the connect budget, which covers
+/// the TCP connect and the TLS handshake.
+pub struct PeerClient<'a> {
+    pub tls: &'a (dyn Fn() -> Result<Arc<rustls::ClientConfig>, String> + Sync),
+    pub connect: Duration,
+}
+
+/// Stream `url` (http or https) into `target.partial`, then rename it over `target`.
 /// Memory is bounded by one received frame; nothing is buffered whole.
 /// Error texts match the release's where its client has an equivalent.
 pub async fn download(url: &str, target: &str) -> Result<Downloaded, String> {
+    let client = PeerClient {
+        tls: &crate::tls::config,
+        connect: PEER_CONNECT,
+    };
+    download_with(url, target, &client).await
+}
+
+pub async fn download_with(
+    url: &str,
+    target: &str,
+    client: &PeerClient<'_>,
+) -> Result<Downloaded, String> {
     let Some((https, host, port, authority, path)) = split_url(url) else {
         return Err(RESOLVE_FAILED.into());
     };
-    if https {
-        return Err("https peers are not supported by the Rust agent".into());
-    }
     let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
         Ok(addrs) => addrs.collect(),
         Err(_) => return Err(RESOLVE_FAILED.into()),
@@ -571,11 +591,29 @@ pub async fn download(url: &str, target: &str) -> Result<Downloaded, String> {
     let Some(addr) = addrs.into_iter().find(|a| lan_addr(a.ip())) else {
         return Err(format!("{RESOLVE_FAILED}: peer address is not on the LAN"));
     };
-    let stream =
-        match tokio::time::timeout(PEER_CONNECT, tokio::net::TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => stream,
-            _ => return Err(CONNECT_FAILED.into()),
+    // An unusable trust store fails closed before anything is sent.
+    let tls = match https {
+        true => Some((client.tls)().map_err(|e| format!("{CONNECT_FAILED}: {e}"))?),
+        false => None,
+    };
+    // The connect timeout covers the TCP connect and, for https, the TLS
+    // handshake (certificate and host name always verified, `crate::tls`).
+    let connect = async {
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|_| CONNECT_FAILED.to_owned())?;
+        let Some(config) = tls else {
+            return Ok(Box::new(tcp) as Box<dyn PeerIo>);
         };
+        crate::tls::handshake(config, &host, tcp)
+            .await
+            .map(|tls| Box::new(tls) as Box<dyn PeerIo>)
+            .map_err(|e| format!("{CONNECT_FAILED}: {e}"))
+    };
+    let stream = match tokio::time::timeout(client.connect, connect).await {
+        Ok(result) => result?,
+        Err(_) => return Err(CONNECT_FAILED.into()),
+    };
     let io = hyper_util::rt::TokioIo::new(stream);
     let Ok((mut sender, connection)) = hyper::client::conn::http1::handshake(io).await else {
         return Err(CONNECT_FAILED.into());
