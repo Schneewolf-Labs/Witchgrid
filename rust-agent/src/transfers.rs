@@ -509,7 +509,11 @@ pub fn list(db: &Store) -> rusqlite::Result<Box<RawValue>> {
 /// both and lets them write the same `.partial` concurrently.
 fn target_lock(target: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    let mut locks = LOCKS.get_or_init(Default::default).lock().expect("lock");
+    // The map only holds Arcs, so a panic mid-update leaves it usable.
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     locks.retain(|_, lock| Arc::strong_count(lock) > 1);
     locks.entry(target.to_owned()).or_default().clone()
 }
