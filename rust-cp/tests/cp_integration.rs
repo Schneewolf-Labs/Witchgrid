@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use witchgrid_rust_cp::config::{AuthConfig, Config};
-use witchgrid_rust_cp::{App, db, registry};
+use witchgrid_rust_cp::{App, Tuning, backup, db, registry};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -54,6 +54,10 @@ async fn start_cp(auth: AuthConfig) -> Cp {
 
 /// `curl_search_path`: the `PATH` the CP searches for `curl`.
 async fn start_cp_with(auth: AuthConfig, curl_search_path: Option<String>) -> Cp {
+    start_cp_tuned(auth, curl_search_path, Tuning::default()).await
+}
+
+async fn start_cp_tuned(auth: AuthConfig, curl_search_path: Option<String>, tuning: Tuning) -> Cp {
     let scratch = Scratch::new();
     let config = Config {
         host: "127.0.0.1".into(),
@@ -65,7 +69,7 @@ async fn start_cp_with(auth: AuthConfig, curl_search_path: Option<String>) -> Cp
         curl_search_path,
     };
     let connection = db::open(&config.db_path()).unwrap();
-    let app = App::new(config, connection);
+    let app = App::with_tuning(config, connection, tuning);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(witchgrid_rust_cp::serve(
@@ -2615,4 +2619,764 @@ async fn create_profile_with(cp: &Cp, headers: &[(&str, &str)], name: &str, prof
     let body = json!({"name": name, "profile": profile}).to_string();
     let r = call(cp.port, "POST", "/api/profiles", headers, &body).await;
     assert_eq!(r.status, 201, "{}", r.body);
+}
+
+// ── observability: /metrics, /api/state, /events ──────────────────────
+
+fn count(fake: &Fake, method: &str, path: &str) -> usize {
+    fake.state
+        .lock()
+        .unwrap()
+        .seen
+        .iter()
+        .filter(|(m, p, _, _)| m == method && p == path)
+        .count()
+}
+
+#[tokio::test]
+async fn metrics_render_the_registry_with_release_numbers_and_escaped_labels() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let hardware = json!({
+        "ram_free_mb": 1.0, "ram_total_mb": 1.5, "cpu_cores": 8, "cpu_temp_c": 1e20,
+        "gpus": [{"index": 0, "free_mb": 0.5, "total_mb": 250.5, "power_draw_w": 0.1, "temp_c": 40},
+                 {"index": 1, "free_mb": 10.0, "total_mb": 20}]});
+    for (node, extra) in [
+        ("gpu", json!({"hardware": hardware, "auto_restart": true})),
+        ("q\"x\nfake_metric 1", json!({"auto_restart": false})),
+        ("old", json!({})),
+    ] {
+        let mut body = json!({"node_id": node, "hostname": "h", "agent_url": null});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(post(cp.port, "/register", &body).await.status, 200);
+    }
+    exec(
+        &cp,
+        "update nodes set registered_at = '2000-01-01 00:00:03' where node_id = 'gpu';
+         update nodes set registered_at = '2000-01-01 00:00:02' where node_id like 'q%';
+         update nodes set registered_at = '2000-01-01 00:00:01',
+           last_seen_at = datetime('now', '-500 seconds') where node_id = 'old';",
+    );
+    let r = get(cp.port, "/metrics").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        header(&r, "content-type"),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let series: Vec<&str> = r.body.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(
+        series,
+        [
+            "witchgrid_build_info{version=\"0.9.7\"} 1",
+            "witchgrid_up 1",
+            "witchgrid_nodes_total 3",
+            "witchgrid_node_up{node=\"gpu\"} 1",
+            "witchgrid_node_up{node=\"q\\\"x\\nfake_metric 1\"} 1",
+            "witchgrid_node_up{node=\"old\"} 0",
+            "witchgrid_node_last_seen_seconds{node=\"gpu\"} 0",
+            "witchgrid_node_last_seen_seconds{node=\"q\\\"x\\nfake_metric 1\"} 0",
+            "witchgrid_node_last_seen_seconds{node=\"old\"} 500",
+            "witchgrid_node_auto_restart{node=\"gpu\"} 1",
+            "witchgrid_node_auto_restart{node=\"q\\\"x\\nfake_metric 1\"} 0",
+            "witchgrid_node_cpu_cores{node=\"gpu\"} 8",
+            "witchgrid_node_ram_free_mb{node=\"gpu\"} 1",
+            "witchgrid_node_ram_total_mb{node=\"gpu\"} 1.5",
+            "witchgrid_gpu_free_mb{node=\"gpu\",gpu=\"0\"} 0.5",
+            "witchgrid_gpu_free_mb{node=\"gpu\",gpu=\"1\"} 10",
+            "witchgrid_gpu_total_mb{node=\"gpu\",gpu=\"0\"} 250.5",
+            "witchgrid_gpu_total_mb{node=\"gpu\",gpu=\"1\"} 20",
+            "witchgrid_gpu_used_mb{node=\"gpu\",gpu=\"0\"} 250.0",
+            "witchgrid_gpu_used_mb{node=\"gpu\",gpu=\"1\"} 10",
+            "witchgrid_gpu_power_watts{node=\"gpu\",gpu=\"0\"} 0.1",
+            "witchgrid_gpu_temp_celsius{node=\"gpu\",gpu=\"0\"} 40",
+            "witchgrid_node_cpu_temp_celsius{node=\"gpu\"} 1e+20",
+        ]
+    );
+    assert!(!r.body.lines().any(|l| l.starts_with("fake_metric")));
+    // A GPU entry the release cannot subtract makes the whole scrape 500.
+    exec(
+        &cp,
+        "update nodes set hardware_json = '{\"gpus\":[{\"index\":0,\"free_mb\":\"5\",\"total_mb\":10}]}' \
+         where node_id = 'old'",
+    );
+    assert_eq!(get(cp.port, "/metrics").await.status, 500);
+}
+
+/// An open `/events` connection: the response head and the decoded body
+/// received so far.
+struct EventStream {
+    stream: TcpStream,
+    raw: Vec<u8>,
+}
+
+impl EventStream {
+    async fn open(port: u16) -> Self {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(b"GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        EventStream {
+            stream,
+            raw: Vec::new(),
+        }
+    }
+
+    fn split(&self) -> Option<(String, String)> {
+        let end = self.raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = String::from_utf8_lossy(&self.raw[..end]).into_owned();
+        let mut rest = &self.raw[end + 4..];
+        let mut body = Vec::new();
+        while let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") {
+            let size =
+                usize::from_str_radix(std::str::from_utf8(&rest[..line_end]).unwrap(), 16).unwrap();
+            if rest.len() < line_end + 2 + size + 2 {
+                break;
+            }
+            body.extend_from_slice(&rest[line_end + 2..line_end + 2 + size]);
+            rest = &rest[line_end + 2 + size + 2..];
+        }
+        Some((head, String::from_utf8(body).unwrap()))
+    }
+
+    /// Read until the decoded body satisfies `done`.
+    async fn until(&mut self, done: impl Fn(&str) -> bool) -> (String, String) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some((head, body)) = self.split()
+                && done(&body)
+            {
+                return (head, body);
+            }
+            let mut chunk = [0u8; 4096];
+            let left = deadline.saturating_duration_since(Instant::now());
+            let n = tokio::time::timeout(left, self.stream.read(&mut chunk))
+                .await
+                .expect("event stream deadline")
+                .unwrap();
+            assert!(n > 0, "event stream closed");
+            self.raw.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+async fn wait_for(what: &str, check: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn state_snapshot_and_event_stream_push_changes_keepalive_and_stop() {
+    let tuning = Tuning {
+        sse_poll: Duration::from_millis(50),
+        sse_keepalive_ticks: 3,
+        ..Tuning::default()
+    };
+    let cp = start_cp_tuned(
+        AuthConfig {
+            shared_secret: "sek".into(),
+            ..AuthConfig::default()
+        },
+        None,
+        tuning,
+    )
+    .await;
+    let bearer = [("Authorization", "Bearer sek")];
+    let agent = Fake::start().await;
+    agent.set(
+        "/services",
+        200,
+        r#"[{"id":"s1","profile":"p","port":18080,"alive":true,"device":"gpu","extra":1},
+            {"id":"s2","profile":"q","port":1.5,"alive":1},{"id":"bad"},{"id":"s3","profile":"r","port":1,"alive":true}]"#,
+    );
+    let broken = Fake::start().await;
+    broken.set("/services", 500, "[]");
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://127.0.0.1:{}", dead.local_addr().unwrap().port());
+    drop(dead);
+    for (node, url) in [("a", agent.url()), ("b", broken.url()), ("dead", dead_url)] {
+        let body = json!({"node_id": node, "hostname": node, "agent_url": url, "role": "gpu"});
+        let r = call(cp.port, "POST", "/register", &bearer, &body.to_string()).await;
+        assert_eq!(r.status, 200);
+    }
+    let r = call(
+        cp.port,
+        "POST",
+        "/register",
+        &bearer,
+        r#"{"node_id":"cold","hostname":"c"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    exec(
+        &cp,
+        "update nodes set last_seen_at = datetime('now', '-500 seconds') where node_id = 'cold'",
+    );
+    let r = get(cp.port, "/api/state").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(header(&r, "content-type"), Some("application/json"));
+    let expected = r#"{"services":[{"id":"s1","profile":"p","node":"a","port":18080,"alive":true,"device":"gpu","state":null},{"id":"s2","profile":"q","node":"a","port":1.5,"alive":1,"device":null,"state":null}],"nodes":[{"node_id":"a","role":"gpu","up":true},{"node_id":"b","role":"gpu","up":true},{"node_id":"dead","role":"gpu","up":true},{"node_id":"cold","role":"worker","up":false}]}"#;
+    assert_eq!(r.body, expected);
+    // The fan-out carries the bearer.
+    assert_eq!(agent.seen("/services")[0].0.as_deref(), Some("Bearer sek"));
+
+    let mut events = EventStream::open(cp.port).await;
+    let (head, body) = events.until(|b| b.contains("\n\n") && b.len() > 14).await;
+    assert!(head.starts_with("HTTP/1.1 200 "));
+    for line in [
+        "content-type: text/event-stream",
+        "cache-control: no-cache",
+        "connection: keep-alive",
+        "x-accel-buffering: no",
+    ] {
+        assert!(head.contains(line), "{line} missing from {head}");
+    }
+    assert!(body.starts_with(&format!(
+        "retry: 3000\n\nevent: state\ndata: {expected}\n\n"
+    )));
+    // Unchanged ticks: a keepalive after three of them, no second event.
+    let (_, body) = events.until(|b| b.contains(": keepalive\n\n")).await;
+    assert_eq!(body.matches("event: state").count(), 1);
+    // A change is pushed on the next tick.
+    agent.set(
+        "/services",
+        200,
+        r#"[{"id":"s9","profile":"p","port":1,"alive":false}]"#,
+    );
+    let (_, body) = events
+        .until(|b| b.matches("event: state").count() == 2)
+        .await;
+    assert!(body.contains(r#"data: {"services":[{"id":"s9","profile":"p","node":"a","port":1,"alive":false,"device":null,"state":null}],"#));
+    assert_eq!(cp.app.sse_streams.load(Ordering::SeqCst), 1);
+
+    // The client goes away: the producer ends and agent polling stops.
+    drop(events);
+    wait_for("the /events producer to stop", || {
+        cp.app.sse_streams.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    let polled = count(&agent, "GET", "/services");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(count(&agent, "GET", "/services"), polled);
+}
+
+#[tokio::test]
+async fn event_stream_requires_the_bearer_when_reads_are_protected() {
+    let cp = start_cp(AuthConfig {
+        shared_secret: "sek".into(),
+        protect_read: true,
+        ..AuthConfig::default()
+    })
+    .await;
+    for path in [
+        "/events",
+        "/api/state",
+        "/metrics",
+        "/api/bench",
+        "/api/bench/x",
+    ] {
+        assert_eq!(get(cp.port, path).await.status, 401, "{path}");
+    }
+    let r = call(
+        cp.port,
+        "GET",
+        "/metrics",
+        &[("Authorization", "Bearer sek")],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        call(cp.port, "POST", "/api/bench", &[], "{}").await.status,
+        401
+    );
+    assert_eq!(cp.app.sse_streams.load(Ordering::SeqCst), 0);
+}
+
+// ── bench ─────────────────────────────────────────────────────────────
+
+const COMPLETION: &str = r#"{"content":"hello","tokens_predicted":10,"timings":{"prompt_ms":12.7,"predicted_ms":500.0}}"#;
+
+struct BenchFleet {
+    cp: Cp,
+    agent: Fake,
+    workload: Workload,
+}
+
+async fn bench_fleet(secret: &str, ready_iterations: i64) -> BenchFleet {
+    let cp = start_cp_tuned(
+        AuthConfig {
+            shared_secret: secret.into(),
+            ..AuthConfig::default()
+        },
+        None,
+        Tuning {
+            bench_ready_iterations: ready_iterations,
+            ..Tuning::default()
+        },
+    )
+    .await;
+    let workload = Workload::start(Act::Json(200, "application/json", COMPLETION.into())).await;
+    workload.ready_in(Duration::ZERO);
+    let agent = Fake::start().await;
+    agent.set("GET /services", 200, "[]");
+    agent.set("/port_check", 200, r#"{"available":true}"#);
+    agent.set("POST /services", 201, r#"{"id":"svc-b"}"#);
+    agent.set("/services/stop", 200, r#"{"ok":true}"#);
+    let headers = [("Authorization", format!("Bearer {secret}"))];
+    let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let gpus = json!({"gpus": [{"index": 0, "free_mb": 20000, "total_mb": 24000},
+                               {"index": 1, "free_mb": 4000, "total_mb": 8000}]});
+    let model = json!([{"alias": "m7", "path": "/m/m7.gguf", "size_mb": 5000, "architecture": "llama",
+                        "n_layers": 32, "n_heads": 32, "n_kv_heads": 8, "embedding_length": 4096}]);
+    for body in [
+        json!({"node_id": "n1", "hostname": "h", "agent_url": agent.url(), "hardware": gpus,
+               "runtime": {"llama_server": {"build_hash": "abc123"}}, "models": model}),
+        json!({"node_id": "cpu", "hostname": "h", "agent_url": agent.url(), "hardware": {},
+               "models": model}),
+    ] {
+        let r = call(cp.port, "POST", "/register", &headers, &body.to_string()).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let base = json!({"binary": "llama-server", "intent": {"gpu_layers": 99}, "context": 4096,
+                      "kv_type": "f16", "default_port": workload.port, "model_alias": "m7"});
+    let mut nodp = base.clone();
+    nodp.as_object_mut().unwrap().remove("default_port");
+    let mut big = base.clone();
+    big["context"] = json!(100_000_000);
+    for (name, profile) in [
+        ("b1", base),
+        ("nodp", nodp),
+        ("big", big),
+        (
+            "nomodel",
+            json!({"binary": "llama-server", "context": 4096, "kv_type": "f16", "default_port": 1}),
+        ),
+    ] {
+        create_profile_with(&cp, &headers, name, profile).await;
+    }
+    BenchFleet {
+        cp,
+        agent,
+        workload,
+    }
+}
+
+impl BenchFleet {
+    async fn start(&self, body: Value) -> Reply {
+        let auth = self.cp.app.config.auth.shared_secret.clone();
+        let bearer = format!("Bearer {auth}");
+        call(
+            self.cp.port,
+            "POST",
+            "/api/bench",
+            &[("Authorization", bearer.as_str())],
+            &body.to_string(),
+        )
+        .await
+    }
+
+    /// Start a run and wait until its row leaves `pending`.
+    async fn run(&self, body: Value, settled: &[&str]) -> Value {
+        let r = self.start(body).await;
+        assert_eq!(r.status, 202, "{}", r.body);
+        let id = r.json()["bench_id"].as_str().unwrap().to_owned();
+        self.wait(&id, settled).await
+    }
+
+    async fn wait(&self, id: &str, settled: &[&str]) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let row = get(self.cp.port, &format!("/api/bench/{id}")).await.json();
+            if settled.contains(&row["status"].as_str().unwrap()) {
+                return row;
+            }
+            assert!(Instant::now() < deadline, "bench {id} stuck at {row}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+fn bench(extra: Value) -> Value {
+    let mut body = json!({"target_node": "n1", "profile_name": "b1", "prompt": "hi",
+                          "n_predict": 7, "repetitions": 3});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    body
+}
+
+#[tokio::test]
+async fn bench_spawns_measures_stops_and_records_medians() {
+    let fleet = bench_fleet("sek", 120).await;
+    let r = fleet.start(bench(json!({}))).await;
+    assert_eq!(r.status, 202);
+    let id = r.json()["bench_id"].as_str().unwrap().to_owned();
+    assert_eq!(id.len(), 16);
+    assert!(
+        id.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase())
+    );
+    assert_eq!(
+        r.body,
+        format!(r#"{{"bench_id":"{id}","target_node":"n1","profile_name":"b1"}}"#)
+    );
+    let row = fleet.wait(&id, &["complete"]).await;
+    assert_eq!(row["build_hash"], "abc123");
+    assert_eq!(row["ttft_ms_median"], 12.0);
+    assert_eq!(row["tok_per_sec_median"], 20.0);
+    assert_eq!(row["tokens_predicted_median"], 10);
+    assert_eq!(row["output_excerpt"], "hello");
+    assert_eq!(row["error"], Value::Null);
+    assert!(row["total_ms_median"].as_f64().unwrap() >= 0.0);
+    // Release member order and number spelling (REAL 12.0 prints as 12).
+    let text = get(fleet.cp.port, &format!("/api/bench/{id}")).await.body;
+    assert!(
+        text.starts_with(&format!(
+            r#"{{"id":"{id}","node_id":"n1","profile_name":"b1","build_hash":"abc123","prompt":"hi","n_predict":7,"repetitions":3,"ttft_ms_median":12,"tok_per_sec_median":20,"total_ms_median":"#
+        )),
+        "{text}"
+    );
+    assert!(text.contains(r#","tokens_predicted_median":10,"output_excerpt":"hello","status":"complete","error":null,"started_at":""#));
+
+    // Agent RPCs: listing, port check, spawn with the stamped profile, stop.
+    let spawns: Vec<(Option<String>, String)> = fleet
+        .agent
+        .state
+        .lock()
+        .unwrap()
+        .seen
+        .iter()
+        .filter(|(m, p, _, _)| m == "POST" && p == "/services")
+        .map(|(_, _, a, b)| (a.clone(), b.clone()))
+        .collect();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(count(&fleet.agent, "GET", "/services"), 1);
+    assert_eq!(count(&fleet.agent, "POST", "/port_check"), 1);
+    let spawn: Value = serde_json::from_str(&spawns[0].1).unwrap();
+    assert_eq!(spawns[0].0.as_deref(), Some("Bearer sek"));
+    assert_eq!(spawn["profile"]["__name"], "b1");
+    assert_eq!(spawn["model"], "/m/m7.gguf");
+    assert_eq!(spawn["port"], fleet.workload.port);
+    assert_eq!(spawn["gpus"], json!([0]));
+    assert_eq!(spawn["tensor_split"], Value::Null);
+    assert_eq!(spawn["_auth_token"], "sek");
+    let stops = fleet.agent.seen("/services/stop");
+    assert_eq!(stops.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stops[0].1).unwrap(),
+        json!({"id": "svc-b", "_auth_token": "sek"})
+    );
+    // The completion request: the libwebsockets head, no bearer.
+    let requests = fleet.workload.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0],
+        "POST /completion HTTP/1.1\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nHost: 127.0.0.1\r\n\
+         Origin: http://127.0.0.1\r\nconnection: close\r\nContent-Type: application/json\r\n\
+         Content-Length: 44\r\n\r\n{\"prompt\":\"hi\",\"n_predict\":7,\"stream\":false}"
+    );
+
+    let list = get(fleet.cp.port, "/api/bench").await;
+    assert_eq!(list.json().as_array().unwrap().len(), 1);
+    let r = get(fleet.cp.port, "/api/bench/").await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (400, r#"{"error":"bench id required"}"#)
+    );
+    let r = get(fleet.cp.port, &format!("/api/bench/{id}?x=1")).await;
+    assert_eq!(r.status, 404);
+    assert_eq!(r.json()["error"], format!("no such bench: {id}?x=1"));
+}
+
+#[tokio::test]
+async fn bench_validation_error_paths_and_cleanup() {
+    let fleet = bench_fleet("", 2).await;
+    for (body, status, text) in [
+        ("x", 400, r#"{"error":"bad json"}"#),
+        ("", 400, r#"{"error":"bad json"}"#),
+        (
+            "null",
+            400,
+            r#"{"error":"target_node, profile_name, prompt required"}"#,
+        ),
+        (
+            "{}",
+            400,
+            r#"{"error":"target_node, profile_name, prompt required"}"#,
+        ),
+        ("[]", 500, r#"{"error":"internal"}"#),
+        ("5", 500, r#"{"error":"internal"}"#),
+        (
+            r#"{"target_node":"n1","profile_name":"b1","prompt":{"a":1}}"#,
+            500,
+            r#"{"error":"internal"}"#,
+        ),
+    ] {
+        let r = call(fleet.cp.port, "POST", "/api/bench", &[], body).await;
+        assert_eq!((r.status, r.body.as_str()), (status, text), "{body}");
+    }
+    let rows: i64 = fleet
+        .cp
+        .app
+        .db()
+        .query_row("select count(*) from bench_runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+
+    let error = |row: &Value| row["error"].as_str().unwrap_or("").to_owned();
+    for (body, message) in [
+        (json!({"profile_name": "zz"}), "unknown profile: zz"),
+        (json!({"profile_name": 5}), "unknown profile: 5"),
+        (json!({"target_node": "ghost"}), "no agent for node: ghost"),
+        (
+            json!({"profile_name": "nomodel"}),
+            "no model resolvable for profile nomodel on node n1",
+        ),
+        (
+            json!({"target_node": "cpu"}),
+            "bench: no GPU subset on cpu fits this profile",
+        ),
+        (
+            json!({"profile_name": "big"}),
+            "bench: no GPU subset on n1 fits this profile",
+        ),
+    ] {
+        let row = fleet.run(bench(body), &["error"]).await;
+        assert_eq!(error(&row), message);
+        assert_eq!(row["completed_at"], Value::Null);
+        assert_eq!(row["build_hash"], Value::Null);
+    }
+    assert!(fleet.agent.seen("/services").is_empty());
+
+    // Typed-parameter conversion failures leave the row queued.
+    for body in [
+        json!({"n_predict": "7"}),
+        json!({"n_predict": 3_000_000_000_i64}),
+    ] {
+        let r = fleet.start(bench(body)).await;
+        assert_eq!(r.status, 202);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let row = get(
+            fleet.cp.port,
+            &format!("/api/bench/{}", r.json()["bench_id"].as_str().unwrap()),
+        )
+        .await
+        .json();
+        assert_eq!(row["status"], "queued");
+    }
+    // No default_port: the task dies after marking the row spawning.
+    let r = fleet.start(bench(json!({"profile_name": "nodp"}))).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let row = get(
+        fleet.cp.port,
+        &format!("/api/bench/{}", r.json()["bench_id"].as_str().unwrap()),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (row["status"].as_str(), row["build_hash"].as_str()),
+        (Some("spawning"), Some("abc123"))
+    );
+
+    // Spawn refused, then spawned but never ready (stopped on the way out).
+    fleet.agent.set("POST /services", 500, "boom");
+    let row = fleet.run(bench(json!({})), &["error"]).await;
+    assert_eq!(error(&row), "spawn HTTP 500: boom");
+    fleet.agent.set("POST /services", 201, r#"{"id":"svc-b"}"#);
+    fleet.workload.state.lock().unwrap().ready_at = None;
+    let row = fleet.run(bench(json!({})), &["error"]).await;
+    assert_eq!(error(&row), "service didn't become ready in 2s");
+    assert_eq!(fleet.workload.probes(), 2);
+    assert_eq!(fleet.agent.seen("/services/stop").len(), 1);
+
+    // Completion failures are skipped: zeros and an empty excerpt.
+    fleet.workload.ready_in(Duration::ZERO);
+    *fleet.workload.act.lock().unwrap() = Act::Json(500, "application/json", "{}".into());
+    let row = fleet
+        .run(bench(json!({"repetitions": 2})), &["complete"])
+        .await;
+    for key in ["ttft_ms_median", "tok_per_sec_median", "total_ms_median"] {
+        assert_eq!(row[key], 0.0, "{key}");
+    }
+    assert_eq!(row["tokens_predicted_median"], 0);
+    assert_eq!(row["output_excerpt"], "");
+    assert_eq!(fleet.agent.seen("/services/stop").len(), 2);
+
+    // A 2xx answer the release cannot parse: its task dies with the
+    // service running. Rust stops the service; the row stays `running`.
+    *fleet.workload.act.lock().unwrap() = Act::Json(200, "text/plain", "not json".into());
+    let r = fleet.start(bench(json!({"repetitions": 2}))).await;
+    let id = r.json()["bench_id"].as_str().unwrap().to_owned();
+    wait_for("the safety stop", || {
+        fleet.agent.seen("/services/stop").len() == 3
+    })
+    .await;
+    let row = get(fleet.cp.port, &format!("/api/bench/{id}")).await.json();
+    assert_eq!(row["status"], "running");
+
+    // An unreachable agent records the release's transport text.
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://127.0.0.1:{}", dead.local_addr().unwrap().port());
+    drop(dead);
+    exec(
+        &fleet.cp,
+        &format!("update nodes set agent_url = '{dead_url}' where node_id = 'n1'"),
+    );
+    let row = fleet.run(bench(json!({})), &["error"]).await;
+    assert_eq!(
+        error(&row),
+        "spawn failed: HTTP request failed or timed out"
+    );
+}
+
+#[tokio::test]
+async fn stale_running_bench_rows_are_reaped_at_startup() {
+    let cp = start_cp(AuthConfig::default()).await;
+    exec(
+        &cp,
+        "insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, status, started_at) values
+           ('old', 'n', 'p', 'x', 1, 1, 'running', datetime('now', '-11 minutes')),
+           ('new', 'n', 'p', 'x', 1, 1, 'running', datetime('now', '-9 minutes')),
+           ('queued', 'n', 'p', 'x', 1, 1, 'queued', datetime('now', '-60 minutes'));",
+    );
+    db::init(&cp.app.db()).unwrap();
+    let rows: Vec<(String, String, Option<String>, bool)> = cp
+        .app
+        .db()
+        .prepare("select id, status, error, completed_at is not null from bench_runs order by id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("new".into(), "running".into(), None, false),
+            (
+                "old".into(),
+                "error".into(),
+                Some("crashed mid-run during CP restart".into()),
+                true
+            ),
+            ("queued".into(), "queued".into(), None, false),
+        ]
+    );
+}
+
+// ── DB backup loop ────────────────────────────────────────────────────
+
+fn setting(cp: &Cp, key: &str) -> String {
+    cp.app
+        .db()
+        .query_row("select value from cp_settings where key = ?", [key], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+fn backups(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn backup_loop_writes_stamps_prunes_and_stops_on_bad_settings() {
+    let cp = start_cp_tuned(
+        AuthConfig::default(),
+        None,
+        Tuning {
+            backup_minute: Duration::from_millis(40),
+            ..Tuning::default()
+        },
+    )
+    .await;
+    let dir = cp._scratch.0.join("bk");
+    let dir_text = dir.to_str().unwrap().to_owned();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("other"), "x").unwrap();
+    std::fs::write(dir.join("witchgrid.db.bak.0000000000001"), "old").unwrap();
+    exec(
+        &cp,
+        &format!(
+            "update cp_settings set value = '0' where key = 'db_backup_interval_min';
+             update cp_settings set value = '2' where key = 'db_backup_keep';
+             update cp_settings set value = '{dir_text}' where key = 'db_backup_dir';"
+        ),
+    );
+    let task = tokio::spawn(backup::run(Arc::clone(&cp.app)));
+    // Disabled: nothing is written.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(backups(&dir).len(), 2);
+    assert_eq!(setting(&cp, "db_backup_last_at"), "");
+    exec(
+        &cp,
+        "update cp_settings set value = '1' where key = 'db_backup_interval_min'",
+    );
+    wait_for("three backups", || {
+        let path = setting(&cp, "db_backup_last_path");
+        !path.is_empty() && {
+            let n = backups(&dir)
+                .iter()
+                .filter(|n| n.starts_with("witchgrid.db.bak.1"))
+                .count();
+            n == 2 && !backups(&dir).contains(&"witchgrid.db.bak.0000000000001".into())
+        }
+    })
+    .await;
+    let names = backups(&dir);
+    assert!(names.contains(&"other".to_owned()));
+    let newest = names
+        .iter()
+        .filter(|n| n.starts_with("witchgrid.db.bak."))
+        .max()
+        .unwrap();
+    assert_eq!(newest.len(), "witchgrid.db.bak.".len() + 13);
+    let last = setting(&cp, "db_backup_last_path");
+    assert!(last.starts_with(&format!("{dir_text}/witchgrid.db.bak.")));
+    assert!(setting(&cp, "db_backup_last_at").len() == 19);
+    // Each backup is a complete database.
+    let copy = rusqlite::Connection::open(dir.join(newest)).unwrap();
+    let tables: i64 = copy
+        .query_row(
+            "select count(*) from sqlite_master where type = 'table' and name in ('nodes', 'bench_runs', 'cp_settings')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 3);
+    drop(copy);
+
+    // An unsafe directory is refused without writing or stamping.
+    let unsafe_dir = cp._scratch.0.join("x y");
+    exec(
+        &cp,
+        &format!(
+            "update cp_settings set value = '{}' where key = 'db_backup_dir';
+             update cp_settings set value = '' where key = 'db_backup_last_path';",
+            unsafe_dir.display()
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!unsafe_dir.exists());
+    assert_eq!(setting(&cp, "db_backup_last_path"), "");
+    assert!(!task.is_finished());
+    // An interval i32() cannot parse ends the loop, as in the release.
+    exec(
+        &cp,
+        "update cp_settings set value = 'soon' where key = 'db_backup_interval_min'",
+    );
+    wait_for("the loop to end", || task.is_finished()).await;
 }

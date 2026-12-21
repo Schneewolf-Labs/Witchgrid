@@ -1284,7 +1284,7 @@ class Proxies(Differential):
 class Database(unittest.TestCase):
     maxDiff = None
     SLICE_TABLES = ("nodes", "profile_vram", "node_services_cache", "layout_runs", "node_models",
-                    "node_samples", "node_unmanaged_procs", "profiles", "profile_aliases",
+                    "node_samples", "node_unmanaged_procs", "bench_runs", "profiles", "profile_aliases",
                     "cp_settings", "hf_card_cache")
 
     def snapshot(self, l):
@@ -2843,6 +2843,558 @@ class OracleValidation(unittest.TestCase):
                 copy_verified_oracle(destination)
             self.assertEqual(destination.read_bytes(), data)
             self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
+
+
+
+# ── observability, bench and backup ──────────────────────────────────
+
+
+def unescape_labels(text):
+    """Undo the Rust CP's Prometheus label escaping (the release writes
+    label values raw), so both expositions can be compared."""
+    return re.sub(r'\\(["n\\])', lambda m: {"n": "\n", '"': '"', "\\": "\\"}[m.group(1)], text)
+
+
+def age_buckets(text):
+    """Heartbeat ages are pinned to 30 s and 500 s; a second boundary
+    between the UPDATE and the scrape may add one."""
+    text = re.sub(r" (30|31)$", " <age 30>", text, flags=re.M)
+    return re.sub(r" (500|501)$", " <age 500>", text, flags=re.M)
+
+
+class Metrics(Differential):
+    def test_exposition_numbers_staleness_and_label_injection(self):
+        hardware = {"ram_free_mb": 1.0, "ram_total_mb": 1.5, "cpu_cores": "8", "cpu_temp_c": 1e20,
+                    "gpus": [{"index": 0, "free_mb": 0.5, "total_mb": 250.5, "power_draw_w": 0.1, "temp_c": True},
+                             {"index": "x", "free_mb": 10.0, "total_mb": 20, "power_draw_w": None},
+                             {"index": 2, "free_mb": 9007199254740993, "total_mb": 3, "temp_c": "hot"}]}
+        nodes = [("gpu", {"hardware": hardware, "auto_restart": True}),
+                 ('q"x', {"hardware": {"gpus": []}, "auto_restart": False}),
+                 ("inj\nwitchgrid_up 0", {}),
+                 ("cpu", {"hardware": {"ram_free_mb": 1000, "cpu_cores": 4}}),
+                 ("old", {"hardware": {"gpus": [{"index": 0, "free_mb": 1, "total_mb": 2}], "ram_total_mb": None}})]
+
+        def scrape(l, headers=None):
+            status, _, response_headers, data = request(l.port, "GET", "/metrics", headers=headers)
+            text = data.decode()
+            return status, response_headers, text
+
+        def scenario(l, extra):
+            l.start(WITCHGRID_STALE_NODE_SECONDS="60")
+            steps = [scrape(l)[2]]
+            for node, fields in nodes:
+                steps.append(l.call("POST", "/register", register_body(node, None, **fields)))
+            order_registrations(l, *(n for n, _ in nodes))
+            # A shape the registry refuses in Rust (difference 9), stored directly.
+            l.execute("update nodes set hardware_json = ? where node_id = 'cpu'",
+                      ('{"ram_free_mb":1000,"cpu_cores":4,"gpus":{"k":{"index":7,"free_mb":1,"total_mb":3}}}',))
+            l.execute("update nodes set last_seen_at = datetime('now', '-30 seconds')")
+            l.execute("update nodes set last_seen_at = datetime('now', '-500 seconds') where node_id = 'old'")
+            status, response_headers, text = scrape(l)
+            extra["raw"] = text
+            if l.engine == "rust":
+                text = unescape_labels(text)
+            steps.append({"status": status, "content-type": response_headers.get("content-type"),
+                          "body": age_buckets(text)})
+            steps += [l.call("GET", "/metrics?x=1"), l.call("POST", "/metrics")]
+            # A GPU entry the release cannot subtract fails the whole scrape.
+            l.execute("update nodes set hardware_json = ? where node_id = 'old'",
+                      ('{"gpus":[{"index":0,"free_mb":"5","total_mb":10}]}',))
+            steps.append(l.call("GET", "/metrics"))
+            l.execute("update nodes set hardware_json = '{\"gpus\":[{\"index\":0,\"total_mb\":10}]}' "
+                      "where node_id = 'old'")
+            steps.append(l.call("GET", "/metrics"))
+            l.execute("update nodes set hardware_json = 'not json' where node_id = 'old'")
+            steps.append(l.call("GET", "/metrics"))
+            l.execute("delete from nodes where node_id = 'old'")
+            # Read tier: a bearer only when reads are protected.
+            l.stop()
+            l.start(WITCHGRID_SHARED_SECRET=SECRET, WITCHGRID_AUTH_PROTECT_READ="1")
+            steps += [l.call("GET", "/metrics"),
+                      scrape(l, {"Authorization": f"Bearer {SECRET}"})[0]]
+            l.stop()
+            l.start(WITCHGRID_SHARED_SECRET=SECRET)
+            steps.append(scrape(l)[0])
+            return steps
+
+        _, extras = self.run_both(scenario)
+        hemlock, rust = extras["hemlock"]["raw"], extras["rust"]["raw"]
+        # Safety deviation: the release writes ids into labels raw, so a
+        # node id can inject series; Rust escapes them.
+        self.assertIn('witchgrid_node_up{node="q"x"} 1\n', hemlock)
+        self.assertIn('witchgrid_node_up{node="inj\nwitchgrid_up 0"} 1\n', hemlock)
+        self.assertIn("\nwitchgrid_up 0\"} 1\n", hemlock)
+        self.assertIn('witchgrid_node_up{node="q\\"x"} 1\n', rust)
+        self.assertIn('witchgrid_node_up{node="inj\\nwitchgrid_up 0"} 1\n', rust)
+        self.assertNotIn("\nwitchgrid_up 0", rust)
+        self.assertEqual(hemlock.replace('"q"x"', "").replace("inj\nwitchgrid_up 0", ""),
+                         rust.replace('"q\\"x"', "").replace("inj\\nwitchgrid_up 0", ""))
+
+
+class SlowAgent:
+    """An agent whose /services answers only after `delay` seconds."""
+
+    def __init__(self, delay, listing):
+        self.delay, self.listing = delay, listing
+
+    def __call__(self, _body):
+        time.sleep(self.delay)
+        return 200, self.listing
+
+
+def state_fleet(l):
+    l.start(WITCHGRID_SHARED_SECRET=SECRET)
+    bearer = {"Authorization": f"Bearer {SECRET}"}
+    fakes = {name: l.fake(name) for name in ("a", "b", "c", "d", "e", "slow", "stale")}
+    fakes["a"].set("/services", 200, [
+        {"id": "s1", "profile": "p", "port": 18080, "alive": True, "device": "gpu", "state": "ready", "extra": 1},
+        {"id": "s2", "profile": "q", "port": 1.5, "alive": 1},
+        {"id": "bad", "port": 3, "alive": True},
+        {"id": "s3", "profile": "r", "port": 4, "alive": True}])
+    fakes["b"].set("/services", 500, [{"id": "x", "profile": "p", "port": 1, "alive": True}])
+    fakes["c"].set("/services", 200, "not json")
+    fakes["d"].set("/services", 200, {"k": {"id": 5, "profile": None, "port": None, "alive": None, "device": 1}})
+    fakes["e"].set("/services", 200, [])
+    fakes["slow"].answer("/services", SlowAgent(7, [{"id": "late", "profile": "p", "port": 1, "alive": True}]))
+    fakes["stale"].set("/services", 200, [{"id": "never", "profile": "p", "port": 1, "alive": True}])
+    dead = available_port()
+    l.names[dead] = "dead"
+    steps = []
+    for name, fake in fakes.items():
+        steps.append(l.call("POST", "/register", register_body(name, fake.url, role="gpu" if name == "a" else "worker"),
+                            bearer))
+    steps.append(l.call("POST", "/register", register_body("dead", f"http://127.0.0.1:{dead}"), bearer))
+    steps.append(l.call("POST", "/register", register_body("nourl", None), bearer))
+    l.execute("update nodes set last_seen_at = datetime('now', '-500 seconds') where node_id = 'stale'")
+    return steps, fakes, bearer
+
+
+class State(Differential):
+    def test_snapshot_shapes_unreachable_slow_and_stale_agents(self):
+        def scenario(l, extra):
+            steps, fakes, bearer = state_fleet(l)
+            started = time.monotonic()
+            steps.append(l.call("GET", "/api/state"))
+            extra["elapsed"] = time.monotonic() - started
+            steps += [l.call("GET", "/api/state?x=1"), l.call("POST", "/api/state"),
+                      agent_logs(l, *fakes.values())]
+            l.stop()
+            l.start(WITCHGRID_SHARED_SECRET=SECRET, WITCHGRID_AUTH_PROTECT_READ="1")
+            steps += [l.call("GET", "/api/state"), l.call("GET", "/events")]
+            return steps
+
+        _, extras = self.run_both(scenario)
+        # cp_get_fast's 6 s budget bounds the slow agent in both engines.
+        for engine in ENGINES:
+            self.assertGreater(extras[engine]["elapsed"], 5.5, engine)
+            self.assertLess(extras[engine]["elapsed"], 9.0, engine)
+
+
+class SseReader:
+    """Reads a GET /events response on a raw socket, recording arrivals."""
+
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port))
+        self.sock.sendall(b"GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        self.started = time.monotonic()
+        self.lock = threading.Lock()
+        self.raw, self.arrivals = b"", []
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+
+    def loop(self):
+        while True:
+            try:
+                piece = self.sock.recv(65536)
+            except OSError:
+                return
+            if not piece:
+                return
+            with self.lock:
+                self.raw += piece
+                self.arrivals.append((time.monotonic() - self.started, len(self.raw)))
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        self.sock.close()
+
+    def decoded(self):
+        """(head bytes, [(arrival seconds, frame text)])."""
+        with self.lock:
+            raw, arrivals = self.raw, list(self.arrivals)
+        head, _, rest = raw.partition(b"\r\n\r\n")
+        offset = len(head) + 4
+
+        def when(end):
+            return next(t for t, total in arrivals if total >= end)
+        pieces = []
+        if b"transfer-encoding: chunked" in head.lower():
+            while rest:
+                size_line, sep, after = rest.partition(b"\r\n")
+                if not sep:
+                    break
+                size = int(size_line, 16)
+                if size == 0 or len(after) < size + 2:
+                    break
+                offset += len(size_line) + 2
+                pieces.append((when(offset + size), after[:size]))
+                offset += size + 2
+                rest = after[size + 2:]
+        else:
+            previous = offset
+            for t, total in arrivals:
+                if total > previous:
+                    pieces.append((t, raw[previous:total]))
+                    previous = total
+        return head, sse_events(pieces)
+
+
+class Counter:
+    """A listing that changes on every call."""
+
+    def __init__(self):
+        self.n = 0
+        self.lock = threading.Lock()
+
+    def __call__(self, _body):
+        with self.lock:
+            self.n += 1
+            return 200, [{"id": f"tick-{self.n}", "profile": "p", "port": 1, "alive": True}]
+
+
+class Events(Differential):
+    def test_preamble_changes_keepalive_and_client_disconnect(self):
+        def frame(l, text):
+            if text.startswith("event: state\ndata: "):
+                return {"event": "state", "data": l.normalize(json.loads(text[len("event: state\ndata: "):]))}
+            return text
+
+        def scenario(l, extra):
+            l.start()
+            a = l.fake("a")
+            a.set("/services", 200, [{"id": "s1", "profile": "p", "port": 18080, "alive": True}])
+            steps = [l.call("POST", "/register", register_body("n1", a.url))]
+            reader = SseReader(l.port)
+            time.sleep(20)
+            a.set("/services", 200, [{"id": "s2", "profile": "p", "port": 18081, "alive": False, "device": "cpu"}])
+            time.sleep(3.5)
+            head, events = reader.decoded()
+            extra["head"] = head
+            steps.append([frame(l, text) for _, text in events])
+            times = [t for t, _ in events]
+            # retry at once, the first snapshot at once, a keepalive after 8
+            # unchanged 2 s ticks, the change on the next tick.
+            steps.append({"first_two_immediate": times[1] < 1.5,
+                          "keepalive_window": 14 < times[2] < 20,
+                          "change_window": 20 < times[3] < 23.5})
+            # Client goes away while the state changes every tick: both
+            # engines stop polling the agent once a write fails.
+            a.answer("/services", Counter())
+            reader.close()
+            time.sleep(8)
+            polled = len(a.seen("/services"))
+            time.sleep(5)
+            steps.append({"polling_stopped_after_disconnect": len(a.seen("/services")) == polled})
+            return steps
+
+        _, extras = self.run_both(scenario)
+        self.assertEqual(extras["hemlock"]["head"],
+                         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n"
+                         b"connection: keep-alive\r\nx-accel-buffering: no")
+        # Framing difference (as for /v1/llama streams): hyper adds chunked
+        # transfer encoding and a date; the four release headers are kept.
+        rust = extras["rust"]["head"].split(b"\r\n")
+        self.assertEqual(rust[:5], [b"HTTP/1.1 200 OK", b"content-type: text/event-stream",
+                                    b"cache-control: no-cache", b"connection: keep-alive",
+                                    b"x-accel-buffering: no"])
+        self.assertIn(b"transfer-encoding: chunked", rust)
+
+
+BENCH_ROWS = ("bench_runs", "select id, node_id, typeof(node_id) as t_node, profile_name, build_hash, "
+              "typeof(build_hash) as t_build, prompt, n_predict, typeof(n_predict) as t_np, repetitions, "
+              "typeof(repetitions) as t_reps, ttft_ms_median, typeof(ttft_ms_median) as t_ttft, "
+              "tok_per_sec_median, typeof(tok_per_sec_median) as t_toks, total_ms_median, "
+              "typeof(total_ms_median) as t_total, tokens_predicted_median, "
+              "typeof(tokens_predicted_median) as t_tokens, output_excerpt, status, error, started_at, "
+              "completed_at from bench_runs order by rowid")
+BENCH_ID = re.compile(r"^[0-9A-F]{16}$")
+
+
+def scrub_bench(value):
+    """Random ids and wall-clock totals are replaced by their shape."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if k in ("id", "bench_id") and isinstance(v, str):
+                out[k] = "<id>" if BENCH_ID.match(v) else v
+            elif k == "total_ms_median" and isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[k] = "<ms>" if v >= 0 else v
+            else:
+                out[k] = scrub_bench(v)
+        return out
+    if isinstance(value, list):
+        return [scrub_bench(v) for v in value]
+    if isinstance(value, str) and BENCH_ID.match(value):
+        return "<id>"
+    return value
+
+
+def bench_fleet(l):
+    l.start(WITCHGRID_SHARED_SECRET=SECRET)
+    bearer = {"Authorization": f"Bearer {SECRET}"}
+    a = l.fake("a")
+    w = workload(l, "w")
+    w.ready_in(0)
+    a.set("/services", 200, [], method="GET")
+    a.answer("/port_check", lambda _b: (200, {"available": True}))
+    a.set("/services", 201, {"id": "svc-b", "port": w.port}, method="POST")
+    a.set("/services/stop", 200, {"ok": True})
+    hw = {"gpus": [{"index": 0, "free_mb": 20000, "total_mb": 24000}, {"index": 1, "free_mb": 9000, "total_mb": 12000}]}
+    models = [catalog_entry("m7", "/m/m7.gguf", 5000)]
+    dead = available_port()
+    l.names[dead] = "dead"
+    steps = []
+    for node, url, fields in [
+        ("n1", a.url, {"hardware": hw, "runtime": {"llama_server": {"build_hash": 7}}, "models": models}),
+        ("cpu", a.url, {"hardware": {}, "models": models}),
+        ("nomodels", a.url, {"hardware": hw}),
+        ("rtz", a.url, {"hardware": hw, "runtime": "zz", "models": models}),
+        ("rts", a.url, {"hardware": hw, "runtime": {"llama_server": "x"}, "models": models}),
+        ("dead", f"http://127.0.0.1:{dead}", {"hardware": hw, "models": models}),
+    ]:
+        steps.append(l.call("POST", "/register", register_body(node, url, **fields), bearer))
+    base = {"binary": "llama-server", "intent": {"gpu_layers": 99}, "context": 4096, "kv_type": "f16",
+            "default_port": w.port, "model_alias": "m7"}
+    profiles = {
+        "b1": base,
+        "nodp": {k: v for k, v in base.items() if k != "default_port"},
+        "noctx": {k: v for k, v in base.items() if k != "context"},
+        "nomodel": {"binary": "llama-server", "context": 4096, "kv_type": "f16", "default_port": w.port},
+        "dm": {"binary": "llama-server", "context": 4096, "kv_type": "f16", "default_port": w.port,
+               "default_model": "/x.gguf"},
+        "big": dict(base, context=100000000),
+        "split": dict(base, context=120000),
+    }
+    for name, profile in profiles.items():
+        steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": profile}, bearer))
+    return steps, a, w, bearer
+
+
+def settle(l, bench_id, *, limit=6.0, quiet=2.0):
+    """Wait until a run is complete or errored, or has stopped changing."""
+    started = time.monotonic()
+    last, since = None, time.monotonic()
+    while time.monotonic() - started < limit:
+        with l.db() as db:
+            row = db.execute("select status, error from bench_runs where id = ?", (bench_id,)).fetchone()
+        current = tuple(row) if row else None
+        if current and current[0] in ("complete", "error"):
+            return
+        if current != last:
+            last, since = current, time.monotonic()
+        elif time.monotonic() - since > quiet:
+            return
+        time.sleep(0.05)
+
+
+class Bench(Differential):
+    def test_validation_lifecycle_error_paths_and_cleanup(self):
+        def scenario(l, extra):
+            steps, a, w, bearer = bench_fleet(l)
+            extra["leak_stops"] = []
+            mode = {"reply": b'{"content":"hello","tokens_predicted":10,"timings":{"prompt_ms":12.7,'
+                             b'"predicted_ms":500.0}}'}
+
+            def act(_w, conn):
+                reply = mode["reply"]
+                if callable(reply):
+                    reply(conn)
+                else:
+                    send(conn, 200, reply)
+            w.act = act
+            for body in ["x", "", "[]", "null", "{}", '{"target_node":"n1","profile_name":"b1"}', '"s"', "5",
+                         '{"target_node":"n1","profile_name":"b1","prompt":{"a":1}}',
+                         '{"target_node":"n1","profile_name":"b1","prompt":null}']:
+                steps.append(l.call("POST", "/api/bench", body, bearer))
+            steps.append(l.call("POST", "/api/bench", {"target_node": "n1", "profile_name": "b1", "prompt": "p"}))
+
+            def run(body, *, leak=False):
+                before = len(a.log())
+                upstream_before = len(w.seen())
+                r = l.call("POST", "/api/bench", body, bearer)
+                bench_id = None
+                if isinstance(r["body"], dict) and isinstance(r["body"].get("bench_id"), str):
+                    bench_id = r["body"]["bench_id"]
+                    settle(l, bench_id)
+                log = a.log()[before:]
+                if leak:
+                    extra["leak_stops"].append(sum(1 for e in log if e["path"] == "/services/stop"))
+                    log = [e for e in log if e["path"] != "/services/stop"]
+                rows = []
+                if bench_id:
+                    with l.db() as db:
+                        rows = [dict(x) for x in db.execute(BENCH_ROWS[1].replace(
+                            "order by rowid", "where id = ?"), (bench_id,))]
+                steps.append(scrub_bench({"request": body, "status": r["status"], "body": r["body"],
+                                          "row": l.normalize(rows), "agent": l.normalize(log),
+                                          "upstream": [l.normalize(x) for x in w.seen()[upstream_before:]]}))
+
+            def b(**k):
+                return dict({"target_node": "n1", "profile_name": "b1", "prompt": "p", "repetitions": 1}, **k)
+            answers = iter([
+                b'{"content":"hello","tokens_predicted":10,"timings":{"prompt_ms":12.7,"predicted_ms":500.0}}',
+                b'{"content":"x","tokens_predicted":20,"timings":{"prompt_ms":3,"predicted_ms":1000}}',
+                b'{"content":"y","tokens_predicted":5.5,"timings":{"prompt_ms":100.9,"predicted_ms":250}}',
+                b'{"content":"z","tokens_predicted":8,"timings":{"prompt_ms":7,"predicted_ms":400}}',
+            ])
+            mode["reply"] = lambda conn: send(conn, 200, next(answers))
+            run(b(prompt="hi", n_predict=7, repetitions=4))
+            mode["reply"] = (b'{"content":"hello","tokens_predicted":10,"timings":{"prompt_ms":12.7,'
+                             b'"predicted_ms":500.0}}')
+            for body in [b(n_predict="7"), b(n_predict=True), b(n_predict=2.9, repetitions=2.9),
+                         b(n_predict=3000000000), b(prompt=True), b(prompt=5), b(prompt="é\n\"q\""),
+                         b(profile_name=5), b(target_node=5), b(target_node="ghost"), b(target_node="cpu"),
+                         b(target_node="nomodels"), b(target_node="rtz"), b(target_node="rts"),
+                         b(target_node="dead"), b(profile_name="zz"), b(profile_name="nodp"),
+                         b(profile_name="noctx"), b(profile_name="nomodel"), b(profile_name="dm"),
+                         b(profile_name="big"), b(profile_name="split"), b(repetitions=0), b(repetitions=-1)]:
+                run(body)
+            # Spawn replies.
+            for status, reply in [(500, "boom"), (409, {"error": "busy"}), (200, "notjson"), (200, {"x": 1}),
+                                  (200, [1]), (200, {"id": 42})]:
+                a.set("/services", status, reply, method="POST")
+                run(b())
+            a.set("/services", 201, {"id": "svc-b", "port": w.port}, method="POST")
+            # Completion replies.
+            for reply, reps, leak in [
+                (lambda conn: send(conn, 500, b'{"e":1}'), 2, False),
+                (lambda conn: conn.close(), 2, False),
+                (b'{"tokens_predicted": 3, "timings": {"prompt_ms": null, "predicted_ms": -5}}', 4, False),
+                (b'{"content": "' + ("é" * 600).encode() + b'", "tokens_predicted": "3", '
+                 b'"timings": {"prompt_ms": "4", "predicted_ms": 0}}', 1, False),
+                (b'{"content":"a\\u0000b","tokens_predicted":2,"timings":{"predicted_ms":4}}', 1, False),
+                (b'{"content":"a"}\x00trailing', 1, False),
+                (b"notjson", 2, True),
+                (b"[1]", 1, True),
+                (b'{"content": 5, "tokens_predicted": 3}', 1, True),
+                (b'{"timings": "x"}', 1, True),
+            ]:
+                mode["reply"] = reply
+                run(b(repetitions=reps), leak=leak)
+            listing = l.call("GET", "/api/bench")
+            listing["body"] = sorted((scrub_bench(x) for x in listing["body"]), key=lambda x: json.dumps(x, sort_keys=True))
+            steps += [listing, scrub_bench(l.call("GET", "/api/bench/")), l.call("GET", "/api/bench/nope"),
+                      l.call("GET", "/api/bench/nope?x=1"), l.call("PUT", "/api/bench"),
+                      l.call("DELETE", "/api/bench/x")]
+            with l.db() as db:
+                some = db.execute("select id from bench_runs where status = 'complete' limit 1").fetchone()[0]
+            assert BENCH_ID.match(some), some
+
+            def by_id(path):
+                # The id is random per run: name it in the request and in
+                # error text, exactly where it was interpolated.
+                return json.loads(json.dumps(scrub_bench(l.call("GET", path))).replace(some, "<id>"))
+
+            steps += [by_id(f"/api/bench/{some}"), by_id(f"/api/bench/{some}?x=1")]
+            l.stop()
+            l.start(WITCHGRID_SHARED_SECRET=SECRET, WITCHGRID_AUTH_PROTECT_READ="1")
+            steps += [l.call("GET", "/api/bench"), by_id(f"/api/bench/{some}")]
+            return steps
+
+        _, extras = self.run_both(scenario)
+        # Safety deviation: when the release's task throws during the
+        # repetitions it never stops the service it spawned; Rust does.
+        self.assertEqual(extras["hemlock"]["leak_stops"], [0, 0, 0, 0])
+        self.assertEqual(extras["rust"]["leak_stops"], [1, 1, 1, 1])
+
+    def test_readiness_timeout_stops_the_service(self):
+        def scenario(l, _):
+            steps, a, w, bearer = bench_fleet(l)
+            w.ready_in(None)
+            r = l.call("POST", "/api/bench", {"target_node": "n1", "profile_name": "b1", "prompt": "p"}, bearer)
+            bench_id = r["body"]["bench_id"]
+            started = time.monotonic()
+            while time.monotonic() - started < 150:
+                with l.db() as db:
+                    status = db.execute("select status from bench_runs where id = ?", (bench_id,)).fetchone()[0]
+                if status != "spawning":
+                    break
+                time.sleep(0.5)
+            elapsed = time.monotonic() - started
+            steps += [scrub_bench(r), {"elapsed_118_to_135": 118 < elapsed < 135, "probes": w.probes},
+                      scrub_bench(tables(l, BENCH_ROWS)), agent_logs(l, a), upstream_log(l, w)]
+            return steps
+        self.run_both(scenario)
+
+    def test_stale_running_rows_are_reaped_at_startup(self):
+        def scenario(l, _):
+            l.start()
+            l.stop()
+            for row in [("old", "running", "-11 minutes"), ("new", "running", "-9 minutes"),
+                        ("q", "queued", "-60 minutes"), ("s", "spawning", "-60 minutes"),
+                        ("done", "complete", "-60 minutes")]:
+                l.execute("insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, "
+                          "status, started_at) values (?, 'n', 'p', 'x', 1, 1, ?, datetime('now', ?))", row)
+            l.start()
+            return [tables(l, BENCH_ROWS), l.call("GET", "/api/bench/old")]
+        self.run_both(scenario)
+
+
+class Backup(Differential):
+    def test_interval_naming_stamps_and_pruning(self):
+        """Two backup passes at the release's one-minute granularity (about
+        two minutes per engine). The unsafe-directory refusal, unparsable
+        settings and mkdir failures need more passes and are covered by the
+        Rust tests only."""
+        def scenario(l, extra):
+            l.start()
+            steps = [l.call("PUT", "/api/settings", {"db_backup_interval_min": "1", "db_backup_keep": "2",
+                                                     "db_backup_dir": "./bk"})]
+            l.stop()
+            bk = l.root / "cwd/bk"
+            bk.mkdir()
+            (bk / "other").write_text("x")
+            (bk / "witchgrid.db.bak.0000000000001").write_text("old")
+            # Release defect: a foreign entry sorting after the stamps is
+            # kept as the newest backup.
+            (bk / "witchgrid.db.bak.zzz").write_text("foreign")
+            started = time.monotonic()
+            l.start()
+            l.call("POST", "/register", register_body("n1", None))
+            stamp = re.compile(r"^witchgrid\.db\.bak\.\d{13}$")
+
+            def stamped():
+                return sorted(n for n in os.listdir(bk) if stamp.match(n))
+            first, second, between = None, None, None
+            while time.monotonic() - started < 130:
+                now, current = time.monotonic() - started, stamped()
+                if first is None and current:
+                    first, first_set = now, current
+                elif first is not None and second is None and current != first_set:
+                    second = now
+                if between is None and now > 90:
+                    between = sorted(os.listdir(bk))
+                time.sleep(0.2)
+
+            def shape(names):
+                return [("<stamp>" if stamp.match(n) else n) for n in names]
+            steps.append({"after_first_pass": shape(between), "after_second_pass": shape(sorted(os.listdir(bk)))})
+            steps.append({"first_pass_55_to_70": first is not None and 55 < first < 70,
+                          "second_pass_115_to_130": second is not None and 115 < second < 130})
+            backups = sorted(n for n in os.listdir(bk) if stamp.match(n))
+            with l.db() as db:
+                last = dict(db.execute("select key, value from cp_settings where key like 'db_backup_last%'"
+                                       ).fetchall())
+            steps.append({"last_path_is_newest": last["db_backup_last_path"] == f"./bk/{backups[-1]}",
+                          "last_at": l.normalize(last["db_backup_last_at"])})
+            with contextlib.closing(sqlite3.connect(bk / backups[-1])) as copy:
+                steps.append({"tables": sorted(r[0] for r in copy.execute(
+                    "select name from sqlite_master where type = 'table'")),
+                    "nodes": [r[0] for r in copy.execute("select node_id from nodes")],
+                    "integrity": copy.execute("pragma integrity_check").fetchone()[0]})
+            return steps
+        self.run_both(scenario)
 
 
 if __name__ == "__main__":
