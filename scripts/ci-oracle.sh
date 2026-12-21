@@ -32,7 +32,11 @@
 # Optional pass-through: WITCHGRID_MCP_CLIENT_PYTHON (cp_parity McpSdkClient),
 # WITCHGRID_RUST_FORCE_PGID_FALLBACK, and WITCHGRID_RUST_AGENT_BIN /
 # WITCHGRID_RUST_CP_BIN (absolute paths: run the suite against those Rust
-# binaries, e.g. a `cargo build --release --locked` one, instead of debug). The output is also written to
+# binaries, e.g. a `cargo build --release --locked` one, instead of debug).
+# WITCHGRID_RUST_CP_PACKAGE=build (run rust-cp/scripts/package.sh) or an
+# absolute tarball path: cp_parity, fleet_interop and dashboard_browser run
+# bin/witchgrid-rust-cp from the unpacked release package (SHA256SUMS
+# checked) as WITCHGRID_RUST_CP_BIN. The output is also written to
 # ${WITCHGRID_ORACLE_LOG_DIR:-<temp>}/oracle-<suite>.log.
 set -euo pipefail
 
@@ -226,6 +230,45 @@ if [ "$suite" = dashboard_browser ]; then
   echo "ci-oracle: cargo build --release --locked (rust-cp)"
   (cd "$REPO/rust-cp" && cargo build --release --locked)
   release_env=(WITCHGRID_RUST_CP_RELEASE_BIN="$REPO/rust-cp/target/release/witchgrid-rust-cp")
+fi
+if [ -n "${WITCHGRID_RUST_CP_PACKAGE:-}" ]; then
+  # The packaged release CP: the tarball rust-cp/scripts/package.sh builds
+  # (=build) or an existing one (absolute path), unpacked privately, its
+  # inner SHA256SUMS checked, and bin/witchgrid-rust-cp run as the Rust CP.
+  case "$suite" in cp_parity|fleet_interop|dashboard_browser) ;; *)
+    echo "::error::ci-oracle: WITCHGRID_RUST_CP_PACKAGE applies to cp_parity, fleet_interop and dashboard_browser" >&2
+    exit 2 ;;
+  esac
+  if [ -n "${WITCHGRID_RUST_CP_BIN:-}" ]; then
+    echo "::error::ci-oracle: set WITCHGRID_RUST_CP_PACKAGE or WITCHGRID_RUST_CP_BIN, not both" >&2
+    exit 2
+  fi
+  if [ "$WITCHGRID_RUST_CP_PACKAGE" = build ]; then
+    echo "ci-oracle: rust-cp/scripts/package.sh (release profile)"
+    "$REPO/rust-cp/scripts/package.sh" "$work/package" >/dev/null
+    tarballs=("$work"/package/witchgrid-rust-cp-*-linux-x86_64.tar.gz)
+    [ "${#tarballs[@]}" -eq 1 ] && [ -f "${tarballs[0]}" ] || {
+      echo "::error::ci-oracle: package.sh produced no single tarball" >&2; exit 1; }
+    (cd "$work/package" && sha256sum --quiet -c SHA256SUMS) || {
+      echo "::error::ci-oracle: package SHA256SUMS mismatch" >&2; exit 1; }
+    tarball=${tarballs[0]}
+  elif [[ $WITCHGRID_RUST_CP_PACKAGE == /* ]] && [ -f "$WITCHGRID_RUST_CP_PACKAGE" ]; then
+    tarball=$WITCHGRID_RUST_CP_PACKAGE
+  else
+    echo "::error::ci-oracle: WITCHGRID_RUST_CP_PACKAGE must be 'build' or an absolute path to the tarball" >&2
+    exit 2
+  fi
+  unpacked="$work/packaged"
+  mkdir -m 700 -- "$unpacked"
+  tar -xzf "$tarball" -C "$unpacked"
+  pkg_roots=("$unpacked"/witchgrid-rust-cp-*-linux-x86_64)
+  pkg_root=${pkg_roots[0]}
+  [ "${#pkg_roots[@]}" -eq 1 ] && [ -x "$pkg_root/bin/witchgrid-rust-cp" ] || {
+    echo "::error::ci-oracle: $tarball has no witchgrid-rust-cp-*/bin/witchgrid-rust-cp" >&2; exit 1; }
+  (cd "$pkg_root" && sha256sum --quiet -c SHA256SUMS) || {
+    echo "::error::ci-oracle: inner SHA256SUMS of $tarball does not match its binary" >&2; exit 1; }
+  echo "ci-oracle: packaged Rust CP $(basename -- "$tarball") (sha256 $(sha256sum -- "$tarball" | cut -c1-16)...)"
+  WITCHGRID_RUST_CP_BIN="$pkg_root/bin/witchgrid-rust-cp"
 fi
 
 # ── 3. environment report ───────────────────────────────────────────────

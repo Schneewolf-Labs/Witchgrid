@@ -145,6 +145,8 @@ env -i HOME="$fixture" PATH=/usr/bin:/bin LANG=C \
 rmdir "$fixture"
 ```
 
+`WITCHGRID_RUST_CP_BIN=<absolute path>` runs another Rust build instead of `target/debug`. To run the packaged release binary, use `WITCHGRID_RUST_CP_PACKAGE=build bash scripts/ci-oracle.sh cp_parity [classes]` from the repository root. That builds the tarball with `scripts/package.sh` (or takes an absolute tarball path), unpacks it, checks its `SHA256SUMS` and points `WITCHGRID_RUST_CP_BIN` at `bin/witchgrid-rust-cp`.
+
 The release CP calls `curl` and `sh` for its `/services` fan-out, so `PATH` must include `/usr/bin`. Every CP binds `127.0.0.1` on an ephemeral port and uses its own temporary data directory. To check the oracle path and checksum handling without sockets, run `/usr/bin/python3 -I tests/cp_parity.py OracleValidation`.
 
 ## Limits

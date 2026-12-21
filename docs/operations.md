@@ -624,6 +624,13 @@ the SHA-256-pinned v0.9.7 Linux x86-64 release binaries. The suites are
 - **Optional variables.** The script passes through
   `WITCHGRID_MCP_CLIENT_PYTHON` and `WITCHGRID_RUST_FORCE_PGID_FALLBACK`. Logs
   go to `WITCHGRID_ORACLE_LOG_DIR`.
+- **Other Rust builds.** `WITCHGRID_RUST_AGENT_BIN` / `WITCHGRID_RUST_CP_BIN`
+  (absolute paths) run the suite against those binaries instead of debug.
+  `WITCHGRID_RUST_CP_PACKAGE=build` builds the CP release tarball with
+  `rust-cp/scripts/package.sh` (an absolute tarball path uses an existing one),
+  unpacks it privately, checks both `SHA256SUMS` and runs the packaged
+  `bin/witchgrid-rust-cp` for `cp_parity`, `fleet_interop` or
+  `dashboard_browser`.
 - **CI.** The `oracle` job in `.github/workflows/build.yml` runs the same
   suites. `rust-cp/tests/real_workload.py`, which needs a real `llama-server`,
   stays a manual run.
