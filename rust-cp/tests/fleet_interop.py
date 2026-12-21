@@ -138,17 +138,7 @@ class Node:
             utility = Path("/usr/bin") / tool
             if utility.is_file():
                 (self.root / "bin" / tool).symlink_to(utility)
-        agp.build_fake_engine(self, self.root / "bin/llama-server", lora=True)
-        install = self.root / "home/.witchgrid/sd-server"
-        agp.build_fake_engine(self, install / "v1/bin/sd-server", sd=True, lora=True)
-        (install / "current").symlink_to(install / "v1")
-        agp.stage_inventory(self)
-        agp.write_inventory(self, "nvidia.gpus", NODE_GPUS[name])
-        with (self.root / "models/tiny.gguf").open("wb") as model:
-            model.write(gguf_bytes())
-            model.truncate(MODEL_BYTES)  # sparse: sized for placement, no disk
-        # The fake engine's SSE second frame waits for this gate.
-        (self.root / "work/sse-gate").write_text("open")
+        self.stage()
         self.port = cell.port(f"agent-{name}")
         self.url = f"http://127.0.0.1:{self.port}"
         self.proc = None
@@ -156,6 +146,20 @@ class Node:
         self.secret = None
         self.logs = []
         self.vram_rows = []
+
+    def stage(self):
+        """Engines, GPUs and models (real_workload.py overrides this)."""
+        agp.build_fake_engine(self, self.root / "bin/llama-server", lora=True)
+        install = self.root / "home/.witchgrid/sd-server"
+        agp.build_fake_engine(self, install / "v1/bin/sd-server", sd=True, lora=True)
+        (install / "current").symlink_to(install / "v1")
+        agp.stage_inventory(self)
+        agp.write_inventory(self, "nvidia.gpus", NODE_GPUS[self.name])
+        with (self.root / "models/tiny.gguf").open("wb") as model:
+            model.write(gguf_bytes())
+            model.truncate(MODEL_BYTES)  # sparse: sized for placement, no disk
+        # The fake engine's SSE second frame waits for this gate.
+        (self.root / "work/sse-gate").write_text("open")
 
     def env(self, secret):
         env = {
@@ -258,7 +262,10 @@ class Node:
 
 
 class Cell:
-    """One matrix cell: a CP (cp_parity.Lab) and two real agents."""
+    """One matrix cell: a CP (cp_parity.Lab) and one real agent per entry
+    of `agent_engines` (two here), on NODES in order."""
+
+    node_class = Node
 
     def __init__(self, root, cp_engine, agent_engines):
         self.root = root
@@ -276,7 +283,7 @@ class Cell:
         self.cp = cpp.Lab(root / "cp", "hemlock")  # copies and verifies the CP oracle
         self.cp_oracle = self.cp.binary
         self.cp_port = self.port("cp")
-        self.nodes = {name: Node(self, name) for name in NODES}
+        self.nodes = {name: self.node_class(self, name) for name in NODES[:len(agent_engines)]}
 
     def port(self, label):
         port = agp.available_port()
@@ -389,11 +396,11 @@ class Cell:
 
 
 @contextlib.contextmanager
-def cell(label):
-    cp_engine, agent_engines = CELLS[label]
+def cell(label, cells=CELLS, cell_class=Cell, prefix="witchgrid-interop"):
+    cp_engine, agent_engines = cells[label]
     safe = label.replace("/", "_")
-    with tempfile.TemporaryDirectory(prefix=f"witchgrid-interop-{safe}-", dir="/tmp") as directory:
-        instance = Cell(Path(directory), cp_engine, agent_engines)
+    with tempfile.TemporaryDirectory(prefix=f"{prefix}-{safe}-", dir="/tmp") as directory:
+        instance = cell_class(Path(directory), cp_engine, agent_engines)
         try:
             yield instance
         except BaseException:
