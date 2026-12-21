@@ -31,6 +31,17 @@ fn fault(text: &str) -> Fault {
     Fault(text.as_bytes().to_vec())
 }
 
+/// Hemlock 2.16.0 formats floats with the platform's `snprintf("%.15g")`
+/// (`runtime/src/builtins.c::hml_format_float_for_string`), and so does
+/// `format_f64`. glibc prints the sign of a NaN; Apple's libc drops it
+/// (`Libc stdio/FreeBSD/vfprintf.c`: `cp = "nan"; sign = '\0';`), so the
+/// release prints `-nan` on Linux and `nan` on macOS for the same value.
+const NEG_NAN: &str = if cfg!(target_os = "macos") {
+    "nan"
+} else {
+    "-nan"
+};
+
 #[test]
 fn floats_print_like_hemlock() {
     for (value, text) in [
@@ -48,7 +59,7 @@ fn floats_print_like_hemlock() {
         (f64::INFINITY, "inf"),
         (f64::NEG_INFINITY, "-inf"),
         (f64::NAN, "nan"),
-        (-f64::NAN, "-nan"),
+        (-f64::NAN, NEG_NAN),
     ] {
         assert_eq!(format_f64(value), text, "{value}");
     }
@@ -426,11 +437,15 @@ fn recorded_v097_outputs_replay() {
             .unwrap()
             .set_len(case.size)
             .unwrap();
+        // The recordings come from the Linux x86-64 release. Computed
+        // negative NaNs print through libc, which drops their sign on
+        // macOS (see `NEG_NAN`); echoed input strings such as `-nan(e)`
+        // are copied verbatim and keep theirs.
+        let stdout = case
+            .stdout
+            .replace("-nan bytes/token", &format!("{NEG_NAN} bytes/token"));
         let expected = Outcome {
-            stdout: case
-                .stdout
-                .replace(&recorded.placeholder, shown)
-                .into_bytes(),
+            stdout: stdout.replace(&recorded.placeholder, shown).into_bytes(),
             stderr: case
                 .stderr
                 .replace(&recorded.placeholder, shown)
