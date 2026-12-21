@@ -25,3 +25,7 @@ serde_json = "1.0.157"
 sha2 = "0.10.9"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+
+[lints.rust]
+# rust-cp has no unsafe code; keep it that way (review r31 #14).
+unsafe_code = "forbid"
