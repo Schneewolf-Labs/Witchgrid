@@ -3926,3 +3926,10 @@ Review follow-up (Oxana): `SystemTools` exec-failure text now comes from `std::i
 - CI: `rust-cp (linux-x86_64)` (fmt, clippy, test, shellcheck, units, deps/licenses, package, glibc, reproducibility, artifact) and `rust-cp (macos-arm64)` (fmt, build, clippy, test); existing jobs byte-identical; YAML parsed, Actions not run, shellcheck not installed locally.
 - Runbook: `rust-cp/README.md` "Install, upgrade and rollback" (unit swap, same DB and port, rollback to v0.9.7), evidence `CpSwap`/`Handoff`; systemctl not run.
 
+## Rust CP: close-out (interop gaps, sd readiness, agent transport, browser), 2026-12-21
+- 62bf7db (test): `fleet_interop.py` `AuthBoot`. With no secret anywhere, and with a wrong agent secret, all six cells equal the v0.9.7 cell (401 on every register, node never listed). `V092PeerCp`/`V092PeerAgent` replay v0.9.2 shapes from release commit `8122282` (no artifact); the differences are in rust-cp/PARITY.md "v0.9.2 peers".
+- b880eaf (test): sd readiness. The Rust CP already probed `/sdapi/v1/options`. `fake_engine.c` (`-DSD=1`) now answers it. Evidence: `cp_parity.py SdReadiness`, plus `fleet_interop.py` `3.ready-image` and the `8b` pinned image auto-spawn in all cells.
+- 3f0d550 (fix): the Rust CP never writes `curl_auth.cfg` and removes a stale copy (safety deviation 7). https agents: an untrusted cert behaves identically on both CPs; trusted, v0.9.7 GETs succeed. The Rust client is blocked on a TLS crate (difference 3).
+- 6a7a823 (test): `dashboard_browser.py` (headless Chrome, CDP pipe, loopback only). The no-library DOM is equal on 8 pages; the HTMX/Alpine run needs `WITCHGRID_DASHBOARD_VENDOR_DIR` (libraries not on disk, not downloaded).
+- Open: an https agent client (rustls/tokio-rustls/ring not in `Cargo.lock`), the vendored-library browser run, real v0.9.2 binaries, macOS.
+
