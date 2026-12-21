@@ -586,14 +586,16 @@ jobs:
   # TestCase class is in no shard or in two, or if this matrix does not list
   # every shard). The runner kernel (6.8) makes the Rust agent use the
   # verified kill(-pgid) fallback; the script logs the mode.
+  # cp_parity also runs McpSdkClient: its job builds a throwaway Python 3.12
+  # venv with the official `mcp` SDK (mcp==1.27.2 and every transitive dep
+  # hash-pinned in rust-cp/tests/mcp-sdk-requirements.txt, wheels only) and
+  # passes it as WITCHGRID_MCP_CLIENT_PYTHON to that suite only.
   # Not here:
   # - rust-cp/tests/real_workload.py needs a real llama.cpp build
   #   (llama-server binary + a GGUF generated with the `gguf` package) and
   #   minutes of CPU inference per cell; it stays a manual run.
   # - rust-agent/tests/install_agent_test.py is offline and needs no oracle;
   #   it already runs in the rust-agent job.
-  # - cp_parity.py McpSdkClient skips: it needs a venv with the exact-pinned
-  #   `mcp` SDK and its unpinned transitive deps from PyPI.
   # Not on tag pushes (the release job downloads every artifact of the run).
   oracle:
     name: oracle (${{ matrix.suite }})
@@ -645,6 +647,28 @@ jobs:
 
       - name: Shard coverage
         run: scripts/ci-oracle.sh shards-check
+
+      - name: Python 3.12 for the MCP SDK venv (cp_parity only)
+        if: ${{ matrix.suite == 'cp_parity' }}
+        id: mcp-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          # Leave PATH alone: the suites run /usr/bin/python3.
+          update-environment: false
+
+      - name: Install the pinned MCP SDK (cp_parity only)
+        if: ${{ matrix.suite == 'cp_parity' }}
+        env:
+          SETUP_PYTHON: ${{ steps.mcp-python.outputs.python-path }}
+        run: |
+          venv="$RUNNER_TEMP/mcp-sdk-venv"
+          "$SETUP_PYTHON" -m venv "$venv"
+          "$venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary=:all: -r rust-cp/tests/mcp-sdk-requirements.txt
+          "$venv/bin/python" -m pip check
+          "$venv/bin/python" -I -c 'import importlib.metadata as m; print("mcp", m.version("mcp"))'
+          echo "WITCHGRID_MCP_CLIENT_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
 
       - name: Oracle suite
         env:
