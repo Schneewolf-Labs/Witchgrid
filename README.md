@@ -116,6 +116,7 @@ Prebuilt binaries (linux-x86_64 + macos-arm64) are attached to each [GitHub rele
 | `scripts/` | Build helpers (`embed_assets.sh`) + the CP `systemd` unit template. |
 | `tests/` | Unit suite (`hemlock tests/run.hml`) + integration harness (`tests/integration/`). |
 | `docs/` | Design docs, ops guide, roadmaps, the Hemlock language-eval archive. |
+| `rust-agent/`, `rust-cp/` | Rust replacements in progress for `agent/` (plus `witchgrid-inspect`) and `cp/`; see [Rust replacement](#rust-replacement-in-progress). |
 | `legacy-python/` | Frozen v0.3 Python prototype. Reference only. |
 
 ## Tests
@@ -129,6 +130,32 @@ bash tests/gpu/run_shared_lora_gpu.sh         # opt-in, GPU + GGUFs: equivalence
 ```
 
 CI (`.github/workflows/build.yml`) builds both platforms, runs the unit + integration suites, and on a `v*` tag attaches per-platform binaries + `SHA256SUMS` to the release. See [`tests/README.md`](tests/README.md).
+
+## Rust replacement (in progress)
+
+`rust-agent/` and `rust-cp/` are Rust ports of the agent, the inspect CLI and
+the CP. They are meant as drop-in replacements targeting **v0.9.7 wire and
+database compatibility**: same environment, same databases, same ports and
+routes. They are not the production default yet, and the Hemlock `agent/` and
+`cp/` binaries stay as the rollback reference.
+
+- **Build.** Run `cargo build --release --locked` in each crate. The MSRV is
+  `rust-version` in each `Cargo.toml` (1.94). You also need a C compiler for
+  the bundled SQLite.
+- **Differential suites.** `scripts/ci-oracle.sh <suite>` runs a suite against
+  the SHA-256-pinned v0.9.7 release binaries. The suites are
+  `hemlock_parity[:1-4]`, `inspect_parity`, `cp_parity`, `fleet_interop` and
+  `dashboard_browser`. The CI `oracle` job runs the same suites.
+- **Install and rollback.** For the agent, `rust-agent/scripts/package.sh`
+  builds a tarball whose `install-agent.sh` installs the agent and supports
+  `--rollback`. For the CP, `rust-cp/scripts/package.sh` builds a tarball, and
+  the runbook is in [`rust-cp/README.md`](rust-cp/README.md#install-upgrade-and-rollback).
+  Both are Linux x86-64 only.
+- **Where to read more.** Status is in
+  [`rust-agent/PARITY.md`](rust-agent/PARITY.md) and
+  [`rust-cp/PARITY.md`](rust-cp/PARITY.md), and decided deviations are in
+  [`rust-agent/DEVIATIONS.md`](rust-agent/DEVIATIONS.md). Operator details are
+  in [`docs/operations.md`](docs/operations.md#rust-replacement-in-progress).
 
 ## Roadmap to 1.0
 

@@ -35,7 +35,8 @@ GET  /services                                                              → 
 POST /services/stop   { id, node_id, grace_s? }                             → 204 once the process is gone
 #       The CP forwards finite nonnegative seconds, including zero. Omitted, null, negative and nonnumeric
 #       values leave the agent default (10 s, shortened to 1 s by Hemlock if SIGTERM is blocked/ignored).
-#       The CP ignores report. The agent returns 202 with a report if the target outlives SIGKILL.
+#       This Hemlock CP ignores report. The agent returns 202 with a report if the target outlives SIGKILL.
+#       (Hemlock CP only; the Rust CP in rust-cp/ also forwards report: see rust-cp/PARITY.md.)
 GET  /services/log/{id}                                                     → text/plain (public)
 
 # ── declarative layout (see docs/operations.md#declarative-layout) ──
@@ -79,7 +80,14 @@ the GGUF placement parser can't size (SD/whisper/piper), which spawn pinned with
 the same way placement does: the profile's `model_alias` in that node's catalog,
 then its `default_model`.
 
-For an explicit valid `grace_s`, the stop proxy uses one `curl` POST. Its time
+> **Hemlock CP only.** This paragraph and the stop line above describe the
+> Hemlock CP in this directory. The Rust CP (`rust-cp/`) forwards `grace_s`
+> and `report` and uses a different RPC timeout; see
+> [rust-cp/PARITY.md](../rust-cp/PARITY.md#approved-deviation). Which rule
+> ships is an open decision (C23 in
+> [rust-agent/DEVIATIONS.md](../rust-agent/DEVIATIONS.md)).
+
+For an explicit valid `grace_s`, the Hemlock stop proxy uses one `curl` POST. Its time
 limit is the grace rounded up to whole seconds plus 20 s for escalation and
 transport, with a 60 s minimum and a 2,147,483 s maximum. The agent receives
 the original numeric seconds. Allow at least the same time in your client.
