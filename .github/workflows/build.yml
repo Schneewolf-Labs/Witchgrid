@@ -447,6 +447,126 @@ jobs:
           path: dist-rust/*
           if-no-files-found: error
 
+  # ── Rust control plane (rust-cp/) ───────────────────────────────────
+  # Mirrors the rust-agent jobs: lints and tests with exactly the MSRV
+  # toolchain, builds the reproducible Linux x86-64 package (the binary
+  # embeds ../dashboard and ../assets), enforces the glibc 2.35 floor and
+  # uploads the tarball + SHA256SUMS as a workflow artifact. Not attached to
+  # GitHub releases (upload skipped on tag pushes), like the Rust agent.
+  # The differential suite (tests/cp_parity.py) needs the pinned v0.9.7
+  # oracle binary and runs outside CI.
+  rust-cp-macos:
+    name: rust-cp (macos-arm64)
+    runs-on: macos-14
+    env:
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-cp/Cargo.toml
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: rust-cp
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        # rusqlite links the system libsqlite3 (part of macOS).
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          uname -m
+          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" Cargo.toml \
+            || { echo "::error::RUST_TOOLCHAIN does not match Cargo.toml rust-version"; exit 1; }
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo build
+        run: cargo build --locked
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+  rust-cp:
+    name: rust-cp (linux-x86_64)
+    runs-on: ubuntu-22.04
+    env:
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-cp/Cargo.toml
+      CARGO_DENY_VERSION: 0.21.0 # newest cargo-deny that builds on 1.94
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: rust-cp
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        # libsqlite3-dev + pkg-config: rusqlite links the SYSTEM libsqlite3
+        # (no bundled copy; see rust-cp/DEPENDENCIES.md). shellcheck lints
+        # the packaging scripts.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev pkg-config shellcheck
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" Cargo.toml \
+            || { echo "::error::RUST_TOOLCHAIN does not match Cargo.toml rust-version"; exit 1; }
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: Script lint + unit verification
+        run: |
+          for s in scripts/*.sh packaging/*.sh; do bash -n "$s"; done
+          shellcheck scripts/*.sh packaging/*.sh
+          python3 -I -m py_compile scripts/gen-dependencies.py tests/cp_parity.py
+          scripts/verify-units.sh
+
+      - name: Dependency + license review
+        run: |
+          python3 -I scripts/gen-dependencies.py --check
+          cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+          cargo deny --locked check licenses bans sources
+
+      - name: Package
+        run: scripts/package.sh "$GITHUB_WORKSPACE/dist-rust-cp"
+
+      - name: glibc floor + runtime deps
+        run: |
+          x=$(mktemp -d)
+          tar -C "$x" -xzf "$GITHUB_WORKSPACE"/dist-rust-cp/witchgrid-rust-cp-*-linux-x86_64.tar.gz
+          scripts/check-glibc-floor.sh "$x"/*/bin/*
+          ldd "$x"/*/bin/witchgrid-rust-cp
+          (cd "$x"/*/ && sha256sum -c SHA256SUMS)
+
+      - name: Reproducibility (second build from a copied tree)
+        # Two more clean builds must match each other and the uploaded package.
+        run: |
+          set -o pipefail
+          scripts/check-reproducible.sh | tee "$RUNNER_TEMP/repro.txt"
+          grep -qxF "$(cat "$GITHUB_WORKSPACE/dist-rust-cp/SHA256SUMS")" "$RUNNER_TEMP/repro.txt"
+
+      - name: Upload package
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: witchgrid-rust-cp-linux-x86_64
+          path: dist-rust-cp/*
+          if-no-files-found: error
+
   release:
     name: release
     needs: build
