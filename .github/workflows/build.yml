@@ -2,7 +2,9 @@ name: build
 
 on:
   push:
-    branches: [main]
+    # oxana/rust-agent-prototype: temporary, so the replacement branch gets CI
+    # evidence before its PR exists. Remove when the PR is opened.
+    branches: [main, oxana/rust-agent-prototype]
     tags: ['v*']
   pull_request:
     branches: [main]
