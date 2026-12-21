@@ -11,6 +11,19 @@ the all-v0.9.7 cell after fleet_interop's normalization; the core
 assertion is that the real child's argv and environment, read from
 /proc/<pid>/cmdline and environ, are equal.
 
+Classes (each compares every cell to its baseline step by step):
+  RealWorkload  the end-to-end scenario on the 4 single-node cells.
+  LayoutApply   declarative layout plan + apply onto the real engine
+                (start, restarting profile patch, no-op, a patch the real
+                server rejects -> rollback, removal) on the 4 cells.
+  MixedFleet    one CP with a v0.9.7 agent and a Rust agent at once,
+                placement/routing/inference to both nodes; the Rust CP
+                against the v0.9.7 CP.
+  Adoption      real llama-servers the agent never launched: boot orphan
+                discovery, unmanaged inventory and kill through the CP,
+                adoption into a stopped row (rust-agent/DEVIATIONS.md C9/C10
+                for an argv the row did not produce) on the 4 cells.
+
 No GPU: every agent (so every child) runs with CUDA_VISIBLE_DEVICES=""
 and LLAMA_ARG_THREADS=4 (llama.cpp's env form of --threads; the
 intent-only profile has no threads intent), the profiles carry
@@ -121,6 +134,12 @@ def setUpModule():
     reason = skip_reason()
     if reason:
         raise unittest.SkipTest(reason)
+    # Loopback only: the private network namespace has no other interface.
+    # (/proc/net/dev is per network namespace; /sys/class/net is not
+    # remounted here.)
+    interfaces = sorted(line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:])
+    must(os.environ.get(NETNS_ENV) == "1" and interfaces == ["lo"], f"not in a loopback-only netns: {interfaces}")
+    print(json.dumps({"network_interfaces": interfaces}), flush=True)
     os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:THREADS])
     Engine.workdir = tempfile.TemporaryDirectory(prefix="witchgrid-real-engine-", dir="/tmp")
     work = Path(Engine.workdir.name)
@@ -623,6 +642,256 @@ class RealWorkload(unittest.TestCase):
         self.assertEqual(steps["3.env-chat"]["CUDA_VISIBLE_DEVICES"], "")
         self.assertEqual(observed["buffered-framing-chat"], {"content-length": True, "transfer-encoding": False})
         self.assertIsNone(observed["sse-framing-chat"]["transfer-encoding"])
+
+    def test_cp_rust_agent_v097(self):
+        self.check("cp-rust/agent-hemlock")
+
+    def test_cp_v097_agent_rust(self):
+        self.check("cp-hemlock/agent-rust")
+
+    def test_cp_rust_agent_rust(self):
+        self.check("cp-rust/agent-rust")
+
+
+# ── declarative layout with the real binary (A9 part 1) ───────────────────
+
+RUN_KEYS = ("n", "op", "profile", "node_id", "gpus", "port", "ok", "error", "restart", "rollback")
+BAD_FLAG = "--witchgrid-no-such-flag"
+
+
+def measured_times(value):
+    """Startup estimates come from the measured time to healthy of the
+    last start (wall clock); the defaults (30 s, 0) are integers."""
+    if isinstance(value, dict):
+        return {k: "<measured>" if k in ("est_s", "expected_s") and isinstance(v, float) and not v.is_integer()
+                else measured_times(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [measured_times(v) for v in value]
+    return value
+
+
+class LayoutRun(RealRun):
+    """Plan + apply through the CP onto the real engine, one CPU node:
+      L1 start chat where nothing runs (pins it);
+      L2 a profile patch that changes the fingerprint: restart;
+      L3 the current layout again: no-op, nothing touched;
+      L4 a patch the real server rejects at startup: the apply fails its
+         health wait and rolls back (old profile, old argv, serving);
+      L5 an empty layout with keep_unlisted false: removal."""
+
+    def define_chat(self):
+        c = self.c
+        self.ports = {"chat": c.port("wl-chat")}
+        self.profiles = {"chat": {"binary": "llama-server",
+                                  "intent": {"context": CONTEXT, "gpu_layers": 0, "parallel_slots": 1},
+                                  "model_alias": "tiny", "default_port": self.ports["chat"], "context": CONTEXT,
+                                  "kv_type": "f16"}}
+        self.record("L0.create-chat", c.call("POST", "/api/profiles", {"name": "chat",
+                                                                       "profile": self.profiles["chat"]}))
+        self.fingerprint()
+        self.record("L0.layout", cpp.scrub(c.call("GET", "/api/layout")))
+        self.ids = {}
+
+    def fingerprint(self):
+        """Label the stored profile's fingerprint by its version."""
+        status, profile = self.c.json("GET", "/api/profiles/chat")
+        must(status == 200, f"profile: {status} {profile}")
+        fields = {k: v for k, v in profile.items() if not k.startswith("__")}
+        self.c.fps.setdefault(cpp.fingerprint(fields), f"<fp:chat-v{profile.get('__version')}>")
+        return profile
+
+    def cp_state(self, tag):
+        c = self.c
+        profile = self.fingerprint()
+        self.record(f"{tag}.profile", c.norm(profile))
+        with c.cp.db() as db:
+            runs = [dict(r) for r in db.execute("select status from layout_runs order by rowid")]
+            vram = [dict(r) for r in db.execute("select key, node_id, gpus_json from profile_vram order by key")]
+        self.record(f"{tag}.layout-runs", runs)
+        self.record(f"{tag}.profile-vram", c.norm(vram))
+        self.record(f"{tag}.layout", measured_times(cpp.scrub(c.call("GET", "/api/layout"))))
+        # What the CP asked the agent for: the agent's rows, with the
+        # profile it inlined in each spawn. Superseded stopped rows are
+        # pruned on the agent's own schedule (v0.9.7 keeps one while its
+        # exited pid still looks healthy on the reused port, see
+        # prune_service_history/stopped_row_lingering), so only running rows
+        # and the newest row are compared.
+        all_rows = self.node.rows()
+        newest = all_rows[-1:] if all_rows else []
+        self.observed[f"{tag}-history-rows"] = len(all_rows)
+        rows = []
+        for row in [r for r in all_rows[:-1] if r["state"] == "running"] + newest:
+            stored = json.loads(row["profile_json"]) if row.get("profile_json") else None
+            rows.append(c.norm({"id": row["id"], "profile": row["profile"], "state": row["state"],
+                                "port": row["port"], "profile_version": row.get("profile_version"),
+                                "model_path": row.get("model_path"), "profile_json": stored}))
+        self.record(f"{tag}.agent-rows", rows)
+        self.record(f"{tag}.services", self.view(self.services()))
+
+    def plan(self, tag, body):
+        reply = self.c.call("POST", "/api/layout/plan", body)
+        self.record(f"{tag}.plan", measured_times(cpp.scrub(reply)))
+        return reply
+
+    def apply(self, tag, body, *, expect):
+        c = self.c
+        reply = c.call("POST", "/api/layout/apply", dict(body, confirm=True, wait_s=1, health_timeout_s=30),
+                       timeout=150)
+        must(reply["status"] in (200, 202, 409), f"{tag} apply: {reply}")
+        run_id = reply["body"].get("run_id") if isinstance(reply["body"], dict) else None
+        if run_id is None:  # a no-op answers at once
+            self.record(f"{tag}.apply", cpp.scrub(reply))
+            must(reply["body"].get("status") == expect, f"{tag}: {reply}")
+            return reply["body"]
+        reply["body"] = {k: v for k, v in reply["body"].items() if k in ("status", "note", "ok")}
+        self.record(f"{tag}.apply", cpp.scrub(reply))
+        last = []
+
+        def finished():
+            status, run = c.json("GET", f"/api/layout/runs/{run_id}")
+            last[:] = [status, run]
+            return status == 200 and run.get("status") != "running" and run
+        run = wait(finished, f"{tag} run finishes (last {last})", limit=150)
+        must(run.get("status") == expect, f"{tag} run: {json.dumps(run)[:3000]}")
+        self.services()  # label what the run started
+        log = [{k: e.get(k, "<absent>") for k in RUN_KEYS} for e in run.get("log", [])]
+        result = run.get("result") or {}
+        rollback = result.get("rollback", "<absent>")
+        if isinstance(rollback, list):
+            rollback = [{k: e.get(k, "<absent>") for k in RUN_KEYS + ("version",)} for e in rollback]
+        record = c.norm({"status": run.get("status"), "log": log, "rollback": rollback,
+                         "error": result.get("error"), "result-status": result.get("status"),
+                         "failed-step": {k: result["failed_step"].get(k, "<absent>") for k in RUN_KEYS}
+                         if isinstance(result.get("failed_step"), dict) else "<absent>",
+                         "plan": run.get("plan")})
+        # An exited child's pid appears only inside agent error text.
+        record = json.loads(re.sub(r"\bpid \d+", "pid <pid>", json.dumps(record)))
+        self.record(f"{tag}.run", measured_times(cpp.scrub(record)))
+        return run
+
+    def serving(self, tag):
+        """The one running chat: its real argv/env, served through the CP."""
+        c = self.c
+        running = self.running("chat")
+        must(len(running) == 1, f"{tag}: one running chat: {running}")
+        self.ids["chat"] = (running[0]["node_id"], running[0]["id"])
+        must(self.node.workload_pids() == [running[0]["pid"]], f"{tag}: the real server is the listed pid")
+        wait(lambda: fi.port_open(self.ports["chat"]) == 200, f"{tag}: chat serves")
+        pid, argv, environ, cwd = self.child("chat")
+        must(environ.get("CUDA_VISIBLE_DEVICES") == "", f"{tag}: CUDA visible")
+        self.record(f"{tag}.argv", [c.norm_text(a) for a in argv])
+        self.record(f"{tag}.env", {k: c.norm_text(environ[k]) if k in environ else "<absent>"
+                                   for k in CHILD_ENV_KEYS})
+        self.record(f"{tag}.cwd", c.norm_text(cwd))
+        served = self.completion("chat")
+        self.record(f"{tag}.served", served)
+        self.remember()
+        return pid, served
+
+    def layout_steps(self):
+        desired = [{"profile": "chat", "node_id": "node-a", "gpus": []}]
+        # L1 start.
+        plan = self.plan("L1", {"desired": desired})
+        must(plan["status"] == 200 and [s["op"] for s in plan["body"]["steps"]] == ["patch_profile", "start"],
+             f"L1 plan: {plan}")
+        self.apply("L1", {"desired": desired}, expect="done")
+        pid1, served1 = self.serving("L1")
+        self.cp_state("L1")
+        must((self.fingerprint().get("pin") or {}).get("node_id") == "node-a", "L1 pinned")
+        # L2 a fingerprint change: restart.
+        patch = {"chat": {"intent": {"context": 256}, "context": 256}}
+        plan = self.plan("L2", {"desired": desired, "profile_patches": patch})
+        must(plan["status"] == 200 and [s["op"] for s in plan["body"]["steps"]] == ["patch_profile", "restart"],
+             f"L2 plan: {plan}")
+        self.apply("L2", {"desired": desired, "profile_patches": patch}, expect="done")
+        pid2, served2 = self.serving("L2")
+        must(pid2 != pid1 and not self.pid_alive(pid1), "L2 restarted the server")
+        must("256" in self.child("chat")[1], "L2 argv carries the patched context")
+        self.cp_state("L2")
+        # L3 the document back unchanged: no-op.
+        status, doc = self.c.json("GET", "/api/layout")
+        must(status == 200, f"layout {status}")
+        body = {"desired": [{k: e[k] for k in ("profile", "node_id", "gpus", "port") if k in e}
+                            for e in doc["desired"]]}
+        plan = self.plan("L3", body)
+        must(plan["status"] == 200 and plan["body"].get("noop") is True, f"L3 plan: {plan}")
+        self.apply("L3", body, expect="noop")
+        pid3, served3 = self.serving("L3")
+        must(pid3 == pid2, "L3 no-op touched the server")
+        self.cp_state("L3")
+        # L4 the real server refuses the patched argv: rollback.
+        bad = {"chat": {"extra_flags": [BAD_FLAG]}}
+        plan = self.plan("L4", {"desired": desired, "profile_patches": bad})
+        must(plan["status"] == 200 and plan["body"].get("ok"), f"L4 plan: {plan}")
+        self.apply("L4", {"desired": desired, "profile_patches": bad}, expect="rolled_back")
+        pid4, served4 = self.serving("L4")
+        must(pid4 != pid2, "L4 rollback restarted the old placement")
+        must(BAD_FLAG not in self.child("chat")[1] and "256" in self.child("chat")[1], "L4 old argv restored")
+        must(served4["text"] == served2["text"], "L4 serves what L2 served")
+        self.cp_state("L4")
+        # L5 removal.
+        plan = self.plan("L5", {"desired": [], "keep_unlisted": False})
+        must(plan["status"] == 200 and "stop" in [s["op"] for s in plan["body"]["steps"]] and
+             "start" not in [s["op"] for s in plan["body"]["steps"]], f"L5 plan: {plan}")
+        self.apply("L5", {"desired": [], "keep_unlisted": False}, expect="done")
+        wait(lambda: not self.node.workload_pids(), "L5 removed the real server")
+        wait(lambda: fi.port_open(self.ports["chat"]) is None, "L5 port closed")
+        self.cp_state("L5")
+        self.observed["texts"] = {"L1": served1["text"], "L2": served2["text"]}
+        self.observed["layout-logs"] = sorted(self.node.seen_logs)
+
+    def scenario(self):
+        self.c.start(cpp.SECRET)
+        with GpuWatch() as watch:
+            for step in (self.boot, self.define_chat, self.layout_steps):
+                step()
+                self.remember()
+        must(self.workload_pids, "no workload pid observed")
+        self.observed["nvidia-smi"] = watch.check(self.workload_pids)
+        return self.steps, self.observed
+
+
+def run_layout_cell(label):
+    started = time.monotonic()
+    with fi.cell(label, cells=CELLS, cell_class=RealCell, prefix="witchgrid-layout") as c:
+        steps, observed = LayoutRun(c).scenario()
+    observed["wall_s"] = round(time.monotonic() - started, 1)
+    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True), flush=True)
+    if os.environ.get("WITCHGRID_REAL_WORKLOAD_DUMP"):
+        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True), flush=True)
+    return steps, observed
+
+
+class LayoutApply(unittest.TestCase):
+    """A9 part 1: every Rust-containing cell equals the all-v0.9.7 cell on
+    every layout step (plans, runs, CP state, agent rows, real argv/env,
+    served text)."""
+    maxDiff = None
+    results = {}
+
+    @classmethod
+    def result(cls, label):
+        if label not in LayoutApply.results:
+            LayoutApply.results[label] = run_layout_cell(label)
+        return LayoutApply.results[label]
+
+    def check(self, label):
+        steps, observed = self.result(label)
+        self.assertIn(observed["nvidia-smi"], ("ok", "skipped"))
+        if label != BASELINE:
+            base_steps, base_observed = self.result(BASELINE)
+            fi.compare(self, base_steps, steps, label)
+            self.assertEqual(observed["texts"], base_observed["texts"])
+        return dict(steps)
+
+    def test_0_baseline_all_v097(self):
+        steps = self.check(BASELINE)
+        self.assertEqual(steps["L4.run"]["status"], "rolled_back")
+        self.assertIn(f"error: invalid argument: {BAD_FLAG}", steps["L4.run"]["error"])
+        self.assertEqual([(e["op"], e["ok"]) for e in steps["L4.run"]["rollback"]],
+                         [("restore_profile", True), ("start", True)])
+        self.assertEqual(steps["L5.profile"].get("pin", "<none>"), "<none>")
+        self.assertEqual(steps["L3.apply"]["body"]["status"], "noop")
 
     def test_cp_rust_agent_v097(self):
         self.check("cp-rust/agent-hemlock")
