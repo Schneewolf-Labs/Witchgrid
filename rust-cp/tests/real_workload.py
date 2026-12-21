@@ -1012,6 +1012,248 @@ class Adoption(unittest.TestCase):
         self.check("cp-rust/agent-rust")
 
 
+# ── the mixed two-agent cell (A9 part 2) ──────────────────────────────────
+
+# One CP with a v0.9.7 agent (node-a) and a Rust agent (node-b) at once.
+MIXED_CELLS = {
+    "cp-hemlock/agents-mixed": ("hemlock", ("hemlock", "rust")),
+    "cp-rust/agents-mixed": ("rust", ("hemlock", "rust")),
+}
+MIXED_BASELINE = "cp-hemlock/agents-mixed"
+# The same generated model under a different file name per node, so the
+# alias (from the file name) pins each profile's placement to one node:
+# between two nodes that both fit, placement follows heartbeat phase
+# (rust-cp/PARITY.md "Fleet interop").
+MIXED_MODELS = {"node-a": "tiny", "node-b": "tinyb"}
+MIXED_PROFILES = {"node-a": "chat", "node-b": "chatb"}
+
+
+class MixedNode(RealNode):
+    def stage(self):
+        super().stage()
+        alias = MIXED_MODELS[self.name]
+        if alias != "tiny":
+            (self.root / "models/tiny.gguf").rename(self.root / f"models/{alias}.gguf")
+
+
+class MixedCell(RealCell):
+    node_class = MixedNode
+
+
+class MixedRun(RealRun):
+    """Placement, routing and inference to both nodes of one fleet."""
+
+    def pid_alive(self, pid):
+        return any(pid in n.workload_pids() for n in self.c.nodes.values())
+
+    def remember(self):
+        for node in self.c.nodes.values():
+            self.workload_pids.update(node.workload_pids())
+            node.remember_logs()
+
+    def boot(self):
+        c = self.c
+        wait(lambda: sorted(n["node_id"] for n in self.nodes()) == list(fi.NODES), "both agents register")
+        wait(lambda: all(n.get("runtime") for n in self.nodes()), "runtime advertised")
+        for age, node in enumerate(fi.NODES):  # registered_at has 1 s resolution: pin the order
+            c.cp.execute("update nodes set registered_at = ? where node_id = ?",
+                         (f"2000-01-01 00:00:{59 - age:02d}", node))
+        nodes = self.node_view()
+        must(all(n["gpus"] == [] for n in nodes), f"CPU-only nodes: {nodes}")
+        self.record("M1.nodes", nodes)
+        self.record("M1.node-order", [n["node_id"] for n in self.nodes()])
+        self.record("M1.state", c.call("GET", "/api/state"))
+        self.record("M1.metrics", self.metrics_nodes())
+        wait(lambda: len(c.json("GET", "/api/catalog")[1] or []) == 2, "catalog lists both models")
+        catalog = c.call("GET", "/api/catalog")
+        catalog["body"] = sorted(catalog["body"], key=lambda e: e["alias"])
+        must([(e["alias"], [n["node_id"] for n in e["on_nodes"]]) for e in catalog["body"]] ==
+             [("tiny", ["node-a"]), ("tinyb", ["node-b"])], f"catalog: {catalog}")
+        self.record("M1.catalog", catalog)
+        caps = c.call("GET", "/api/capabilities")
+        must(caps["status"] == 200, f"capabilities: {caps}")
+        self.record("M1.capabilities", caps)
+        ui = self.html("/ui/nodes")
+        self.record("M1.ui-drift-badges", len(fi.DRIFT_BADGE.findall(ui["html"])))
+        ui["html"] = fi.AGENT_LABEL.sub("agent <build></span>", fi.DRIFT_BADGE.sub("", ui["html"]))
+        ui["html"] = SPARK_PATH.sub(r'\1<live>"', ui["html"])
+        self.record("M1.ui-nodes", ui)
+
+    def define_profiles(self):
+        c = self.c
+        self.ports = {name: c.port(f"wl-{name}") for name in MIXED_PROFILES.values()}
+        self.profiles = {}
+        for node, name in MIXED_PROFILES.items():
+            self.profiles[name] = {
+                "binary": "llama-server", "intent": {"context": CONTEXT, "gpu_layers": 0, "parallel_slots": 1},
+                "model_alias": MIXED_MODELS[node], "default_port": self.ports[name], "context": CONTEXT,
+                "kv_type": "f16"}
+            self.record(f"M2.create-{name}", c.call("POST", "/api/profiles",
+                                                    {"name": name, "profile": self.profiles[name]}))
+            c.fps[cpp.fingerprint(self.profiles[name])] = f"<fp:{name}>"
+        for node, name in MIXED_PROFILES.items():
+            preview = c.call("POST", "/api/placement_preview", {"profile_name": name})
+            must(preview["status"] == 200 and preview["body"].get("node_id") == node, f"preview {name}: {preview}")
+            must(preview["body"].get("cpu_only") is True, f"CPU placement: {preview}")
+            preview["body"]["free_mb_on_picked_gpus"] = "<live>"  # CPU-only: the host's free RAM
+            self.record(f"M2.preview-{name}", preview)
+        # The model lives on node-a only: an explicit CPU spawn on node-b
+        # fails the same way on both CPs. (node_id without gpus is not
+        # explicit: both CPs place it by capacity, on node-a.)
+        wrong = c.call("POST", "/services", {"profile": "chat", "node_id": "node-b", "gpus": []}, timeout=120)
+        must(wrong["status"] >= 400, f"wrong-node spawn: {wrong}")
+        self.record("M2.spawn-wrong-node", wrong)
+        must(not any(n.workload_pids() for n in c.nodes.values()), "wrong-node spawn launched something")
+
+    def route(self):
+        """Cold requests through /v1/llama: each profile is auto-spawned on
+        the node holding its model, by that node's agent, then served."""
+        c = self.c
+        self.ids = {}
+        texts = {}
+        for node, name in MIXED_PROFILES.items():
+            self.record(f"M3.ready-before-{name}", c.call("GET", f"/api/ready/{name}"))
+            served = self.completion(name)
+            self.record(f"M3.autospawn-{name}", served)
+            fresh = self.running(name)
+            must(len(fresh) == 1 and fresh[0]["node_id"] == node, f"{name} auto-spawned on {node}: {fresh}")
+            must(c.nodes[node].workload_pids() == [fresh[0]["pid"]], f"{name}: {node}'s agent ran the real server")
+            self.ids[name] = (node, fresh[0]["id"])
+            texts[name] = served["text"]
+        must(texts["chat"] == texts["chatb"], f"same weights, same argv: same text on both nodes: {texts}")
+        self.observed["texts"] = texts
+        self.remember()
+        for name in MIXED_PROFILES.values():
+            self.record(f"M3.ready-{name}", c.call("GET", f"/api/ready/{name}"))
+            self.record(f"M3.resolve-{name}", c.call("GET", f"/resolve/{name}"))
+            again = self.completion(name)
+            must(again["text"] == texts[name], f"{name} repeatable")
+            self.record(f"M3.chat-{name}", again)
+            streamed = self.stream(name)
+            must(streamed["text"] == texts[name], f"{name}: SSE text differs")
+            self.record(f"M3.sse-{name}", streamed)
+            direct = self.completion(name, via_cp=False)
+            must(direct["text"] == texts[name], f"{name}: direct differs")
+            self.record(f"M3.direct-{name}", direct)
+        self.record("M3.services", self.view(self.services()))
+
+    def argv_env(self):
+        c = self.c
+        for node, name in MIXED_PROFILES.items():
+            pid, argv, environ, cwd = self.child(name)
+            must(environ.get("CUDA_VISIBLE_DEVICES") == "", f"{name}: CUDA visible")
+            # Node labels differ; the argv must differ only by node.
+            self.record(f"M4.argv-{name}", [c.norm_text(a).replace(f"<root>/{node}/", "<root>/<node>/")
+                                            .replace(MIXED_MODELS[node] + ".gguf", "<model>.gguf")
+                                            .replace(f"<port:wl-{name}>", "<port>") for a in argv])
+            self.record(f"M4.env-{name}", {k: c.norm_text(environ[k]) if k in environ else "<absent>"
+                                           for k in CHILD_ENV_KEYS})
+            self.record(f"M4.env-keys-{name}", sorted(k for k in environ if k != "WITCHGRID_SHARED_SECRET"))
+            self.record(f"M4.cwd-{name}", c.norm_text(cwd))
+            self.observed[f"secret-in-child-env-{name}"] = "WITCHGRID_SHARED_SECRET" in environ
+
+    def heartbeat(self):
+        time.sleep(2.5 * fi.HEARTBEAT_S)
+        services = self.services()
+        self.record("M5.services", self.view(services))
+        self.record("M5.service-keys", {n: sorted({k for e in services if e.get("node_id") == n for k in e})
+                                        for n in fi.NODES})
+        self.record("M5.nodes", self.node_view())
+        self.record("M5.layout", cpp.scrub(self.c.call("GET", "/api/layout")))
+
+    def logs(self):
+        c = self.c
+        for name in MIXED_PROFILES.values():
+            node, sid = self.ids[name]
+            status, _, headers, data = c.raw("GET", f"/services/log/{node}/{sid}")
+            text = data.decode("utf-8", "replace")
+            must(status == 200 and CUDA_NONE in text and not CUDA_USED.search(text), f"log {name}: {text[-500:]}")
+            self.record(f"M6.log-{name}", {"status": status, "content-type": headers.get("content-type"),
+                                           "model-loaded": "model loaded" in text,
+                                           "served-request": "POST /v1/chat/completions" in text
+                                           or "srv  log_server_r" in text})
+
+    def stop(self):
+        c = self.c
+        for name in MIXED_PROFILES.values():
+            node, sid = self.ids[name]
+            pid = self.pid_of(name)
+            reply = c.call("POST", "/services/stop", {"id": sid, "node_id": node, "grace_s": 5})
+            must(reply["status"] in (200, 204), f"stop {name}: {reply}")
+            self.record(f"M7.stop-{name}", reply)
+            wait(lambda: not self.pid_alive(pid), f"{name} exits")
+            log = next(iter(r["log_path"] for r in c.nodes[node].rows() if r["id"] == sid), None)
+            must(log and "cleaning up before exit" in Path(log).read_text(errors="replace"), f"{name} graceful")
+        self.record("M7.services", self.view(self.services()))
+        self.record("M7.agent-rows", self.agent_rows())
+
+    def scenario(self):
+        self.c.start(cpp.SECRET)
+        with GpuWatch() as watch:
+            for step in (self.boot, self.define_profiles, self.route, self.argv_env, self.heartbeat, self.logs,
+                         self.stop):
+                step()
+                self.remember()
+            wait(lambda: not any(n.workload_pids() for n in self.c.nodes.values()), "no real llama-server left")
+        must(self.workload_pids, "no workload pid observed")
+        self.observed["nvidia-smi"] = watch.check(self.workload_pids)
+        return self.steps, self.observed
+
+
+def run_mixed_cell(label):
+    started = time.monotonic()
+    with fi.cell(label, cells=MIXED_CELLS, cell_class=MixedCell, prefix="witchgrid-mixed") as c:
+        steps, observed = MixedRun(c).scenario()
+    observed["wall_s"] = round(time.monotonic() - started, 1)
+    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True), flush=True)
+    if os.environ.get("WITCHGRID_REAL_WORKLOAD_DUMP"):
+        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True), flush=True)
+    return steps, observed
+
+
+class MixedFleet(unittest.TestCase):
+    """A9 part 2: the Rust CP with one v0.9.7 and one Rust agent must equal
+    the v0.9.7 CP with the same two agents, step by step."""
+    maxDiff = None
+    results = {}
+
+    @classmethod
+    def result(cls, label):
+        if label not in MixedFleet.results:
+            MixedFleet.results[label] = run_mixed_cell(label)
+        return MixedFleet.results[label]
+
+    def check(self, label):
+        steps, observed = self.result(label)
+        values = dict(steps)
+        # node-a runs the v0.9.7 agent (child inherits the secret), node-b
+        # the Rust agent (drops it; rust-agent/DEVIATIONS.md C10).
+        self.assertEqual((observed["secret-in-child-env-chat"], observed["secret-in-child-env-chatb"]),
+                         (True, False))
+        self.assertEqual(values["M1.ui-drift-badges"], 1)
+        self.assertIn(observed["nvidia-smi"], ("ok", "skipped"))
+        # The two children differ only by node, model file and port.
+        self.assertEqual(values["M4.argv-chat"], values["M4.argv-chatb"])
+        self.assertEqual(values["M4.env-keys-chat"], values["M4.env-keys-chatb"])
+        cp_engine, _ = MIXED_CELLS[label]
+        for name in MIXED_PROFILES.values():
+            self.assertEqual(observed[f"sse-framing-{name}"],
+                             {"connection": "close", "content-length": None,
+                              "transfer-encoding": "chunked" if cp_engine == "rust" else None})
+        if label != MIXED_BASELINE:
+            base_steps, base_observed = self.result(MIXED_BASELINE)
+            fi.compare(self, base_steps, steps, label)
+            self.assertEqual(observed["texts"], base_observed["texts"])
+            for name in MIXED_PROFILES.values():
+                self.assertEqual(observed[f"buffered-framing-{name}"], base_observed[f"buffered-framing-{name}"])
+
+    def test_0_cp_v097_agents_mixed(self):
+        self.check(MIXED_BASELINE)
+
+    def test_cp_rust_agents_mixed(self):
+        self.check("cp-rust/agents-mixed")
+
+
 def enter_netns():
     """Re-execute inside a private user+network namespace; return a skip
     reason when that is not possible."""
