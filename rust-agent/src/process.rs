@@ -134,16 +134,72 @@ pub fn reap(child: &mut Option<Child>) -> io::Result<()> {
     Ok(())
 }
 
-pub fn abort_owned_launch(child: &mut Child) {
+/// SIGKILL the whole group of a launch that `spawn` returned but that was
+/// never published, then reap its leader. Only for a `Child` nobody has
+/// waited on: taking it by value keeps the caller from reaping it first.
+///
+/// The group is signalled by number (`kill(-pid)`) only while `pid` is
+/// still this process's unreaped child: a live or zombie leader keeps the
+/// PID, and with it PGID `pid`, out of allocation, so the number cannot name
+/// a foreign group. A leader that is already reaped (a contract violation)
+/// is never signalled by number. A leader that has not exited within 2 s
+/// (uninterruptible sleep) is handed to a reaper thread instead of being
+/// dropped as a zombie.
+pub fn abort_owned_launch(mut child: Child) {
     let group = child.id() as i32;
-    if group > 1 {
-        // SAFETY: spawn successfully ran setsid before exec, and the caller
-        // still owns this unreaped child. The kernel cannot recycle its PID
-        // before we wait below. This fallback is only for unpublished launches.
+    if group > 1 && unreaped_child(group) {
+        // SAFETY: spawn ran setsid before exec, so the leader's PGID is its
+        // PID, and a session leader can change neither. `unreaped_child` just
+        // confirmed `group` is still our own child, and the only waiter is
+        // this function (it owns the `Child`; the agent has no other reaper),
+        // so the number cannot be recycled before this call.
         unsafe { libc::kill(-group, libc::SIGKILL) };
     }
     let until = Instant::now() + Duration::from_secs(2);
-    while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
+    loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                // Never leave a zombie behind: wait for it off-thread. If the
+                // thread cannot start, the child is dropped unreaped (the PID
+                // stays held, so nothing can be mis-signalled).
+                let _ = std::thread::Builder::new()
+                    .name("launch-reaper".into())
+                    .spawn(move || child.wait());
+                return;
+            }
+            // Reaped, or no longer waitable: nothing left to do.
+            Ok(Some(_)) | Err(_) => return,
+        }
+    }
+}
+
+/// Whether `pid` is a child of this process that has not been reaped yet
+/// (running, stopped or a zombie). Peeks with `WNOWAIT`, so it reaps nothing.
+fn unreaped_child(pid: i32) -> bool {
+    let Ok(id) = libc::id_t::try_from(pid) else {
+        return false;
+    };
+    loop {
+        // SAFETY: siginfo_t is plain data; all-zero is a valid value.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid, writable siginfo_t for the duration of
+        // the call; WNOHANG keeps it from blocking and WNOWAIT leaves any
+        // exit status in place for the real wait.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return true;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            // ECHILD: reaped already, or never ours.
+            return false;
+        }
     }
 }

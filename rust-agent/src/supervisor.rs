@@ -929,17 +929,22 @@ impl Supervisor {
         };
         let spawn_failed =
             |error: io::Error| ApiError::new(failed_status, format!("spawn failed: {error}"));
-        let mut child = process::spawn(&mut command).map_err(spawn_failed)?;
+        let child = process::spawn(&mut command).map_err(spawn_failed)?;
         let pid = child.id() as i32;
-        let group = match Group::capture(pid) {
-            Ok(group) => group,
-            Err(error) => {
-                process::abort_owned_launch(&mut child);
-                return Err(spawn_failed(error));
-            }
-        };
-        if let Err(error) = group.signal(0) {
-            process::abort_owned_launch(&mut child);
+        // Every error between here and `Managed` owning the child aborts
+        // the whole launched group (see `abort_owned_launch`).
+        let group =
+            match launch_fault(LaunchStep::Capture, pid).map_or_else(|| Group::capture(pid), Err) {
+                Ok(group) => group,
+                Err(error) => {
+                    process::abort_owned_launch(child);
+                    return Err(spawn_failed(error));
+                }
+            };
+        if let Err(error) =
+            launch_fault(LaunchStep::Probe, pid).map_or_else(|| group.signal(0), Err)
+        {
+            process::abort_owned_launch(child);
             return Err(spawn_failed(error));
         }
         let managed = Managed {
@@ -1449,6 +1454,26 @@ pub use inventory::failed_measurement;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "supervisor_tests.rs"]
 mod tests;
+
+/// The fallible steps between `process::spawn` and `Managed` taking the child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchStep {
+    /// `Group::capture` of the new leader.
+    Capture,
+    /// The first `group.signal(0)`.
+    Probe,
+}
+
+/// Test-only fault injection at a launch step; never fails in a build.
+#[cfg(all(test, target_os = "linux"))]
+fn launch_fault(step: LaunchStep, pid: i32) -> Option<io::Error> {
+    tests::launch_fault(step, pid)
+}
+
+#[cfg(not(all(test, target_os = "linux")))]
+fn launch_fault(_step: LaunchStep, _pid: i32) -> Option<io::Error> {
+    None
+}
 
 fn cpu_only(profile: &Value) -> bool {
     profile["intent"]["gpu_layers"].as_f64() == Some(0.0)

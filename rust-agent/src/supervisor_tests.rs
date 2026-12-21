@@ -1999,3 +1999,239 @@ fn heartbeat_is_not_blocked_by_a_start_readiness_wait() {
     lab.agent = Some(std::sync::Arc::try_unwrap(state).ok().unwrap().into_inner());
     assert_eq!(lab.read_ready("slow")["device"], "slow");
 }
+
+// ---- Aborting an unpublished launch (`process::abort_owned_launch`) ----
+
+type FaultHook = Box<dyn FnMut(LaunchStep, i32) -> Option<io::Error>>;
+
+thread_local! {
+    /// Per test thread: libtest runs each test on its own thread.
+    static LAUNCH_FAULT: std::cell::RefCell<Option<FaultHook>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn launch_fault(step: LaunchStep, pid: i32) -> Option<io::Error> {
+    LAUNCH_FAULT.with(|hook| hook.borrow_mut().as_mut().and_then(|hook| hook(step, pid)))
+}
+
+/// A group fixture: the leader (`/bin/sh`, session + group leader) starts a
+/// member (`/bin/sleep`) in its own group, publishes the member's PID in
+/// `member`, then waits (MODE=wait) or exits at once (MODE=exit).
+const GROUP_SCRIPT: &str = "#!/bin/sh\n/bin/sleep 30 &\necho $! > member.tmp && /bin/mv member.tmp member\n\
+[ \"$MODE\" = exit ] && exit 0\nwait\n";
+
+fn declare_group(lab: &Lab, mode: &str, marker: &str) {
+    let script = lab.root.join("group.sh");
+    crate::test_exe::write_executable(&script, GROUP_SCRIPT);
+    let decl = json!({
+        "name": "service", "argv": [script], "cwd": lab.root.join("service"), "port": PORT,
+        "env": {"HOME": lab.root.join("home"), "MODE": mode, "DEVICE": marker}, "health_path": "/fixture",
+    });
+    let path = lab.root.join("declarations/service.json");
+    fs::write(&path, decl.to_string()).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Live processes (any of ours) whose environment carries `DEVICE=marker`.
+fn marked_processes(marker: &str) -> Vec<i32> {
+    let needle = format!("DEVICE={marker}");
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| {
+            fs::read(format!("/proc/{pid}/environ"))
+                .is_ok_and(|env| env.split(|b| *b == 0).any(|var| var == needle.as_bytes()))
+        })
+        .collect()
+}
+
+fn wait_exited(fd: &std::os::fd::OwnedFd, what: &str) {
+    let until = Instant::now() + Duration::from_secs(2);
+    while !exited(fd) {
+        assert!(Instant::now() < until, "{what} still running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// True once the pidfd's process has been reaped (waitid answers ECHILD).
+fn reaped(fd: &std::os::fd::OwnedFd) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: siginfo_t is plain data; all-zero is valid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid pidfd and a writable siginfo_t; WNOWAIT reaps nothing.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PIDFD,
+            fd.as_raw_fd() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    result != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+}
+
+fn member_pid(dir: &Path) -> i32 {
+    String::from_utf8(wait_file(&dir.join("member")))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn spawn_group(lab: &Lab, mode: &str) -> (std::process::Child, i32) {
+    crate::test_exe::write_executable(lab.root.join("group.sh"), GROUP_SCRIPT);
+    let mut command = std::process::Command::new(lab.root.join("group.sh"));
+    command
+        .current_dir(lab.root.join("service"))
+        .env("MODE", mode);
+    let child = process::spawn(&mut command).unwrap();
+    let member = member_pid(&lab.root.join("service"));
+    (child, member)
+}
+
+fn proc_state(pid: i32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(stat.rsplit_once(") ")?.1.split(' ').next()?.to_owned())
+}
+
+/// A live leader and its member: both SIGKILLed, the leader reaped.
+#[test]
+fn abort_kills_the_whole_live_group_and_reaps_the_leader() {
+    let lab = Lab::new();
+    let (child, member) = spawn_group(&lab, "wait");
+    let leader_fd = watch(child.id() as i32);
+    let member_fd = watch(member);
+    process::abort_owned_launch(child);
+    assert!(reaped(&leader_fd), "leader left unreaped");
+    wait_exited(&member_fd, "group member");
+}
+
+/// The leader already exited but is unreaped (a zombie): its PID, and so
+/// PGID, is still held, so the abort still drains the member and reaps it.
+#[test]
+fn abort_after_the_leader_exited_unreaped_still_drains_its_group() {
+    let lab = Lab::new();
+    let (child, member) = spawn_group(&lab, "exit");
+    let leader = child.id() as i32;
+    let leader_fd = watch(leader);
+    wait_exited(&leader_fd, "leader");
+    assert_eq!(proc_state(leader).as_deref(), Some("Z"));
+    let member_fd = watch(member);
+    process::abort_owned_launch(child);
+    assert!(reaped(&leader_fd), "zombie leader left unreaped");
+    wait_exited(&member_fd, "group member");
+}
+
+/// The leader was reaped before the abort (a caller contract violation):
+/// its number may already name a foreign group, so nothing is signalled by
+/// number. The surviving member stands in for that foreign group.
+#[test]
+fn abort_after_the_leader_was_reaped_never_signals_by_number() {
+    let lab = Lab::new();
+    let (mut child, member) = spawn_group(&lab, "exit");
+    let leader = child.id() as i32;
+    child.wait().unwrap();
+    let member_fd = watch(member);
+    // The member still holds PGID `leader`; a kill(-leader) would hit it.
+    let stat = fs::read_to_string(format!("/proc/{member}/stat")).unwrap();
+    let pgid: i32 = stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split(' ')
+        .nth(2)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(pgid, leader);
+    process::abort_owned_launch(child);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !exited(&member_fd),
+        "a reaped leader's group number was signalled"
+    );
+    // SAFETY: member_fd is a pidfd for the fixture's own sleep process.
+    let result = unsafe {
+        use std::os::fd::AsRawFd;
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            member_fd.as_raw_fd(),
+            libc::SIGKILL,
+            0,
+            0,
+        )
+    };
+    assert_eq!(result, 0);
+    wait_exited(&member_fd, "fixture member");
+}
+
+/// Each launch error after `process::spawn` (group capture, first probe)
+/// aborts the launch: the request fails with v0.9.7's local spawn status,
+/// nothing is listed, held or queued for rollback, the leader is reaped and
+/// no process of the launched group (leader or member) survives.
+#[test]
+fn launch_failure_at_each_error_path_leaves_no_process_behind() {
+    for step in [LaunchStep::Capture, LaunchStep::Probe] {
+        let mut lab = Lab::new();
+        let marker = format!("abort-{step:?}-{}", std::process::id());
+        declare_group(&lab, "wait", &marker);
+        let fds = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = fds.clone();
+        let service = lab.root.join("service");
+        let hook: FaultHook = Box::new(move |at, pid| {
+            if at != step {
+                return None;
+            }
+            // Fail only once the whole group is running.
+            let leader = watch(pid);
+            let member = watch(member_pid(&service));
+            seen.borrow_mut().extend([leader, member]);
+            Some(io::Error::other(format!("injected {at:?} failure")))
+        });
+        LAUNCH_FAULT.with(|slot| *slot.borrow_mut() = Some(hook));
+        let error = lab.agent().start(start("service", PORT, &[])).unwrap_err();
+        LAUNCH_FAULT.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY, "{step:?}");
+        assert_eq!(
+            error.message,
+            format!("spawn failed: injected {step:?} failure")
+        );
+        assert_eq!(lab.agent().list().unwrap(), json!([]), "{step:?}");
+        assert!(lab.agent().managed.is_empty(), "{step:?}");
+        assert!(lab.agent().rollback.is_empty(), "{step:?}");
+        let fds = fds.borrow();
+        assert_eq!(fds.len(), 2, "{step:?}: the fault never fired");
+        assert!(reaped(&fds[0]), "{step:?}: leader left unreaped");
+        wait_exited(&fds[1], "group member");
+        assert_eq!(marked_processes(&marker), Vec::<i32>::new(), "{step:?}");
+    }
+}
+
+/// The leader dies inside the readiness wait but leaves a member in its
+/// group: the 502 died path kills the member too (both signal modes).
+#[test]
+fn leader_death_during_readiness_leaves_no_group_member() {
+    let mut lab = Lab::new();
+    let marker = format!("abort-died-{}", std::process::id());
+    declare_group(&lab, "exit", &marker);
+    // Pin the member (no fault) before the readiness wait can kill it.
+    let member = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let seen = member.clone();
+    let service = lab.root.join("service");
+    let hook: FaultHook = Box::new(move |at, _| {
+        if at == LaunchStep::Probe {
+            *seen.borrow_mut() = Some(watch(member_pid(&service)));
+        }
+        None
+    });
+    LAUNCH_FAULT.with(|slot| *slot.borrow_mut() = Some(hook));
+    let error = lab.agent().start(start("service", PORT, &[])).unwrap_err();
+    LAUNCH_FAULT.with(|slot| *slot.borrow_mut() = None);
+    assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+    assert!(error.message.contains("died"), "{}", error.message);
+    assert_eq!(lab.agent().list().unwrap(), json!([]));
+    assert!(lab.agent().managed.is_empty());
+    assert!(lab.agent().rollback.is_empty());
+    let member = member.borrow_mut().take().expect("probe step ran");
+    wait_exited(&member, "group member");
+    assert_eq!(marked_processes(&marker), Vec::<i32>::new());
+}
