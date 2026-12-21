@@ -5893,6 +5893,208 @@ class TakeoverRelease(unittest.TestCase):
         self.assertEqual(results["rust"]["markers"], 4)
         self.assertGreater(results["hemlock"]["markers"], 4)
 
+    # ── wrapper-exec takeover: the engine binary is a #!/bin/sh wrapper ──
+
+    WRAPPERS = {
+        # Runs the real (fake) engine as its child and waits: the row PID is
+        # the shell; the listener is a grandchild in the shell's group.
+        "child": "#!/bin/sh\n{engine} \"$@\"\nstatus=$?\nexit $status\n",
+        # Replaces itself with the engine: the row PID is the engine.
+        "exec": "#!/bin/sh\nexec {engine} \"$@\"\n",
+    }
+
+    @staticmethod
+    def adopt_wrapper(pid):
+        """The wrapper is reparented to this (subreaper) test process when its
+        agent exits; reap it on exit as init would, by pidfd only."""
+        with contextlib.suppress(ProcessLookupError, FileNotFoundError):
+            fd = os.pidfd_open(pid)
+            if proc_stat(pid)[0] != os.getpid():
+                os.close(fd)
+                return
+
+            def wait():
+                with contextlib.suppress(ChildProcessError):
+                    os.waitid(os.P_PIDFD, fd, os.WEXITED)
+                os.close(fd)
+            threading.Thread(target=wait, daemon=True).start()
+
+    def wrapper_run(self, owners, *, wrapper="child", hard=False):
+        """One owner sequence over a wrapper engine. Returns the normalized
+        outcome per owner step (adoption, identity, listing, row, spawns,
+        traffic) and the stop result, for comparison across sequences."""
+        with fixture() as lab:
+            stage_engines(lab, llama=False, sd=False)
+            engine = lab.root / "engine/llama-server"
+            build_fake_engine(lab, engine)
+            script = lab.root / "bin/llama-server"
+            script.write_text(self.WRAPPERS[wrapper].format(engine=engine))
+            script.chmod(0o700)
+            norm = Normalizer(lab)
+            port = norm.port(available_port(), "engine")
+            lab.agent(owners[0], heartbeat_seconds=1)
+            status, body = lab.call("POST", "/services", {
+                "profile_name": "chat", "port": port, "model": str(lab.root / "models/plain.gguf"),
+                "profile": {"binary": "llama-server", "intent": {"context": 4096}}})
+            self.assertEqual(status, 201, body)
+            leader = body["pid"]
+
+            def engine_record():
+                return next((r for r in launch_records(lab).values() if r["pgid"] == leader), None)
+
+            rec = deadline(engine_record)
+            if wrapper == "exec":
+                self.assertEqual(rec["pid"], leader)
+            else:
+                self.assertNotEqual(rec["pid"], leader)
+                self.assertEqual((rec["pgid"], rec["sid"]), (leader, leader))
+                self.assertEqual(proc_stat(rec["pid"])[0], leader)  # grandchild of the agent
+            self.assertEqual(request(port, "GET", "/health")[0], 200)
+            identity = (stat(leader)[3], stat(rec["pid"])[3])
+
+            def view():
+                status, listing = lab.call("GET", "/services")
+                self.assertEqual(status, 200)
+                entries = [listing_view(e) for e in listing if e["id"] == body["id"]]
+                new_rows = [r for r in all_rows(lab) if r["id"] != body["id"]]
+                return norm({
+                    "listing": entries, "row": row_view(lab.row(body["id"])), "other_rows": new_rows,
+                    "listed_ids": len(listing),
+                    "leader": stat(leader), "engine": stat(rec["pid"]),
+                    "spawns": len(launch_records(lab)),
+                    "health": request(port, "GET", "/health")[0],
+                })
+
+            steps = [view()]
+            for owner in owners[1:]:
+                if hard:
+                    lab.owner.kill()
+                    lab.owner.wait(timeout=4)
+                    lab.owner = None
+                else:
+                    lab.handoff()
+                self.assertEqual(request(port, "GET", "/health")[0], 200)  # no owner at all
+                self.adopt_wrapper(leader)
+                lab.agent(owner, heartbeat_seconds=1)
+                time.sleep(2.5)  # several watchdog ticks
+                steps.append(view())
+            status, report = request(lab.agent_port, "POST", "/services/stop",
+                                     {"id": body["id"], "grace_s": 2, "report": True}, timeout=30)
+            def dead(pid, ticks):
+                try:
+                    state = stat(pid)
+                except (FileNotFoundError, ProcessLookupError):
+                    return True
+                return state[0] in ("Z", "X") or state[3] != ticks
+
+            gone = {}
+            for name, pid, ticks in (("wrapper", leader, identity[0]), ("engine", rec["pid"], identity[1])):
+                until = time.monotonic() + 4
+                while not dead(pid, ticks) and time.monotonic() < until:
+                    time.sleep(0.05)
+                gone[name] = dead(pid, ticks)
+            group = True
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(leader, 0)
+                group = False
+            stop = norm({"status": status, "report": report, "gone": gone, "group_gone": group,
+                         "state": lab.row(body["id"])["state"], "port_closed": port_closed(port)})
+            kill_marked_fakes(lab)
+            return {"steps": steps, "stop": stop}
+
+    @staticmethod
+    def wrapper_summary(run):
+        """Per owner step after the first: what changed against the first
+        owner's view. The stop result drops only its timing."""
+        first = run["steps"][0]
+        steps = []
+        for prev, step in zip(run["steps"], run["steps"][1:]):
+            steps.append({
+                "listing": step["listing"] == first["listing"],
+                "row": {k: v for k, v in step["row"].items() if k != "restart_count"}
+                == {k: v for k, v in first["row"].items() if k != "restart_count"},
+                "identity": (step["leader"], step["engine"]) == (first["leader"], first["engine"]),
+                "spawned": step["spawns"] - prev["spawns"],
+                "restarts": step["row"]["restart_count"] - prev["row"]["restart_count"],
+                "health": step["health"], "other_rows": step["other_rows"], "listed": step["listed_ids"],
+            })
+        stop = dict(run["stop"], report={k: v for k, v in run["stop"]["report"].items() if k != "waited_s"})
+        return steps, stop
+
+    ADOPTED = {"listing": True, "row": True, "identity": True, "health": 200, "other_rows": [], "listed": 1}
+    STOPPED = {"status": 200, "report": {"pid": "<pid:0>", "gone": True, "killed": False,
+                                         "sigterm_unreceivable": False, "found": True, "id": "<id:0>"},
+               "gone": {"wrapper": True, "engine": True}, "group_gone": True, "state": "stopped",
+               "port_closed": True}
+    UNVERIFIED = "legacy leader executable or argv does not match the persisted launch"
+
+    def assert_child_wrapper_steps(self, owners, steps):
+        """Every owner keeps the same workload (ID, PID/PGID/SID/start of the
+        shell and of the listening grandchild, listing, durable row, traffic,
+        no new row). Spawn attempts differ by owner: Rust recognizes the
+        shell leader as the launched engine and starts nothing; v0.9.7's
+        `proc_runs_binary` only looks for "llama-server" in argv[0], which is
+        "/bin/sh" for a non-exec wrapper, so every v0.9.7 start reproduces the
+        release defect: duplicate respawns of the live row that die on the
+        bound port (restart_count counts them; the original keeps serving)."""
+        self.assertEqual(len(steps), len(owners) - 1)
+        for owner, step in zip(owners[1:], steps):
+            self.assertEqual({k: step[k] for k in self.ADOPTED}, self.ADOPTED, (owners, owner, step))
+            if owner == "rust":
+                self.assertEqual((step["spawned"], step["restarts"]), (0, 0), (owners, step))
+            else:
+                self.assertGreaterEqual(step["spawned"], 1, (owners, step))
+                self.assertEqual(step["restarts"], step["spawned"], (owners, step))
+
+    def test_wrapper_child_engine_takeover_equals_release(self):
+        base_steps, base_stop = self.wrapper_summary(self.wrapper_run(("hemlock", "hemlock", "hemlock")))
+        self.assert_child_wrapper_steps(("hemlock", "hemlock", "hemlock"), base_steps)
+        self.assertEqual(base_stop, self.STOPPED)
+        for owners in (("hemlock", "rust", "hemlock"), ("rust", "hemlock", "rust"), ("rust", "rust")):
+            steps, stop = self.wrapper_summary(self.wrapper_run(owners))
+            self.assert_child_wrapper_steps(owners, steps)
+            # Stop after the swap kills the whole group: shell and grandchild.
+            self.assertEqual(stop, base_stop, owners)
+
+    def test_wrapper_child_engine_kill9_both_directions(self):
+        base_steps, base_stop = self.wrapper_summary(self.wrapper_run(("hemlock", "hemlock"), hard=True))
+        self.assert_child_wrapper_steps(("hemlock", "hemlock"), base_steps)
+        self.assertEqual(base_stop, self.STOPPED)
+        for owners in (("hemlock", "rust"), ("rust", "hemlock")):
+            steps, stop = self.wrapper_summary(self.wrapper_run(owners, hard=True))
+            self.assert_child_wrapper_steps(owners, steps)
+            self.assertEqual(stop, base_stop, owners)
+
+    def test_wrapper_exec_engine_takeover(self):
+        """An `exec` wrapper: the row PID becomes the real engine ELF.
+        v0.9.7 adopts it everywhere (argv[0] is the engine path). Rust adopts
+        its own launches (recorded identity), but refuses a v0.9.7-made row:
+        the leader's executable/argv is not what was launched (the script),
+        so it lists the row as not alive with `identity_error`, starts
+        nothing, and refuses to signal it. Decided (fail-closed adoption)."""
+        base = self.wrapper_run(("hemlock", "hemlock", "hemlock"), wrapper="exec")
+        base_steps, base_stop = self.wrapper_summary(base)
+        clean = dict(self.ADOPTED, spawned=0, restarts=0)
+        self.assertEqual(base_steps, [clean, clean])
+        self.assertEqual(base_stop, self.STOPPED)
+        steps, stop = self.wrapper_summary(self.wrapper_run(("rust", "hemlock", "rust"), wrapper="exec"))
+        self.assertEqual((steps, stop), (base_steps, base_stop))
+        run = self.wrapper_run(("hemlock", "rust", "hemlock"), wrapper="exec")
+        steps, stop = self.wrapper_summary(run)
+        self.assertEqual(steps, [dict(clean, listing=False), clean])
+        self.assertEqual(stop, base_stop)
+        # The exact listing difference under Rust.
+        first, under_rust = run["steps"][0]["listing"], run["steps"][1]["listing"]
+        self.assertEqual(under_rust, [dict(first[0], alive=False, identity_error=self.UNVERIFIED)])
+        # Stop while Rust owns the v0.9.7 row: refused, nothing signalled.
+        run = self.wrapper_run(("hemlock", "rust"), wrapper="exec")
+        steps, stop = self.wrapper_summary(run)
+        self.assertEqual(steps, [dict(clean, listing=False)])
+        self.assertEqual(stop, {
+            "status": 409, "report": {"error": f"refusing to signal an unverified group: {self.UNVERIFIED}"},
+            "gone": {"wrapper": False, "engine": False}, "group_gone": False, "state": "running",
+            "port_closed": False})
+
 
 # ── shared-base LoRA ────────────────────────────────────────────────────────
 
