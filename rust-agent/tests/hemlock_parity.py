@@ -3812,7 +3812,9 @@ class ScanDirsRelease(CatalogTestCase):
                     db.execute("delete from agent_settings where key = 'scan_dirs_extra'")
                 seen[engine] = results
             self.assertEqual(seen["rust"], seen["hemlock"])
-            expected = ("object", [("canonical", str(canonical)), ("extra", [str(extra)]), ("count", 7)])
+            # 11 = the 7 original runnable fixtures + the 4 trailing-* fixtures cf6e131 added to
+            # stage_catalog (CatalogRelease counts 12 with late.gguf); v0.9.7 reports the same.
+            expected = ("object", [("canonical", str(canonical)), ("extra", [str(extra)]), ("count", 11)])
             self.assertEqual(seen["rust"][-3], (200, expected))
 
     def test_scan_dirs_extra_survives_sequential_handoffs(self):
