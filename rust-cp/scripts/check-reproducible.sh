@@ -6,7 +6,8 @@
 # Build A runs from this checkout, build B from a copy at another path of the
 # crate plus the repository files it embeds (dashboard/, assets/), laid out
 # as in the repository; each gets its own fresh target directory (all under mktemp). Both use
-# the same SOURCE_DATE_EPOCH (HEAD's committer time) and toolchain. Exits 1
+# the same SOURCE_DATE_EPOCH (HEAD's committer time) and toolchain
+# (the one rustup resolves for this checkout; see below). Exits 1
 # unless the two SHA256SUMS files (the tarball hash) are identical. With
 # KEEP_DIR, both output directories are copied there for inspection.
 set -euo pipefail
@@ -19,6 +20,24 @@ repo=$(dirname -- "$crate")
 mkdir -p "$scratch/src-copy/rust-cp" "$scratch/out-a" "$scratch/out-b"
 tar -C "$crate" --exclude=./target -cf - . | tar -C "$scratch/src-copy/rust-cp" -xf -
 tar -C "$repo" -cf - dashboard assets | tar -C "$scratch/src-copy" -xf -
+
+# Same compiler for both builds. rustup picks the toolchain per directory, and
+# the copy sits outside any `rustup override` set on the checkout (CI sets one
+# to the MSRV), so build B would otherwise get rustup's default toolchain --
+# a different rustc, hence different binaries. Pin the checkout's toolchain
+# for both builds and refuse to compare builds of two compilers.
+if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && command -v rustup >/dev/null; then
+    RUSTUP_TOOLCHAIN=$(cd -- "$crate" && rustup show active-toolchain | cut -d' ' -f1)
+    export RUSTUP_TOOLCHAIN
+fi
+rustc_a=$(cd -- "$crate" && rustc -vV)
+rustc_b=$(cd -- "$scratch/src-copy/rust-cp" && rustc -vV)
+if [[ $rustc_a != "$rustc_b" ]]; then
+    echo "check-reproducible.sh: the two trees resolve different compilers:" >&2
+    printf '%s\n--- vs ---\n%s\n' "$rustc_a" "$rustc_b" >&2
+    exit 1
+fi
+echo "toolchain: ${RUSTUP_TOOLCHAIN:-(no rustup)}, $(head -n1 <<<"$rustc_a")"
 
 CARGO_TARGET_DIR=$scratch/target-a "$crate/scripts/package.sh" "$scratch/out-a" >/dev/null
 CARGO_TARGET_DIR=$scratch/target-b "$scratch/src-copy/rust-cp/scripts/package.sh" "$scratch/out-b" >/dev/null
