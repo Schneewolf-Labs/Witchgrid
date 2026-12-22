@@ -2230,6 +2230,23 @@ def events_restart(engine, vendor):
                     phases.append({"phase": name, "state_events": len(sse_after),
                                    "pushed": sse_after[-1] if sse_after else None, "toast": toast in dom,
                                    "left_loopback": phase_requests["left_loopback"]})
+                if page == "/catalog":
+                    # catalogBrowser reads /nodes only in init() and on its own
+                    # setInterval(load, 15000). The "node registered" phase
+                    # lands ~14-18 s after the page loaded, depending on how
+                    # quickly the restarted CP was streaming again, so whether
+                    # a 15 s tick already showed that node in the DOM below
+                    # was timing, not behavior (CI run 51177820171: the Rust
+                    # page had ticked first, the Hemlock page after). Run the
+                    # component's own load() once after every change and wait
+                    # for it and Alpine's re-render, so both CPs are compared
+                    # on the catalog as of the final fleet state.
+                    reloaded = tab.js("(async () => { const el = document.querySelector("
+                                      "'section[x-data=\"catalogBrowser()\"]');"
+                                      " await Alpine.$data(el).load(); await Alpine.nextTick(); return true; })()")
+                    if reloaded is not True:
+                        raise AssertionError(f"catalogBrowser reload did not complete: {reloaded!r}")
+                    seen += tab.drain()
                 exceptions = [normalize_dom(l, str(e["params"]["exceptionDetails"].get("text")))
                               for e in seen if e.get("method") == "Runtime.exceptionThrown"]
                 sources = json.loads(tab.js(EVENTSOURCES))
