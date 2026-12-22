@@ -150,6 +150,66 @@ VENDOR = {
 PICO_HREF = "https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css"
 PAGES = ("/", "/catalog", "/transfers", "/profiles", "/bench", "/utilities", "/deploy", "/settings")
 SETTLE_S = 11  # every page: two 5 s polls (and three 3 s polls) after load
+# A DOM is captured only once no CP request the page sent is in flight (the
+# /events EventSource excepted: it never ends) and none has started or ended
+# for QUIET_S (NetworkQuiet, used by Tab.dom() and both browsers' visit()).
+# Fixed settles alone are not enough: a page's own fetches (e.g.
+# settingsPage().refresh() awaits /api/settings, then /api/config) can still
+# be in flight on a loaded runner, and the DOM then shows the not-yet-loaded
+# placeholders on one CP only. QUIET_S covers the gap between two chained
+# fetches and Alpine/htmx rendering the last response; past QUIET_LIMIT_S
+# the capture fails, naming what is still pending.
+QUIET_S = 0.5
+QUIET_LIMIT_S = 30
+
+
+class NetworkQuiet:
+    """In-flight CP requests of one page, fed from its browser's events."""
+
+    def __init__(self, port):
+        self.port, self.inflight, self.last = port, {}, time.monotonic()
+
+    def started(self, ident, url, *, document=False):
+        if document:
+            # A navigation or reload: what the previous document still had
+            # in flight no longer reaches the DOM.
+            self.inflight.clear()
+        parts = urlsplit(url)
+        if parts.hostname == "127.0.0.1" and parts.port == self.port and parts.path != "/events":
+            self.inflight[ident] = url
+            self.last = time.monotonic()
+
+    def ended(self, ident):
+        if self.inflight.pop(ident, None) is not None:
+            self.last = time.monotonic()
+
+    def feed_cdp(self, events):
+        for event in events:
+            method, params = event.get("method"), event.get("params", {})
+            if method == "Network.requestWillBeSent" and params.get("type") != "EventSource":
+                self.started(params["requestId"], params["request"]["url"], document=params.get("type") == "Document")
+            elif method in ("Network.loadingFinished", "Network.loadingFailed"):
+                self.ended(params.get("requestId"))
+
+    def feed_bidi(self, events):
+        for event in events:
+            params = event.get("params", {})
+            if event.get("method") == "network.beforeRequestSent":
+                self.started(params["request"]["request"], params["request"]["url"])
+            elif event.get("method") in ("network.responseCompleted", "network.fetchError"):
+                self.ended(params["request"]["request"])
+
+    def wait(self, pull, limit=QUIET_LIMIT_S):
+        """Call `pull` (which feeds this tracker) until the page is quiet."""
+        expires = time.monotonic() + limit
+        while True:
+            pull()
+            now = time.monotonic()
+            if not self.inflight and now - self.last >= QUIET_S:
+                return
+            if now > expires:
+                raise AssertionError(f"CP requests still in flight {limit} s on: {sorted(self.inflight.values())}")
+            time.sleep(0.05)
 POLLED_FAST = re.compile(r'hx-get="([^"]+)"[^>]*hx-trigger="load, every [35]s"')
 HTMX_TRANSIENT = re.compile(r"\s*\bhtmx-(?:settling|swapping|added|request|indicator)\b")
 DISPLAYED_TIME = re.compile(r"\b\d{1,2}:\d\d:\d\d(?:\s?[AP]M)?\b")
@@ -337,9 +397,16 @@ class Chrome:
                 self.send(f"{domain}.enable", session=session)
             self.send("Page.navigate", {"url": url}, session)
             time.sleep(settle_s)
+            events, net = [], NetworkQuiet(urlsplit(url).port)
+
+            def pull():
+                new = self.drain(session)
+                net.feed_cdp(new)
+                events.extend(new)
+            net.wait(pull)
             dom = self.send("Runtime.evaluate", {"expression": "document.documentElement.outerHTML",
                                                  "returnByValue": True}, session)["result"]["value"]
-            return dom, self.drain(session)
+            return dom, events + self.drain(session)
         finally:
             self.send("Target.closeTarget", {"targetId": target})
 
@@ -1006,6 +1073,9 @@ class Tab:
         for domain in ("Network", "Page", "Runtime", "DOM"):
             self.send(f"{domain}.enable")
         self.send("Page.addScriptToEvaluateOnNewDocument", {"source": INSTRUMENT})
+        # CDP events pulled for in-flight tracking, kept until drain() hands
+        # them out, so waiting for quiet never takes events from a caller.
+        self.backlog, self.net = [], NetworkQuiet(l.port)
         downloads.mkdir(mode=0o700, exist_ok=True)
         chrome.send("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(downloads)})
 
@@ -1069,7 +1139,19 @@ class Tab:
         time.sleep(STEP_PAUSE_S)
 
     def dom(self):
+        """The DOM once the tab's CP traffic is quiet (see NetworkQuiet)."""
+        self.quiet()
         return self.js("document.documentElement.outerHTML")
+
+    def pull(self):
+        """Move this session's queued CDP events into the backlog, tracking
+        which CP requests are in flight."""
+        events = self.chrome.drain(self.session)
+        self.net.feed_cdp(events)
+        self.backlog += events
+
+    def quiet(self):
+        self.net.wait(self.pull)
 
     def exercised(self):
         raw = self.js("(() => { const v = sessionStorage.getItem('wg-exercised') || '[]';"
@@ -1077,7 +1159,9 @@ class Tab:
         return json.loads(raw)
 
     def drain(self):
-        return self.chrome.drain(self.session)
+        self.pull()
+        events, self.backlog = self.backlog, []
+        return events
 
     def dialogs(self):
         with self.chrome.cond:
@@ -2434,7 +2518,8 @@ class Firefox:
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
         self.send("session.new", {"capabilities": {"alwaysMatch": {"acceptInsecureCerts": True}}})
-        self.send("session.subscribe", {"events": ["network.beforeRequestSent", "log.entryAdded"]})
+        self.send("session.subscribe", {"events": ["network.beforeRequestSent", "network.responseCompleted",
+                                                   "network.fetchError", "log.entryAdded"]})
 
     def read(self):
         while True:
@@ -2499,11 +2584,18 @@ class Firefox:
         try:
             self.send("browsingContext.navigate", {"context": context, "url": url, "wait": "none"})
             time.sleep(settle_s)
+            events, net = [], NetworkQuiet(urlsplit(url).port)
+
+            def pull():
+                new = self.drain(context)
+                net.feed_bidi(new)
+                events.extend(new)
+            net.wait(pull)
             reply = self.send("script.evaluate", {"expression": "document.documentElement.outerHTML",
                                                   "target": {"context": context}, "awaitPromise": False})
             if reply.get("type") != "success":
                 raise AssertionError(f"Firefox evaluate failed: {reply}")
-            return reply["result"]["value"], self.as_cdp(self.drain(context))
+            return reply["result"]["value"], self.as_cdp(events + self.drain(context))
         finally:
             self.send("browsingContext.close", {"context": context})
 
