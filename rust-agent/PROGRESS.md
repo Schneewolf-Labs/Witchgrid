@@ -4660,3 +4660,9 @@ Independent maintainer review and isolated replay passed at 2026-12-19T20:36:39Z
 
 - bdd1094: oracle `cp_parity` timeout 40 -> 60 min (CI config only, no assertion changed).
 - CI 50923197384 at bdd1094: every job green. hemlock_parity 42+45+43+34 = 164/164; cp_parity 107 run, 0 skips (McpSdkClient ran), 1 expected failure (C24), 41m37s; inspect 17/17; fleet_interop 14/14; dashboard_browser 12/12; rust-agent/rust-cp linux and macOS arm64 green.
+
+## 2026-12-22: Nina's deviation decisions recorded
+
+- DEVIATIONS.md approval column filled from Nina's decisions (via Juno): every row approved except C21 (already approved 2026-12-15), C23 (split out), C29 (pending Juno) and C39 (deferred, publishing is Nina's call after hardware tests). C25/C28 need a pin test before the PR leaves draft.
+- Issues filed: #19-#70, one per reproduced v0.9.7 defect in rust-cp/PARITY.md (C37); #71 llama `extra_flags` deny-list (C10); #72 Rust CP reports its own version (C30).
+- C23 split to PR #18 (`oxana/cp-stop-grace`, with `tests/integration/test_cp_stop_grace.py`), reverted here in 56ab3be.
