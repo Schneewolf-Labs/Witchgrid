@@ -288,6 +288,12 @@ jobs:
         if: runner.os == 'Linux'
         run: bash tests/integration/run_layout.sh
 
+      - name: Integration tests — CP stop grace forwarding
+        # Built CP against a loopback recording agent: grace_s forwarding,
+        # explicit stop deadlines, no retry on a lost reply (auth on + off).
+        if: runner.os == 'Linux'
+        run: python3 -I tests/integration/test_cp_stop_grace.py
+
       # ── per-platform release artifacts ────────────────────────────
       # On tag pushes, stage the three binaries with a platform suffix and
       # upload them as workflow artifacts. The separate `release` job below
