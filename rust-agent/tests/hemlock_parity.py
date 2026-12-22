@@ -7626,6 +7626,29 @@ def agent_log_lines(lab, norm, first=0):
     return seen
 
 
+# v0.9.7 runs its supervisor tick (reap/respawn) on the heartbeat task,
+# right after that task's blocking /register POST (agent.hml heartbeat_loop
+# -> cp_post_json -> http post, ~20 s client timeout). One late or lost
+# /register reply therefore holds the next reap for up to ~21 s, and logs
+# nothing until the POST times out. Measured against the fixture CP: a reply
+# held 8 s delayed the reap 9.0 s with no log line; held 20 s or 60 s, the
+# reap came 21.0 s later, after "[heartbeat] CP unreachable". The Rust agent
+# keeps its tick off the register path (2 s request timeout), so only the
+# release's waits get this allowance.
+HEMLOCK_STALLED_REGISTER_SECONDS = 22
+
+
+def wait_tick(lab, engine, check, *, limit=14):
+    """deadline() for a state change made by the agent's supervisor tick."""
+    posts = len(lab.server.envelopes)
+    extra = HEMLOCK_STALLED_REGISTER_SECONDS if engine == "hemlock" else 0
+    try:
+        return deadline(check, limit=limit + extra)
+    except AssertionError as error:
+        raise AssertionError(f"{error}; {engine} /register posts meanwhile: "
+                             f"{len(lab.server.envelopes) - posts}") from None
+
+
 def assert_runs_equal(test, hemlock, rust):
     test.maxDiff = None
     test.assertEqual(rust.keys(), hemlock.keys())
@@ -7777,13 +7800,15 @@ class HistoryPruneRelease(unittest.TestCase):
             chat = start_engine(self, lab, norm, "llama")
             image = start_engine(self, lab, norm, "sd")
             # History rows: one past the 7-day window, one recent (kept).
-            # Written while the agent runs, between its ticks (busy timeout).
+            # Written while the agent runs (WAL + 5 s busy timeout on both
+            # agents; ~1000 such commits across every tick phase never cost
+            # v0.9.7 a tick).
             with write_db(lab) as db, db:
                 copy_row(db, chat["id"], "ancient-row", profile="ancient", state="dead", pid=0,
                          started_at="2000-01-01 00:00:00")
                 copy_row(db, chat["id"], "recent-row", profile="recent", state="dead", pid=0)
             kill_launched(lab, chat["pid"])
-            deadline(lambda: lab.row(chat["id"])["state"] == "dead")
+            wait_tick(lab, engine, lambda: lab.row(chat["id"])["state"] == "dead")
             time.sleep(1.5)
             out = {"after_reap": db_rows(lab, norm)}
             status, _ = lab.call("POST", "/services/stop", {"id": image["id"], "grace_s": 2})
@@ -7817,7 +7842,7 @@ class HistoryPruneRelease(unittest.TestCase):
                     with lab.read_db() as db:
                         return db.execute("select count(*) from services where pid <> ? and state = 'running' "
                                           "and profile = ?", (first["pid"], first["profile"])).fetchone()[0]
-                deadline(respawned, limit=20)
+                wait_tick(lab, engine, respawned, limit=20)
                 time.sleep(1.5)  # the tick after the respawn
                 out[label] = db_rows(lab, norm)
             out["listing"] = listing(lab, norm)
@@ -7868,7 +7893,7 @@ class ReconcilePolicyRelease(unittest.TestCase):
             chat = start_engine(self, lab, norm, "llama")
             launches = len(launch_records(lab))
             kill_launched(lab, chat["pid"])
-            deadline(lambda: lab.row(chat["id"])["state"] == "dead")
+            wait_tick(lab, engine, lambda: lab.row(chat["id"])["state"] == "dead")
             time.sleep(2.5)
             out = {"rows": db_rows(lab, norm), "listing": listing(lab, norm),
                    "relaunched": len(launch_records(lab)) - launches}
