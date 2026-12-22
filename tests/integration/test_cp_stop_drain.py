@@ -1,7 +1,9 @@
-"""Linux loopback comparison of both Hemlock CPs stopping a Rust-owned fake service.
+"""Linux loopback check of the packaged v0.9.7 CP stopping a Rust-owned fake service.
 
-Build rust-agent/target/debug/witchgrid-rust-agent and set the two binary paths
-from test_cp_stop_grace.py. Run separately with python3 -I to allow a real 61 s drain.
+Build rust-agent/target/debug/witchgrid-rust-agent and set WITCHGRID_HEMLOCK_CP_ORACLE
+(see cp_harness.py). Run separately with python3 -I. The working-CP drain case
+(grace_s forwarded across a real 61 s drain) moved to oxana/cp-stop-grace with the
+Hemlock CP fix (C23).
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -13,10 +15,10 @@ import unittest
 
 
 # -I omits the script directory. Share the private CP launcher, fake worker,
-# process identity checks and subreaper cleanup with the two contract suites.
+# process identity checks and subreaper cleanup with the other CP suites.
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "rust-agent/tests")]
-from test_cp_stop_grace import CPTestCase, HOST, STOP
+from cp_harness import CPTestCase, HOST, STOP
 from hemlock_parity import (
     NODE, available_port, deadline, enable_child_reaping, exchange, fixture, placement,
 )
@@ -27,8 +29,8 @@ class StopDrain(CPTestCase):
     def setUpClass(cls):
         enable_child_reaping()
 
-    def check_drain(self, *, release):
-        self.start_cp("WITCHGRID_HEMLOCK_CP_ORACLE" if release else "WITCHGRID_CP_BIN", release=release)
+    def test_packaged_cp_uses_agent_default(self):
+        self.start_cp("WITCHGRID_HEMLOCK_CP_ORACLE", release=True)
         with fixture(secret=self.secret, cp_port=self.port) as lab:
             port = available_port()
             lab.declare(port, "cpu", drain=61)
@@ -48,11 +50,6 @@ class StopDrain(CPTestCase):
             self.assertFalse(worker["canary_leaked"])
             target = {"node_id": NODE, "id": record["id"], "grace_s": 120, "report": True}
             self.assertEqual(self.request(STOP, target, authorized=False), (401, b'{"error":"unauthorized"}'))
-            if not release:
-                # A saturated RPC deadline must not turn a rejected duration into a stop.
-                status, body = self.request(STOP, target | {"grace_s": 1e300})
-                self.assertEqual(status, 400, body)
-                self.assertEqual(json.loads(body), {"error": "grace_s must be a finite, representable duration"})
             self.assertEqual(lab.row(record["id"])["state"], "running")
             self.assertEqual(lab.inspect(port), worker)
 
@@ -68,18 +65,14 @@ class StopDrain(CPTestCase):
                 self.assertFalse(pending.done())
                 result = pending.result()
                 elapsed = time.monotonic() - start
-            print(f"release={release} HTTP {result[0]} in {elapsed:.3f}s "
+            print(f"release=True HTTP {result[0]} in {elapsed:.3f}s "
                   f"draining={(work / 'draining').exists()} drained={(work / 'drained').exists()}", flush=True)
             self.assertEqual(result, (204, b""))
             self.assertTrue((work / "draining").exists())
-            if release:
-                # v0.9.7 discards grace_s, so Rust escalates after its 10 s default.
-                self.assertGreaterEqual(elapsed, 10)
-                self.assertLess(elapsed, 20)
-                self.assertFalse((work / "drained").exists())
-            else:
-                self.assertGreaterEqual(elapsed, 61)
-                self.assertEqual((work / "drained").read_text(), "done")
+            # v0.9.7 discards grace_s, so Rust escalates after its 10 s default.
+            self.assertGreaterEqual(elapsed, 10)
+            self.assertLess(elapsed, 20)
+            self.assertFalse((work / "drained").exists())
 
             self.assertEqual(lab.row(record["id"])["stopped_at"], row["stopped_at"])
             markers = [rec for _, rec in lab.markers()]
@@ -87,12 +80,6 @@ class StopDrain(CPTestCase):
             self.assertFalse(any(lab.marker_alive(rec) for rec in markers))
             response, body = exchange(lab.agent_port, "GET", "/services", authorization=auth)
             self.assertEqual((response.status, json.loads(body)), (200, []))
-
-    def test_packaged_cp_uses_agent_default(self):
-        self.check_drain(release=True)
-
-    def test_working_cp_waits_for_drain(self):
-        self.check_drain(release=False)
 
 
 if __name__ == "__main__":

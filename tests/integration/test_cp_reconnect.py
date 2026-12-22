@@ -16,7 +16,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "rust-agent/tests")]
-from test_cp_stop_grace import CPTestCase, HOST, stop_process
+from cp_harness import CPTestCase, HOST, stop_process
 from hemlock_parity import (
     CRATE, NODE, deadline, enable_child_reaping, exchange, fixture, placement, stat,
 )

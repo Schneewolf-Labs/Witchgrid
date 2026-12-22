@@ -9,7 +9,7 @@ import subprocess
 import time
 import unittest
 
-from test_cp_stop_grace import CPTestCase, HOST, stop_process
+from cp_harness import CPTestCase, HOST, stop_process
 
 
 NODE = "inventory-fixture"
