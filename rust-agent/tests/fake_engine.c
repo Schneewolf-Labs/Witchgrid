@@ -24,8 +24,12 @@
  * exercise the release's spawn-died path; one ending in "crash.gguf" serves
  * past the 2 s spawn check, then dies of SIGALRM at 3 s (a crash loop for
  * the watchdog's park policy). Loopback only.
+ *
+ * First thing, it closes every inherited descriptor above stderr (see
+ * close_inherited_fds).
  */
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <signal.h>
 #include <time.h>
 #include <netinet/in.h>
@@ -228,7 +232,34 @@ static void serve_one(int c, pid_t server) {
 }
 #endif
 
+/* v0.9.7 (Hemlock 2.16.0 runtime) leaks pipes into its workloads.
+ * exec()/exec_argv() create their stdout/stderr capture pipes with plain
+ * pipe(2), not O_CLOEXEC, and wait with poll(-1) until both reach EOF.
+ * posix_spawn() closes nothing either. So when the HTTP thread spawns a
+ * workload while the heartbeat thread is between pipe() and its
+ * close-after-fork in an exec_argv (nvidia-smi, ss, df, ...), the workload
+ * inherits the write ends. The heartbeat then blocks until the workload
+ * exits, and the node goes stale at the CP (fleet_interop: 33-37 s
+ * heartbeat ages, "measured VRAM reaches the CP listing" and "chat ready"
+ * timeouts). A real llama-server keeps those fds too. This is a v0.9.7
+ * defect we cannot fix, and it is not what the suites test, so the fake
+ * engine drops them like a daemon would. The Rust agent never passes a
+ * descriptor above 2 (std creates every fd O_CLOEXEC). */
+static void close_inherited_fds(void) {
+	DIR *d = opendir("/proc/self/fd");
+	if (d == NULL) { return; }
+	int fds[256], count = 0;
+	struct dirent *e;
+	while ((e = readdir(d)) != NULL && count < 256) {
+		int fd = atoi(e->d_name);
+		if (fd > 2 && fd != dirfd(d)) { fds[count++] = fd; }
+	}
+	closedir(d);
+	for (int i = 0; i < count; i++) { close(fds[i]); }
+}
+
 int main(int argc, char **argv) {
+	close_inherited_fds();
 	const char *port_flag = SD ? "--listen-port" : "--port";
 	const char *port_s = NULL, *model = NULL;
 	for (int i = 1; i < argc; i++) {
