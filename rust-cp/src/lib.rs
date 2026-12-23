@@ -86,6 +86,8 @@ pub struct App {
     pub tuning: Tuning,
     /// Live `/events` producer tasks (each ends when its client goes away).
     pub sse_streams: AtomicUsize,
+    /// In-flight `/v1/llama` cold starts, one per profile.
+    pub cold_starts: llama::ColdStarts,
     db: Mutex<Connection>,
 }
 
@@ -99,6 +101,7 @@ impl App {
             config,
             tuning,
             sse_streams: AtomicUsize::new(0),
+            cold_starts: llama::ColdStarts::default(),
             db: Mutex::new(db),
         })
     }

@@ -346,6 +346,7 @@ pub fn health_path_for_profile(db: &Connection, profile: Option<&Value>) -> HRes
     Ok(health_path_for(opt(profile, "binary")?).to_owned())
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct Target {
     pub(crate) host: String,
     pub(crate) port: Value,

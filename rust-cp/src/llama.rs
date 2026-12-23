@@ -4,6 +4,10 @@
 //! `auto_spawn_local`, `wait_for_service_ready`, `known_sources_for`) and
 //! the streaming branch of `cp/http_server.hml::write_response`.
 //!
+//! One deliberate difference: cold starts are single-flight per resolved
+//! profile ([`ColdStarts`]), where v0.9.7 places and spawns once per
+//! request (C47, PARITY.md "Fixed release defects").
+//!
 //! Upstream timing reproduces what the release binary does, which is not
 //! what its source comments say (measured against the pinned binary): both
 //! modes give up with a 502 when the workload has not sent response
@@ -22,7 +26,7 @@ use axum::body::Bytes;
 use http_body::Frame;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::App;
 use crate::client::{self, BodyEnd, Upstream};
@@ -129,9 +133,10 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         return Ok(Reply::json(400, PROFILE_REQUIRED));
     }
     let profile_name = resolve_profile_name(&app.db(), &alias)?;
+    let looked_at = app.cold_starts.completed();
     let target = match find_service_for_profile(app, &profile_name).await? {
         Some(target) => target,
-        None => match auto_spawn(app, &profile_name).await? {
+        None => match cold_start(app, &profile_name, looked_at).await? {
             Ok(target) => target,
             Err(reply) => return Ok(reply),
         },
@@ -272,6 +277,199 @@ pub async fn wait_for_service_ready(
 }
 
 type Spawned = Result<Target, Reply>;
+
+// ── single-flight cold starts ─────────────────────────────────────────
+
+/// In-flight cold starts, keyed by resolved profile name. v0.9.7 runs every
+/// cold start on its own, so two requests that find no service both place
+/// and spawn (and can pick the same port); here the second one waits for
+/// the first and shares its outcome. Failures are never kept: the entry
+/// goes when its start ends, and a later request starts again.
+#[derive(Default)]
+pub struct ColdStarts {
+    state: std::sync::Mutex<ColdState>,
+}
+
+#[derive(Default)]
+struct ColdState {
+    /// Bumped by every successful start; see [`ColdStarts::completed`].
+    completed: u64,
+    next_id: u64,
+    flights: std::collections::HashMap<String, Flight>,
+    /// The latest successful start per profile, with its `completed` value.
+    ready: std::collections::HashMap<String, (u64, Target)>,
+}
+
+struct Flight {
+    id: u64,
+    outcome: watch::Receiver<Option<Outcome>>,
+}
+
+/// A cold start's result, in a form every waiter can have a copy of.
+#[derive(Clone, Debug)]
+enum Outcome {
+    Ready(Target),
+    Refused {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+        raw: Option<Vec<u8>>,
+    },
+    Internal(String),
+}
+
+impl Outcome {
+    fn of(result: HResult<Spawned>) -> Self {
+        match result {
+            Ok(Ok(target)) => Outcome::Ready(target),
+            // Cold-start refusals are buffered JSON; a stream cannot occur.
+            Ok(Err(reply)) => Outcome::Refused {
+                status: reply.status,
+                headers: reply.headers,
+                body: reply.body,
+                raw: reply.raw,
+            },
+            Err(Internal(error)) => Outcome::Internal(error),
+        }
+    }
+
+    fn spawned(self) -> HResult<Spawned> {
+        match self {
+            Outcome::Ready(target) => Ok(Ok(target)),
+            Outcome::Refused {
+                status,
+                headers,
+                body,
+                raw,
+            } => Ok(Err(Reply {
+                headers,
+                raw,
+                ..Reply::json(status, body)
+            })),
+            Outcome::Internal(error) => Err(Internal(error)),
+        }
+    }
+}
+
+impl ColdStarts {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ColdState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A marker taken before a request looks for a running service: a
+    /// start that succeeds after it answers that request too, even when
+    /// it finished between the lookup and the request joining it.
+    pub fn completed(&self) -> u64 {
+        self.lock().completed
+    }
+
+    /// How many cold starts are in flight.
+    pub fn in_flight(&self) -> usize {
+        self.lock().flights.len()
+    }
+}
+
+/// Owns a profile's in-flight entry. Dropping it removes the entry, so a
+/// start that ends any way at all (finished, panicked, its task cancelled)
+/// never leaves one behind; waiters then see the channel close.
+struct FlightGuard {
+    app: Arc<App>,
+    profile: String,
+    id: u64,
+    outcome: watch::Sender<Option<Outcome>>,
+}
+
+impl FlightGuard {
+    fn finish(self, outcome: Outcome) {
+        {
+            let mut state = self.app.cold_starts.lock();
+            if let Outcome::Ready(target) = &outcome {
+                state.completed += 1;
+                let completed = state.completed;
+                state
+                    .ready
+                    .insert(self.profile.clone(), (completed, target.clone()));
+            }
+            remove_flight(&mut state, &self.profile, self.id);
+        }
+        self.outcome.send_replace(Some(outcome));
+    }
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        remove_flight(&mut self.app.cold_starts.lock(), &self.profile, self.id);
+    }
+}
+
+fn remove_flight(state: &mut ColdState, profile: &str, id: u64) {
+    if state.flights.get(profile).is_some_and(|f| f.id == id) {
+        state.flights.remove(profile);
+    }
+}
+
+enum Join {
+    Wait(watch::Receiver<Option<Outcome>>),
+    Lead(FlightGuard, watch::Receiver<Option<Outcome>>),
+    Done(Target),
+}
+
+/// `auto_spawn`, at most once at a time per profile. The start runs in its
+/// own task, so no requester's disconnect cancels it for the others; each
+/// requester only waits for its outcome.
+async fn cold_start(app: &Arc<App>, profile_name: &str, looked_at: u64) -> HResult<Spawned> {
+    let join = {
+        let mut state = app.cold_starts.lock();
+        if let Some(flight) = state.flights.get(profile_name) {
+            Join::Wait(flight.outcome.clone())
+        } else if let Some((completed, target)) = state.ready.get(profile_name)
+            && *completed > looked_at
+        {
+            Join::Done(target.clone())
+        } else {
+            state.next_id += 1;
+            let id = state.next_id;
+            let (tx, rx) = watch::channel(None);
+            state.flights.insert(
+                profile_name.to_owned(),
+                Flight {
+                    id,
+                    outcome: rx.clone(),
+                },
+            );
+            let guard = FlightGuard {
+                app: Arc::clone(app),
+                profile: profile_name.to_owned(),
+                id,
+                outcome: tx,
+            };
+            Join::Lead(guard, rx)
+        }
+    };
+    let mut outcome = match join {
+        Join::Done(target) => return Ok(Ok(target)),
+        Join::Wait(rx) => rx,
+        Join::Lead(guard, rx) => {
+            tokio::spawn(async move {
+                let result = auto_spawn(&guard.app, &guard.profile).await;
+                guard.finish(Outcome::of(result));
+            });
+            rx
+        }
+    };
+    let shared = match outcome.wait_for(Option::is_some).await {
+        Ok(value) => value.clone(),
+        Err(_) => None,
+    };
+    match shared {
+        Some(outcome) => outcome.spawned(),
+        None => Err(Internal(format!(
+            "auto-spawn of {profile_name} ended without an outcome"
+        ))),
+    }
+}
 
 /// `auto_spawn(profile_name)`.
 async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
@@ -661,6 +859,110 @@ mod tests {
         assert!(stream.contains(
             "connection: close\r\nUser-Agent: hemlock/1.0\r\nAccept: text/event-stream, application/json, */*\r\nContent-Type"
         ));
+    }
+
+    fn bare_app() -> Arc<App> {
+        let config = crate::config::Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_dir: None,
+            stale_node_seconds: 90,
+            measure_min_uptime_s: 45,
+            auth: Default::default(),
+            curl_search_path: None,
+        };
+        App::new(config, Connection::open_in_memory().unwrap())
+    }
+
+    /// Register a flight for `profile` whose start never ends on its own.
+    fn hanging_flight(app: &Arc<App>, profile: &str) -> tokio::task::JoinHandle<()> {
+        let (tx, rx) = watch::channel(None);
+        app.cold_starts
+            .lock()
+            .flights
+            .insert(profile.into(), Flight { id: 7, outcome: rx });
+        let guard = FlightGuard {
+            app: Arc::clone(app),
+            profile: profile.into(),
+            id: 7,
+            outcome: tx,
+        };
+        tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        })
+    }
+
+    fn join(app: &Arc<App>, profile: &'static str) -> tokio::task::JoinHandle<HResult<Spawned>> {
+        let app = Arc::clone(app);
+        tokio::spawn(async move { cold_start(&app, profile, 0).await })
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_start_removes_its_entry_and_a_leaving_waiter_cancels_nothing() {
+        let app = bare_app();
+        let leader = hanging_flight(&app, "p");
+        let waiter = join(&app, "p");
+        let leaver = join(&app, "p");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A waiter whose client goes away leaves the start alone.
+        leaver.abort();
+        let _ = leaver.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(app.cold_starts.in_flight(), 1);
+        assert!(!leader.is_finished() && !waiter.is_finished());
+        // Cancelling the start drops its guard: the entry goes and the
+        // waiter gets an internal error instead of hanging.
+        leader.abort();
+        let _ = leader.await;
+        assert_eq!(app.cold_starts.in_flight(), 0);
+        let result = waiter.await.unwrap();
+        assert!(matches!(result, Err(Internal(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn waiters_share_the_outcome_and_a_success_answers_only_older_lookups() {
+        let app = bare_app();
+        let (tx, rx) = watch::channel(None);
+        app.cold_starts
+            .lock()
+            .flights
+            .insert("p".into(), Flight { id: 1, outcome: rx });
+        let guard = FlightGuard {
+            app: Arc::clone(&app),
+            profile: "p".into(),
+            id: 1,
+            outcome: tx,
+        };
+        let waiters = [join(&app, "p"), join(&app, "p")];
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let target = Target {
+            host: "h".into(),
+            port: json!(5),
+        };
+        guard.finish(Outcome::Ready(target));
+        for waiter in waiters {
+            let Ok(Ok(got)) = waiter.await.unwrap() else {
+                panic!("waiter did not get the target");
+            };
+            assert_eq!((got.host.as_str(), &got.port), ("h", &json!(5)));
+        }
+        assert_eq!(app.cold_starts.in_flight(), 0);
+        // A lookup that began before the success finished takes it ...
+        let Ok(Ok(got)) = cold_start(&app, "p", 0).await else {
+            panic!("a lookup older than the success should take it");
+        };
+        assert_eq!(got.host, "h");
+        // ... one that began after it starts anew (here: the bare database
+        // has no tables, so the start fails, and that failure is not kept).
+        let marker = app.cold_starts.completed();
+        for _ in 0..2 {
+            assert!(matches!(
+                cold_start(&app, "p", marker).await,
+                Err(Internal(_))
+            ));
+            assert_eq!(app.cold_starts.in_flight(), 0);
+        }
     }
 
     #[tokio::test]

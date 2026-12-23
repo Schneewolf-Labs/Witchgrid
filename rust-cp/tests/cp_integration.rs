@@ -146,6 +146,8 @@ async fn post(port: u16, path: &str, body: &Value) -> Reply {
 #[derive(Default)]
 struct FakeState {
     routes: HashMap<String, (u16, String)>,
+    /// "METHOD /path" → how long to wait before answering.
+    delays: HashMap<String, Duration>,
     seen: Vec<(String, String, Option<String>, String)>,
 }
 
@@ -169,13 +171,20 @@ impl Fake {
                     .get("authorization")
                     .map(|v| v.to_str().unwrap().to_owned());
                 let body = to_bytes(request.into_body(), 1 << 20).await.unwrap();
-                let mut state = state.lock().unwrap();
-                state.seen.push((
-                    method.clone(),
-                    path.clone(),
-                    auth,
-                    String::from_utf8_lossy(&body).into_owned(),
-                ));
+                let delay = {
+                    let mut state = state.lock().unwrap();
+                    state.seen.push((
+                        method.clone(),
+                        path.clone(),
+                        auth,
+                        String::from_utf8_lossy(&body).into_owned(),
+                    ));
+                    state.delays.get(&format!("{method} {path}")).copied()
+                };
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                let state = state.lock().unwrap();
                 // A "METHOD /path" route wins over a bare "/path" one.
                 let (status, body) = state
                     .routes
@@ -202,6 +211,24 @@ impl Fake {
             .unwrap()
             .routes
             .insert(path.into(), (status, body.into()));
+    }
+
+    fn delay(&self, route: &str, delay: Duration) {
+        self.state
+            .lock()
+            .unwrap()
+            .delays
+            .insert(route.into(), delay);
+    }
+
+    fn count(&self, method: &str, path: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .seen
+            .iter()
+            .filter(|(m, p, _, _)| m == method && p == path)
+            .count()
     }
 
     fn seen(&self, path: &str) -> Vec<(Option<String>, String)> {
@@ -1549,16 +1576,17 @@ async fn llama_proxy_auto_spawns_and_waits_for_readiness() {
     );
 }
 
-#[tokio::test]
-async fn llama_proxy_concurrent_cold_starts_both_spawn() {
-    // v0.9.7 does not coalesce cold starts: two requests that find no
-    // service each place and spawn (reproduced release defect).
-    let cp = start_cp(AuthConfig::default()).await;
-    let work = Workload::start(Act::Json(200, "application/json", "{}".into())).await;
+/// A GPU node whose agent lists no services, with `chat` (catalog),
+/// its alias `lily`, `pinned` and `voice` (local) all on `work`'s port.
+async fn cold_start_fleet(cp: &Cp, work: &Workload) -> Fake {
     let agent = Fake::start().await;
     agent.set("GET /services", 200, "[]");
     agent.set("/port_check", 200, r#"{"available":true}"#);
-    agent.set("POST /services", 200, r#"{"id":"svc"}"#);
+    agent.set(
+        "POST /services",
+        200,
+        format!(r#"{{"id":"svc","port":{}}}"#, work.port),
+    );
     let r = post(
         cp.port,
         "/register",
@@ -1566,33 +1594,179 @@ async fn llama_proxy_concurrent_cold_starts_both_spawn() {
                 "hardware": {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000}]},
                 "models": [{"alias": "m7", "path": "/models/m7.gguf", "size_mb": 5000,
                             "architecture": "llama", "n_layers": 32, "n_heads": 32,
-                            "n_kv_heads": 8, "embedding_length": 4096}]}),
+                            "n_kv_heads": 8, "embedding_length": 4096}],
+                "local_services": [{"name": "voice", "port": work.port,
+                                    "health_path": "/ready-x", "startup_timeout_s": 2}]}),
     )
     .await;
     assert_eq!(r.status, 200);
+    let base = json!({"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99},
+                      "context": 8192, "kv_type": "f16", "default_port": work.port,
+                      "model_alias": "m7"});
+    create_profile(cp, "chat", base.clone()).await;
+    let mut pinned = base;
+    pinned["pin"] = json!({"node_id": "box", "gpus": [0], "port": work.port});
+    create_profile(cp, "pinned", pinned).await;
     create_profile(
-        &cp,
-        "chat",
-        json!({"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99},
-               "context": 8192, "kv_type": "f16", "default_port": work.port,
-               "model_alias": "m7"}),
+        cp,
+        "voice",
+        json!({"binary": "local", "local_service": "voice"}),
     )
     .await;
-    work.ready_in(Duration::from_millis(1200));
+    let r = call(
+        cp.port,
+        "PUT",
+        "/api/profile-aliases",
+        &[],
+        r#"{"alias_name":"lily","target_profile":"chat"}"#,
+    )
+    .await;
+    assert!((200..300).contains(&r.status), "{}", r.body);
+    agent
+}
+
+#[tokio::test]
+async fn llama_proxy_concurrent_cold_starts_spawn_once() {
+    // v0.9.7 places and spawns once per request (two spawns, possibly on
+    // one port). The Rust CP coalesces cold starts per resolved profile:
+    // one POST /services, and both requests answered by that service.
+    let cp = start_cp(AuthConfig::default()).await;
+    let work = Workload::start(Act::Json(
+        200,
+        "application/json",
+        r#"{"answer":42}"#.into(),
+    ))
+    .await;
+    let agent = cold_start_fleet(&cp, &work).await;
+    // Catalog placement, an alias and its target, pinned, local: each
+    // pair overlaps (readiness takes at least one 1 s poll).
+    for (first, second) in [
+        ("chat", "chat"),
+        ("lily", "chat"),
+        ("pinned", "pinned"),
+        ("voice", "voice"),
+    ] {
+        work.ready_in(Duration::from_millis(500));
+        let spawns = agent.count("POST", "/services");
+        let proxied = work.requests().len();
+        let (first_path, second_path) = (
+            format!("/v1/llama/{first}/x"),
+            format!("/v1/llama/{second}/x"),
+        );
+        let (a, b) = tokio::join!(
+            call(cp.port, "POST", &first_path, &[], "{}"),
+            call(cp.port, "POST", &second_path, &[], "{}"),
+        );
+        assert_eq!((a.status, b.status), (200, 200), "{first}/{second}");
+        assert_eq!(a.body, b.body, "{first}/{second}");
+        assert_eq!(a.json(), json!({"answer": 42}));
+        assert_eq!(
+            agent.count("POST", "/services") - spawns,
+            1,
+            "{first}/{second}"
+        );
+        assert_eq!(work.requests().len() - proxied, 2, "{first}/{second}");
+        assert_eq!(cp.app.cold_starts.in_flight(), 0);
+    }
+    // Different profiles are not coalesced.
+    work.ready_in(Duration::from_millis(500));
+    let spawns = agent.count("POST", "/services");
+    let (a, b) = tokio::join!(
+        call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}"),
+        call(cp.port, "POST", "/v1/llama/pinned/x", &[], "{}"),
+    );
+    assert_eq!((a.status, b.status), (200, 200));
+    assert_eq!(agent.count("POST", "/services") - spawns, 2);
+}
+
+#[tokio::test]
+async fn llama_proxy_failed_cold_start_is_shared_and_not_cached() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let work = Workload::start(Act::Json(
+        200,
+        "application/json",
+        r#"{"answer":42}"#.into(),
+    ))
+    .await;
+    let agent = cold_start_fleet(&cp, &work).await;
+    // The agent refuses, slowly enough that the two requests overlap:
+    // both get the refusal from the single attempt.
+    agent.set("POST /services", 409, r#"{"error": "port busy"}"#);
+    agent.delay("POST /services", Duration::from_millis(500));
     let (a, b) = tokio::join!(
         call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}"),
         call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}"),
     );
-    assert_eq!((a.status, b.status), (200, 200));
-    let spawns = agent
-        .state
-        .lock()
-        .unwrap()
-        .seen
-        .iter()
-        .filter(|(m, p, _, _)| m == "POST" && p == "/services")
-        .count();
-    assert_eq!(spawns, 2);
+    for r in [&a, &b] {
+        assert_eq!(
+            (r.status, r.body.as_str()),
+            (409, r#"{"error": "port busy"}"#)
+        );
+    }
+    assert_eq!(agent.count("POST", "/services"), 1);
+    assert_eq!(cp.app.cold_starts.in_flight(), 0);
+    // The failure is not kept: the next request tries again.
+    let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}").await;
+    assert_eq!(r.status, 409);
+    assert_eq!(agent.count("POST", "/services"), 2);
+    // Readiness failures are shared and not kept either (local: 2 s budget).
+    work.state.lock().unwrap().ready_at = None;
+    agent.set(
+        "POST /services",
+        200,
+        format!(r#"{{"id":"svc","port":{}}}"#, work.port),
+    );
+    let (a, b) = tokio::join!(
+        call(cp.port, "POST", "/v1/llama/voice/x", &[], "{}"),
+        call(cp.port, "POST", "/v1/llama/voice/x", &[], "{}"),
+    );
+    let not_ready = json!({"error": "auto-spawned local service did not become ready in 2s"});
+    assert_eq!((a.status, a.json()), (503, not_ready.clone()));
+    assert_eq!((b.status, b.json()), (503, not_ready));
+    assert_eq!(agent.count("POST", "/services"), 3);
+    // Once the agent and the workload are fine, a start succeeds.
+    work.ready_in(Duration::ZERO);
+    let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}").await;
+    assert_eq!((r.status, r.json()), (200, json!({"answer": 42})));
+    assert_eq!(agent.count("POST", "/services"), 4);
+    assert_eq!(cp.app.cold_starts.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn llama_proxy_cold_start_survives_its_first_client_leaving() {
+    // The request that began the start disconnects during readiness; the
+    // start goes on and the other request is answered from it.
+    let cp = start_cp(AuthConfig::default()).await;
+    let work = Workload::start(Act::Json(
+        200,
+        "application/json",
+        r#"{"answer":42}"#.into(),
+    ))
+    .await;
+    let agent = cold_start_fleet(&cp, &work).await;
+    work.ready_in(Duration::from_millis(1500));
+    let mut leaver = TcpStream::connect(("127.0.0.1", cp.port)).await.unwrap();
+    leaver
+        .write_all(
+            b"POST /v1/llama/chat/x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while agent.count("POST", "/services") == 0 {
+        assert!(Instant::now() < deadline, "the first request never spawned");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stayer = tokio::spawn({
+        let port = cp.port;
+        async move { call(port, "POST", "/v1/llama/chat/x", &[], "{}").await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(leaver);
+    let r = stayer.await.unwrap();
+    assert_eq!((r.status, r.json()), (200, json!({"answer": 42})));
+    assert_eq!(agent.count("POST", "/services"), 1);
+    assert_eq!(cp.app.cold_starts.in_flight(), 0);
 }
 
 #[tokio::test]

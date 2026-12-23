@@ -2056,9 +2056,13 @@ class LlamaProxy(Differential):
             return [step, upstream_log(l, work), agent_logs(l, agent)]
         self.run_both(scenario)
 
-    def test_concurrent_cold_start_spawns_twice(self):
-        """Reproduced release defect: v0.9.7 does not coalesce cold starts."""
-        def scenario(l, _):
+    def test_concurrent_cold_start_spawns_once(self):
+        """Fixed release defect (C47, rust-cp/PARITY.md "Fixed release
+        defects"): v0.9.7 does not coalesce cold starts, so two requests
+        that find no service both place and spawn. The Rust CP spawns once
+        and answers both requests from that service. Same scenario on both
+        engines, compared per engine."""
+        def scenario(l):
             agent, work = llama_fleet(l)
             agent.set("/services", 200, [], method="GET")
             spawned = []
@@ -2084,7 +2088,22 @@ class LlamaProxy(Differential):
                 t.join(60)
             spawns = [l.normalize(s) for s in spawned]
             return [results[0], results[1], {"spawn_count": len(spawns), "spawns": spawns}]
-        self.run_both(scenario)
+        transcripts = {}
+        for engine in ENGINES:
+            with lab(engine) as instance:
+                transcripts[engine] = scenario(instance)
+        print(json.dumps(transcripts, sort_keys=True, default=show), flush=True)
+        hemlock, rust = transcripts["hemlock"], transcripts["rust"]
+        # The release oracle keeps its defect: both requests placed and spawned.
+        self.assertEqual(hemlock[2]["spawn_count"], 2, hemlock[2])
+        # Rust: one spawn, both requests answered by it, with the same answer.
+        self.assertEqual(rust[2]["spawn_count"], 1, rust[2])
+        self.assertEqual([step["status"] for step in rust[:2]], [200, 200], rust[:2])
+        self.assertEqual(rust[0]["body"], rust[1]["body"])
+        # Everything else is the release's: each answer, and the spawn
+        # payload (same placement, port and profile as the release's first).
+        assert_steps(self, hemlock[:2] + [{"spawns": hemlock[2]["spawns"][:1]}],
+                     rust[:2] + [{"spawns": rust[2]["spawns"]}], "concurrent cold start")
 
     def test_inference_auth_tier(self):
         def scenario(l, _):
