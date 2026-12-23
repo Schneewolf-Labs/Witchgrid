@@ -1844,7 +1844,7 @@ async fn llama_proxy_inference_auth_tier() {
         )
         .await;
         assert_eq!(r.status, 200);
-        // The body token also passes, and is forwarded upstream as sent.
+        // The body token also passes, and is not forwarded upstream (C73).
         let r = call(
             cp.port,
             "POST",
@@ -1854,12 +1854,9 @@ async fn llama_proxy_inference_auth_tier() {
         )
         .await;
         assert_eq!(r.status, 200);
-        assert!(
-            work.requests()
-                .last()
-                .unwrap()
-                .ends_with(r#"{"_auth_token":"sek"}"#)
-        );
+        let sent = work.requests().last().unwrap().clone();
+        assert!(sent.ends_with("\r\n\r\n{}"), "{sent}");
+        assert!(!sent.contains("sek"), "{sent}");
         // The CP's own bearer goes to the agent, never to the workload.
         assert!(
             agent
@@ -1873,6 +1870,120 @@ async fn llama_proxy_inference_auth_tier() {
             .iter()
             .all(|r| !r.to_lowercase().contains("authorization"))
     );
+}
+
+/// The workload's view of its last request: (head, body).
+fn last_upstream(work: &Workload) -> (String, String) {
+    let sent = work.requests().last().unwrap().clone();
+    let (head, body) = sent.split_once("\r\n\r\n").unwrap();
+    (head.to_owned(), body.to_owned())
+}
+
+/// C73 (#42): a body `_auth_token` still authorizes an inference request
+/// exactly as in v0.9.7, but it is cut out of the body before the request
+/// goes to the workload. Other bodies reach the workload byte-identical.
+#[tokio::test]
+async fn llama_proxy_body_token_authorizes_but_is_not_forwarded_c73() {
+    let work = Workload::start(Act::Json(200, "application/json", "{}".into())).await;
+    let cp = start_cp(AuthConfig {
+        shared_secret: "sek".into(),
+        protect_inference: true,
+        ..AuthConfig::default()
+    })
+    .await;
+    let agent = Fake::start().await;
+    agent.set(
+        "GET /services",
+        200,
+        json!([{"profile": "chat", "alive": true, "port": work.port}]).to_string(),
+    );
+    let r = call(
+        cp.port,
+        "POST",
+        "/register",
+        &[("Authorization", "Bearer sek")],
+        &json!({"node_id": "box", "hostname": "box", "agent_url": agent.url()}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let bearer = [("Authorization", "Bearer sek")];
+
+    // (a) + (b): the body token authorizes; the workload gets the other
+    // members exactly as sent, without the token, and a matching length.
+    let body = r#"{"prompt":"hi", "n_predict":8,"_auth_token":"sek","temperature":0.70}"#;
+    let r = call(cp.port, "POST", "/v1/llama/chat/completion", &[], body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (head, sent) = last_upstream(&work);
+    assert_eq!(sent, r#"{"prompt":"hi", "n_predict":8,"temperature":0.70}"#);
+    assert!(
+        head.lines()
+            .any(|l| l == format!("Content-Length: {}", sent.len())),
+        "{head}"
+    );
+    assert!(!head.to_lowercase().contains("authorization"), "{head}");
+    let seen: Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(
+        seen,
+        json!({"prompt": "hi", "n_predict": 8, "temperature": 0.70})
+    );
+
+    // A token-only body becomes `{}`; with a bearer too, the token still goes.
+    let r = call(
+        cp.port,
+        "POST",
+        "/v1/llama/chat/x",
+        &bearer,
+        r#"{"_auth_token":"sek"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(last_upstream(&work).1, "{}");
+
+    // (c): a body without `_auth_token` is forwarded byte-identical.
+    let body = "{ \"prompt\" : \"_auth_token\",\n \"x\":{\"_auth_token\":1}, \"n\":1e3 }";
+    let r = call(cp.port, "POST", "/v1/llama/chat/x", &bearer, body).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(last_upstream(&work).1, body);
+
+    // (d): a non-JSON body (and a non-object one) passes through unchanged.
+    for body in ["_auth_token=sek&prompt=hi", r#"[{"_auth_token":"sek"}]"#] {
+        let r = call(cp.port, "POST", "/v1/llama/chat/x", &bearer, body).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(last_upstream(&work).1, body);
+    }
+
+    // (e): a wrong body token is refused and nothing reaches the workload.
+    let before = work.requests().len();
+    for body in [r#"{"_auth_token":"nope"}"#, r#"{"_auth_token":null}"#] {
+        let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], body).await;
+        assert_eq!(r.status, 401, "{body}");
+        assert_eq!(r.body, r#"{"error":"unauthorized"}"#);
+    }
+    assert_eq!(work.requests().len(), before);
+
+    // Streaming: a token-authorized stream request is still streamed, and
+    // the workload sees `stream` but not the token.
+    *work.act.lock().unwrap() = Act::Sse {
+        events: vec![
+            "data: {\"content\":\"a\"}\n\n".into(),
+            "data: [DONE]\n\n".into(),
+        ],
+        delay: Duration::from_millis(10),
+        die_after: None,
+    };
+    let (head, pieces) = stream_call(
+        cp.port,
+        "/v1/llama/chat/completion",
+        r#"{"_auth_token":"sek","stream":true}"#,
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(head.to_lowercase().contains("text/event-stream"), "{head}");
+    let streamed: String = pieces.into_iter().map(|(_, p)| p).collect();
+    assert!(streamed.contains("data: [DONE]"), "{streamed}");
+    let (up_head, sent) = last_upstream(&work);
+    assert_eq!(sent, r#"{"stream":true}"#);
+    assert!(up_head.contains("Accept: text/event-stream"), "{up_head}");
 }
 
 // ── declarative layout ────────────────────────────────────────────────

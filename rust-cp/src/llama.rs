@@ -8,6 +8,10 @@
 //! profile ([`ColdStarts`]), where v0.9.7 places and spawns once per
 //! request (C47, PARITY.md "Fixed release defects").
 //!
+//! A body `_auth_token` admits a request as in v0.9.7, but is never sent
+//! on to the workload: [`without_auth_token`] cuts the member out of the
+//! forwarded body (C73, issue #42; v0.9.7 forwards it as sent).
+//!
 //! Upstream timing is the budget the release's source asks for, not what
 //! the release binary does (fixed release defect C61, PARITY.md "Fixed
 //! release defects"). Measured against the pinned v0.9.7 binary, both
@@ -159,7 +163,138 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             Err(reply) => return Ok(reply),
         },
     };
-    Ok(forward(&target, &suffix, &req.method, c_string(&req.raw)).await)
+    let body = without_auth_token(c_string(&req.raw));
+    Ok(forward(&target, &suffix, &req.method, &body).await)
+}
+
+/// The body sent to the workload: `body` without its top-level
+/// `_auth_token` members (fixed release defect C73, issue #42). That member
+/// is the CP's credential (a body fallback for the bearer, [`crate::auth`]);
+/// v0.9.7 forwards it to the workload inside the body, where it ends up in
+/// workload logs and prompts. Only the members' bytes are cut out (with
+/// one separating comma), so the rest of the body is exactly as sent: no
+/// re-serialization, key order, number spelling and whitespace kept. A body
+/// without such a member, or that is not a JSON object, is returned as is.
+/// Keys are compared decoded, so `"\u005fauth_token"` counts too.
+/// `Content-Length` follows, as the upstream head is built from the length.
+pub fn without_auth_token(body: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    let Some(members) = object_members(body) else {
+        return Cow::Borrowed(body);
+    };
+    let is_token = |&(key_start, key_end, _): &(usize, usize, usize)| {
+        serde_json::from_slice::<String>(&body[key_start..key_end])
+            .is_ok_and(|key| key == crate::auth::BODY_TOKEN_KEY)
+    };
+    if !members.iter().any(is_token) {
+        return Cow::Borrowed(body);
+    }
+    let (Some(first), Some(last)) = (members.first(), members.last()) else {
+        return Cow::Borrowed(body);
+    };
+    let mut out = body[..first.0].to_vec();
+    let mut previous_end: Option<usize> = None;
+    for member in &members {
+        if is_token(member) {
+            continue;
+        }
+        if let Some(end) = previous_end {
+            // The separator that followed the previous kept member.
+            let next_start = members.iter().find(|m| m.0 > end).map_or(member.0, |m| m.0);
+            out.extend_from_slice(&body[end..next_start]);
+        }
+        out.extend_from_slice(&body[member.0..member.2]);
+        previous_end = Some(member.2);
+    }
+    out.extend_from_slice(&body[last.2..]);
+    Cow::Owned(out)
+}
+
+/// The top-level members of a JSON object body as `(key start, key end,
+/// value end)` byte offsets (key spans include the quotes), or `None` when
+/// the body is not shaped as one object. Values are skipped, not checked.
+fn object_members(body: &[u8]) -> Option<Vec<(usize, usize, usize)>> {
+    let ws = |mut i: usize| {
+        while body.get(i).is_some_and(|b| b" \t\n\r".contains(b)) {
+            i += 1;
+        }
+        i
+    };
+    let mut i = ws(0);
+    if body.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = ws(i + 1);
+    let mut members = Vec::new();
+    if body.get(i) == Some(&b'}') {
+        return (ws(i + 1) == body.len()).then_some(members);
+    }
+    loop {
+        if body.get(i) != Some(&b'"') {
+            return None;
+        }
+        let key_start = i;
+        let key_end = skip_string(body, i)?;
+        i = ws(key_end);
+        if body.get(i) != Some(&b':') {
+            return None;
+        }
+        let value_end = skip_value(body, ws(i + 1))?;
+        members.push((key_start, key_end, value_end));
+        i = ws(value_end);
+        match body.get(i) {
+            Some(b',') => i = ws(i + 1),
+            Some(b'}') => return (ws(i + 1) == body.len()).then_some(members),
+            _ => return None,
+        }
+    }
+}
+
+/// End offset (past the closing quote) of the string starting at `i`.
+fn skip_string(body: &[u8], mut i: usize) -> Option<usize> {
+    i += 1;
+    loop {
+        match body.get(i)? {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+}
+
+/// End offset of the JSON value starting at `i`: a string, a bracketed
+/// value (nesting followed through strings), or a bare scalar.
+fn skip_value(body: &[u8], mut i: usize) -> Option<usize> {
+    match body.get(i)? {
+        b'"' => skip_string(body, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            loop {
+                match body.get(i)? {
+                    b'"' => {
+                        i = skip_string(body, i)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        _ => {
+            let start = i;
+            while body.get(i).is_some_and(|b| !b" \t\n\r,}]{[\":".contains(b)) {
+                i += 1;
+            }
+            (i > start).then_some(i)
+        }
+    }
 }
 
 /// Send the request to the running workload at `target` and relay its
@@ -928,6 +1063,57 @@ pub(crate) mod fake_workload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C73 (#42): the body token is cut out, everything else kept as sent.
+    #[test]
+    fn the_body_token_is_not_forwarded_c73() {
+        let strip = |body: &str| {
+            String::from_utf8(without_auth_token(body.as_bytes()).into_owned()).unwrap()
+        };
+        for (body, sent) in [
+            (r#"{"_auth_token":"s"}"#, "{}"),
+            (r#" { "_auth_token" : "s" } "#, " {  } "),
+            (r#"{"_auth_token":"s","a":1}"#, r#"{"a":1}"#),
+            (r#"{"a":1.50, "_auth_token":"s"}"#, r#"{"a":1.50}"#),
+            (
+                r#"{"a":[1,{"b":"}"}],"_auth_token":"s","c":"x\"y"}"#,
+                r#"{"a":[1,{"b":"}"}],"c":"x\"y"}"#,
+            ),
+            (r#"{"_auth_token":"s","stream":true}"#, r#"{"stream":true}"#),
+            (
+                r#"{"_auth_token":"s","z":0,"_auth_token":null}"#,
+                r#"{"z":0}"#,
+            ),
+            (
+                r#"{"_auth_token":{"x":[1]},"prompt":"hi"}"#,
+                r#"{"prompt":"hi"}"#,
+            ),
+        ] {
+            assert_eq!(strip(body), sent, "{body}");
+        }
+        for body in [
+            "",
+            "{}",
+            r#"{"prompt":"_auth_token","n":1e3 , "x":{"_auth_token":"s"}}"#,
+            r#"[{"_auth_token":"s"}]"#,
+            r#""_auth_token""#,
+            r#"_auth_token=s"#,
+            r#"{"_auth_token":"s""#,
+            r#"{"_auth_token":"s"} x"#,
+            r#"{"_auth_token":}"#,
+        ] {
+            assert!(
+                matches!(
+                    without_auth_token(body.as_bytes()),
+                    std::borrow::Cow::Borrowed(_)
+                ),
+                "{body}"
+            );
+        }
+        // Bytes that are not UTF-8 survive untouched around the cut.
+        let raw = b"{\"p\":\"\xff\",\"_auth_token\":\"s\"}";
+        assert_eq!(&*without_auth_token(raw), b"{\"p\":\"\xff\"}");
+    }
 
     #[test]
     fn target_split_keeps_raw_query() {

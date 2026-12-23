@@ -23,6 +23,7 @@ Newest first, one line per item. Status by feature: [PARITY.md](PARITY.md), [rus
 
 ## 2026-12-23: hardening and fixed release defects (Lyra review, 12-22 direction)
 
+- The inference proxy no longer forwards a body `_auth_token` to the workload: the member is cut out (rest of the body byte-kept, `Content-Length` recomputed), and it still admits the request as in v0.9.7 (C73, issue #42).
 - Layout apply checks `wait_s` and `health_timeout_s` (1-3600 s) before creating a run (400, no row), and runs left `running` by a CP restart are finished as `failed` at startup instead of blocking applies for 2 h (C67-C69, issues #47-#49).
 - Cross-node layout moves converge: the planner treats the instance already in place as current, so a move to a later-sorting node no longer oscillates until the 60-step cap and rolls back (C66, issue #46).
 - 03e3352: `/v1/llama` and bench wait the 600 s budget for headers and stream gaps (C61, issue #36).

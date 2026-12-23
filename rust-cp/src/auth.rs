@@ -20,6 +20,10 @@ pub enum Tier {
 /// characters). Bodies at or above it are not parsed for a token.
 pub const BODY_TOKEN_LIMIT: usize = 1_048_576;
 
+/// The body member that carries the bearer secret (release `_auth_token`).
+/// The inference proxy removes it before forwarding (C73).
+pub const BODY_TOKEN_KEY: &str = "_auth_token";
+
 /// `auth_match`: `provided` must be exactly `Bearer <secret>`. Comparison
 /// goes through SHA-256 so timing depends only on fixed-length digests.
 pub fn auth_match(secret: &str, provided: &str) -> bool {
@@ -55,7 +59,7 @@ pub fn check(
     if !body.is_empty()
         && body.chars().count() < BODY_TOKEN_LIMIT
         && let Ok(Value::Object(payload)) = serde_json::from_str::<Value>(body)
-        && let Some(token) = payload.get("_auth_token").filter(|v| !v.is_null())
+        && let Some(token) = payload.get(BODY_TOKEN_KEY).filter(|v| !v.is_null())
     {
         let token = crate::hval::concat(token);
         if auth_match(&auth.shared_secret, &format!("Bearer {token}")) {

@@ -2303,7 +2303,15 @@ class LlamaProxy(Differential):
         self.assertGreaterEqual(pieces[-1], 70, pieces)
 
     def test_inference_auth_tier(self):
-        def scenario(l, _):
+        """The inference tier's auth is the release's, the body
+        `_auth_token` included: it still admits the request on both engines.
+        Fixed release defect C73 (#42; rust-cp/PARITY.md "Fixed release
+        defects"): v0.9.7 forwards that token to the workload inside the
+        body, and Rust cuts the member out first. The workload's request log
+        is asserted per engine: the release's must still carry the token,
+        Rust's must not, and with the member removed from the release's
+        requests (body and Content-Length) the two logs are equal."""
+        def scenario(l, extra):
             steps = []
             bearer = {"Authorization": f"Bearer {SECRET}"}
             agent, work = llama_fleet(l, env={"WITCHGRID_SHARED_SECRET": SECRET}, headers=bearer)
@@ -2322,10 +2330,26 @@ class LlamaProxy(Differential):
                 steps.append(llama_step(l, "POST", "/v1/llama/chat/x",
                                         json.dumps({"_auth_token": SECRET}).encode()))
                 steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b'{"stream":true}'))
-            steps.append(upstream_log(l, work))
+            extra["upstream"] = upstream_log(l, work)["upstream"]
             steps.append(agent_logs(l, agent))
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_both(scenario)
+        token_body = json.dumps({"_auth_token": SECRET})
+        release, rust = extras["hemlock"]["upstream"], extras["rust"]["upstream"]
+        forwarded = [r for r in release if r.endswith("\r\n\r\n" + token_body)]
+        # The release oracle keeps its defect: the credential reaches the
+        # workload in each of the three envs (it is what admits the request
+        # in the second; the first and third do not protect inference).
+        self.assertEqual(len(forwarded), 3, release)
+        self.assertEqual(len(rust), len(release), (release, rust))
+        for request in rust:
+            self.assertNotIn(SECRET, request)
+            self.assertNotIn("_auth_token", request)
+        # Everything else is the release's request, byte for byte: the
+        # token-only body arrives as `{}` with its length recomputed.
+        stripped = [r.replace(f"Content-Length: {len(token_body)}\r\n", "Content-Length: 2\r\n")
+                    .removesuffix(token_body) + "{}" if r in forwarded else r for r in release]
+        self.assertEqual(rust, stripped)
 
 
 class HangingAgent:
