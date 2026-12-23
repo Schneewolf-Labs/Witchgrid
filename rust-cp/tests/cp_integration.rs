@@ -4726,10 +4726,6 @@ async fn bench_validation_error_paths_and_cleanup() {
             "no model resolvable for profile nomodel on node n1",
         ),
         (
-            json!({"target_node": "cpu"}),
-            "bench: no GPU subset on cpu fits this profile",
-        ),
-        (
             json!({"profile_name": "big"}),
             "bench: no GPU subset on n1 fits this profile",
         ),
@@ -4983,6 +4979,93 @@ async fn bench_unusable_spawn_replies_are_errors_and_cleaned_up_c71() {
     let row = get(fleet.cp.port, &format!("/api/bench/{id}")).await.json();
     assert_terminal_error(&row, &expected);
     assert_eq!(fleet.agent.seen("/services/stop").len(), stops);
+}
+
+/// C88 (#67): a node with no GPUs is benched on CPU (spawned with no GPUs
+/// and no split; v0.9.7 ends the run "no GPU subset ... fits"), a numeric
+/// `build_hash` is stored and served as its text, and stored text with a
+/// NUL is served whole from both read paths (v0.9.7 cuts it at the NUL).
+#[tokio::test]
+async fn bench_cpu_nodes_numeric_build_hash_and_nul_text_c88() {
+    let fleet = bench_fleet("sek", 120).await;
+    let row = fleet
+        .run(
+            bench(json!({"target_node": "cpu", "repetitions": 1})),
+            &["complete", "error"],
+        )
+        .await;
+    assert_eq!(row["status"], "complete", "{row}");
+    assert_eq!(row["build_hash"], Value::Null);
+    let spawns = fleet.agent.seen("/services");
+    let spawn = spawns.iter().rfind(|(_, body)| !body.is_empty()).unwrap();
+    let sent: Value = serde_json::from_str(&spawn.1).unwrap();
+    assert_eq!(sent["gpus"], json!([]), "{sent}");
+    assert!(sent["tensor_split"].is_null(), "{sent}");
+
+    // A ghost node is still an error.
+    let row = fleet
+        .run(bench(json!({"target_node": "ghost"})), &["error"])
+        .await;
+    assert_terminal_error(&row, "no agent for node: ghost");
+
+    // A numeric build hash: stored as TEXT (what v0.9.7 reads back), served
+    // as a JSON string.
+    let auth = [("Authorization", "Bearer sek")];
+    for (reported, served) in [(json!(12345), "12345"), (json!("e15efe007"), "e15efe007")] {
+        let body = json!({"node_id": "n1", "hostname": "h", "agent_url": fleet.agent.url(),
+               "hardware": {"gpus": [{"index": 0, "free_mb": 20000, "total_mb": 24000}]},
+               "runtime": {"llama_server": {"build_hash": reported}}});
+        let r = call(fleet.cp.port, "POST", "/register", &auth, &body.to_string()).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let row = fleet
+            .run(bench(json!({"repetitions": 1})), &["complete", "error"])
+            .await;
+        assert_eq!(row["build_hash"], json!(served), "{row}");
+        let (stored, kind): (String, String) = fleet
+            .cp
+            .app
+            .db()
+            .query_row(
+                "select build_hash, typeof(build_hash) from bench_runs where id = ?",
+                [row["id"].as_str().unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((stored.as_str(), kind.as_str()), (served, "text"));
+    }
+
+    // Stored text with a NUL is served whole on both read paths.
+    fleet
+        .cp
+        .app
+        .db()
+        .execute(
+            "insert into bench_runs (id, node_id, profile_name, build_hash, prompt, n_predict, \
+             repetitions, output_excerpt, status, started_at, completed_at) values \
+             ('00000000000000C8', 'n1', 'b1', ?, ?, 1, 1, ?, 'complete', \
+             '2099-01-01T00:00:00Z', '2099-01-01T00:00:01Z')",
+            ("ab\u{0}cd", "p\u{0}q", "x\u{0}y"),
+        )
+        .unwrap();
+    let one = get(fleet.cp.port, "/api/bench/00000000000000C8").await;
+    assert!(
+        one.body.contains(r#""build_hash":"ab\u0000cd""#),
+        "{}",
+        one.body
+    );
+    let one = one.json();
+    let listed = get(fleet.cp.port, "/api/bench").await;
+    assert!(
+        listed.body.contains(r#""prompt":"p\u0000q""#),
+        "{}",
+        listed.body
+    );
+    let listed = listed.json();
+    for row in [&one, &listed[0]] {
+        assert_eq!(row["build_hash"], "ab\u{0}cd");
+        assert_eq!(row["prompt"], "p\u{0}q");
+        assert_eq!(row["output_excerpt"], "x\u{0}y");
+    }
 }
 
 /// C72 (#68): every bench row a restart left `queued`, `spawning` or

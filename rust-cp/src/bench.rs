@@ -357,25 +357,14 @@ pub fn create(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     Ok(Reply::json(202, body.stringify()))
 }
 
-/// A stored text cell as the release reads it back: SQLite text comes
-/// through a C string, so it ends at the first NUL (a stored `"a\0b"`
-/// is served as `"a"`).
-fn c_text_cell(cell: Sql) -> Sql {
-    match cell {
-        Sql::Text(text) => match text.find('\0') {
-            Some(nul) => Sql::Text(text[..nul].to_owned()),
-            None => Sql::Text(text),
-        },
-        other => other,
-    }
-}
-
 fn row_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<HValue> {
     let mut fields = Vec::with_capacity(KEYS.len());
     for (i, key) in KEYS.iter().enumerate() {
         fields.push((
             (*key).to_owned(),
-            crate::settings::sql_value(c_text_cell(row.get::<_, Sql>(i)?)),
+            // C88 (#67): stored text is served whole, a NUL as `\u0000`;
+            // v0.9.7 reads text through a C string and cuts it there.
+            crate::settings::sql_value(row.get::<_, Sql>(i)?),
         ));
     }
     Ok(HValue::Obj(fields))
@@ -589,12 +578,12 @@ impl Run {
             ));
         };
 
-        let build_hash = fetch_node_build_hash(&self.app.db(), &self.node)?;
+        let build_hash = build_hash_text(&fetch_node_build_hash(&self.app.db(), &self.node)?);
         self.app
             .db()
             .execute(
                 "update bench_runs set status='spawning', build_hash=? where id=?",
-                (bind(&build_hash).map_err(e)?, &self.id),
+                (build_hash, &self.id),
             )
             .map_err(|err| err.to_string())?;
 
@@ -773,6 +762,12 @@ fn pick_gpus(db: &Connection, profile: &Value, node: &str) -> HResult<(Option<Va
     let gpus = hval::opt(&hw, "gpus")?
         .cloned()
         .unwrap_or(Value::Array(Vec::new()));
+    // C88 (#67): a node with no GPUs runs the bench on CPU (no GPU set,
+    // no split), as placement does for a CPU-only node; v0.9.7 refuses it
+    // with "no GPU subset ... fits".
+    if gpus.as_array().is_some_and(Vec::is_empty) {
+        return Ok((Some(Value::Array(Vec::new())), Value::Null));
+    }
     let est = estimate_or_fallback(db, profile, node)?;
     Ok(match pick_gpu_subset(&gpus, est)? {
         Some(subset) => {
@@ -802,6 +797,20 @@ fn estimate_or_fallback(db: &Connection, profile: &Value, node: &str) -> HResult
         }
     }
     Ok(FALLBACK_ESTIMATE_MB)
+}
+
+/// C88 (#67): `build_hash` is a string (a git short hash) or null. A
+/// string is stored as is; a number an agent reports is stored as its JSON
+/// text (`12345`, `1.5`), which is what the column's TEXT affinity would
+/// make of it anyway, so clients always read a string and a v0.9.7 CP
+/// rolled back onto the database reads the same text. Anything else
+/// (boolean, object, array) is not a build hash and is stored as null.
+pub fn build_hash_text(value: &HValue) -> Option<String> {
+    match value {
+        HValue::Str(text) => Some(text.clone()),
+        HValue::Int(_) | HValue::Float(_) => Some(value.stringify()),
+        _ => None,
+    }
 }
 
 /// `fetch_node_build_hash`: `runtime_json.llama_server.build_hash`.
@@ -835,6 +844,19 @@ mod tests {
 
     fn h(text: &str) -> HValue {
         hjson::parse_str(text).unwrap()
+    }
+
+    #[test]
+    fn build_hash_is_stored_as_text_c88() {
+        assert_eq!(
+            build_hash_text(&h("\"e15efe007\"")),
+            Some("e15efe007".into())
+        );
+        assert_eq!(build_hash_text(&h("12345")), Some("12345".into()));
+        assert_eq!(build_hash_text(&h("1.5")), Some("1.5".into()));
+        assert_eq!(build_hash_text(&h("null")), None);
+        assert_eq!(build_hash_text(&h("true")), None);
+        assert_eq!(build_hash_text(&h("{\"a\":1}")), None);
     }
 
     #[test]
@@ -920,17 +942,11 @@ mod tests {
     }
 
     #[test]
-    fn stored_text_reads_back_up_to_the_first_nul_like_the_release() {
-        // The excerpt keeps the NUL (the release stores it whole) …
+    fn the_excerpt_keeps_a_nul_c88() {
+        // The excerpt keeps the NUL, and the read paths serve it whole
+        // (C88, #67; cp_integration::bench_cpu_nodes_numeric_build_hash_and_nul_text_c88).
         assert_eq!(excerpt(&h(r#""a\u0000b""#)), Ok("a\0b".to_owned()));
-        // … and reading the cell back ends it there.
-        assert_eq!(c_text_cell(Sql::Text("a\0b".into())), Sql::Text("a".into()));
-        assert_eq!(
-            c_text_cell(Sql::Text("\0b".into())),
-            Sql::Text(String::new())
-        );
-        assert_eq!(c_text_cell(Sql::Text("ab".into())), Sql::Text("ab".into()));
-        assert_eq!(c_text_cell(Sql::Integer(7)), Sql::Integer(7));
+        assert_eq!(HValue::Str("a\0b".into()).stringify(), r#""a\u0000b""#);
     }
 
     #[test]

@@ -6876,6 +6876,9 @@ def settle(l, bench_id, *, limit=6.0, quiet=2.0):
 #   unusable  - #66: a 2xx spawn reply without an id leaves the release's
 #               row `spawning`; Rust ends it `error` with the text and
 #               stops the service listed on the bench's port by its id.
+#   cpu_c88   - C88 (#67): the release ends the run on a node with no GPUs
+#               `error` with the text, asking nothing of the agent; Rust
+#               spawns it with no GPUs and the run completes.
 BODY_OBJECT = {"error": "body must be a JSON object"}
 BENCH_C71 = {
     "body []": ("refused", 500, BODY_OBJECT),
@@ -6887,7 +6890,8 @@ BENCH_C71 = {
     "profile_name 5": ("refused", "error", {"error": "unknown profile: 5"}),
     "target_node 5": ("terminal", None, "no agent for node: 5"),
     "target_node ghost": ("terminal", None, "no agent for node: ghost"),
-    "target_node cpu": ("terminal", None, "bench: no GPU subset on cpu fits this profile"),
+    # C88 (#67): a node with no GPUs benches on CPU on Rust.
+    "target_node cpu": ("cpu_c88", None, "bench: no GPU subset on cpu fits this profile"),
     "target_node nomodels": ("terminal", None, "no model resolvable for profile b1 on node nomodels"),
     "target_node rtz": ("aborted", "queued", None),
     "target_node rts": ("aborted", "queued", None),
@@ -7040,6 +7044,11 @@ class Bench(Differential):
             listing = l.call("GET", "/api/bench")
             listing["body"] = sorted((scrub_bench(x) for x in listing["body"]), key=lambda x: json.dumps(x, sort_keys=True))
             extra["listing"] = len(steps)
+            with l.db() as db:
+                extra["excerpts"] = {r[0]: r[1] for r in db.execute(
+                    "select id, output_excerpt from bench_runs where output_excerpt is not null")}
+            extra["served"] = {x["id"]: x["output_excerpt"] for x in l.call("GET", "/api/bench")["body"]
+                               if x["output_excerpt"] is not None}
             steps += [listing, scrub_bench(l.call("GET", "/api/bench/")), l.call("GET", "/api/bench/nope"),
                       l.call("GET", "/api/bench/nope?x=1"), l.call("PUT", "/api/bench"),
                       l.call("DELETE", "/api/bench/x")]
@@ -7112,6 +7121,18 @@ class Bench(Differential):
                 if release_value != 500:
                     self.assertEqual((ours["row"], ours["agent"], ours["upstream"]), ([], [], []), where)
                 continue
+            if kind == "cpu_c88":
+                self.assertEqual((theirs["status"], ours["status"]), (202, 202), where)
+                [h_row], [r_row] = theirs["row"], ours["row"]
+                self.assertEqual((h_row["status"], h_row["error"], theirs["agent"]),
+                                 ("error", fixed, []), where)
+                self.assertEqual((r_row["status"], r_row["error"], r_row["build_hash"]),
+                                 ("complete", None, None), where)
+                spawns = [e for e in ours["agent"] if (e["method"], e["path"]) == ("POST", "/services")]
+                self.assertEqual(len(spawns), 1, where)
+                self.assertEqual((spawns[0]["body"]["gpus"], spawns[0]["body"].get("tensor_split")),
+                                 ([], None), where)
+                continue
             # A row on both; the 202 itself is the release's.
             self.assertEqual(ours["status"], 202, where)
             assert_steps(self, [without(theirs, ("row", "agent"))], [without(ours, ("row", "agent"))], where)
@@ -7154,9 +7175,28 @@ class Bench(Differential):
         refused = sum(1 for label in cases.values()
                       if BENCH_C71[label][0] == "refused" and BENCH_C71[label][1] != 500)
         self.assertEqual(len(r_list), len(h_list) - refused)
-        assert_steps(self, [{"complete": [x for x in h_list if x["status"] == "complete"
-                                          and x["repetitions"] not in (0, -1)]}],
-                     [{"complete": [x for x in r_list if x["status"] == "complete"]}], "listing")
+
+        # C88 (#67): a stored excerpt with a NUL is served whole by Rust
+        # (`\u0000` in the JSON), cut at the NUL by the release. The stored
+        # text is the same on both; the listings are compared without it.
+        def nul_cut(text):
+            return text.split("\0", 1)[0]
+        for engine, served_as in (("rust", lambda t: t), ("hemlock", nul_cut)):
+            stored, served = extras[engine]["excerpts"], extras[engine]["served"]
+            self.assertEqual(served, {k: served_as(v) for k, v in stored.items()}, engine)
+            self.assertTrue(any("\0" in v for v in stored.values()), engine)
+        self.assertEqual(sorted(nul_cut(v) for v in extras["rust"]["excerpts"].values()),
+                         sorted([nul_cut(v) for v in extras["hemlock"]["excerpts"].values()] + ["hello"]))
+
+        def complete(entries, rust_side):
+            out = [{k: v for k, v in x.items() if k != "output_excerpt"} for x in entries
+                   if x["status"] == "complete" and x["repetitions"] not in (0, -1)
+                   and not (rust_side and x["node_id"] == "cpu")]
+            return sorted(out, key=lambda x: json.dumps(x, sort_keys=True))
+        # C88 (#67): Rust's one extra complete run is the CPU node's.
+        self.assertEqual([x["node_id"] for x in r_list if x["status"] == "complete"].count("cpu"), 1)
+        assert_steps(self, [{"complete": complete(h_list, False)}],
+                     [{"complete": complete(r_list, True)}], "listing")
         for entry in r_list:
             self.assertIn(entry["status"], ("complete", "error"), entry)
             self.assertEqual(entry["completed_at"], "<ts>", entry)
