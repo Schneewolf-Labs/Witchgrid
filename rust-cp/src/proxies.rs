@@ -274,8 +274,13 @@ pub async fn service_log(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     )
 }
 
-/// `POST /api/scan-dirs {node_id, extra?}`: POST when `extra` is present
-/// (even null), GET otherwise.
+/// `POST /api/scan-dirs {node_id, extra?}`: the catalog page's scan-dir
+/// editor. With `extra` it saves (the agent's `POST /scan-dirs {extra}`),
+/// without it it reads (`GET /scan-dirs`).
+///
+/// Fixed release defect C79 (#35): an `extra` of `null` is absent, so it
+/// reads. v0.9.7 posts `{"extra": null}`, which both agents refuse (400
+/// "extra (array of paths) required"): null never meant "save nothing".
 pub async fn scan_dirs(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let (tree, payload) = parse_body(&req.body)?;
     let Some(node_id) = opt(&payload, "node_id")? else {
@@ -285,7 +290,7 @@ pub async fn scan_dirs(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         return Ok(no_agent("node_id", &concat(node_id)));
     };
     let url = format!("{agent_url}/scan-dirs");
-    if let Some(extra) = tree.get("extra") {
+    if let Some(extra) = tree.get("extra").filter(|extra| **extra != HValue::Null) {
         let body = HValue::Obj(vec![("extra".into(), extra.clone())]);
         return Ok(passthrough(rpc::post_json(app, &url, &body).await));
     }

@@ -6949,3 +6949,52 @@ async fn auto_restart_is_an_exact_put_of_a_boolean_c79() {
         ]
     );
 }
+
+/// C79 (#35): `POST /api/scan-dirs` with `"extra": null` reads the dirs, as
+/// without `extra`. v0.9.7 posts `{"extra": null}` to the agent, which
+/// both agents refuse with 400 "extra (array of paths) required".
+#[tokio::test]
+async fn scan_dirs_null_extra_reads_c79() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    agent.set(
+        "GET /scan-dirs",
+        200,
+        r#"{"canonical":"/models","extra":["/a"]}"#,
+    );
+    agent.set(
+        "POST /scan-dirs",
+        200,
+        r#"{"canonical":"/models","extra":["/b"],"count":1}"#,
+    );
+    register(&cp, "n1", &agent.url()).await;
+    let read = json!({"canonical": "/models", "extra": ["/a"]});
+    for body in [
+        json!({"node_id": "n1"}),
+        json!({"node_id": "n1", "extra": null}),
+    ] {
+        let r = post(cp.port, "/api/scan-dirs", &body).await;
+        assert_eq!((r.status, r.json()), (200, read.clone()), "{body}");
+    }
+    // A list still saves (what the dashboard's editor sends).
+    let r = post(
+        cp.port,
+        "/api/scan-dirs",
+        &json!({"node_id": "n1", "extra": ["/b"]}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let sent: Vec<String> = agent
+        .requests()
+        .into_iter()
+        .map(|(m, p, _, b)| format!("{m} {p} {b}"))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "GET /scan-dirs ",
+            "GET /scan-dirs ",
+            r#"POST /scan-dirs {"extra":["/b"]}"#,
+        ]
+    );
+}

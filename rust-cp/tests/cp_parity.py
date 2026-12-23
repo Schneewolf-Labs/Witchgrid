@@ -1892,7 +1892,12 @@ class Proxies(Differential):
         self.run_split(scenario)
 
     def test_kill_log_scan_dirs_and_model_delete(self):
-        def scenario(l, _):
+        """Fixed release defect C79 #35 (rust-agent/DEVIATIONS.md): the
+        release posts {"extra": null} to the agent, which refuses it (both
+        agents: 400 "extra (array of paths) required"); Rust reads the dirs
+        as without extra. Run after the compared agent log, its answer and
+        the agent request it causes pinned per engine."""
+        def scenario(l, extra):
             l.start(WITCHGRID_SHARED_SECRET=SECRET)
             bearer = {"Authorization": f"Bearer {SECRET}"}
             agent = l.fake("agent")
@@ -1917,7 +1922,6 @@ class Proxies(Differential):
                 ("/unmanaged/kill", {"node_id": 7, "pid": 1}),
                 ("/api/scan-dirs", {"node_id": "n1"}),
                 ("/api/scan-dirs", {"node_id": "n1", "extra": ["/a", "/b"]}),
-                ("/api/scan-dirs", {"node_id": "n1", "extra": None}),
                 ("/api/scan-dirs", {"extra": []}), ("/api/scan-dirs", "{}"), ("/api/scan-dirs", ""),
                 ("/api/scan-dirs", "nope"), ("/api/scan-dirs", {"node_id": "ghost"}),
                 ("/api/scan-dirs", {"node_id": "dead"}),
@@ -1934,8 +1938,20 @@ class Proxies(Differential):
                          "/services/log/dead/x"):
                 steps.append(l.call("GET", path))
             steps.append(agent_logs(l, agent))
+            # The agents' own answer to {"extra": null}.
+            required = {"error": "extra (array of paths) required"}
+            agent.set("/scan-dirs", 400, required, method="POST")
+            seen = len(agent.log())
+            steps.append(l.call("POST", "/api/scan-dirs", {"node_id": "n1", "extra": None}, bearer))
+            mark_split(extra, steps, "C79 #35", release={"status": 400, "headers": C79_JSON, "body": required},
+                       rust={"status": 200, "headers": C79_JSON, "body": {"dirs": ["/m"]}})
+            steps.append({"agent": l.normalize(agent.log()[seen:])})
+            mark_split(extra, steps, "C79 #35",
+                       release={"value": {"agent": c79_sent("POST", "/scan-dirs",
+                                                            {"_auth_token": SECRET, "extra": None})}},
+                       rust={"value": {"agent": c79_sent("GET", "/scan-dirs", None)}})
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
 
 class Database(unittest.TestCase):
