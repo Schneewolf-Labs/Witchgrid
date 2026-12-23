@@ -5531,6 +5531,61 @@ MCP_SCHEMA_REFUSED_RELEASE_SPAWNS = [
 ]
 
 
+def assert_explicit_mcp_spawns_probe_the_port_c83(test, extras):
+    """C83 (#26): the agent requests of each MCP_SCHEMA_ACCEPTED spawn
+    (node_id + gpus, no port), cut from RcDifferences.test_diff_28's
+    compared logs. The release asks no agent for a /port_check and sends
+    `port: null`; Rust's pick_port asks the agent it spawns on for its
+    GET /services (the ports already claimed) and one or more POST
+    /port_check, then sends that agent a POST /services whose port is the
+    last one probed. Every other request, and every other member of the POST
+    /services bodies, is the same on both engines."""
+    probe = ("POST", "/port_check")
+    release_all, rust_all = extras["hemlock"]["c83 mcp spawns"], extras["rust"]["c83 mcp spawns"]
+    test.assertEqual((len(release_all), len(rust_all)), (len(MCP_SCHEMA_ACCEPTED),) * 2)
+
+    def same_elsewhere(log):
+        # The log without pick_port's requests (a GET /services right before
+        # the first probe, and the probes), each POST /services port blanked.
+        out = []
+        for i, r in enumerate(log):
+            if (r["method"], r["path"]) == probe:
+                continue
+            if ((r["method"], r["path"]) == ("GET", "/services") and i + 1 < len(log)
+                    and (log[i + 1]["method"], log[i + 1]["path"]) == probe
+                    and probe not in [(q["method"], q["path"]) for q in log[:i]]):
+                test.assertEqual(r["body"], None, r)
+                continue
+            if (r["method"], r["path"]) == ("POST", "/services"):
+                r = dict(r, body=dict(r["body"], port="<split C83 #26>"))
+            out.append(r)
+        return out
+    for case, release, rust in zip(MCP_SCHEMA_ACCEPTED, release_all, rust_all):
+        label = f"C83 #26 {case}"
+        test.assertEqual(sorted(release), sorted(rust), label)
+        spawned = 0
+        for name in sorted(release):
+            test.assertNotIn(probe, [(r["method"], r["path"]) for r in release[name]], f"{label} hemlock {name}")
+            for engine, log in (("hemlock", release[name]), ("rust", rust[name])):
+                for r in log:
+                    if (r["method"], r["path"]) == ("POST", "/services"):
+                        test.assertIn("port", r["body"], f"{label} {engine} {name}")
+            sent = [r["body"]["port"] for r in release[name] if (r["method"], r["path"]) == ("POST", "/services")]
+            test.assertEqual(sent, [None] * len(sent), f"{label} hemlock {name}")
+            ours = [r["body"]["port"] for r in rust[name] if (r["method"], r["path"]) == ("POST", "/services")]
+            probes = [r["body"]["port"] for r in rust[name] if (r["method"], r["path"]) == probe]
+            if ours:
+                test.assertEqual(len(ours), 1, f"{label} rust {name}")
+                test.assertTrue(probes, f"{label} rust {name}")
+                test.assertIs(type(ours[0]), int, f"{label} rust {name}")
+                test.assertEqual(ours[0], probes[-1], f"{label} rust {name}")
+            else:
+                test.assertEqual(probes, [], f"{label} rust {name}")
+            test.assertEqual(same_elsewhere(release[name]), same_elsewhere(rust[name]), f"{label} {name}")
+            spawned += len(ours)
+        test.assertEqual(spawned, 1, label)
+
+
 DELETE = object()
 
 
@@ -5807,11 +5862,21 @@ class RcDifferences(Differential):
                     "kv_type": "f16", "default_port": 18200, "model_alias": "m7"}})
                 set_stored_profile(l, name, default_port=port)
             steps = []
+            # C83 #26: the agent requests of each MCP_SCHEMA_ACCEPTED spawn
+            # (explicit, no port) are cut from the compared logs and checked
+            # by assert_explicit_mcp_spawns_probe_the_port_c83.
+            cuts, extra["c83 mcp spawns"] = [], []
             for index, (tool, arguments) in enumerate(MCP_THROWS + MCP_SCHEMA_ACCEPTED):
+                seen = {f.name: len(f.log()) for f in (a, b, c)}
                 step = tool_call(l, index, tool, arguments)
                 step["case"] = [tool, arguments]
                 steps.append(step)
-            steps.append(agent_logs(l, a, b, c))
+                if index >= len(MCP_THROWS):
+                    logs = {f.name: f.log() for f in (a, b, c)}
+                    cuts.append({name: (seen[name], len(log)) for name, log in logs.items()})
+                    extra["c83 mcp spawns"].append(
+                        {name: l.normalize(log[seen[name]:]) for name, log in logs.items()})
+            steps.append(agent_logs_without(l, (a, b, c), cuts))
             # C76, asserted per engine below: after the logs, since the
             # release's tools may reach agents before they throw.
             refused = []
@@ -5832,6 +5897,7 @@ class RcDifferences(Differential):
             return steps
         # The thrown texts are this test's subject: error text kept.
         transcripts, extras = self.run_both(scenario, compare_error_text=True)
+        assert_explicit_mcp_spawns_probe_the_port_c83(self, extras)
         # Fixed release defect (C67, issue #47; rust-cp/PARITY.md "Fixed
         # release defects"): the release throws on wait_s "soon" (a tool
         # error naming the throw) after it has created and started the run;
