@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use crate::App;
-use crate::config::WITCHGRID_VERSION;
+use crate::config::VERSION;
 use crate::hjson::{self, HValue};
 use crate::hrt;
 use crate::http::{Reply, Req};
@@ -190,7 +190,7 @@ pub fn dispatch(msg: &HValue) -> Result<Step, String> {
                         "serverInfo",
                         obj(vec![
                             ("name", text("witchgrid-cp")),
-                            ("version", text(WITCHGRID_VERSION)),
+                            ("version", text(VERSION)),
                         ]),
                     ),
                 ]),
@@ -416,7 +416,11 @@ mod tests {
     fn initialize_negotiates_like_the_release() {
         assert_eq!(
             answer(r#"{"id":"x","method":"initialize"}"#),
-            r#"{"jsonrpc":"2.0","id":"x","result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"witchgrid-cp","version":"0.9.7"}}}"#
+            concat!(
+                r#"{"jsonrpc":"2.0","id":"x","result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"witchgrid-cp","version":""#,
+                env!("CARGO_PKG_VERSION"),
+                r#""}}}"#
+            )
         );
         assert!(
             answer(r#"{"id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#)

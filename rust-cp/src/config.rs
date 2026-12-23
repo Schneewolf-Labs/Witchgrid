@@ -4,9 +4,30 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-/// Wire version reported by `/healthz`. The Rust CP targets the v0.9.7
-/// contract, so it reports the version whose behavior it reproduces.
-pub const WITCHGRID_VERSION: &str = "0.9.7";
+/// The crate's real version (C30 reversed, issue #72): the one source for
+/// every version this CP reports (`/healthz`, `/api/config`, MCP
+/// `serverInfo`, `witchgrid_build_info`, the startup log, `--version`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What `/ui/nodes` compares each node's `agent_version` with for its
+/// "version drift" badge: the v0.9.7 release string, deliberately not this
+/// CP's `VERSION` (Oxana's call, 2026-12-23; a redesign is a follow-up to #72).
+/// v0.9.7 compares with its own `WITCHGRID_VERSION` (`cp/dashboard.hml`
+/// render_nodes). Fleets are mixed during the swap: with `VERSION` here
+/// every v0.9.7 agent would get a false drift badge, and the
+/// `fleet_interop.py` contract (drift badges == Rust agents, on both CPs)
+/// would break. So the badge keeps the release's behavior.
+pub const DRIFT_REFERENCE_VERSION: &str = "0.9.7";
+
+/// `--version` output: `witchgrid-rust-cp <VERSION>`, newline-terminated.
+pub fn version_line() -> String {
+    format!("{} {VERSION}\n", env!("CARGO_PKG_NAME"))
+}
+
+/// Whether argv asks for `--version` (exactly one argument, `--version`).
+pub fn wants_version<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> bool {
+    args.len() == 2 && args[1].as_ref() == "--version"
+}
 
 pub const DB_NAME: &str = "witchgrid.db";
 /// v0.9.7 `curl_auth_cfg_path`: the 0600 curl config (`header =

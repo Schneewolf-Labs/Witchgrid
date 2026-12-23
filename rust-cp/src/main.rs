@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
-use witchgrid_rust_cp::config::{self, Config, WITCHGRID_VERSION};
+use witchgrid_rust_cp::config::{self, Config, VERSION};
 use witchgrid_rust_cp::{App, backup, db, serve};
 
 fn log_auth(config: &Config) {
@@ -68,7 +68,7 @@ async fn run(config: Config) -> Result<(), String> {
     }
     let connection = db::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     println!("[cp] sqlite ready: {}", path.display());
-    println!("[cp] witchgrid control plane {WITCHGRID_VERSION} (rust)");
+    println!("[cp] witchgrid control plane {VERSION} (rust)");
     log_auth(&config);
 
     let bind = format!("{}:{}", config.host, config.port);
@@ -94,6 +94,11 @@ async fn run(config: Config) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().collect();
+    if config::wants_version(&args) {
+        print!("{}", config::version_line());
+        return ExitCode::SUCCESS;
+    }
     let config = match Config::from_lookup(|name| std::env::var(name).ok()) {
         Ok(config) => config,
         Err(error) => {

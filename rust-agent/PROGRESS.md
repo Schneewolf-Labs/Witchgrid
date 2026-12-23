@@ -4,6 +4,12 @@ The full session log (about 4,700 lines) stays in git. [03e3352](https://github.
 
 Newest first, one line per item. Status by feature: [PARITY.md](PARITY.md), [rust-cp/PARITY.md](../rust-cp/PARITY.md). Intentional differences: [DEVIATIONS.md](DEVIATIONS.md).
 
+## 2026-12-23: real version, canonical 401, C62-C64
+
+- Both crates report their own `CARGO_PKG_VERSION` (C30 reversed, issue #72): CP `/healthz`, `/api/config`, MCP `serverInfo`, `witchgrid_build_info`, startup logs, agent `agent_version` `witchgrid-rust-agent/<version>`; `--version` on all three binaries. The `/ui/nodes` drift badge still compares with `0.9.7` (redesign is a follow-up).
+- The agent's 401 status line is `401 Unauthorized` (was `401 OK`, byte-equal to v0.9.7; no v0.9.7 client reads the reason phrase).
+- 3b07c90: `/ui/stats`, `/metrics` and `/ui/nodes` survive missing GPU numbers, non-numeric samples and unparsable stored hardware (C62-C64).
+
 ## 2026-12-23: merlin hardware canary (Rust agent under the production v0.9.7 CP)
 
 - Rust agent on merlin (2× RTX 3090), registered to the v0.9.7 CP, which shows `witchgrid-rust-agent/0.1.0` as active. The kernel is 6.8.0, so the canary exercised the pre-6.9 `kill(-pgid)` fallback, not pidfd.

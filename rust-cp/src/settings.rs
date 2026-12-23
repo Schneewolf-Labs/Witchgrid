@@ -13,7 +13,7 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use crate::App;
-use crate::config::WITCHGRID_VERSION;
+use crate::config::VERSION;
 use crate::db::iso_now;
 use crate::hjson::{self, HValue};
 use crate::http::{Reply, Req};
@@ -113,7 +113,7 @@ pub fn get_config(app: &Arc<App>) -> HResult<Reply> {
     }
     let auth = &app.config.auth;
     let cfg = HValue::Obj(vec![
-        ("version".into(), HValue::Str(WITCHGRID_VERSION.into())),
+        ("version".into(), HValue::Str(VERSION.into())),
         ("host".into(), HValue::Str(app.config.host.clone())),
         ("port".into(), HValue::Int(i64::from(app.config.port))),
         (

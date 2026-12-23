@@ -37,7 +37,7 @@ use std::sync::Arc;
 use rusqlite::types::Value as Sql;
 
 use crate::App;
-use crate::config::WITCHGRID_VERSION;
+use crate::config::VERSION;
 use crate::hjson::{self, HValue};
 use crate::hrt::{self, Item};
 use crate::http::Reply;
@@ -268,7 +268,7 @@ pub fn render(nodes: &[NodeRow], stale_seconds: i64) -> Result<String, String> {
         block(
             "witchgrid_build_info",
             "Witchgrid version, value always 1",
-            &format!("witchgrid_build_info{{version=\"{WITCHGRID_VERSION}\"}} 1\n"),
+            &format!("witchgrid_build_info{{version=\"{VERSION}\"}} 1\n"),
         ),
         block(
             "witchgrid_up",
@@ -345,6 +345,13 @@ pub fn handle(app: &Arc<App>) -> HResult<Reply> {
 
 #[cfg(test)]
 mod tests {
+    /// The build_info sample: this crate's version (C30 reversed, #72).
+    const BUILD_INFO: &str = concat!(
+        "witchgrid_build_info{version=\"",
+        env!("CARGO_PKG_VERSION"),
+        "\"} 1"
+    );
+
     use super::*;
 
     fn node(id: &str, hardware: &str, auto: Option<bool>, age: i64) -> NodeRow {
@@ -363,17 +370,15 @@ mod tests {
     #[test]
     fn empty_fleet_keeps_every_help_and_type_block() {
         let text = render(&[], 90).unwrap();
-        assert!(text.starts_with(
+        assert!(text.starts_with(concat!(
             "# HELP witchgrid_build_info Witchgrid version, value always 1\n\
-             # TYPE witchgrid_build_info gauge\nwitchgrid_build_info{version=\"0.9.7\"} 1\n"
-        ));
+             # TYPE witchgrid_build_info gauge\nwitchgrid_build_info{version=\"",
+            env!("CARGO_PKG_VERSION"),
+            "\"} 1\n"
+        )));
         assert_eq!(
             series(&text),
-            [
-                "witchgrid_build_info{version=\"0.9.7\"} 1",
-                "witchgrid_up 1",
-                "witchgrid_nodes_total 0"
-            ]
+            [BUILD_INFO, "witchgrid_up 1", "witchgrid_nodes_total 0"]
         );
         assert_eq!(text.matches("# TYPE ").count(), 15);
         assert!(
@@ -549,7 +554,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "witchgrid_build_info{version=\"0.9.7\"} 1",
+                BUILD_INFO,
                 "witchgrid_up 1",
                 "witchgrid_nodes_total 2",
                 "witchgrid_node_up{node=\"bad\"} 1",

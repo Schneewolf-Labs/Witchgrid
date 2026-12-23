@@ -33,7 +33,7 @@
 //! for a missing value and a minimal card for a node whose report still
 //! cannot be drawn. Present, well-formed values render as in the release.
 
-use crate::config::WITCHGRID_VERSION;
+use crate::config::DRIFT_REFERENCE_VERSION;
 use crate::hjson::{HValue, concat_float};
 use crate::hrt::{self, Item};
 use crate::http::Reply;
@@ -632,13 +632,13 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
         )
     } else {
         let line = format!("<span class=\"id\">agent {}</span>", esc(Some(av)));
-        let drift = if is(Some(av), WITCHGRID_VERSION) {
+        let drift = if is(Some(av), DRIFT_REFERENCE_VERSION) {
             String::new()
         } else {
             format!(
                 "<span class=\"badge badge-state-draining\" title=\"agent {} ≠ control plane {} — version drift\">drift: agent {}</span>",
                 esc(Some(av)),
-                esc_str(WITCHGRID_VERSION),
+                esc_str(DRIFT_REFERENCE_VERSION),
                 esc(Some(av))
             )
         };
@@ -2038,7 +2038,7 @@ mod tests {
             state: HValue::Str("active".into()),
             runtime: HValue::Null,
             auto_restart: None,
-            agent_version: HValue::Str(WITCHGRID_VERSION.into()),
+            agent_version: HValue::Str(DRIFT_REFERENCE_VERSION.into()),
         }
     }
 

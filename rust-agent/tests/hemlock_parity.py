@@ -38,6 +38,21 @@ SHA256 = "9dfa5605407435f3734aa9a4f634225ed0ee732cf8aa12edd849e23679a0aafb"
 RUST = Path(os.environ.get("WITCHGRID_RUST_AGENT_BIN") or CRATE / "target/debug/witchgrid-rust-agent")
 if not RUST.is_absolute():
     raise SystemExit(f"WITCHGRID_RUST_AGENT_BIN must be an absolute path, got {RUST}")
+
+
+def crate_version(manifest):
+    """[package] version of a Cargo.toml (Python 3.10: no tomllib)."""
+    package = re.search(r"^\[package\]\n(.*?)(?=^\[|\Z)", Path(manifest).read_text(), re.M | re.S)
+    return re.search(r'^version = "([^"]+)"$', package.group(1), re.M).group(1)
+
+
+# The registration's agent_version by engine (C30 reversed, issue #72): the
+# release reports its version.hml, the Rust agent its own crate version.
+AGENT_VERSIONS = {"hemlock": "0.9.7",
+                  "rust": "witchgrid-rust-agent/" + crate_version(CRATE / "Cargo.toml")}
+# The 401 reason phrase by engine: the release's status_text falls back to
+# "OK"; the Rust agent writes the canonical phrase.
+UNAUTHORIZED_REASONS = {"hemlock": "OK", "rust": "Unauthorized"}
 FINGERPRINT_CORPUS = Path(__file__).with_name("fingerprint_corpus.json")
 FINGERPRINT_PROJECTION = Path(__file__).with_name("fingerprint_projection.json")
 FINGERPRINT_KEY_CASES = Path(__file__).with_name("fingerprint_key_cases.json")
@@ -2395,7 +2410,7 @@ def assert_json_wire(test, engine, method, raw, status, expected, *, what):
     application header, Content-Length consistent with the body sent, and
     the parsed body equal to `expected` including the error text (the text
     is what tells a route miss from a handler's own 404 here). Not compared:
-    reason phrase (v0.9.7 says "401 OK"), Date/Connection, key order."""
+    reason phrase (v0.9.7 says "401 OK", Rust "401 Unauthorized"), Date/Connection, key order."""
     head = method == "HEAD"
     actual = parse_response(raw, head_request=head, what=what)
     headers = [("Content-Type", "application/json")]
@@ -3375,7 +3390,7 @@ class SettingsHandoffRelease(unittest.TestCase):
         self.assertEqual(rows, [("true" if enabled else "false",)])
 
     def wait_registration(self, lab, engine, since, *, heartbeat_value=None):
-        version = "0.9.7" if engine == "hemlock" else "witchgrid-rust-agent/0.1.0"
+        version = AGENT_VERSIONS[engine]
         url = f"http://127.0.0.1:{lab.agent_port}"
 
         def first_matching():
@@ -3436,7 +3451,7 @@ class BootRegistrationRelease(unittest.TestCase):
         expected = {
             "node_id": NODE, "hostname": hostname,
             "agent_url": f"http://127.0.0.1:{lab.agent_port}",
-            "agent_version": "0.9.7" if engine == "hemlock" else "witchgrid-rust-agent/0.1.0",
+            "agent_version": AGENT_VERSIONS[engine],
             "auto_restart": restart, "local_services": [public],
         }
         # Both engines measure the catalog and engine runtime before registering.
@@ -3577,7 +3592,7 @@ class HeartbeatRegistrationRelease(unittest.TestCase):
                 }
                 expected = {
                     "node_id": NODE, "hostname": "unknown", "agent_url": f"http://127.0.0.1:{lab.agent_port}",
-                    "agent_version": "0.9.7" if engine == "hemlock" else "witchgrid-rust-agent/0.1.0",
+                    "agent_version": AGENT_VERSIONS[engine],
                     "auto_restart": True, "local_services": [public],
                 }
                 # Both engines measure the catalog and engine runtime before registering.
@@ -9624,10 +9639,13 @@ class HttpEnvelopeRelease(unittest.TestCase):
                     raw = raw_http(lab.agent_port, raw_request(
                         method, target, [JSON_CT, ("Content-Length", len(body))], body), timeout=6)
                     # Status code, Content-Type, the challenge and the exact
-                    # body; not the reason phrase (the release's status_text
-                    # falls back to "401 OK") or Connection.
+                    # body semantically, then the reason phrase per engine
+                    # (the release's status_text falls back to "401 OK"; Rust
+                    # writes "401 Unauthorized"); not Connection.
                     assert_json_wire(self, engine, method, raw, 401, b'{"error":"unauthorized"}',
                                      what=f"{engine} {method} {target}")
+                    self.assertEqual(parse_response(raw).reason, UNAUTHORIZED_REASONS[engine],
+                                     f"{engine} {method} {target}")
                     if engine == "rust":
                         # Kept: RFC 9110 requires an origin server with a clock to send Date.
                         self.assertRegex(parse_response(raw).header("Date"),

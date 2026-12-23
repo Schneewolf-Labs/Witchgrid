@@ -19,6 +19,13 @@ use witchgrid_rust_cp::{App, Tuning, backup, db, registry};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// The build_info sample: this crate's version (C30 reversed, #72).
+const BUILD_INFO: &str = concat!(
+    "witchgrid_build_info{version=\"",
+    env!("CARGO_PKG_VERSION"),
+    "\"} 1"
+);
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -266,7 +273,10 @@ async fn health_unknown_routes_and_out_of_slice_routes() {
     let r = get(cp.port, "/healthz").await;
     assert_eq!(
         (r.status, r.json()),
-        (200, json!({"status": "ok", "version": "0.9.7"}))
+        (
+            200,
+            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})
+        )
     );
     assert_eq!(r.headers["content-type"], "application/json");
     assert_eq!(r.headers["connection"], "close");
@@ -2361,7 +2371,7 @@ async fn settings_seed_update_config_and_trusted_authors() {
     assert!(!r.body.contains("topsecret"));
     assert_eq!(
         r.json(),
-        json!({"version": "0.9.7", "host": "127.0.0.1", "port": 0, "auth_enabled": true,
+        json!({"version": env!("CARGO_PKG_VERSION"), "host": "127.0.0.1", "port": 0, "auth_enabled": true,
                "auth_protect_read": false, "auth_protect_inference": true,
                "stale_node_seconds": 90, "hf_trusted_authors": " Other , ,x",
                "settings": {"db_backup_dir": "{\"a\":[1,2.5]}", "db_backup_interval_min": "null",
@@ -2846,7 +2856,7 @@ async fn metrics_render_the_registry_with_release_numbers_and_escaped_labels() {
     assert_eq!(
         series,
         [
-            "witchgrid_build_info{version=\"0.9.7\"} 1",
+            BUILD_INFO,
             "witchgrid_up 1",
             "witchgrid_nodes_total 3",
             "witchgrid_node_up{node=\"gpu\"} 1",
@@ -2922,7 +2932,7 @@ async fn metrics_skip_malformed_gpu_entries_for_their_node_only() {
     assert_eq!(
         series,
         [
-            "witchgrid_build_info{version=\"0.9.7\"} 1",
+            BUILD_INFO,
             "witchgrid_up 1",
             "witchgrid_nodes_total 3",
             "witchgrid_node_up{node=\"good\"} 1",
@@ -3902,7 +3912,11 @@ async fn mcp_framing_auth_and_read_tools_match_their_routes() {
     .await;
     assert_eq!(
         r.body,
-        r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"witchgrid-cp","version":"0.9.7"}}}"#
+        concat!(
+            r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"witchgrid-cp","version":""#,
+            env!("CARGO_PKG_VERSION"),
+            r#""}}}"#
+        )
     );
     let r = mcp(
         cp.port,
@@ -4752,7 +4766,7 @@ async fn metrics_omit_non_numeric_samples() {
     assert_eq!(
         series,
         [
-            "witchgrid_build_info{version=\"0.9.7\"} 1",
+            BUILD_INFO,
             "witchgrid_up 1",
             "witchgrid_nodes_total 2",
             "witchgrid_node_up{node=\"good\"} 1",

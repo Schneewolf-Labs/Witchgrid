@@ -278,10 +278,16 @@ async fn exact_dispatch(req: Request, next: middleware::Next) -> impl IntoRespon
     ([(header::CONNECTION, "close")], response)
 }
 
-const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().collect();
+    if witchgrid_rust_agent::wants_version(&args) {
+        print!(
+            "{}",
+            witchgrid_rust_agent::version_line(env!("CARGO_PKG_NAME"))
+        );
+        return Ok(());
+    }
     run_agent(registration::Registration::new).await
 }
 
@@ -321,7 +327,10 @@ fn ensure_dir(what: &str, path: &std::path::Path) {
 async fn run_agent(
     registration: impl FnOnce(&config::Config, &str) -> Result<registration::Registration>,
 ) -> Result<()> {
-    eprintln!("[agent] witchgrid agent {VERSION}");
+    eprintln!(
+        "[agent] witchgrid agent {}",
+        witchgrid_rust_agent::agent_version()
+    );
     let config = config::Config::from_env().inspect_err(|error| {
         if let config::ConfigError::Missing(name) = error {
             eprintln!("[agent] missing required env var: {name}");

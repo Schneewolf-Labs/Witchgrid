@@ -556,7 +556,30 @@ class Chrome:
 # pattern; semantic_dom.py): the lab root, the run's ports by name, SQLite
 # timestamps, "<n>s ago" ages and displayed clock times. Nothing else.
 def masks(l):
-    return sdom.lab_masks(l.root, l.names) + list(sdom.TIME_MASKS)
+    return sdom.lab_masks(l.root, l.names) + list(sdom.TIME_MASKS) + [cp_version_mask(l)]
+
+
+# Where the dashboard shows the CP's own version (C30 reversed, issue #72):
+# #wg-version ("v" + /healthz version), #wg-footer-info ("witchgrid v" +
+# /api/config version) and the settings page's cfg.version cell.
+CP_VERSION_SLOTS = ("wg-version", "wg-footer-info")
+
+
+# A dotted version token in those slots, after "v" or a space ("v0.1.0",
+# "witchgrid v0.9.7"), not a piece of an address such as 127.0.0.1 (whose
+# pieces touch a dot or a digit).
+VERSION_TOKEN = re.compile(r"(?<![\d.])\d+\.\d+\.\d+(?:[-+][\w.]+)?(?![\w.])")
+
+
+def cp_version_mask(l):
+    """In exactly those three slots, each version shown is asserted to be
+    that engine's own (cp_parity Lab.own_version: "0.9.7" on the release,
+    the rust-cp crate version on Rust) and only then masked; text elsewhere
+    (an agent's 0.9.7 label, ...) is untouched."""
+    return sdom.Mask("cp-version", VERSION_TOKEN,
+                     lambda m: l.own_version(m.group(0), "the dashboard's version slots"),
+                     lambda tag, attrs: attrs.get("id") in CP_VERSION_SLOTS
+                     or attrs.get("x-text") == "cfg.version || '—'")
 
 
 def mask_text(l, text):

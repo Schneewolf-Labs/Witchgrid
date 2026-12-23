@@ -62,6 +62,24 @@ SECRET = "s3cret-parity"
 TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
 
 
+def crate_version(manifest):
+    """[package] version of a Cargo.toml (Python 3.10: no tomllib)."""
+    package = re.search(r"^\[package\]\n(.*?)(?=^\[|\Z)", Path(manifest).read_text(), re.M | re.S)
+    return re.search(r'^version = "([^"]+)"$', package.group(1), re.M).group(1)
+
+
+# The version each CP must report as its own (C30 reversed, issue #72):
+# /healthz and /api/config `version`, MCP serverInfo.version and
+# witchgrid_build_info. At receipt, Lab.own_version first asserts the
+# reported value is that engine's own (v0.9.7: "0.9.7"; Rust: the crate
+# version from rust-cp/Cargo.toml), and only then masks it to
+# CP_VERSION_MASK for the semantic comparison.
+RELEASE_VERSION = "0.9.7"
+RUST_CP_VERSION = crate_version(CRATE / "Cargo.toml")
+CP_VERSION_MASK = "<cp version>"
+BUILD_INFO = re.compile(r'witchgrid_build_info\{version="([^"]*)"\}')
+
+
 def _load_semantic_http():
     """rust-agent/tests/semantic_http.py by its path (the suite runs under
     `python3 -I`, which keeps the script directory off sys.path); one module
@@ -364,6 +382,7 @@ class Lab:
         self.proc = None
         self.log = None
         self.names = {}
+        self.version = RELEASE_VERSION if engine == "hemlock" else RUST_CP_VERSION
         for name in ("home", "data", "cwd"):
             (root / name).mkdir(mode=0o700, exist_ok=True)
         if engine == "hemlock":
@@ -436,7 +455,10 @@ class Lab:
         if isinstance(value, Step):
             return value.remap(self.normalize)
         if isinstance(value, dict):
-            return {k: self.normalize(v) for k, v in value.items()}
+            out = {k: self.normalize(v) for k, v in value.items()}
+            if self.is_version_report(value):
+                out["version"] = self.own_version(value["version"], "a version report")
+            return out
         if isinstance(value, list):
             return [self.normalize(v) for v in value]
         if isinstance(value, bool):
@@ -449,12 +471,37 @@ class Lab:
             if TIMESTAMP.match(value):
                 return "<ts>"
             value = value.replace(str(self.root), "<root>")
+            value = self.mask_build_info(value)
             if value.startswith("agent unreachable: "):
                 return "agent unreachable: <transport error>"
             for port, name in self.names.items():
                 value = value.replace(f":{port}", f":<port:{name}>")
             return value
         return value
+
+    def own_version(self, reported, where):
+        """Assert `reported` is this engine's own real version (RELEASE_VERSION
+        on hemlock, RUST_CP_VERSION on rust), then return the common mask."""
+        if type(reported) is not str or reported != self.version:
+            raise AssertionError(f"{self.engine} CP reports version {reported!r} in {where}; "
+                                 f"its own version is {self.version!r}")
+        return CP_VERSION_MASK
+
+    @staticmethod
+    def is_version_report(value):
+        """Whether `value` has the shape of one of the CP's own version
+        reports (by its other members, whatever the version says): a
+        /healthz body, an /api/config body or an MCP serverInfo."""
+        return "version" in value and (
+            set(value) == {"status", "version"} and value.get("status") == "ok"
+            or "auth_enabled" in value and "stale_node_seconds" in value
+            or set(value) == {"name", "version"} and value.get("name") == "witchgrid-cp")
+
+    def mask_build_info(self, text):
+        """`text` with each witchgrid_build_info version asserted to be this
+        engine's own (own_version) and then masked."""
+        return BUILD_INFO.sub(lambda m: f'witchgrid_build_info{{version="'
+                              f'{self.own_version(m.group(1), "witchgrid_build_info")}"}}', text)
 
     def call(self, method, path, body=None, headers=None, *, timeout=20):
         """A Step, normalized by `normalize` at receipt."""
@@ -4468,7 +4515,9 @@ class Metrics(Differential):
 
         def scrape(l, headers=None):
             status, _, response_headers, data = request(l.port, "GET", "/metrics", headers=headers)
-            text = data.decode()
+            # Each CP's own build_info version, asserted then masked (C30
+            # reversed), as Lab.normalize does for l.call.
+            text = l.mask_build_info(data.decode())
             return status, response_headers, text
 
         def scenario(l, extra):
@@ -5324,6 +5373,12 @@ def mcp_step(l, body, headers=None, *, timeout=150):
     for port, name in l.names.items():
         shown = re.sub(rf"\b{port}\b", f"<port:{name}>", shown)
     step = make_step("POST /mcp " + shown[:300], status, response_headers, data, norm=None, reason=reason)
+    result = step["body"].get("result") if step.parsed and isinstance(step["body"], dict) else None
+    info = result.get("serverInfo") if isinstance(result, dict) else None
+    if isinstance(info, dict) and l.is_version_report(info):
+        # Each CP's own version (C30 reversed), asserted then masked: the
+        # only envelope member masked.
+        info["version"] = l.own_version(info["version"], "MCP serverInfo")
     block = tool_block(step)
     if block is not None:
         try:

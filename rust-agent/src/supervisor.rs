@@ -385,7 +385,13 @@ impl Supervisor {
         })
     }
 
-    /// Member proxies bind the agent's own (loopback) host.
+    /// Shared-LoRA member proxies bind the same address as the agent API:
+    /// `WITCHGRID_AGENT_HOST` (default `0.0.0.0`, as v0.9.7's member ports
+    /// always bind), not loopback; each member port serves at most 256
+    /// connections at once (`lora_proxy::MAX_CONNECTIONS`, C11/C49). Only
+    /// the internal shared llama-server stays on loopback. Boot calls this
+    /// with the configured host; the `127.0.0.1` from `new` only remains in
+    /// supervisors that never boot (unit tests).
     pub fn set_proxy_host(&mut self, host: IpAddr) {
         self.proxy_host = host;
     }
@@ -424,7 +430,7 @@ impl Supervisor {
         // v0.9.7; an empty catalog is a real observation of no models.
         Ok(json!({
             "node_id": self.node,
-            "agent_version": concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
+            "agent_version": witchgrid_rust_agent::agent_version(),
             "auto_restart": self.db.auto_restart()?,
             "local_services": self.declarations()["services"].take(),
             "models": self.catalog.models(),

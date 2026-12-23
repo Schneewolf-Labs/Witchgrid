@@ -1942,6 +1942,17 @@ fn concurrent_creates_on_one_port_one_wins_the_other_409() {
     assert_eq!(lab.agent().managed.len(), 1);
 }
 
+/// C30 reversed (issue #72): the registration reports this crate's version.
+#[test]
+fn registration_reports_the_crate_version() {
+    let mut lab = Lab::new();
+    let registration = lab.agent().registration().unwrap();
+    assert_eq!(
+        registration["agent_version"],
+        format!("witchgrid-rust-agent/{}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
 /// v0.9.7's heartbeat runs independently of a spawn. A start holds the
 /// request gate but not the supervisor during its 2 s readiness wait
 /// (`crate::REQUESTS`), so a heartbeat built meanwhile completes at once,

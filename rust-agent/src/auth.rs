@@ -80,19 +80,16 @@ impl Auth {
     }
 }
 
+/// The 401 answer. hyper writes the canonical status line `401 Unauthorized`;
+/// v0.9.7's `status_text` has no 401 entry and writes `401 OK`. No v0.9.7
+/// client reads the reason phrase (the CP and the peer pulls read the code).
 pub fn unauthorized() -> Response {
-    let mut response = (
+    (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, r#"Bearer realm="witchgrid""#)],
         Json(json!({"error": "unauthorized"})),
     )
-        .into_response();
-    // v0.9.7 `status_text` has no 401 entry and falls back to "OK". Clients
-    // read the code; the line stays byte-equal for anything that logs it.
-    response
-        .extensions_mut()
-        .insert(hyper::ext::ReasonPhrase::from_static(b"OK"));
-    response
+        .into_response()
 }
 
 pub async fn check(State(auth): State<Auth>, req: Request, next: Next) -> Response {
@@ -118,6 +115,24 @@ mod tests {
             builder = builder.header("authorization", value);
         }
         builder.body(body.into()).unwrap()
+    }
+
+    #[test]
+    fn unauthorized_uses_the_canonical_reason_phrase() {
+        let response = unauthorized();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.status().canonical_reason(), Some("Unauthorized"));
+        // No override: hyper writes the canonical phrase, not v0.9.7's "OK".
+        assert!(
+            response
+                .extensions()
+                .get::<hyper::ext::ReasonPhrase>()
+                .is_none()
+        );
+        assert_eq!(
+            response.headers()[header::WWW_AUTHENTICATE],
+            r#"Bearer realm="witchgrid""#
+        );
     }
 
     #[tokio::test]

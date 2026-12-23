@@ -15,7 +15,7 @@ use rusqlite::{Connection, params_from_iter};
 use serde_json::{Map, Value, json};
 
 use crate::App;
-use crate::config::WITCHGRID_VERSION;
+use crate::config::VERSION;
 use crate::db::iso_now;
 use crate::http::{Reply, Req};
 use crate::hval::{self, HResult, Internal, bind, bind_opt, concat, concat_opt, opt, req as field};
@@ -26,7 +26,7 @@ const MAX_LOCAL_SERVICES_PER_NODE: usize = 256;
 const DEFAULT_STARTUP_TIMEOUT_S: i64 = 60;
 
 pub fn health() -> Reply {
-    Reply::value(200, &json!({"status": "ok", "version": WITCHGRID_VERSION}))
+    Reply::value(200, &json!({"status": "ok", "version": VERSION}))
 }
 
 /// `extract_host`: strip scheme, path and port from an agent URL.
