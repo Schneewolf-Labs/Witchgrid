@@ -1001,6 +1001,16 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
             format!("no agent advertises profile: {profile_name}"),
         )));
     };
+    // C82 (#25): an unknown stored default_device is refused, not run as
+    // "gpu"; a 503 like the other auto-spawn refusals (the client's request
+    // is fine, the profile is not).
+    if let Some(reason) = placement::stored_device_error(None, &profile_h.to_serde(), profile_name)?
+    {
+        return Ok(Err(error_reply(
+            503,
+            format!("auto-spawn declined: {reason}"),
+        )));
+    }
     let device = resolve_device(None, &profile_h.to_serde())?;
     apply_device(&mut profile_h, &device)?;
     let profile = profile_h.to_serde();

@@ -1610,6 +1610,25 @@ class Spawn(Differential):
     def spawn_all(self, l, bodies, headers):
         return [l.call("POST", "/services", body, headers) for body in bodies]
 
+    def spawn_all_split(self, l, extra, steps, bodies, headers, splits, fakes=(), captured=()):
+        """spawn_all onto `steps`, marking each body found in `splits`
+        (C82_*: body, defect, release step, Rust step) with mark_split. The
+        agent requests of each body in `captured` go to
+        extra["c82 agent"][<body as JSON>] instead of the agent log step
+        (agent_logs_without)."""
+        for body in bodies:
+            seen = {f.name: len(f.log()) for f in fakes}
+            steps.append(l.call("POST", "/services", body, headers))
+            if body in captured:
+                logs = {f.name: f.log() for f in fakes}
+                extra.setdefault("c82 agent", {})[json.dumps(body, sort_keys=True)] = {
+                    name: l.normalize(log[seen[name]:]) for name, log in logs.items()}
+                extra.setdefault("c82 cuts", []).append(
+                    {name: (seen[name], len(log)) for name, log in logs.items()})
+            for split_body, defect, release, rust in splits:
+                if body == split_body:
+                    mark_split(extra, steps, defect, release=release, rust=rust)
+
     def test_validation_catalog_capacity_and_ports(self):
         bodies = [
             "nope", "", "[1]", "null", {}, {"profile": None}, {"profile": "ghost"}, {"profile": 5},
@@ -1634,7 +1653,8 @@ class Spawn(Differential):
 
         def scenario(l, extra):
             steps, fakes, headers = build_fleet(l, secret=SECRET)
-            steps += self.spawn_all(l, bodies, headers)
+            # C82 #23 (`huge`), #25 (explicit CPU node): pinned per engine.
+            self.spawn_all_split(l, extra, steps, bodies, headers, C82_VALIDATION)
             steps.append(agent_logs(l, *fakes))
             # C78 #24: `bare` (a catalog row with only alias/path/size_mb).
             seen = {f.name: len(f.log()) for f in fakes}
@@ -1662,17 +1682,22 @@ class Spawn(Differential):
             {"profile": "pinned-dead"},
         ]
 
-        def scenario(l, _):
+        def scenario(l, extra):
             steps, fakes, headers = build_fleet(l)
-            steps += self.spawn_all(l, bodies[:-1], headers)
+            # C82 #25 (C82_PINS): replies pinned per engine; the agent
+            # requests of `devweird` and forced-CPU `pinned` are captured and
+            # checked by assert_pins_and_devices_reach_the_agent_c82.
+            self.spawn_all_split(l, extra, steps, bodies[:-1], headers, C82_PINS, fakes=fakes,
+                                 captured=C82_PINS_CAPTURED)
             # A pinned node that is live but whose agent is down: 502.
             l.execute("update nodes set last_seen_at = datetime('now') where node_id = 'dead'")
             steps += self.spawn_all(l, bodies[-1:], headers)
             l.execute("update nodes set state = 'draining' where node_id = 'gpu2'")
             steps += self.spawn_all(l, [{"profile": "pinned"}, {"profile": "chat"}], headers)
-            steps.append(agent_logs(l, *fakes))
+            steps.append(agent_logs_without(l, fakes, extra.get("c82 cuts", [])))
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_split(scenario)
+        assert_pins_and_devices_reach_the_agent_c82(self, extras)
 
     def test_path_local_and_shared_placement(self):
         bodies = [
@@ -1691,14 +1716,15 @@ class Spawn(Differential):
             {"profile": "shared-a", "model": "/other.gguf"},
         ]
 
-        def scenario(l, _):
+        def scenario(l, extra):
             steps, fakes, headers = build_fleet(l)
             steps += self.spawn_all(l, [dict(b, model=str(l.root / "models/tiny.gguf"))
                                         for b in ({"profile": "chat"}, {"profile": "noalias"})], headers)
-            steps += self.spawn_all(l, bodies, headers)
+            # C82 #25: shared-* profiles have no gpu_layers (C82_SHARED).
+            self.spawn_all_split(l, extra, steps, bodies, headers, C82_SHARED)
             steps.append(agent_logs(l, *fakes))
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
     def test_agent_replies_are_tagged_or_passed_through(self):
         """Object replies are tagged and non-2xx replies passed through, as
@@ -1767,6 +1793,85 @@ C78_SPAWN_REPLIES = [
 ]
 
 
+def c82_spawned(node, gpus, device, placed_by="cp"):
+    """A tagged spawn reply of build_fleet's fake agents."""
+    return {"status": 200, "headers": C79_JSON,
+            "body": {"id": "svc-new", "state": "starting", "node_id": node, "placed_by": placed_by,
+                     "gpus": gpus, "device": device}}
+
+
+def c82_error(status, error):
+    return {"status": status, "headers": C79_JSON, "body": {"error": error}}
+
+
+# C82 (#23, #25): spawns where Rust fixes the release: (body, defect,
+# release step, Rust step). #25: the reply's `device` follows the `gpus`
+# sent (the release reads intent.gpu_layers alone); a forced `device: cpu`
+# sends `gpus: []`; an unknown stored default_device is a 400. #23: a
+# catalog alias no GPU can hold is a 503, not `400 no model resolved`.
+C82_DEVWEIRD = ("profile devweird has an invalid default_device 'tpu' (expected auto|cpu|gpu); "
+                "fix it with PUT /api/profiles/devweird or pass device in the request")
+C82_VALIDATION = [
+    ({"profile": "chat", "node_id": "cpu", "gpus": []}, "C82 #25",
+     c82_spawned("cpu", [], "gpu"), c82_spawned("cpu", [], "cpu")),
+    ({"profile": "huge"}, "C82 #23",
+     c82_error(400, "no model resolved for huge (request had no model, profile has no model_alias in "
+                    "catalog, and no default_model)"),
+     c82_error(503, "no GPU has enough free VRAM for huge + this model at context 8192")),
+]
+C82_PINS = [
+    ({"profile": "nointent"}, "C82 #25", c82_spawned("gpu1", [0], "cpu"), c82_spawned("gpu1", [0], "gpu")),
+    ({"profile": "devweird"}, "C82 #25", c82_spawned("gpu1", [0], "gpu"), c82_error(400, C82_DEVWEIRD)),
+    ({"profile": "pinned", "device": "cpu"}, "C82 #25",
+     c82_spawned("gpu2", [0], "cpu", "pin"), c82_spawned("gpu2", [], "cpu", "pin")),
+]
+C82_PINS_CAPTURED = [{"profile": "devweird"}, {"profile": "pinned", "device": "cpu"}]
+C82_SHARED = [
+    (body, "C82 #25", c82_spawned("gpu1", gpus, "cpu", placed_by), c82_spawned("gpu1", gpus, "gpu", placed_by))
+    for body, gpus, placed_by in (
+        ({"profile": "shared-a"}, [0], "cp"), ({"profile": "shared-b"}, [0], "cp"),
+        ({"profile": "shared-big"}, [0], "cp"), ({"profile": "shared-other"}, [0], "cp"),
+        ({"profile": "shared-pinned"}, [1], "pin"), ({"profile": "shared-a", "model": "/models/m7.gguf"}, [0], "cp"))
+]
+
+
+def agent_logs_without(l, fakes, cuts):
+    """agent_logs, leaving out the requests of each `cuts` entry ({fake name:
+    (start, end)} indices into its log, from Spawn.spawn_all_split)."""
+    out = {}
+    for f in fakes:
+        log = f.log()
+        drop = set()
+        for cut in cuts:
+            drop.update(range(*cut[f.name]))
+        out[f.name] = l.normalize([r for i, r in enumerate(log) if i not in drop])
+    return {"agent_requests": out}
+
+
+def assert_pins_and_devices_reach_the_agent_c82(test, extras):
+    """C82 (#25): the agent requests of Spawn.test_pins_and_devices' captured
+    spawns. `devweird` (stored default_device "tpu"): the release spawns it
+    on gpu1 (`a`) as a GPU profile (gpu_layers 99, gpus [0]); Rust asks no
+    agent anything. Forced-CPU `pinned`: both engines send gpu2 (`b`) one
+    POST /services with gpu_layers 0; the release sends the pinned
+    gpus [0], Rust gpus [] and nothing else differs."""
+    release, rust = extras["hemlock"]["c82 agent"], extras["rust"]["c82 agent"]
+    weird, pinned = (json.dumps(b, sort_keys=True) for b in C82_PINS_CAPTURED)
+    test.assertEqual(rust[weird], {"a": [], "b": [], "c": []})
+    test.assertEqual((release[weird]["b"], release[weird]["c"]), ([], []))
+    spawns = [r["body"] for r in release[weird]["a"] if (r["method"], r["path"]) == ("POST", "/services")]
+    test.assertEqual([(s["profile_name"], s["gpus"], s["profile"]["intent"]["gpu_layers"]) for s in spawns],
+                     [("devweird", [0], 99)])
+    for engine, gpus in (("hemlock", [0]), ("rust", [])):
+        got = (release if engine == "hemlock" else rust)[pinned]
+        test.assertEqual((got["a"], got["c"]), ([], []), engine)
+        test.assertEqual([(r["method"], r["path"]) for r in got["b"]], [("POST", "/services")], engine)
+        body = got["b"][0]["body"]
+        test.assertEqual((body["profile_name"], body["gpus"], body["profile"]["intent"]["gpu_layers"],
+                          body["port"], body["tensor_split"]), ("pinned", gpus, 0, 19000, None), engine)
+    test.assertEqual(dict(release[pinned]["b"][0]["body"], gpus=[]), rust[pinned]["b"][0]["body"])
+
+
 def assert_bare_spawns_reach_the_agent_c78(test, extras):
     """C78 (#24): only Rust asks gpu1's agent (`a`) to spawn `bare`, once per
     C78_BARE_SPAWNS entry, after its usual port probing; no other agent is
@@ -1810,7 +1915,16 @@ class Preview(Differential):
         def scenario(l, extra):
             steps, fakes, headers = build_fleet(l)
             steps.append(l.call("PUT", "/api/profile-aliases", {"alias_name": "lily", "target_profile": "chat"}))
-            steps += [l.call("POST", "/api/placement_preview", body) for body in bodies]
+            for body in bodies:
+                steps.append(l.call("POST", "/api/placement_preview", body))
+                if body == {"profile_name": "devweird"}:
+                    # C82 #25: the release previews a stored default_device
+                    # "tpu" as a GPU placement; Rust refuses it as spawn does.
+                    mark_split(extra, steps, "C82 #25", release={
+                        "status": 200, "headers": C79_JSON,
+                        "body": {"cpu_only": False, "est_mb": 6600, "free_mb_on_picked_gpus": 20000,
+                                 "gpu_indices": [0], "model_path": "/models/m7.gguf", "node_id": "gpu1",
+                                 "ok": True}}, rust=c82_error(400, C82_DEVWEIRD))
             for body, rust_body in bare_previews:
                 steps.append(l.call("POST", "/api/placement_preview", body))
                 mark_split(extra, steps, "C78 #24", release=C78_INTERNAL,

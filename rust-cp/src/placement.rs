@@ -3,8 +3,8 @@
 //! `pick_placement_via_alias`, `pick_placement`, `gpu_free_mb`,
 //! `shared_join_cost_mb`, `find_shared_join`, `local_decl_on_node`,
 //! `pick_placement_local`, `extract_port`, `port_free_on_agent`,
-//! `pick_port`, `resolve_device`, `is_valid_device`, `apply_device`,
-//! `device_label`).
+//! `pick_port`, `resolve_device`, `is_valid_device`, `apply_device`;
+//! `device_label` is replaced by [`device_for_gpus`], C82).
 //!
 //! The profile forwarded to the agent is kept as an ordered
 //! [`HValue`] (stored member order, `intent.gpu_layers` rewritten in
@@ -818,14 +818,56 @@ pub(crate) fn apply_device(profile: &mut HValue, device: &Value) -> HResult<()> 
     Ok(())
 }
 
-/// `device_label(profile)`.
-fn device_label(profile: &Value) -> HResult<&'static str> {
-    let layers = gpu_layers(profile)?.unwrap_or_else(|| json!(0));
-    Ok(if same(&layers, &json!(0)) {
-        "cpu"
-    } else {
-        "gpu"
-    })
+/// C82 (#25): the spawn reply's `device`, from the `gpus` the CP sent the
+/// agent: a non-empty list (or, as Hemlock's `.length` reads it, a
+/// non-empty string) is `"gpu"`, anything else `"cpu"`. v0.9.7 reads
+/// `intent.gpu_layers` alone (`device_label`), so the reply could say
+/// `"cpu"` with GPUs sent or `"gpu"` with none.
+fn device_for_gpus(gpus: Option<&Value>) -> &'static str {
+    match gpus {
+        Some(Value::Array(items)) if !items.is_empty() => "gpu",
+        Some(Value::String(text)) if !text.is_empty() => "gpu",
+        _ => "cpu",
+    }
+}
+
+/// C82 (#25): with no device in the request, a stored `default_device`
+/// that is not `auto`, `cpu` or `gpu` (nor unset: absent, `""`, `null`)
+/// is refused with the reason, naming the bad value. v0.9.7 acts on it as
+/// `"gpu"` (`apply_device` forces `gpu_layers: 99`).
+pub(crate) fn stored_device_error(
+    req_device: Option<&Value>,
+    profile: &Value,
+    profile_name: &str,
+) -> HResult<Option<String>> {
+    if !blank(req_device) {
+        return Ok(None);
+    }
+    let Some(stored) = opt(profile, "default_device")? else {
+        return Ok(None);
+    };
+    if stored.is_null() || blank(Some(stored)) || is_valid_device(stored) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "profile {profile_name} has an invalid default_device '{}' (expected auto|cpu|gpu); \
+         fix it with PUT /api/profiles/{profile_name} or pass device in the request",
+        concat(stored)
+    )))
+}
+
+/// C82 (#23): whether the alias is in the catalog of a node placement can
+/// use (agent URL, `active`, heartbeat within the window): the rows
+/// `pick_placement_via_alias` walks.
+fn alias_on_live_node(app: &App, alias: &Value) -> HResult<bool> {
+    let found = rows(
+        &app.db(),
+        "select 1 as one from node_models m join nodes n on n.node_id = m.node_id \
+         where m.alias = ? and n.agent_url is not null and n.state = 'active' \
+         and n.last_seen_at > datetime('now', ?) limit 1",
+        vec![bind(alias)?, stale_window(app)],
+    )?;
+    Ok(!found.is_empty())
 }
 
 fn invalid_device(device: &Value) -> Reply {
@@ -839,16 +881,19 @@ fn error_reply(status: u16, message: String) -> Reply {
     Reply::value(status, &json!({"error": message}))
 }
 
-// ── POST /services ────────────────────────────────────────────────────
-
-/// Hemlock `.length` of a value the release indexes as a list or string.
-fn length(value: &Value) -> Result<usize, String> {
-    match value {
-        Value::Array(items) => Ok(items.len()),
-        Value::String(text) => Ok(text.chars().count()),
-        _ => Err("length of a non-list".into()),
-    }
+/// The 503 for a spawn whose model resolved but that no GPU can hold.
+fn no_vram_reply(profile_name: &Value, profile: &Value) -> HResult<Reply> {
+    Ok(error_reply(
+        503,
+        format!(
+            "no GPU has enough free VRAM for {} + this model at context {}",
+            concat(profile_name),
+            concat(field(profile, "context")?)
+        ),
+    ))
 }
+
+// ── POST /services ────────────────────────────────────────────────────
 
 pub async fn spawn(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     spawn_reporting_port(app, req, &mut None).await
@@ -886,6 +931,11 @@ pub(crate) async fn spawn_reporting_port(
         && !is_valid_device(d)
     {
         return Ok(invalid_device(d));
+    }
+    if let Some(reason) =
+        stored_device_error(req_device, &profile_h.to_serde(), &concat(&profile_name))?
+    {
+        return Ok(error_reply(400, reason));
     }
     let device = resolve_device(req_device, &profile_h.to_serde())?;
     apply_device(&mut profile_h, &device)?;
@@ -975,6 +1025,14 @@ pub(crate) async fn spawn_reporting_port(
             {
                 return Ok(error_reply(503, reason));
             }
+            // C82 (#23): the alias resolves on a live node but nothing
+            // fits; v0.9.7 calls that `400 no model resolved`.
+            if pick.is_none()
+                && opt(&profile, "default_model")?.is_none()
+                && alias_on_live_node(app, alias)?
+            {
+                return Ok(no_vram_reply(&profile_name, &profile)?);
+            }
         }
         if pick.is_none() {
             if resolved_model.is_none() {
@@ -996,14 +1054,7 @@ pub(crate) async fn spawn_reporting_port(
             }
         }
         let Some(pick) = pick else {
-            return Ok(error_reply(
-                503,
-                format!(
-                    "no GPU has enough free VRAM for {} + this model at context {}",
-                    concat(&profile_name),
-                    concat(field(&profile, "context")?)
-                ),
-            ));
+            return Ok(no_vram_reply(&profile_name, &profile)?);
         };
         node_id = Some(pick.node_id.clone());
         gpus = Some(pick.gpu_indices.clone());
@@ -1043,6 +1094,12 @@ pub(crate) async fn spawn_reporting_port(
         }
     }
 
+    // C82 (#25): a forced `device: cpu` runs on no GPU, also when the pin
+    // or the request names GPUs (v0.9.7 sends those, with `gpu_layers: 0`).
+    if device.as_str() == Some("cpu") {
+        gpus = Some(json!([]));
+        tensor_split = None;
+    }
     let node = node_id.clone().unwrap_or(Value::Null);
     let Some(agent_url) = lookup_agent(&app.db(), &bind(&node)?)? else {
         return Ok(error_reply(
@@ -1091,13 +1148,8 @@ pub(crate) async fn spawn_reporting_port(
         body.set("placed_by", HValue::Str(placed_by.into()))?;
         let gpus_out = gpus.clone().unwrap_or_else(|| json!([]));
         body.set("gpus", HValue::from_serde(&gpus_out))?;
-        let mut device = device_label(&profile).map_err(|Internal(e)| e)?;
-        if binary == Some("local") {
-            device = match &gpus {
-                Some(g) if length(g)? > 0 => "gpu",
-                _ => "cpu",
-            };
-        }
+        // C82 (#25): `device` agrees with the `gpus` sent, for every binary.
+        let device = device_for_gpus(Some(&gpus_out));
         body.set("device", HValue::Str(device.into()))?;
         Ok(body.stringify())
     })();
@@ -1178,6 +1230,12 @@ pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         && !is_valid_device(d)
     {
         return Ok(invalid_device(d));
+    }
+    // C82 (#25): preview refuses what spawn refuses.
+    if let Some(reason) =
+        stored_device_error(req_device, &profile_h.to_serde(), &concat(&profile_name))?
+    {
+        return Ok(error_reply(400, reason));
     }
     let device = resolve_device(req_device, &profile_h.to_serde())?;
     apply_device(&mut profile_h, &device)?;
@@ -1373,12 +1431,53 @@ mod tests {
             bare.stringify(),
             r#"{"binary":"x","intent":{"gpu_layers":99}}"#
         );
-        assert_eq!(device_label(&bare.to_serde()).unwrap(), "gpu");
         assert_eq!(
             resolve_device(Some(&json!("")), &json!({"default_device": "cpu"})).unwrap(),
             json!("cpu")
         );
         assert_eq!(resolve_device(None, &json!({})).unwrap(), json!("auto"));
+    }
+
+    #[test]
+    fn spawn_device_follows_the_gpus_sent_c82() {
+        // The reply's device is the gpus the CP sent, not intent.gpu_layers.
+        assert_eq!(device_for_gpus(Some(&json!([0]))), "gpu");
+        assert_eq!(device_for_gpus(Some(&json!([0, 1]))), "gpu");
+        assert_eq!(device_for_gpus(Some(&json!([]))), "cpu");
+        assert_eq!(device_for_gpus(Some(&json!("0"))), "gpu");
+        assert_eq!(device_for_gpus(Some(&json!(""))), "cpu");
+        assert_eq!(device_for_gpus(Some(&Value::Null)), "cpu");
+        assert_eq!(device_for_gpus(None), "cpu");
+    }
+
+    #[test]
+    fn unknown_stored_default_device_is_refused_c82() {
+        let err = |req: Option<&Value>, profile: Value| {
+            stored_device_error(req, &profile, "chat").unwrap()
+        };
+        let tpu = json!({"default_device": "tpu"});
+        assert_eq!(
+            err(None, tpu.clone()).as_deref(),
+            Some(
+                "profile chat has an invalid default_device 'tpu' (expected auto|cpu|gpu); fix \
+                 it with PUT /api/profiles/chat or pass device in the request"
+            )
+        );
+        assert!(err(Some(&json!("")), tpu.clone()).is_some());
+        assert!(err(None, json!({"default_device": 5})).is_some());
+        // A request device overrides the stored one.
+        assert_eq!(err(Some(&json!("gpu")), tpu), None);
+        // Unset and valid stored values are accepted.
+        for ok in [
+            json!({}),
+            json!({"default_device": null}),
+            json!({"default_device": ""}),
+            json!({"default_device": "auto"}),
+            json!({"default_device": "cpu"}),
+            json!({"default_device": "gpu"}),
+        ] {
+            assert_eq!(err(None, ok.clone()), None, "{ok}");
+        }
     }
 
     #[test]

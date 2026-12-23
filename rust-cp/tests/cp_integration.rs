@@ -6577,7 +6577,14 @@ async fn spawn_and_preview_place_catalog_rows_without_ingredients_c78() {
             .contains("has no usable size_mb")
     );
     let r = post(cp.port, "/services", &json!({"profile": "heavy-gpu"})).await;
-    assert_eq!(r.status, 400, "{}", r.body); // no fit, no default_model: as for any row
+    // No fit: the 503 of any catalog row no GPU can hold (C82 #23).
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            503,
+            json!({"error": "no GPU has enough free VRAM for heavy-gpu + this model at context 8192"})
+        )
+    );
     assert_eq!(agent.count("POST", "/services"), spawns);
 
     // Auto-spawn of an unsizable GPU profile: a 503 that says why.
@@ -6591,6 +6598,197 @@ async fn spawn_and_preview_place_catalog_rows_without_ingredients_c78() {
         r.body
     );
     assert_eq!(agent.count("POST", "/services"), spawns);
+}
+
+#[tokio::test]
+async fn spawn_capacity_errors_and_device_follow_what_is_sent_c82() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = ingredientless_fleet(&cp).await;
+    let cpu_agent = Fake::start().await;
+    cpu_agent.set("GET /services", 200, "[]");
+    cpu_agent.set("/port_check", 200, r#"{"available":true}"#);
+    cpu_agent.set("POST /services", 201, r#"{"id":"svc-cpu","port":18080}"#);
+    register(&cp, "cpu", &cpu_agent.url()).await;
+    let base = json!({"binary": "llama-server", "context": 8192, "kv_type": "q8_0",
+                      "default_port": 18080, "model_alias": "bare"});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        p.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        p
+    };
+    for (name, profile) in [
+        ("nolayers", with(json!({}))),
+        (
+            "pinned",
+            with(json!({"intent": {"gpu_layers": 99}, "pin": {"node_id": "box", "gpus": [0]}})),
+        ),
+        (
+            "weird",
+            with(json!({"intent": {"gpu_layers": 99}, "default_device": "tpu"})),
+        ),
+        (
+            "pinned-weird",
+            with(json!({"default_device": "tpu",
+                                     "pin": {"node_id": "box", "gpus": [0]}})),
+        ),
+        ("absent", with(json!({"model_alias": "nowhere"}))),
+        (
+            "offline",
+            with(json!({"model_alias": "gone", "intent": {"gpu_layers": 99}})),
+        ),
+    ] {
+        create_profile(&cp, name, profile).await;
+    }
+    let spawn = |body: Value| async move { post(cp.port, "/services", &body).await };
+    let last_sent = |fake: &Fake| -> Value {
+        serde_json::from_str(&fake.seen("/services").last().unwrap().1).unwrap()
+    };
+
+    // #23: a resolved alias nothing can hold is a 503; an unresolvable
+    // model is still a 400.
+    let r = spawn(json!({"profile": "heavy-gpu"})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            503,
+            json!({"error": "no GPU has enough free VRAM for heavy-gpu + this model at context 8192"})
+        )
+    );
+    let r = spawn(json!({"profile": "absent"})).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("no model resolved for absent (request had no model"),
+        "{}",
+        r.body
+    );
+    // An alias only in a stale node's catalog is not placeable: still 400,
+    // the release's wording (the CP has no live node to resolve it on).
+    let old = Fake::start().await;
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": "old", "hostname": "old", "agent_url": old.url(),
+                "models": [{"alias": "gone", "path": "/models/gone.gguf", "size_mb": 10}]}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    exec(
+        &cp,
+        "update nodes set last_seen_at = datetime('now', '-1 hour') where node_id = 'old'",
+    );
+    let r = spawn(json!({"profile": "offline"})).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+
+    // #25: the reply's device and gpus are what the agent was sent.
+    let spawns = agent.count("POST", "/services");
+    let r = spawn(json!({"profile": "nolayers"})).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let v = r.json();
+    assert_eq!(
+        (v["gpus"].clone(), v["device"].clone()),
+        (json!([0]), json!("gpu"))
+    );
+    assert_eq!(last_sent(&agent)["gpus"], json!([0]));
+
+    // Forced CPU on a pinned profile: the pinned node, no GPUs sent.
+    let r = spawn(json!({"profile": "pinned", "device": "cpu"})).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let v = r.json();
+    assert_eq!(
+        (
+            v["node_id"].clone(),
+            v["placed_by"].clone(),
+            v["gpus"].clone(),
+            v["device"].clone()
+        ),
+        (json!("box"), json!("pin"), json!([]), json!("cpu"))
+    );
+    let sent = last_sent(&agent);
+    assert_eq!(
+        (
+            sent["gpus"].clone(),
+            sent["profile"]["intent"]["gpu_layers"].clone()
+        ),
+        (json!([]), json!(0))
+    );
+    // Forced CPU with explicit GPUs and a tensor split: neither is sent.
+    let r = spawn(
+        json!({"profile": "bare-gpu", "device": "cpu", "node_id": "box",
+                         "gpus": [0], "tensor_split": [1]}),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        (r.json()["gpus"].clone(), r.json()["device"].clone()),
+        (json!([]), json!("cpu"))
+    );
+    let sent = last_sent(&agent);
+    assert_eq!(
+        (sent["gpus"].clone(), sent["tensor_split"].clone()),
+        (json!([]), Value::Null)
+    );
+    assert_eq!(agent.count("POST", "/services"), spawns + 3);
+
+    // A GPU profile on an explicit CPU node: no GPUs sent, so "cpu".
+    let r = spawn(json!({"profile": "bare-gpu", "node_id": "cpu", "gpus": [],
+                         "model": "/models/bare.gguf"}))
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let v = r.json();
+    assert_eq!(
+        (v["node_id"].clone(), v["gpus"].clone(), v["device"].clone()),
+        (json!("cpu"), json!([]), json!("cpu"))
+    );
+    assert_eq!(last_sent(&cpu_agent)["gpus"], json!([]));
+
+    // An unknown stored default_device is refused, naming it; nothing is sent.
+    let spawns = agent.count("POST", "/services");
+    for name in ["weird", "pinned-weird"] {
+        let r = spawn(json!({"profile": name})).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (
+                400,
+                json!({"error": format!(
+                    "profile {name} has an invalid default_device 'tpu' (expected auto|cpu|gpu); \
+                     fix it with PUT /api/profiles/{name} or pass device in the request")})
+            )
+        );
+        let r = post(
+            cp.port,
+            "/api/placement_preview",
+            &json!({"profile_name": name}),
+        )
+        .await;
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert!(
+            r.body.contains("invalid default_device 'tpu'"),
+            "{}",
+            r.body
+        );
+        let r = call(cp.port, "POST", &format!("/v1/llama/{name}/x"), &[], "{}").await;
+        assert_eq!(r.status, 503, "{}", r.body);
+        assert!(
+            r.json()["error"].as_str().unwrap().starts_with(&format!(
+                "auto-spawn declined: profile {name} has an invalid default_device 'tpu'"
+            )),
+            "{}",
+            r.body
+        );
+    }
+    assert_eq!(agent.count("POST", "/services"), spawns);
+    // A request device overrides it.
+    let r = spawn(json!({"profile": "weird", "device": "gpu"})).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        (r.json()["gpus"].clone(), r.json()["device"].clone()),
+        (json!([0]), json!("gpu"))
+    );
 }
 
 #[tokio::test]
