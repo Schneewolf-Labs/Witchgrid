@@ -1031,7 +1031,7 @@ pub(crate) async fn spawn_reporting_port(
                 && opt(&profile, "default_model")?.is_none()
                 && alias_on_live_node(app, alias)?
             {
-                return Ok(no_vram_reply(&profile_name, &profile)?);
+                return no_vram_reply(&profile_name, &profile);
             }
         }
         if pick.is_none() {
@@ -1054,7 +1054,7 @@ pub(crate) async fn spawn_reporting_port(
             }
         }
         let Some(pick) = pick else {
-            return Ok(no_vram_reply(&profile_name, &profile)?);
+            return no_vram_reply(&profile_name, &profile);
         };
         node_id = Some(pick.node_id.clone());
         gpus = Some(pick.gpu_indices.clone());
