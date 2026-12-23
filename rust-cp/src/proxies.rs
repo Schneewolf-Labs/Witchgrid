@@ -6,7 +6,9 @@
 //!
 //! Each looks up the node's agent URL (404 when unknown or URL-less),
 //! forwards one request and passes the agent's status and body through;
-//! a transport failure is `502 agent unreachable: …`. Node ids and the
+//! a transport failure is `502 agent unreachable: …`. The reply keeps the
+//! agent's own `Content-Type` (fixed release defects C80, #22 #34: see
+//! [`relay`]). Node ids and the
 //! log's service id come from the path without its query (C79, #21); a
 //! query is forwarded to the agent as v0.9.7 forwards it.
 
@@ -32,9 +34,74 @@ fn unreachable(error: &str) -> Reply {
 
 fn passthrough(result: Result<client::Response, String>) -> Reply {
     match result {
-        Ok(response) => Reply::json(response.status, response.body),
+        Ok(response) => relay(response),
         Err(error) => unreachable(&error),
     }
+}
+
+/// An agent reply passed through by the CP: the agent's status and body
+/// with [`relayed_content_type`]. Every CP route that answers with an
+/// agent's body uses this; replies the CP builds itself keep their own
+/// `application/json`.
+pub fn relay(response: client::Response) -> Reply {
+    let content_type = relayed_content_type(response.content_type.as_deref(), &response.body);
+    let reply = Reply::json(response.status, response.body);
+    match content_type {
+        Some(content_type) => reply.header("content-type", content_type),
+        None => reply,
+    }
+}
+
+/// The `Content-Type` of a passed-through agent reply (fixed release
+/// defects C80, #22 #34). v0.9.7 labels every pass-through
+/// `application/json`, plain text included (#22), and the service-log
+/// proxy `text/plain`, a JSON 404 included (#34).
+///
+/// - An empty body has none (as every CP reply).
+/// - The agent's own type is relayed when it is JSON (`application/json`,
+///   `application/*+json`) or `text/plain`, parameters kept.
+/// - Otherwise (none sent, or a type a browser could run as active content
+///   on the CP's origin, the dashboard's, such as `text/html`; C75 review)
+///   it is sniffed from the body: JSON is `application/json`, anything else
+///   `text/plain; charset=utf-8`.
+pub fn relayed_content_type(declared: Option<&str>, body: &str) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    if let Some(declared) = declared.filter(|value| relayable(value)) {
+        return Some(declared.to_owned());
+    }
+    Some(
+        if serde_json::from_str::<Value>(body).is_ok() {
+            "application/json"
+        } else {
+            "text/plain; charset=utf-8"
+        }
+        .to_owned(),
+    )
+}
+
+/// A declared agent type the CP relays as it is: a JSON or plain-text
+/// media type, in visible ASCII (a valid header value).
+fn relayable(value: &str) -> bool {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+    {
+        return false;
+    }
+    let essence = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    essence == "text/plain"
+        || essence == "application/json"
+        || essence
+            .strip_prefix("application/")
+            .is_some_and(|sub| sub.ends_with("+json") && sub.len() > "+json".len())
 }
 
 fn no_agent(label: &str, node: &str) -> Reply {
@@ -183,7 +250,7 @@ async fn node_auto_restart(app: &Arc<App>, req: &Req, node_id: &str) -> HResult<
                     (i64::from(on), node_id),
                 )?;
             }
-            Ok(Reply::json(response.status, response.body))
+            Ok(relay(response))
         }
         Err(error) => Ok(unreachable(&error)),
     }
@@ -248,7 +315,10 @@ pub async fn kill_unmanaged(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     ))
 }
 
-/// `GET /services/log/{node}/{id}`: the agent's log text, as text/plain.
+/// `GET /services/log/{node}/{id}`: the agent's log, relayed with the
+/// agent's own content type (text/plain for a log, JSON for its 404 or
+/// other errors; fixed release defect C80, #34: v0.9.7 labels every answer
+/// `text/plain`).
 pub async fn service_log(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let rest = req.route_path().get("/services/log/".len()..).unwrap_or("");
     let Some((node_id, id)) = rest.split_once('/').filter(|(node, _)| !node.is_empty()) else {
@@ -267,8 +337,7 @@ pub async fn service_log(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         )
         .await
         {
-            Ok(response) => Reply::json(response.status, response.body)
-                .header("content-type", "text/plain; charset=utf-8"),
+            Ok(response) => relay(response),
             Err(error) => unreachable(&error),
         },
     )
@@ -421,5 +490,100 @@ mod tests {
                 reply.body
             );
         }
+    }
+
+    #[test]
+    fn agent_content_types_are_relayed_or_sniffed_c80() {
+        let plain = "text/plain; charset=utf-8";
+        for (declared, body, want) in [
+            // The agent's own JSON or plain-text type, parameters kept.
+            (Some("text/plain"), "log line\n", Some("text/plain")),
+            (Some("text/plain; charset=utf-8"), "x", Some(plain)),
+            (
+                Some("TEXT/Plain ; charset=latin1"),
+                "x",
+                Some("TEXT/Plain ; charset=latin1"),
+            ),
+            (
+                Some("application/json"),
+                r#"{"error":"no such service"}"#,
+                Some("application/json"),
+            ),
+            (
+                Some("application/json; charset=utf-8"),
+                "[]",
+                Some("application/json; charset=utf-8"),
+            ),
+            (
+                Some("application/problem+json"),
+                "{}",
+                Some("application/problem+json"),
+            ),
+            // A declared type is the agent's word, even over the body's look.
+            (Some("application/json"), "busy", Some("application/json")),
+            (Some("text/plain"), r#"{"a":1}"#, Some("text/plain")),
+            // None sent: sniffed.
+            (None, r#"{"ok":true}"#, Some("application/json")),
+            (None, " [1, 2] ", Some("application/json")),
+            (None, "5", Some("application/json")),
+            (None, "not json", Some(plain)),
+            (None, r#"{"cut":"#, Some(plain)),
+            // Active or unknown types are never relayed: sniffed instead.
+            (Some("text/html"), "<script>x</script>", Some(plain)),
+            (Some("text/html"), r#"{"a":1}"#, Some("application/json")),
+            (Some("image/svg+xml"), "<svg/>", Some(plain)),
+            (Some("application/xml"), "<a/>", Some(plain)),
+            (Some("application/+json"), "x", Some(plain)),
+            (Some("text/plainx"), "x", Some(plain)),
+            (Some(""), "x", Some(plain)),
+            (Some("text/plain\u{1}"), "x", Some(plain)),
+            (Some("text/plain; charset=é"), "x", Some(plain)),
+            // An empty body has no type, declared or not.
+            (Some("application/json"), "", None),
+            (None, "", None),
+        ] {
+            assert_eq!(
+                relayed_content_type(declared, body).as_deref(),
+                want,
+                "{declared:?} {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relay_keeps_the_agent_status_body_and_type_c80() {
+        let relayed = |status: u16, body: &str, declared: Option<&str>| {
+            let reply = relay(client::Response {
+                status,
+                body: body.into(),
+                content_type: declared.map(str::to_owned),
+            });
+            (reply.status, reply.body, reply.headers)
+        };
+        let typed = |value: &str| vec![("content-type".to_owned(), value.to_owned())];
+        assert_eq!(
+            relayed(200, "a\nb\n", Some("text/plain; charset=utf-8")),
+            (200, "a\nb\n".into(), typed("text/plain; charset=utf-8"))
+        );
+        assert_eq!(
+            relayed(
+                404,
+                r#"{"error":"no such service: x"}"#,
+                Some("application/json")
+            ),
+            (
+                404,
+                r#"{"error":"no such service: x"}"#.into(),
+                typed("application/json")
+            )
+        );
+        assert_eq!(
+            relayed(500, "boom", None),
+            (500, "boom".into(), typed("text/plain; charset=utf-8"))
+        );
+        assert_eq!(
+            relayed(204, "", Some("application/json")),
+            (204, String::new(), vec![])
+        );
     }
 }

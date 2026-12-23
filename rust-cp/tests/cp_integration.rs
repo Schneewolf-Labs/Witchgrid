@@ -229,11 +229,12 @@ impl Fake {
                     .content_types
                     .get(&path)
                     .map_or("application/json", String::as_str);
-                Response::builder()
-                    .status(status)
-                    .header("content-type", content_type)
-                    .body(Body::from(body))
-                    .unwrap()
+                // An empty type (set_typed) sends no Content-Type at all.
+                let mut response = Response::builder().status(status);
+                if !content_type.is_empty() {
+                    response = response.header("content-type", content_type);
+                }
+                response.body(Body::from(body)).unwrap()
             }
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3671,12 +3672,20 @@ async fn pull_replies_report_acceptance_and_keep_agent_errors_c75() {
             (&json!("t9"), &json!("target"))
         );
         assert!(got.get("agent_reply").is_none());
-        // Non-2xx: the agent's status and body, always with the CP's own
-        // JSON content type (C75 review: an agent must not get text/html
-        // served from the CP's origin).
-        for (content_type, reply) in [
-            ("text/plain; charset=utf-8", "busy"),
-            ("text/html", "<script>x</script>"),
+        // Non-2xx: the agent's status and body with its own type relayed
+        // (C80 #22), but never an agent's text/html served from the CP's
+        // origin (C75 review): that is sniffed, here to text/plain.
+        for (content_type, reply, want) in [
+            (
+                "text/plain; charset=utf-8",
+                "busy",
+                "text/plain; charset=utf-8",
+            ),
+            (
+                "text/html",
+                "<script>x</script>",
+                "text/plain; charset=utf-8",
+            ),
         ] {
             target.set_typed("/models/pull", 409, content_type, reply);
             let r = post(cp.port, path, body).await;
@@ -3686,7 +3695,7 @@ async fn pull_replies_report_acceptance_and_keep_agent_errors_c75() {
                     r.body.as_str(),
                     r.headers["content-type"].as_str()
                 ),
-                (409, reply, "application/json"),
+                (409, reply, want),
                 "{path} {content_type}"
             );
         }
@@ -6996,5 +7005,119 @@ async fn scan_dirs_null_extra_reads_c79() {
             "GET /scan-dirs ",
             r#"POST /scan-dirs {"extra":["/b"]}"#,
         ]
+    );
+}
+
+/// C80 (#34): the service-log proxy relays the agent's own Content-Type.
+/// v0.9.7 labels every answer `text/plain`, a JSON 404 included.
+#[tokio::test]
+async fn log_proxy_relays_the_agent_content_type_c80() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    agent.set_typed(
+        "/services/log/svc-1",
+        200,
+        "text/plain; charset=utf-8",
+        "line 1\nline 2\n",
+    );
+    agent.set_typed("/services/log/bare-text", 200, "", "no type here\n");
+    agent.set_typed("/services/log/bare-json", 200, "", r#"{"lines":[]}"#);
+    agent.set_typed("/services/log/html", 200, "text/html", "<b>log</b>");
+    register(&cp, "n1", &agent.url()).await;
+    let fetched = |id: &str| {
+        let path = format!("/services/log/n1/{id}");
+        async move {
+            let r = get(cp.port, &path).await;
+            let content_type = header(&r, "content-type").map(str::to_owned);
+            (r.status, r.body, content_type)
+        }
+    };
+    let plain = Some("text/plain; charset=utf-8".to_owned());
+    let json = Some("application/json".to_owned());
+    assert_eq!(
+        fetched("svc-1").await,
+        (200, "line 1\nline 2\n".into(), plain.clone())
+    );
+    // The agent's JSON 404 (the fake's unknown route) stays JSON.
+    assert_eq!(
+        fetched("missing").await,
+        (404, r#"{"error":"not found"}"#.into(), json.clone())
+    );
+    // No Content-Type from the agent: sniffed.
+    assert_eq!(
+        fetched("bare-text").await,
+        (200, "no type here\n".into(), plain.clone())
+    );
+    assert_eq!(
+        fetched("bare-json").await,
+        (200, r#"{"lines":[]}"#.into(), json)
+    );
+    // An active type is never served from the CP's origin.
+    assert_eq!(fetched("html").await, (200, "<b>log</b>".into(), plain));
+}
+
+/// C80 (#22): every proxy that passes an agent reply through relays the
+/// agent's own Content-Type (sniffed when it sent none). v0.9.7 labels
+/// them all `application/json`, plain text included. Replies the CP builds
+/// itself stay `application/json`.
+#[tokio::test]
+async fn pass_through_replies_relay_the_agent_content_type_c80() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = ingredientless_fleet(&cp).await;
+    let plain = "text/plain; charset=utf-8";
+    let routes: [(&str, &str, &str); 6] = [
+        ("POST", "/unmanaged/kill", r#"{"pid":7,"node_id":"box"}"#),
+        (
+            "POST",
+            "/models/delete",
+            r#"{"node_id":"box","path":"/m.gguf"}"#,
+        ),
+        ("POST", "/scan-dirs", r#"{"node_id":"box"}"#),
+        ("GET", "/llama_cpp/installed", ""),
+        ("POST", "/services/stop", r#"{"node_id":"box","id":"svc"}"#),
+        (
+            "POST",
+            "/services",
+            r#"{"profile":"bare-cpu","node_id":"box","gpus":[],"port":18090}"#,
+        ),
+    ];
+    let cp_path = |agent_path: &str| match agent_path {
+        "/scan-dirs" => "/api/scan-dirs".to_owned(),
+        "/llama_cpp/installed" => "/api/nodes/box/llama_cpp/installed".to_owned(),
+        other => other.to_owned(),
+    };
+    for (method, agent_path, body) in routes {
+        let path = cp_path(agent_path);
+        // The spawn proxy passes only non-2xx replies through.
+        for (status, declared, reply, want) in [
+            (500, "text/plain", "kaputt", Some("text/plain")),
+            (409, plain, "busy", Some(plain)),
+            (500, "", "no type", Some(plain)),
+            (500, "", r#"{"error":"sniffed"}"#, Some("application/json")),
+            (
+                503,
+                "application/json",
+                r#"{"error":"down"}"#,
+                Some("application/json"),
+            ),
+            (500, "text/html", "<script>x</script>", Some(plain)),
+            (500, "application/json", "", None),
+        ] {
+            // The method route wins over the fixture's; the type is per path.
+            agent.set_typed(agent_path, status, declared, reply);
+            agent.set(&format!("{method} {agent_path}"), status, reply);
+            let r = call(cp.port, method, &path, &[], body).await;
+            assert_eq!(
+                (r.status, r.body.as_str(), header(&r, "content-type")),
+                (status, reply, want),
+                "{method} {path} {declared:?} {reply:?}"
+            );
+        }
+    }
+    // The CP's own replies on those routes keep application/json.
+    let r = post(cp.port, "/api/scan-dirs", &json!({"node_id": "nope"})).await;
+    assert_eq!(
+        (r.status, header(&r, "content-type")),
+        (404, Some("application/json"))
     );
 }

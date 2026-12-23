@@ -1223,7 +1223,7 @@ async fn post_spawn(app: &Arc<App>, agent_url: &str, payload: &HValue) -> Result
             502,
             format!("auto-spawn: agent unreachable: {error}"),
         )),
-        Ok(response) if !rpc::is_2xx(&response) => Err(Reply::json(response.status, response.body)),
+        Ok(response) if !rpc::is_2xx(&response) => Err(crate::proxies::relay(response)),
         Ok(_) => Ok(()),
     }
 }

@@ -838,10 +838,11 @@ pub async fn discover(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 }
 
 /// The CP's answer to the target agent's `/models/pull` reply (C75, #55).
-/// A non-2xx reply keeps the agent's status and body, answered with the
-/// CP's own `application/json` content type as in v0.9.7: the agent's
-/// `Content-Type` is never copied, so an agent cannot get e.g. `text/html`
-/// served from the CP's (the dashboard's) origin. A 2xx reply is the agent
+/// A non-2xx reply keeps the agent's status and body, relayed as every
+/// pass-through ([`crate::proxies::relay`], C80 #22): the agent's JSON or
+/// `text/plain` type, else sniffed (JSON or `text/plain`), never e.g. an
+/// agent's `text/html` served from the CP's (the dashboard's) origin (C75
+/// review; v0.9.7 labels them all `application/json`). A 2xx reply is the agent
 /// accepting the pull, whatever its body: a JSON object is passed through
 /// with `tags` set on it, as v0.9.7 does; any other body (not JSON, a
 /// string, an array, a number, `null`, empty) is wrapped as
@@ -850,7 +851,7 @@ pub async fn discover(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 /// wrapped body, is answered 200.
 pub fn tag_pull_reply(response: crate::client::Response, tags: Vec<(&str, HValue)>) -> Reply {
     if !rpc::is_2xx(&response) {
-        return Reply::json(response.status, response.body);
+        return crate::proxies::relay(response);
     }
     let parsed = hjson::parse_str(&response.body);
     if let Ok(HValue::Obj(fields)) = parsed {
@@ -994,6 +995,7 @@ mod tests {
                 crate::client::Response {
                     status,
                     body: body.into(),
+                    content_type: None,
                 },
                 vec![
                     ("target_node", HValue::Str("t".into())),
@@ -1041,15 +1043,44 @@ mod tests {
                 "{status} {body}"
             );
         }
-        // Non-2xx: the agent's status and body, the CP's content type.
-        for (status, body) in [
-            (409, "busy"),
-            (409, "<script>x</script>"),
-            (500, r#"{"error":"disk full"}"#),
-            (503, "down"),
-            (404, ""),
+        // Non-2xx: the agent's status and body, the type relayed (C80 #22):
+        // here no agent type, so sniffed; an HTML type is never relayed.
+        let typed = |status: u16, body: &str, declared: Option<&str>| {
+            let r = tag_pull_reply(
+                crate::client::Response {
+                    status,
+                    body: body.into(),
+                    content_type: declared.map(str::to_owned),
+                },
+                vec![("target_node", HValue::Str("t".into()))],
+            );
+            let content_type = r
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.clone());
+            (r.status, r.body, content_type)
+        };
+        let plain = Some("text/plain; charset=utf-8".to_owned());
+        let json = Some("application/json".to_owned());
+        for (status, body, declared, want) in [
+            (409, "busy", None, plain.clone()),
+            (409, "<script>x</script>", Some("text/html"), plain.clone()),
+            (500, r#"{"error":"disk full"}"#, None, json.clone()),
+            (
+                503,
+                "down",
+                Some("text/plain"),
+                Some("text/plain".to_owned()),
+            ),
+            (409, "busy", Some("application/json"), json.clone()),
+            (404, "", Some("application/json"), None),
         ] {
-            assert_eq!(shown(reply(status, body)), (status, body.to_owned()));
+            assert_eq!(
+                typed(status, body, declared),
+                (status, body.to_owned(), want),
+                "{status} {body}"
+            );
         }
     }
 

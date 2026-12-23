@@ -310,7 +310,8 @@ class FakeHandler(BaseHTTPRequestHandler):
             payload = payload.encode()
         self.send_response(status)
         if status not in (204, 304):
-            self.send_header("Content-Type", content_type)
+            if content_type is not None:  # None: no Content-Type at all
+                self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -584,6 +585,9 @@ def answer_of(step):
 
 
 C79_JSON = {"content-type": "application/json"}
+# What both agents label a service log (and the Rust CP relays, C80 #34).
+LOG_TYPE = "text/plain; charset=utf-8"
+C80_LOG = {"content-type": LOG_TYPE}
 
 
 def c79_query(error):
@@ -1602,7 +1606,9 @@ class Spawn(Differential):
         rust-cp/PARITY.md): a 2xx reply that is not a JSON object is a 502
         naming the agent's protocol error on Rust; the release calls the
         agent unreachable or tags the value by Hemlock's indexing rules.
-        Those steps are pinned per engine (C78_SPAWN_REPLIES)."""
+        Those steps are pinned per engine (C78_SPAWN_REPLIES). Fixed release
+        defect C80 #22: a text/plain refusal is application/json on the
+        release and keeps its type on Rust (pinned per engine)."""
         def scenario(l, extra):
             steps, (a, b, c), headers = build_fleet(l, secret=SECRET)
             body = {"profile": "chat", "node_id": "gpu2", "gpus": [0]}
@@ -1610,6 +1616,12 @@ class Spawn(Differential):
                                   (409, {"error": "port busy"}), (500, "plain text")):
                 b.set("/services", status, reply, method="POST")
                 steps.append(l.call("POST", "/services", body, headers))
+            # C80 #22: a plain-text refusal keeps its type on Rust; the
+            # release labels it application/json (the agent above said JSON).
+            b.set("/services", 500, "plain text", method="POST", content_type=LOG_TYPE)
+            steps.append(l.call("POST", "/services", body, headers))
+            mark_split(extra, steps, "C80 #22", release={"status": 500, "headers": C79_JSON, "body": "plain text"},
+                       rust={"status": 500, "headers": C80_LOG, "body": "plain text"})
             for status, reply, release_status, release_body, what in C78_SPAWN_REPLIES:
                 b.set("/services", status, reply, method="POST")
                 steps.append(l.call("POST", "/services", body, headers))
@@ -1914,13 +1926,19 @@ class Proxies(Differential):
         release posts {"extra": null} to the agent, which refuses it (both
         agents: 400 "extra (array of paths) required"); Rust reads the dirs
         as without extra. Run after the compared agent log, its answer and
-        the agent request it causes pinned per engine."""
+        the agent request it causes pinned per engine. Fixed release defects
+        C80 #34 and #22: the log proxy's agent JSON 404s are text/plain on
+        the release, JSON on Rust (C80_LOG_ERRORS), and passed-through
+        plain-text, untyped and HTML replies are application/json on the
+        release, relayed or sniffed on Rust (C80_PASS_THROUGH); pinned per
+        engine."""
         def scenario(l, extra):
             l.start(WITCHGRID_SHARED_SECRET=SECRET)
             bearer = {"Authorization": f"Bearer {SECRET}"}
             agent = l.fake("agent")
             agent.set("/unmanaged/kill", 200, {"killed": True})
-            agent.set("/services/log/svc-1", 200, "line 1\nline 2\n")
+            # Both agents answer a log as text/plain (and errors as JSON).
+            agent.set("/services/log/svc-1", 200, "line 1\nline 2\n", content_type=LOG_TYPE)
             agent.set("/services/log/missing", 404, '{"error":"no such service"}')
             agent.set("/scan-dirs", 200, {"dirs": ["/m"]})
             agent.set("/models/delete", 403, {"error": "outside scan dirs"})
@@ -1955,6 +1973,11 @@ class Proxies(Differential):
                          "/services/log/", "/services/log/ghost/x", "/services/log/nourl/x",
                          "/services/log/dead/x"):
                 steps.append(l.call("GET", path))
+                if path in C80_LOG_ERRORS:
+                    # The agent's JSON 404: the release labels it text/plain.
+                    answer = {"status": 404, "body": C80_LOG_ERRORS[path]}
+                    mark_split(extra, steps, "C80 #34", release=dict(answer, headers=C80_LOG),
+                               rust=dict(answer, headers=C79_JSON))
             steps.append(agent_logs(l, agent))
             # The agents' own answer to {"extra": null}.
             required = {"error": "extra (array of paths) required"}
@@ -1968,8 +1991,39 @@ class Proxies(Differential):
                        release={"value": {"agent": c79_sent("POST", "/scan-dirs",
                                                             {"_auth_token": SECRET, "extra": None})}},
                        rust={"value": {"agent": c79_sent("GET", "/scan-dirs", None)}})
+            # C80 #22: replies the CP passes through keep the agent's type
+            # (sniffed without one, never an active type); the release
+            # labels them all application/json. A JSON body without a type
+            # is application/json on both (compared).
+            for route, path, body, status, reply, content_type, rust_type in C80_PASS_THROUGH:
+                agent.set(route, status, reply, content_type=content_type)
+                steps.append(l.call("POST", path, body, bearer))
+                if rust_type is not None:
+                    answer = {"status": status, "body": reply}
+                    mark_split(extra, steps, "C80 #22", release=dict(answer, headers=C79_JSON),
+                               rust=dict(answer, headers={"content-type": rust_type}))
             return steps
         self.run_split(scenario)
+
+
+# C80 #34: the log proxy's agent 404s (fake routes: `missing`, else the
+# fake's own 404) and their normalized bodies.
+C80_LOG_ERRORS = {
+    "/services/log/n1/missing": {"error": "no such service"},
+    "/services/log/n1/": {"error": "not found"},
+    "/services/log/n1/a/b?tail=5": {"error": "not found"},
+}
+# C80 #22: (agent route, CP path, CP body, agent status, reply, agent
+# Content-Type or None for none, Rust's Content-Type or None when the
+# engines agree and the step is compared).
+C80_PASS_THROUGH = [
+    ("/unmanaged/kill", "/unmanaged/kill", {"node_id": "n1", "pid": 1}, 500, "kaputt", "text/plain",
+     "text/plain"),
+    ("/models/delete", "/models/delete", {"node_id": "n1", "path": "/m/a.gguf"}, 409, "in use", None, LOG_TYPE),
+    ("/models/delete", "/models/delete", {"node_id": "n1", "path": "/m/a.gguf"}, 409, {"error": "in use"}, None,
+     None),
+    ("/scan-dirs", "/api/scan-dirs", {"node_id": "n1"}, 500, "<b>x</b>", "text/html", LOG_TYPE),
+]
 
 
 class Database(unittest.TestCase):
@@ -4226,6 +4280,12 @@ C75_PULL_REPLIES = (
     (200, "5", "application/json"), (200, "null", "application/json"), (200, '"s"', "application/json"),
     (200, "", "application/json"),
 )
+# The Content-Type Rust answers each non-2xx reply above with (C80 #22).
+C80_PULL_TYPES = {
+    (409, "busy", "text/plain; charset=utf-8"): "text/plain; charset=utf-8",
+    (503, "<h1>down</h1>", "text/html"): "text/plain; charset=utf-8",
+    (409, "<script>x</script>", "text/html"): "text/plain; charset=utf-8",
+}
 C75_COMPARED_PULL_REPLIES = (
     (409, "busy", "application/json"), (500, {"error": "disk full"}, "application/json"),
     (201, {"a": 1, "target_node": "x", "alias": "y"}, "application/json"),
@@ -4269,11 +4329,14 @@ def assert_pull_targets_and_replies_c75(test, extras, tags, extra_pulls, disable
         name = f"reply {status} {reply!r} {content_type}"
         theirs, ours = release[name], rust[name]
         if status >= 300:
-            # Same status and body, and on both the CP's own JSON content
-            # type, never the agent's (C75 review: no text/html from an
-            # agent served on the CP's origin).
+            # Same status and body. The release labels it application/json
+            # whatever the agent sent; Rust relays the agent's JSON or
+            # text/plain type and sniffs anything else, so an agent's
+            # text/html is never served on the CP's origin (C75 review;
+            # fixed release defect C80 #22).
             test.assertEqual(theirs["headers"].get("content-type"), "application/json", name)
-            test.assertEqual(ours["headers"].get("content-type"), "application/json", name)
+            test.assertEqual(ours["headers"].get("content-type"), C80_PULL_TYPES[(status, reply, content_type)],
+                             name)
             test.assertEqual((theirs["status"], theirs["body"]), (ours["status"], ours["body"]), name)
             test.assertEqual(ours["status"], status, name)
             continue

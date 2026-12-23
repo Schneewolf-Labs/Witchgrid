@@ -398,7 +398,7 @@ pub async fn stop_service(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     )
     .await
     {
-        Ok(response) => Ok(Reply::json(response.status, response.body)),
+        Ok(response) => Ok(crate::proxies::relay(response)),
         Err(error) => Ok(Reply::value(
             502,
             &json!({"error": format!("agent unreachable: {error}")}),

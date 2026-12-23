@@ -1066,7 +1066,7 @@ pub(crate) async fn spawn_reporting_port(
         Err(error) => return Ok(unreachable(&error)),
     };
     if !rpc::is_2xx(&response) {
-        return Ok(Reply::json(response.status, response.body));
+        return Ok(crate::proxies::relay(response));
     }
     // C78 (#28): only a JSON object is a spawn reply the CP can tag.
     let mut body = match crate::hjson::parse_str(&response.body) {
@@ -1387,6 +1387,7 @@ mod tests {
             let response = crate::client::Response {
                 status,
                 body: body.into(),
+                content_type: None,
             };
             let parsed = crate::hjson::parse_str(body).ok();
             let r = non_object_spawn_reply(
