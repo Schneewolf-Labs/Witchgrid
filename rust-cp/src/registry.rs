@@ -7,6 +7,7 @@
 //! so a payload that fails halfway leaves the same partial state and the
 //! same 500 as the release.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use rusqlite::types::Value as Sql;
@@ -43,31 +44,125 @@ pub fn extract_host(agent_url: &str) -> &str {
     rest
 }
 
-/// `host_is_lan`: hostnames pass; dotted IPv4 literals must be loopback or
-/// RFC 1918. Everything else, including link-local, is refused.
+/// `host_is_lan`: hostnames pass; IP literals must be LAN by [`ip_is_lan`].
+///
+/// Safety deviation (rust-agent/DEVIATIONS.md C52): the release treats
+/// any host with a character outside `[0-9.]` as a hostname, so IPv6
+/// literals (`[2001:4860:4860::8888]`, `::ffff:8.8.8.8`) and the numeric
+/// forms `inet_aton`/`getaddrinfo` accept (`0x08080808`, `010.0.0.1` =
+/// 8.0.0.1, `134744072`) passed and later received the bearer. Here:
+///
+/// - an IPv6 literal (bare, bracketed, optionally with a `%zone`) is
+///   judged by its address;
+/// - a host made only of digits and dots must be four parts, each read the
+///   way `inet_aton` reads it (a leading `0` means octal), and the
+///   resulting address must be LAN;
+/// - any other host `inet_aton` would accept as a number (hex parts, fewer
+///   than four parts) is refused outright;
+/// - anything else is a DNS name and passes, as in the release.
+///   [`crate::client`] checks the address it resolves to before connecting.
 pub fn host_is_lan(host: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    if !host.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return true;
+    if let Some(v6) = ipv6_literal(host) {
+        return ip_is_lan(IpAddr::V6(v6));
     }
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
-        return false;
+    if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        // The release's dotted-quad case, read with inet_aton's radix rules.
+        return host.split('.').count() == 4
+            && inet_aton(host).is_some_and(|v4| ip_is_lan(IpAddr::V4(v4)));
     }
-    let mut octets = [0i64; 4];
-    for (octet, part) in octets.iter_mut().zip(&parts) {
-        match part.parse::<i32>() {
-            Ok(value) => *octet = i64::from(value),
-            Err(_) => return false,
+    // Hex or short numeric forms: never how an agent URL is written.
+    inet_aton(host).is_none()
+}
+
+/// The LAN set shared by registration and the connect-time check:
+/// IPv4 127/8, 10/8, 192.168/16, 172.16/12; IPv6 `::1`, `fc00::/7`,
+/// `fe80::/10`; IPv4-mapped and IPv4-compatible IPv6 judged as their IPv4.
+pub fn ip_is_lan(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if v6 == Ipv6Addr::LOCALHOST {
+                return true;
+            }
+            // `to_ipv4` covers both `::ffff:a.b.c.d` and `::a.b.c.d`.
+            if let Some(v4) = v6.to_ipv4() {
+                return ip_is_lan(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
         }
     }
-    let [a, b, c, d] = octets;
-    if [a, b, c, d].iter().any(|o| !(0..=255).contains(o)) {
-        return false;
+}
+
+/// `host` as an IPv6 literal: bare or in brackets, with an optional
+/// `%zone` suffix.
+fn ipv6_literal(host: &str) -> Option<Ipv6Addr> {
+    let inner = match host.strip_prefix('[') {
+        Some(rest) => rest.strip_suffix(']')?,
+        None => host,
+    };
+    let address = inner.split_once('%').map_or(inner, |(address, _)| address);
+    address.parse().ok()
+}
+
+/// glibc `inet_aton`: one to four `.`-separated parts, each decimal, octal
+/// (leading `0`) or hex (`0x`); the last part fills the remaining bytes.
+pub fn inet_aton(text: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = text.split('.').collect();
+    if parts.len() > 4 {
+        return None;
     }
-    a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b))
+    let mut values = Vec::with_capacity(parts.len());
+    for part in &parts {
+        values.push(inet_aton_part(part)?);
+    }
+    let (last, leading) = values.split_last()?;
+    if leading.iter().any(|v| *v > 0xff) {
+        return None;
+    }
+    let width = 8 * (4 - leading.len() as u32);
+    if width < 32 && *last >> width != 0 {
+        return None;
+    }
+    let mut value = *last;
+    for (i, byte) in leading.iter().enumerate() {
+        value |= byte << (24 - 8 * i as u32);
+    }
+    u32::try_from(value).ok().map(Ipv4Addr::from)
+}
+
+fn inet_aton_part(part: &str) -> Option<u64> {
+    if !part.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let (digits, radix) =
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            (hex, 16)
+        } else if part.len() > 1 && part.starts_with('0') {
+            (&part[1..], 8)
+        } else {
+            (part, 10)
+        };
+    if digits.is_empty() {
+        // glibc reads a bare `0x` as 0.
+        return Some(0);
+    }
+    let mut value = 0u64;
+    for c in digits.chars() {
+        value = value
+            .checked_mul(radix)?
+            .checked_add(u64::from(c.to_digit(radix as u32)?))?;
+        if value > u64::from(u32::MAX) {
+            return None;
+        }
+    }
+    Some(value)
 }
 
 /// Same rule as the agent's `local_services.valid_service_name`.
@@ -761,6 +856,146 @@ mod tests {
         assert_eq!(walk(json!("")).unwrap(), Vec::<Value>::new());
         assert!(walk(json!("ab")).is_err());
         assert!(walk(json!(5)).is_err());
+    }
+
+    /// C52: IP literals the release took for hostnames are judged by the
+    /// address they denote.
+    #[test]
+    fn ip_literal_bypasses_are_refused() {
+        for host in [
+            // IPv6 literals, bracketed and bare.
+            "[2001:4860:4860::8888]",
+            "2001:4860:4860::8888",
+            "[::]",
+            "[fec0::1]",
+            "[64:ff9b::808:808]",
+            // IPv4-mapped / IPv4-compatible public addresses.
+            "[::ffff:8.8.8.8]",
+            "::ffff:8.8.8.8",
+            "[::ffff:808:808]",
+            "[::8.8.8.8]",
+            "[::ffff:169.254.169.254]",
+            // inet_aton numeric forms of public addresses.
+            "0x08080808",
+            "0X8080808",
+            "134744072",
+            "0x8.0x8.0x8.0x8",
+            "8.0x80808",
+            "8.8.2056",
+            "010.0.0.1",
+            "0127.0.0.1",
+        ] {
+            assert!(!host_is_lan(host), "{host}");
+        }
+        // Hex or short forms are refused even when they denote a LAN
+        // address: nobody writes an agent URL that way.
+        for host in ["0x7f000001", "0x7f.1", "127.1", "10.0.0", "2130706433"] {
+            assert!(!host_is_lan(host), "{host}");
+        }
+        // Legit LAN literals still pass.
+        for host in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "10.00.0.01",
+            "012.0.0.1",
+            "0177.0.0.1",
+            // Octal 192.168.0.1 (the release read it as 300.250.0.1).
+            "0300.0250.0.1",
+            "192.168.1.20",
+            "172.20.0.5",
+            "[::1]",
+            "::1",
+            "[fd12:3456::1]",
+            "fc00::1",
+            "[fe80::1]",
+            "[fe80::1%eth0]",
+            "febf::1",
+            "[::ffff:10.0.0.1]",
+            "[::ffff:192.168.0.5]",
+            "[::10.0.0.1]",
+        ] {
+            assert!(host_is_lan(host), "{host}");
+        }
+        assert!(!host_is_lan("fe7f::1"));
+        assert!(!host_is_lan("fbff::1"));
+    }
+
+    #[test]
+    fn inet_aton_reads_glibc_forms() {
+        let ip = |s: &str| inet_aton(s).map(|a| a.to_string());
+        assert_eq!(ip("1.2.3.4").as_deref(), Some("1.2.3.4"));
+        assert_eq!(ip("0x08080808").as_deref(), Some("8.8.8.8"));
+        assert_eq!(ip("134744072").as_deref(), Some("8.8.8.8"));
+        assert_eq!(ip("8.0x80808").as_deref(), Some("8.8.8.8"));
+        assert_eq!(ip("8.8.2056").as_deref(), Some("8.8.8.8"));
+        assert_eq!(ip("010.0.0.1").as_deref(), Some("8.0.0.1"));
+        assert_eq!(ip("0x").as_deref(), Some("0.0.0.0"));
+        assert_eq!(ip("4294967295").as_deref(), Some("255.255.255.255"));
+        for bad in [
+            "",
+            "4294967296",
+            "1.2.3.4.5",
+            "256.1.1.1",
+            "1.2.65536",
+            "08.0.0.1",
+            "1..2",
+            "1.2.3.",
+            "x1",
+            "0xg",
+            "-1",
+            "+1",
+            " 1",
+        ] {
+            assert_eq!(ip(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn register_refuses_ip_literal_bypasses() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let config = crate::config::Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_dir: None,
+            stale_node_seconds: 90,
+            measure_min_uptime_s: 45,
+            auth: crate::config::AuthConfig::default(),
+            curl_search_path: None,
+        };
+        let app = crate::App::new(config, db);
+        let register_url = |url: &str| {
+            let body = json!({"node_id": "n", "hostname": "h", "agent_url": url}).to_string();
+            let req = Req {
+                method: "POST".into(),
+                path: "/register".into(),
+                authorization: None,
+                raw: body.clone().into_bytes(),
+                body,
+            };
+            register(&app, &req).unwrap().status
+        };
+        for url in [
+            "http://[2001:4860:4860::8888]:8766",
+            "http://[::ffff:8.8.8.8]:8766",
+            "http://[::ffff:808:808]:8766",
+            "http://0x08080808:8766",
+            "http://134744072:8766",
+            "http://8.8.2056:8766",
+            "http://010.0.0.1:8766",
+            "https://0x8.0x8.0x8.0x8",
+        ] {
+            assert_eq!(register_url(url), 400, "{url}");
+        }
+        for url in [
+            "http://[::1]:8766",
+            "http://[fd00::5]:8766",
+            "http://[::ffff:10.0.0.1]:8766",
+            "http://localhost:8766",
+            "http://merlin.lan:8766",
+        ] {
+            assert_eq!(register_url(url), 200, "{url}");
+        }
     }
 
     #[test]

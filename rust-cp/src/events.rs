@@ -186,8 +186,19 @@ impl Drop for Live {
     }
 }
 
+/// The feed until the client goes away, a snapshot fails, or the CP
+/// starts shutting down. Ending on shutdown (rust-agent/DEVIATIONS.md
+/// C51) closes the response, so the connection drain does not wait on an
+/// open dashboard tab; the browser's EventSource reconnects on its own.
 async fn produce(app: Arc<App>, tx: mpsc::Sender<Bytes>) {
     let _live = Live::new(&app);
+    tokio::select! {
+        () = app.shutting_down() => {}
+        () = feed(&app, &tx) => {}
+    }
+}
+
+async fn feed(app: &Arc<App>, tx: &mpsc::Sender<Bytes>) {
     if tx
         .send(Bytes::from_static(PREAMBLE.as_bytes()))
         .await
@@ -200,7 +211,7 @@ async fn produce(app: Arc<App>, tx: mpsc::Sender<Bytes>) {
     loop {
         let snap = tokio::select! {
             _ = tx.closed() => return,
-            snap = snapshot(&app) => snap,
+            snap = snapshot(app) => snap,
         };
         // An exception in the release's emit loop ends the connection.
         let Ok(snap) = snap else { return };

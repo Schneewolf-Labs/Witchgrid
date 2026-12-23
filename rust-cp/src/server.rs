@@ -19,7 +19,12 @@
 //!
 //! Graceful shutdown matches `axum::serve(..).with_graceful_shutdown`: on
 //! the signal stop accepting, ask every connection to finish its in-flight
-//! request, and wait for all of them to close.
+//! request, and wait for them to close, but for at most
+//! [`Limits::drain_timeout`] ([`DRAIN_TIMEOUT`], 10 s): an in-flight
+//! inference stream gets that long to finish, after which `serve` returns
+//! anyway so the caller can checkpoint and exit before systemd's SIGKILL
+//! (rust-agent/DEVIATIONS.md C51). Endless streams such as `/events` are
+//! ended by their producers on the same signal (`App::shutting_down`).
 
 use std::future::Future;
 use std::io;
@@ -36,6 +41,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 
+/// Longest the shutdown drain waits for open connections to close.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Connection limits for [`serve`].
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -43,6 +51,8 @@ pub struct Limits {
     pub header_read_timeout: Duration,
     /// Most connections open at once.
     pub max_connections: usize,
+    /// Longest the shutdown drain waits for connections to close.
+    pub drain_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -50,6 +60,7 @@ impl Default for Limits {
         Limits {
             header_read_timeout: Duration::from_secs(30),
             max_connections: 1024,
+            drain_timeout: DRAIN_TIMEOUT,
         }
     }
 }
@@ -121,7 +132,16 @@ pub async fn serve(
 
     drop(close_rx);
     drop(listener);
-    close_tx.closed().await;
+    if tokio::time::timeout(limits.drain_timeout, close_tx.closed())
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "[http] shutdown: {} connection(s) still open after {} s; exiting anyway",
+            close_tx.receiver_count(),
+            limits.drain_timeout.as_secs_f64()
+        );
+    }
 }
 
 /// Most bytes a closing connection reads and discards.
@@ -282,6 +302,20 @@ mod tests {
                     Body::new(Feed(rx))
                 }),
             )
+            // A stream that never ends (an `/events` feed that ignores
+            // shutdown, or a stuck inference stream).
+            .route(
+                "/forever",
+                get(|| async {
+                    let (tx, rx) = mpsc::channel::<Bytes>(1);
+                    tokio::spawn(async move {
+                        while tx.send(Bytes::from_static(b"tick\n")).await.is_ok() {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    });
+                    Body::new(Feed(rx))
+                }),
+            )
             .route("/echo", post(|body: Bytes| async move { body }))
             // Answers without reading the body.
             .route(
@@ -311,6 +345,7 @@ mod tests {
         Limits {
             header_read_timeout: Duration::from_millis(400),
             max_connections: 64,
+            ..Limits::default()
         }
     }
 
@@ -513,6 +548,7 @@ mod tests {
         let limits = Limits {
             header_read_timeout: Duration::from_secs(30),
             max_connections: 2,
+            ..Limits::default()
         };
         let (addr, _stop, _task) = start(limits, Duration::from_millis(1)).await;
         let first = TcpStream::connect(addr).await.unwrap();
@@ -559,5 +595,34 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(TcpStream::connect(addr).await.is_err());
+    }
+
+    /// C51: a response that never ends cannot hold shutdown hostage; the
+    /// drain gives up after `drain_timeout` and `serve` returns.
+    #[tokio::test]
+    async fn shutdown_drain_is_bounded_by_the_drain_timeout() {
+        let limits = Limits {
+            drain_timeout: Duration::from_millis(300),
+            ..short()
+        };
+        let (addr, stop, task) = start(limits, Duration::from_millis(1)).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /forever HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+        let began = Instant::now();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("serve kept waiting on an endless response")
+            .unwrap();
+        let waited = began.elapsed();
+        assert!(waited >= Duration::from_millis(250), "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        assert_eq!(Limits::default().drain_timeout, Duration::from_secs(10));
     }
 }

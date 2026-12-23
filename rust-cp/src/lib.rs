@@ -44,6 +44,7 @@ pub mod settings;
 pub mod ui;
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -53,6 +54,7 @@ use axum::body::Body;
 use axum::http::Request;
 use rusqlite::Connection;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 use crate::config::Config;
 
@@ -89,6 +91,11 @@ pub struct App {
     /// In-flight `/v1/llama` cold starts, one per profile.
     pub cold_starts: llama::ColdStarts,
     db: Mutex<Connection>,
+    /// The main database file (`None` for an in-memory database), so the
+    /// backup can open its own connection to it.
+    db_path: Option<PathBuf>,
+    /// Set once by [`serve`] when the shutdown signal arrives.
+    shutdown: watch::Sender<bool>,
 }
 
 impl App {
@@ -97,12 +104,15 @@ impl App {
     }
 
     pub fn with_tuning(config: Config, db: Connection, tuning: Tuning) -> Arc<Self> {
+        let db_path = db.path().filter(|path| !path.is_empty()).map(PathBuf::from);
         Arc::new(App {
             config,
             tuning,
             sse_streams: AtomicUsize::new(0),
             cold_starts: llama::ColdStarts::default(),
             db: Mutex::new(db),
+            db_path,
+            shutdown: watch::channel(false).0,
         })
     }
 
@@ -112,6 +122,24 @@ impl App {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// The file behind [`App::db`], if it is not an in-memory database.
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
+    }
+
+    /// Tell long-lived streams (`/events`) to end: the CP is shutting down.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    /// Resolves once [`App::begin_shutdown`] has been called (at once if
+    /// it already was).
+    pub async fn shutting_down(&self) {
+        let mut rx = self.shutdown.subscribe();
+        // The sender lives in `self`, so `wait_for` only ends on `true`.
+        let _ = rx.wait_for(|stopping| *stopping).await;
+    }
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -119,12 +147,19 @@ pub fn router(app: Arc<App>) -> Router {
 }
 
 /// Serve until `shutdown` resolves, then checkpoint the WAL as the release
-/// shutdown hook does.
+/// shutdown hook does. On the signal, `/events` streams end at once and
+/// other connections get [`server::DRAIN_TIMEOUT`] to finish
+/// (rust-agent/DEVIATIONS.md C51).
 pub async fn serve(
     app: Arc<App>,
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let signal_app = Arc::clone(&app);
+    let shutdown = async move {
+        shutdown.await;
+        signal_app.begin_shutdown();
+    };
     server::serve(
         listener,
         router(Arc::clone(&app)),

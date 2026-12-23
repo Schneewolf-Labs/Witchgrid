@@ -3445,6 +3445,108 @@ async fn stale_running_bench_rows_are_reaped_at_startup() {
     );
 }
 
+// ── Shutdown ──────────────────────────────────────────────────────────
+
+/// C51: open `/events` streams (dashboard tabs) end on the shutdown
+/// signal, so `serve` returns promptly and the WAL checkpoint runs.
+#[tokio::test]
+async fn shutdown_ends_open_event_streams_and_checkpoints_the_wal() {
+    let scratch = Scratch::new();
+    let config = Config {
+        host: "127.0.0.1".into(),
+        port: 0,
+        data_dir: Some(scratch.0.clone()),
+        stale_node_seconds: 90,
+        measure_min_uptime_s: 45,
+        auth: AuthConfig::default(),
+        curl_search_path: None,
+    };
+    let connection = db::open(&config.db_path()).unwrap();
+    let app = App::with_tuning(
+        config,
+        connection,
+        Tuning {
+            sse_poll: Duration::from_millis(50),
+            ..Tuning::default()
+        },
+    );
+    let wal = scratch.0.join("witchgrid.db-wal");
+    app.db()
+        .execute_batch("update cp_settings set value = 'x' where key = 'db_backup_last_path'")
+        .unwrap();
+    assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(witchgrid_rust_cp::serve(
+        Arc::clone(&app),
+        listener,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+    // Two open dashboard tabs, each past its first state frame.
+    let mut tabs = Vec::new();
+    for _ in 0..2 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(b"GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !String::from_utf8_lossy(&seen).contains("event: state") {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "stream closed early");
+            seen.extend_from_slice(&buf[..n]);
+        }
+        tabs.push(stream);
+    }
+    assert_eq!(app.sse_streams.load(Ordering::SeqCst), 2);
+
+    let began = Instant::now();
+    stop_tx.send(()).unwrap();
+    // Each tab reads its stream to the end, then closes (as a browser does
+    // before its EventSource reconnects); a reset would fail `read_to_end`.
+    let readers: Vec<_> = tabs
+        .into_iter()
+        .map(|mut tab| {
+            tokio::spawn(async move {
+                let mut rest = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), tab.read_to_end(&mut rest))
+                    .await
+                    .map(|read| read.map(|_| ()))
+            })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("serve hung on open /events streams")
+        .unwrap()
+        .unwrap();
+    let took = began.elapsed();
+    assert!(
+        took < witchgrid_rust_cp::server::DRAIN_TIMEOUT / 4,
+        "{took:?}"
+    );
+    // The checkpoint ran: `wal_checkpoint(TRUNCATE)` empties the WAL.
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    for reader in readers {
+        reader
+            .await
+            .unwrap()
+            .expect("an /events stream stayed open")
+            .unwrap();
+    }
+    wait_for("producers to stop", || {
+        app.sse_streams.load(Ordering::SeqCst) == 0
+    })
+    .await;
+}
+
 // ── DB backup loop ────────────────────────────────────────────────────
 
 fn setting(cp: &Cp, key: &str) -> String {
@@ -3555,6 +3657,63 @@ async fn backup_loop_writes_stamps_prunes_and_stops_on_bad_settings() {
         "update cp_settings set value = 'soon' where key = 'db_backup_interval_min'",
     );
     wait_for("the loop to end", || task.is_finished()).await;
+}
+
+/// C53: `VACUUM INTO` runs on its own connection, so the shared
+/// connection keeps answering while a backup is copying. Probes run on the
+/// test's single-threaded runtime, as handlers do in the CP.
+#[tokio::test]
+async fn the_shared_connection_stays_usable_while_a_backup_runs() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let dir = cp._scratch.0.join("bk");
+    // Ballast so the copy takes long enough to probe during it.
+    exec(
+        &cp,
+        &format!(
+            "create table ballast (b blob);
+             with recursive n(i) as (select 1 union all select i + 1 from n where i < 192)
+             insert into ballast select randomblob(256 * 1024) from n;
+             update cp_settings set value = '{}' where key = 'db_backup_dir';",
+            dir.display()
+        ),
+    );
+    let app = Arc::clone(&cp.app);
+    let began = Instant::now();
+    let backup = tokio::spawn(async move { backup::backup_once(&app).await });
+    let mut probes = 0u32;
+    let mut slowest = Duration::ZERO;
+    while !backup.is_finished() {
+        let asked = Instant::now();
+        let n: i64 = cp
+            .app
+            .db()
+            .query_row("select count(*) from cp_settings", [], |r| r.get(0))
+            .unwrap();
+        assert!(n > 0);
+        slowest = slowest.max(asked.elapsed());
+        probes += 1;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let took = began.elapsed();
+    let pass = backup.await.unwrap().unwrap();
+    let backup::Pass::Wrote { path, pruned } = pass else {
+        panic!("backup did not write: {pass:?}");
+    };
+    assert_eq!(pruned, 0);
+    // While the copy ran, every probe got the connection at once (holding
+    // the mutex across the copy made the first probe wait for all of it).
+    assert!(
+        probes >= 3 && slowest < took / 3,
+        "{probes} probes, slowest {slowest:?}, backup took {took:?}"
+    );
+    // The result and bookkeeping are those of the release.
+    assert_eq!(setting(&cp, "db_backup_last_path"), path);
+    assert_eq!(setting(&cp, "db_backup_last_at").len(), 19);
+    let copy = rusqlite::Connection::open(&path).unwrap();
+    let rows: i64 = copy
+        .query_row("select count(*) from ballast", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 192);
 }
 
 // ── MCP ───────────────────────────────────────────────────────────────

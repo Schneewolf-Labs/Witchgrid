@@ -37,7 +37,15 @@ async fn write(
     if let Some(auth) = auth.as_deref() {
         headers.push(("Authorization", auth));
     }
-    client::request(method, url, &headers, Some(&body), client::AGENT_RPC).await
+    client::request(
+        method,
+        url,
+        &headers,
+        Some(&body),
+        client::AGENT_RPC,
+        client::Reach::Lan,
+    )
+    .await
 }
 
 /// `cp_post_json`.
@@ -56,7 +64,7 @@ async fn get_with(app: &App, url: &str, timeouts: Timeouts) -> Result<client::Re
         .as_deref()
         .map(|v| vec![("Authorization", v)])
         .unwrap_or_default();
-    client::request("GET", url, &headers, None, timeouts).await
+    client::request("GET", url, &headers, None, timeouts, client::Reach::Lan).await
 }
 
 /// `cp_get` (60 s budget).

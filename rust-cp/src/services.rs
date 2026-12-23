@@ -33,7 +33,7 @@ async fn agent_get(app: &App, url: &str) -> Result<client::Response, String> {
         .as_deref()
         .map(|v| vec![("Authorization", v)])
         .unwrap_or_default();
-    client::request("GET", url, &headers, None, client::FAST).await
+    client::request("GET", url, &headers, None, client::FAST, client::Reach::Lan).await
 }
 
 /// Outcome of asking one agent for its services.
@@ -175,9 +175,14 @@ pub async fn list_services(app: &Arc<App>) -> HResult<Reply> {
 /// RPC budget for a forwarded stop: the release 60 s, extended to cover a
 /// requested `grace_s` drain so the CP does not report 502 while the agent
 /// is still draining.
+///
+/// `grace_s` is read the way the agent reads it (rust-agent `StopRequest`,
+/// v0.9.7 `f64()`): numbers, `true`/`false` as 1/0, and numeric strings
+/// (rust-agent/DEVIATIONS.md C54). A value the agent would refuse, or a
+/// grace of zero or less, keeps the default budget.
 fn stop_timeouts(grace: Option<&Value>) -> Timeouts {
     let grace = grace
-        .and_then(Value::as_f64)
+        .and_then(grace_seconds)
         .filter(|g| g.is_finite() && *g > 0.0)
         .map(|g| Duration::from_secs_f64(g.min(MAX_STOP_RPC.as_secs_f64())));
     let total = match grace {
@@ -190,6 +195,155 @@ fn stop_timeouts(grace: Option<&Value>) -> Timeouts {
         connect: client::AGENT_RPC.connect,
         total,
     }
+}
+
+/// `grace_s` as the agent's `StopRequest::from_value` reads it.
+fn grace_seconds(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        Value::String(text) => strtod_exact(text),
+        _ => None,
+    }
+}
+
+/// The agent's `strtod_exact` (Hemlock `f64(string)`: C `strtod` in the C
+/// locale that must consume the whole string to a finite value), without
+/// `unsafe`: optional leading C whitespace, an optional sign, then a
+/// decimal float (`1`, `1.`, `.5`, `2e3`) or a hex float (`0x1.8p3`).
+/// `inf`/`nan` spellings parse in both but are not finite, so both refuse
+/// them; trailing bytes (including whitespace) are refused.
+pub fn strtod_exact(text: &str) -> Option<f64> {
+    let body = text.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
+    let (negative, unsigned) = match body.as_bytes().first() {
+        Some(b'-') => (true, &body[1..]),
+        Some(b'+') => (false, &body[1..]),
+        _ => (false, body),
+    };
+    let magnitude = match unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        Some(hex) => hex_float(hex)?,
+        // A second sign is refused by both (`+-1`).
+        None if unsigned.starts_with(['+', '-']) => return None,
+        None => unsigned.parse::<f64>().ok()?,
+    };
+    let value = if negative { -magnitude } else { magnitude };
+    value.is_finite().then_some(value)
+}
+
+/// The part of a C hex float after `0x`: hex digits with an optional `.`
+/// (at least one digit), then an optional `p` exponent with at least one
+/// decimal digit. The whole string must be consumed.
+fn hex_float(text: &str) -> Option<f64> {
+    let (mantissa_text, exponent_text) = match text.find(['p', 'P']) {
+        Some(at) => (&text[..at], Some(&text[at + 1..])),
+        None => (text, None),
+    };
+    let (int_digits, frac_digits) = mantissa_text.split_once('.').unwrap_or((mantissa_text, ""));
+    if int_digits.is_empty() && frac_digits.is_empty() {
+        return None;
+    }
+    // Up to 32 hex digits are kept exactly (128 bits); further nonzero
+    // digits only set the lowest bit, which still rounds correctly.
+    let mut mantissa = 0u128;
+    let mut scale: i64 = 0;
+    let mut kept = 0;
+    for (index, c) in int_digits.chars().chain(frac_digits.chars()).enumerate() {
+        let digit = c.to_digit(16)?;
+        let fractional = index >= int_digits.len();
+        if kept < 32 {
+            if mantissa != 0 || digit != 0 {
+                kept += 1;
+            }
+            mantissa = (mantissa << 4) | u128::from(digit);
+            if fractional {
+                scale -= 4;
+            }
+        } else {
+            if digit != 0 {
+                mantissa |= 1;
+            }
+            if !fractional {
+                scale += 4;
+            }
+        }
+    }
+    if let Some(exponent_text) = exponent_text {
+        let digits = exponent_text
+            .strip_prefix(['+', '-'])
+            .unwrap_or(exponent_text);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut exponent: i64 = 0;
+        for b in digits.bytes() {
+            exponent = exponent
+                .saturating_mul(10)
+                .saturating_add(i64::from(b - b'0'));
+        }
+        if exponent_text.starts_with('-') {
+            exponent = -exponent;
+        }
+        scale = scale.saturating_add(exponent);
+    }
+    Some(mantissa_times_two(mantissa, scale))
+}
+
+/// `mantissa * 2^scale` rounded once to the nearest f64 (ties to even),
+/// as strtod rounds. Converting to f64 first and then scaling would round
+/// twice for a result in the subnormal range.
+fn mantissa_times_two(mantissa: u128, scale: i64) -> f64 {
+    const MIN_NORMAL_EXP: i64 = -1022;
+    const SUBNORMAL_ULP_EXP: i64 = -1074;
+    if mantissa == 0 {
+        return 0.0;
+    }
+    let top = i64::from(127 - mantissa.leading_zeros());
+    let shift = SUBNORMAL_ULP_EXP.saturating_sub(scale);
+    if top.saturating_add(scale) >= MIN_NORMAL_EXP || shift <= 0 {
+        // Normal result (the conversion is the only rounding, scaling by a
+        // power of two is exact), or a subnormal one that is exact.
+        return scale_by_two(mantissa as f64, scale);
+    }
+    // Subnormal: round to a multiple of 2^-1074 in one step.
+    let quotient = u32::try_from(shift)
+        .ok()
+        .and_then(|k| mantissa.checked_shr(k))
+        .unwrap_or(0);
+    let rounded = match u32::try_from(shift).ok().filter(|k| *k <= 128) {
+        None => 0,
+        Some(k) => {
+            let remainder = mantissa - quotient.checked_shl(k).unwrap_or(0);
+            let half = 1u128 << (k - 1);
+            if remainder > half || (remainder == half && quotient & 1 == 1) {
+                quotient + 1
+            } else {
+                quotient
+            }
+        }
+    };
+    scale_by_two(rounded as f64, SUBNORMAL_ULP_EXP)
+}
+
+/// `x * 2^exponent`, stepping so no intermediate power overflows.
+fn scale_by_two(mut x: f64, mut exponent: i64) -> f64 {
+    const STEP: i64 = 1000;
+    let up = 2f64.powi(STEP as i32);
+    let down = 2f64.powi(-STEP as i32);
+    while exponent > STEP && x.is_finite() && x != 0.0 {
+        x *= up;
+        exponent -= STEP;
+    }
+    while exponent < -STEP && x != 0.0 {
+        x *= down;
+        exponent += STEP;
+    }
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    x * 2f64.powi(exponent.clamp(-STEP, STEP) as i32)
 }
 
 /// `POST /services/stop {id, node_id, grace_s?, report?}`.
@@ -234,7 +388,16 @@ pub async fn stop_service(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     }
     let body = Value::Object(forward).to_string();
     let url = format!("{agent_url}/services/stop");
-    match client::request("POST", &url, &headers, Some(&body), stop_timeouts(grace)).await {
+    match client::request(
+        "POST",
+        &url,
+        &headers,
+        Some(&body),
+        stop_timeouts(grace),
+        client::Reach::Lan,
+    )
+    .await
+    {
         Ok(response) => Ok(Reply::json(response.status, response.body)),
         Err(error) => Ok(Reply::value(
             502,
@@ -454,7 +617,7 @@ pub async fn ready(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         health_path
     );
     let ready = matches!(
-        client::request("GET", &url, &[], None, client::PROBE).await,
+        client::request("GET", &url, &[], None, client::PROBE, client::Reach::Any).await,
         Ok(response) if response.status == 200
     );
     Ok(Reply::value(
@@ -500,6 +663,96 @@ mod tests {
             stop_timeouts(Some(&json!("x"))).total,
             Duration::from_secs(60)
         );
+    }
+
+    /// C54: `grace_s` is read like the agent reads it, so a string the
+    /// agent drains for 120 s gets the same budget as the number 120.
+    #[test]
+    fn stop_budget_reads_grace_like_the_agent() {
+        let total = |v: Value| stop_timeouts(Some(&v)).total;
+        let long = Duration::from_secs(150);
+        assert_eq!(total(json!(120)), long);
+        for text in [
+            "120", "120.0", " 120", "\t\n120", "+120", "1.2e2", "0x78", "0X1.ep6", "0x78p0",
+            "120.", "0x3c0p-3",
+        ] {
+            assert_eq!(total(json!(text)), long, "{text}");
+        }
+        // Strings the agent refuses (it answers 500) keep the default.
+        let default = Duration::from_secs(60);
+        for text in [
+            "",
+            " ",
+            "x",
+            "120 ",
+            "120s",
+            "1e",
+            "1e+",
+            "0x",
+            "0xg",
+            "0x.",
+            "0x1p",
+            "0x1p+",
+            "inf",
+            "-inf",
+            "nan",
+            "infinity",
+            "1e999",
+            "0x1p99999",
+            "+-1",
+            "--1",
+            "1,5",
+            ".",
+            "1_0",
+            "١٢٠",
+            "12\u{0}0",
+        ] {
+            assert_eq!(total(json!(text)), default, "{text}");
+        }
+        // Bools are 1 and 0, like the agent; neither extends the budget.
+        assert_eq!(total(json!(true)), default);
+        assert_eq!(total(json!(false)), default);
+        assert_eq!(grace_seconds(&json!(true)), Some(1.0));
+        assert_eq!(grace_seconds(&json!(false)), Some(0.0));
+        // Arrays, objects and null are not numbers to the agent either.
+        for other in [json!(null), json!([120]), json!({"s": 120})] {
+            assert_eq!(grace_seconds(&other), None, "{other}");
+            assert_eq!(total(other), default);
+        }
+    }
+
+    #[test]
+    fn strtod_exact_matches_c_strtod_whole_string_parses() {
+        // Expected values from glibc strtod (the subnormal pair rounds once).
+        let cases: [(&str, Option<f64>); 18] = [
+            ("1", Some(1.0)),
+            ("-2.5", Some(-2.5)),
+            (".5", Some(0.5)),
+            ("5.", Some(5.0)),
+            ("1E3", Some(1000.0)),
+            ("\u{b}\u{c}\r 7", Some(7.0)),
+            ("0x10", Some(16.0)),
+            ("-0x.8", Some(-0.5)),
+            ("0x1p-2", Some(0.25)),
+            ("0x1P+4", Some(16.0)),
+            ("0x0.0000000000000000000000000000000000001p148", Some(1.0)),
+            ("0x1000000000000000000000000000000000000p-148", Some(0.0625)),
+            ("4.9e-324", Some(4.9e-324)),
+            ("0x1p-1074", Some(4.9e-324)),
+            (
+                "0x32e4f455aa21db5ed33bp-1101",
+                Some(f64::from_bits(1790685861987387)),
+            ),
+            (
+                "0xedcc4ad4e1e36c5e77eb63d93832b67p-1147",
+                Some(f64::from_bits(2091693476613915)),
+            ),
+            ("1 ", None),
+            ("0x1.8p1x", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(strtod_exact(text), want, "{text}");
+        }
     }
 
     #[test]

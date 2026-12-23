@@ -12,6 +12,7 @@
 //! configured bundle that cannot be loaded fails closed
 //! (rust-cp/PARITY.md difference 3).
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -247,12 +248,61 @@ impl AsyncWrite for Conn {
     }
 }
 
+/// Which addresses a request may connect to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Agent RPC (it carries the shared bearer): the resolved address must
+    /// pass [`crate::registry::ip_is_lan`] (rust-agent/DEVIATIONS.md C52).
+    Lan,
+    /// Workload traffic (inference proxy, readiness probes): no bearer is
+    /// sent, and the release imposes no address rule.
+    Any,
+}
+
+/// The addresses to connect to: `host` resolved once. For [`Reach::Lan`]
+/// only the LAN addresses among the results, so a DNS name that points
+/// outside the LAN is refused, and sockets are opened to exactly the
+/// addresses that were checked (no second lookup, no rebinding window).
+pub async fn resolve(host: &str, port: u16, reach: Reach) -> Result<Vec<SocketAddr>, String> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("connect failed: {e}"))?
+        .collect();
+    let allowed: Vec<SocketAddr> = match reach {
+        Reach::Any => resolved,
+        Reach::Lan => resolved
+            .into_iter()
+            .filter(|addr| crate::registry::ip_is_lan(addr.ip()))
+            .collect(),
+    };
+    if allowed.is_empty() {
+        return Err(match reach {
+            Reach::Any => format!("connect failed: {host} did not resolve"),
+            Reach::Lan => format!("connect failed: {host} is not a LAN address"),
+        });
+    }
+    Ok(allowed)
+}
+
 /// Connect to `target`, completing the TLS handshake for `https://`.
 /// Callers bound the whole thing with their connect/total timeouts.
-async fn connect(target: &Target) -> Result<Conn, String> {
-    let tcp = TcpStream::connect((target.host.as_str(), target.port))
-        .await
-        .map_err(|e| format!("connect failed: {e}"))?;
+async fn connect(target: &Target, reach: Reach) -> Result<Conn, String> {
+    // Each resolved address in turn, as `TcpStream::connect((host, port))`
+    // does; the last error is reported.
+    let mut last = String::new();
+    let mut tcp = None;
+    for addr in resolve(&target.host, target.port, reach).await? {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
+            }
+            Err(error) => last = format!("connect failed: {error}"),
+        }
+    }
+    let Some(tcp) = tcp else {
+        return Err(last);
+    };
     if !target.tls {
         return Ok(Conn::Plain(tcp));
     }
@@ -280,10 +330,11 @@ pub async fn request(
     headers: &[(&str, &str)],
     body: Option<&str>,
     timeouts: Timeouts,
+    reach: Reach,
 ) -> Result<Response, String> {
     let target = parse_url(url)?;
     timeout(timeouts.total, async {
-        let stream = timeout(timeouts.connect, connect(&target))
+        let stream = timeout(timeouts.connect, connect(&target, reach))
             .await
             .map_err(|_| "connect timed out".to_owned())??;
         exchange(stream, method, &target, headers, body).await
@@ -623,7 +674,8 @@ async fn open_exchange(
     body: &[u8],
     method: &str,
 ) -> Result<Upstream, OpenError> {
-    let stream = connect(&target).await.map_err(OpenError)?;
+    // Workloads: no bearer is sent upstream.
+    let stream = connect(&target, Reach::Any).await.map_err(OpenError)?;
     open_on(stream, head, body, method).await
 }
 
@@ -848,6 +900,87 @@ impl Upstream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-shot HTTP server on `bind` answering 200 "ok"; returns its port.
+    async fn one_shot(bind: &str) -> u16 {
+        let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+        port
+    }
+
+    /// C52: agent RPC connects only to an address that resolved to the
+    /// LAN, and to exactly that address.
+    #[tokio::test]
+    async fn agent_rpc_connects_only_to_lan_addresses() {
+        // Public literals are refused before any connection is attempted.
+        for url in [
+            "http://8.8.8.8:8766/services",
+            "http://[2001:4860:4860::8888]:8766/services",
+            "http://[::ffff:8.8.8.8]:8766/services",
+            "http://0x08080808:8766/services",
+            "http://134744072:8766/services",
+        ] {
+            let error = request("GET", url, &[], None, FAST, Reach::Lan)
+                .await
+                .unwrap_err();
+            assert!(error.contains("is not a LAN address"), "{url}: {error}");
+        }
+        assert!(
+            resolve("::ffff:8.8.8.8", 1, Reach::Lan)
+                .await
+                .unwrap_err()
+                .contains("not a LAN address")
+        );
+        // A hostname resolving to loopback is accepted; every address
+        // returned is LAN.
+        let addrs = resolve("localhost", 8766, Reach::Lan).await.unwrap();
+        assert!(!addrs.is_empty());
+        assert!(
+            addrs
+                .iter()
+                .all(|a| a.ip().is_loopback() && a.port() == 8766)
+        );
+        // ... and a request to it reaches the server.
+        let port = one_shot("127.0.0.1:0").await;
+        let response = request(
+            "GET",
+            &format!("http://localhost:{port}/services"),
+            &[],
+            None,
+            FAST,
+            Reach::Lan,
+        )
+        .await
+        .unwrap();
+        assert_eq!((response.status, response.body.as_str()), (200, "ok"));
+        let port = one_shot("127.0.0.1:0").await;
+        let response = request(
+            "GET",
+            &format!("http://127.0.0.1:{port}/"),
+            &[],
+            None,
+            FAST,
+            Reach::Lan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, 200);
+        // Workload traffic is not LAN-restricted: a public literal is
+        // resolved and returned as is (no connection is made here).
+        assert_eq!(
+            resolve("8.8.8.8", 80, Reach::Any).await.unwrap(),
+            vec!["8.8.8.8:80".parse().unwrap()]
+        );
+    }
 
     #[test]
     fn huge_chunk_sizes_are_refused_not_wrapped() {

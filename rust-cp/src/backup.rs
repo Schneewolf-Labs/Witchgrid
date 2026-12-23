@@ -5,9 +5,10 @@
 //! minute and reads it again; otherwise it sleeps that many minutes, then:
 //! reads `db_backup_dir` (refused unless it is 1–256 characters of
 //! `[A-Za-z0-9/._-]`), creates it, writes `<dir>/witchgrid.db.bak.<unix ms>`
-//! with `VACUUM INTO`, stamps `db_backup_last_at`/`db_backup_last_path`,
-//! then keeps the `db_backup_keep` (at least 1) lexicographically greatest
-//! entries starting with `witchgrid.db.bak.` and removes the rest. A
+//! with `VACUUM INTO` (on a separate connection, [`snapshot_into`]),
+//! stamps `db_backup_last_at`/`db_backup_last_path`, then keeps the
+//! `db_backup_keep` (at least 1) lexicographically greatest entries
+//! starting with `witchgrid.db.bak.` and removes the rest. A
 //! relative directory is relative to the CP's working directory.
 //!
 //! Reproduced release defects: a value of `db_backup_interval_min` or
@@ -66,6 +67,32 @@ fn setting(app: &App, key: &str, default: &str) -> Result<String, String> {
     setting_get(&app.db(), key, default).map_err(|e| e.0)
 }
 
+/// `VACUUM INTO target` from `source` on a connection of its own.
+///
+/// The release runs it on the CP's one connection; the Rust CP used to run
+/// it holding the shared connection's mutex, so on the single-threaded
+/// runtime the first handler that needed the database stalled every
+/// request until the copy finished (rust-agent/DEVIATIONS.md C53). A
+/// separate read-only connection reads a consistent WAL snapshot while the
+/// shared connection keeps serving.
+pub fn snapshot_into(source: &Path, target: &str) -> Result<(), String> {
+    use rusqlite::OpenFlags;
+    let db = rusqlite::Connection::open_with_flags(
+        source,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    // As `db::open`: wait out a checkpoint instead of failing at once.
+    db.busy_timeout(Duration::from_millis(5000))
+        .map_err(|e| e.to_string())?;
+    // The release interpolates the path into the statement (it cannot be a
+    // parameter there); `safe_dir_path` keeps quotes out of it. Binding it
+    // is equivalent and needs no quoting at all.
+    db.execute("vacuum into ?", [target])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// What one backup pass did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pass {
@@ -94,14 +121,13 @@ pub async fn backup_once(app: &Arc<App>) -> Result<Pass, String> {
     let dest = backup_path(&dir, unix_ms());
     let vacuum_app = Arc::clone(app);
     let target = dest.clone();
+    let source = app.db_path().map(Path::to_path_buf);
     let written = tokio::task::spawn_blocking(move || {
-        let db = vacuum_app.db();
-        // The release interpolates the path into the statement (it cannot
-        // be a parameter there); `safe_dir_path` keeps quotes out of it.
-        // Binding it is equivalent and needs no quoting at all.
-        db.execute("vacuum into ?", [&target])
-            .map_err(|e| e.to_string())?;
+        let source = source.ok_or_else(|| "the database is in memory".to_owned())?;
+        snapshot_into(&source, &target)?;
         println!("[backup] wrote {target}");
+        // Only the bookkeeping takes the shared connection, briefly.
+        let db = vacuum_app.db();
         let now = crate::db::iso_now(&db).map_err(|e| e.to_string())?;
         setting_set(&db, "db_backup_last_at", &now).map_err(|e| e.0)?;
         setting_set(&db, "db_backup_last_path", &target).map_err(|e| e.0)

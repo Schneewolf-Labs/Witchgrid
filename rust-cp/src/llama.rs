@@ -265,7 +265,8 @@ pub async fn wait_for_service_ready(
     let url = format!("http://{host}:{}{health_path}", concat(port));
     let mut waited = 0;
     while waited < timeout_seconds {
-        if let Ok(response) = client::request("GET", &url, &[], None, client::PROBE).await
+        if let Ok(response) =
+            client::request("GET", &url, &[], None, client::PROBE, client::Reach::Any).await
             && response.status == 200
         {
             return true;
