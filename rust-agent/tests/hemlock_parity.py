@@ -6,6 +6,7 @@ import ctypes
 import errno
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,25 @@ CUDA_ROOT_EXEC = "--cuda-root-exec"
 SECCOMP_ERRNO_EXEC = "--seccomp-errno-exec"
 # =1 in the test environment is forwarded to every Rust agent the fixture starts.
 FORCE_PGID_FALLBACK_ENV = "WITCHGRID_RUST_FORCE_PGID_FALLBACK"
+
+
+def _load_sibling(name):
+    # The suite runs under `python3 -I`, which keeps the script directory off
+    # sys.path: load the helper from this exact file, not by search.
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# Feature parity, not byte parity (Nina, 2026-12-22): see semantic_http.py.
+semantic_http = _load_sibling("semantic_http")
+HttpResponse = semantic_http.HttpResponse
+parse_response = semantic_http.parse_response
+from_client = semantic_http.from_client
+assert_semantically_equal = semantic_http.assert_semantically_equal
+assert_parity = semantic_http.assert_parity
 
 
 def copy_verified_oracle(destination):
@@ -2338,23 +2358,10 @@ class HealthzRelease(unittest.TestCase):
         if auth is not None:
             request += f"Authorization: {auth}\r\n"
         expected = b'{"status":"ok"}' if status == 200 else b'{"error":"not found"}'
-        with socket.create_connection(("127.0.0.1", lab.agent_port), timeout=4) as conn:
-            conn.sendall((request + "\r\n").encode())
-            with conn.makefile("rb") as stream:
-                self.assertEqual(stream.readline(128),
-                                 f"HTTP/1.1 {status} {http.client.responses[status]}\r\n".encode())
-                headers = http.client.parse_headers(stream)
-                # Pin the complete field set, including absence of Allow and WWW-Authenticate.
-                names = ["connection", "content-length", "content-type"]
-                if engine == "rust":
-                    names.append("date")  # Added by Hyper.
-                self.assertEqual(sorted(name.lower() for name in headers), names)
-                self.assertEqual(headers["Connection"], "close")
-                self.assertEqual(headers["Content-Type"], "application/json")
-                self.assertEqual(headers["Content-Length"], str(len(expected)))
-                # v0.9.7 actually sends the error body on HEAD. Axum strips it.
-                body = b"" if method == "HEAD" and engine == "rust" else expected
-                self.assertEqual(stream.read(len(body) + 1), body)
+        # Every application header is pinned, including absence of Allow and
+        # WWW-Authenticate.
+        assert_json_wire(self, engine, method, raw_http(lab.agent_port, (request + "\r\n").encode(), timeout=4),
+                         status, expected, what=f"{engine} {method} /healthz{suffix}")
 
     def test_exact_get_queries_and_method_misses(self):
         secret = secrets.token_hex(24)
@@ -2381,33 +2388,39 @@ class HealthzRelease(unittest.TestCase):
                         self.check_health(lab, engine, method, "", 404)
 
 
+def assert_json_wire(test, engine, method, raw, status, expected, *, what):
+    """One agent JSON answer, read to EOF, against its golden status, headers
+    and body (semantic_http): exact status code, Content-Type
+    application/json, WWW-Authenticate exactly on 401 and no other
+    application header, Content-Length consistent with the body sent, and
+    the parsed body equal to `expected` including the error text (the text
+    is what tells a route miss from a handler's own 404 here). Not compared:
+    reason phrase (v0.9.7 says "401 OK"), Date/Connection, key order."""
+    head = method == "HEAD"
+    actual = parse_response(raw, head_request=head, what=what)
+    headers = [("Content-Type", "application/json")]
+    if status == 401:
+        headers.append(("WWW-Authenticate", 'Bearer realm="witchgrid"'))
+    assert_semantically_equal(HttpResponse(status, headers, expected), actual,
+                              volatile={}, compare_error_text=True, msg=what)
+    if head:
+        # A HEAD answer announces the GET body's length. Hemlock also sends
+        # that body; Axum (Rust) does not.
+        test.assertEqual(actual.header_values("Content-Length"), [str(len(expected))], what)
+        test.assertEqual(actual.body, b"" if engine == "rust" else expected, what)
+
+
 class JsonDispatchTestCase(unittest.TestCase):
     def check_wire(self, lab, engine, method, status, expected, *, suffix="", auth=None, body=b""):
-        # No client-requested close. Read through EOF even on HEAD.
+        # No client-requested close: reading to EOF within the timeout also
+        # shows the agent closed the connection itself. Read through EOF even on HEAD.
         request = (f"{method} {self.path}{suffix} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                    f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n")
         if auth is not None:
             request += f"Authorization: {auth}\r\n"
-        with socket.create_connection(("127.0.0.1", lab.agent_port), timeout=4) as conn:
-            conn.sendall((request + "\r\n").encode() + body)
-            with conn.makefile("rb") as stream:
-                # The packaged status_text falls back to OK for 401; Rust matches.
-                reason = "OK" if status == 401 else http.client.responses[status]
-                self.assertEqual(stream.readline(128), f"HTTP/1.1 {status} {reason}\r\n".encode())
-                headers = http.client.parse_headers(stream)
-                names = ["connection", "content-length", "content-type"]
-                if engine == "rust":
-                    names.append("date")
-                if status == 401:
-                    names.append("www-authenticate")
-                    self.assertEqual(headers["WWW-Authenticate"], 'Bearer realm="witchgrid"')
-                self.assertEqual(sorted(name.lower() for name in headers), names)
-                self.assertEqual(headers["Connection"], "close")
-                self.assertEqual(headers["Content-Type"], "application/json")
-                self.assertEqual(headers["Content-Length"], str(len(expected)))
-                # Hemlock sends the 404 body on HEAD. Axum retains only its length.
-                wire = b"" if engine == "rust" and method == "HEAD" else expected
-                self.assertEqual(stream.read(len(wire) + 1), wire)
+        raw = raw_http(lab.agent_port, (request + "\r\n").encode() + body, timeout=4)
+        assert_json_wire(self, engine, method, raw, status, expected,
+                         what=f"{engine} {method} {self.path}{suffix}")
 
 
 class LocalServicesDispatchRelease(JsonDispatchTestCase):
@@ -4330,17 +4343,26 @@ class ModelsPrefixDispatchRelease(TransferTestCase):
                         response, body = exchange(lab.agent_port, method, target, b"{}" if method != "GET" else None,
                                                   authorization=auth)
                         headers = {k.lower(): v for k, v in response.getheaders() if k.lower() != "date"}
-                        if response.status == 200 and target.startswith("/models/m/blob"):
+                        fields = response.getheaders()
+                        blob = response.status == 200 and target.startswith("/models/m/blob")
+                        if blob:
                             self.assertEqual(body, data)
+                            # Framing checked here; the compared view carries a stand-in body.
+                            self.assertEqual(headers.get("content-length"), str(len(data)))
                             body = b"BLOB"
-                        results.append((method, target.replace(digest, "DIGEST").replace(secret, "SECRET"),
-                                        auth is not None, response.status, headers, body))
+                            fields = [(k, v) for k, v in fields if k.lower() != "content-length"]
+                        shown = target.replace(digest, "DIGEST").replace(secret, "SECRET")
+                        view = HttpResponse(response.status, fields, body, head_request=method == "HEAD",
+                                            what=f"{engine} {method} {shown} auth={auth is not None}")
+                        results.append(((method, shown, auth is not None), view, headers))
                 lab.handoff()
                 seen[engine] = results
+        self.assertEqual([r[0] for r in seen["rust"]], [r[0] for r in seen["hemlock"]])
         for hemlock, rust in zip(seen["hemlock"], seen["rust"]):
-            self.assertEqual(rust, hemlock)
-        blob = next(r for r in seen["rust"] if r[3] == 200 and r[5] == b"BLOB")
-        self.assertEqual(blob[4], {"content-type": "application/octet-stream", "x-witchgrid-alias": "m",
+            # Error text kept: it is what tells a route miss from a lookup miss.
+            assert_semantically_equal(hemlock[1], rust[1], compare_error_text=True, msg=str(hemlock[0]))
+        blob = next(r for r in seen["rust"] if r[1].status == 200 and r[1].body == b"BLOB")
+        self.assertEqual(blob[2], {"content-type": "application/octet-stream", "x-witchgrid-alias": "m",
                                    "content-length": str(len(data)), "connection": "close"})
 
 
@@ -4979,27 +5001,6 @@ def pin_content_length(head, body, what):
             raise AssertionError(f"{what}: Content-Length {m.group(2)} but {len(body)} body bytes: {head!r}")
         return m.group(1) + "<len>"
     return re.sub(r"(?im)^(content-length:[ \t]*)(\d+)(?=[ \t]*\r?$)", pin, head)
-
-
-def pin_response_lengths(raw, what, errors="replace"):
-    """A raw HTTP/1.x response stream read to EOF (Connection: close), as
-    text, with the final response's Content-Length pinned to its body by
-    pin_content_length; interim 1xx responses carry no body. A response
-    without Content-Length (close-delimited, SSE) passes through as is."""
-    out = []
-    while True:
-        head, sep, rest = raw.partition(b"\r\n\r\n")
-        if not sep:
-            out.append(raw.decode("utf-8", errors))
-            break
-        text = head.decode("utf-8", errors)
-        if re.match(r"HTTP/1\.\d 1\d\d ", text):
-            out.append(text + "\r\n\r\n")
-            raw = rest
-            continue
-        out.append(pin_content_length(text, rest, what) + "\r\n\r\n" + rest.decode("utf-8", errors))
-        break
-    return "".join(out)
 
 
 def launch_view(rec):
@@ -6477,8 +6478,10 @@ class SharedTraffic:
         for r in upstream:
             r["head"] = pin_content_length(r["head"], r["body"].encode(), f"upstream {r['target']}")
         self.seen = len(records)
-        return self.norm({"response": pin_response_lengths(response, f"port {port} {data[:40]!r}"),
-                          "upstream": upstream})
+        # The client-side answer is compared semantically (assert_parity);
+        # what the upstream received stays exact after normalization.
+        return {"response": parse_response(response, norm=self.norm, what=f"port {port} {data[:40]!r}"),
+                "upstream": self.norm(upstream)}
 
 
 class SharedLoraJoinRelease(unittest.TestCase):
@@ -6705,12 +6708,12 @@ class SharedLoraProxyRelease(unittest.TestCase):
             )
             out = {label: traffic(port, data) for label, port, data in cases}
             # The body holds the agent PID, whose digit count differs between
-            # the two runs: Content-Length is checked against it, then pinned.
-            head, _, body = raw_http(L, get("/__witchgrid/lora-proxy")).partition(b"\r\n\r\n")
-            head = pin_content_length(head.decode(), body, "lora-proxy probe")
-            out["probe"] = norm({"head": head, "body": json.loads(body),
-                                 "is_member": json.loads(body)["member_id"] == members["luna"]["id"],
-                                 "is_agent": json.loads(body)["agent_pid"] == lab.owner.pid})
+            # the two runs: each side's Content-Length is checked against its
+            # own body by parse_response, the PID by role below.
+            probe = parse_response(raw_http(L, get("/__witchgrid/lora-proxy")), norm=norm, what="lora-proxy probe")
+            raw_probe = json.loads(probe.body)
+            out["probe"] = {"response": probe, "is_member": raw_probe["member_id"] == members["luna"]["id"],
+                            "is_agent": raw_probe["agent_pid"] == lab.owner.pid}
 
             # SSE: the first frame must reach the client while the upstream
             # still holds the second (it waits for the gate file).
@@ -6730,8 +6733,9 @@ class SharedLoraProxyRelease(unittest.TestCase):
             sse = [json.loads(p.read_text()) for p in (lab.root / "work").glob("sse-*.json")]
             records = fake_requests(lab)
             traffic.seen = len(records)
-            out["sse"] = norm({"response": pin_response_lengths(got, "sse", errors="strict"), "first_before_gate": first_before_gate,
-                               "upstream_gated": sse, "upstream_body": records[-1]["body"]})
+            out["sse"] = {"response": parse_response(got, norm=norm, errors="strict", what="sse"),
+                          **norm({"first_before_gate": first_before_gate,
+                                  "upstream_gated": sse, "upstream_body": records[-1]["body"]})}
             out["adapters_after"] = traffic(L, get("/lora-adapters"))
             out["no_adapter_posts_upstream"] = not any(
                 r["method"] == "POST" and r["target"].startswith("/lora-adapters") for r in fake_requests(lab))
@@ -6746,18 +6750,127 @@ class SharedLoraProxyRelease(unittest.TestCase):
         self.assertEqual(norm({"pid": 41234, "port": 41234}), {"pid": "<pid:0>", "port": "<port:luna>"})
         bodies = (b'{"agent_pid":99999,"member_id":"m"}', b'{"agent_pid":100000,"member_id":"m"}')
         heads = [f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: close" for b in bodies]
+        # Upstream request heads still pin Content-Length after checking it.
         self.assertEqual(*(pin_content_length(h, b, "probe") for h, b in zip(heads, bodies)))
         self.assertEqual(pin_content_length(heads[0], bodies[0], "probe"),
                          "HTTP/1.1 200 OK\r\nContent-Length: <len>\r\nConnection: close")
         with self.assertRaisesRegex(AssertionError, "Content-Length 35 but 36 body bytes"):
             pin_content_length(heads[0], bodies[1], "probe")
+        # Responses: the CI 51197571470 probe flake (65 vs 66 bytes) compares
+        # equal semantically; each side's own framing is still checked.
+        probes = [parse_response(f"{h}\r\nContent-Type: application/json\r\n\r\n".encode() + b, what="probe")
+                  for h, b in zip(heads, bodies)]
+        assert_semantically_equal(*probes)
+        with self.assertRaisesRegex(AssertionError, "Content-Length '35' but 36 body bytes"):
+            parse_response(f"{heads[0]}\r\n\r\n".encode() + bodies[1], what="probe")
         stream = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
-        self.assertEqual(pin_response_lengths(stream, "s"),
-                         "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: <len>\r\n\r\nok")
+        self.assertEqual(parse_response(stream).interim, (100,))
         with self.assertRaises(AssertionError):
-            pin_response_lengths(stream + b"!", "s")
+            parse_response(stream + b"!")
+        with self.assertRaisesRegex(AssertionError, r"interim 1xx \[100\] != \[\]"):
+            assert_semantically_equal(parse_response(stream), parse_response(stream.partition(b"\r\n\r\n")[2]))
         sse = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: 1\n\n"
-        self.assertEqual(pin_response_lengths(sse, "s"), sse.decode())
+        self.assertEqual(parse_response(sse).text, "data: 1\n\n")
+
+    def test_semantic_comparator_ignores_incidental_bytes(self):
+        # No processes: what feature parity (Nina, 2026-12-22) lets differ.
+        hemlock = HttpResponse(401, [("Content-Type", "application/json"),
+                                     ("WWW-Authenticate", 'Bearer realm="witchgrid"'),
+                                     ("Connection", "close")],
+                               b'{"error":"unauthorized","pid":999,"port":41234,"started_at":"2026-12-22 10:00:00",'
+                               b'"waited_s":0.5,"items":[1,2],"error_obj":{"error":{"code":503,"message":"a"}}}')
+        rust = HttpResponse(401, [("date", "Tue, 22 Dec 2026 10:00:00 GMT"), ("server", "x"),
+                                  ("www-authenticate", 'Bearer realm="witchgrid"'),
+                                  ("content-type", "Application/JSON")],
+                            b'{"items":[2,1],"error_obj":{"error":{"message":"b","code":503}},"waited_s":2,'
+                            b'"started_at":"2026-12-22T10:00:01Z","port":51234,"pid":100000,'
+                            b'"error":"denied by policy"}',
+                            reason="Unauthorized")
+        assert_semantically_equal(hemlock, rust, unordered_paths=("items",))
+        # Framing: an honest Content-Length on each side, of different values.
+        a = parse_response(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n"
+                           b'{"pid":999}')
+        b = parse_response(b"HTTP/1.0 200 Fine\r\ncontent-type: application/json\r\n"
+                           b"Transfer-Encoding: chunked\r\n\r\nd\r\n{\"pid\":10000}\r\n0\r\n\r\n")
+        assert_semantically_equal(a, b)
+        # Same-run comparisons keep PIDs/ports exact.
+        with self.assertRaisesRegex(AssertionError, r"pid: 999 != 10000"):
+            assert_semantically_equal(a, b, volatile={})
+        assert_parity({"x": [a, (1, "y")]}, {"x": [b, (1, "y")]})
+        # Non-JSON bodies: normalized text, or required substrings only.
+        log = HttpResponse(200, [("Content-Type", "text/plain; charset=utf-8")], b"fake engine pid 41 up\n",
+                           norm=lambda v: re.sub(r"pid \d+", "pid <pid>", v) if isinstance(v, str) else v)
+        log2 = HttpResponse(200, [("Content-Type", "text/plain;charset=UTF-8")], b"fake engine pid 41234 up\n",
+                            norm=lambda v: re.sub(r"pid \d+", "pid <pid>", v) if isinstance(v, str) else v)
+        assert_semantically_equal(log, log2)
+        html = HttpResponse(200, [("Content-Type", "text/html")], b"<h1>Witchgrid</h1><p>a</p>")
+        html2 = HttpResponse(200, [("Content-Type", "text/html")], b"<h1>Witchgrid</h1>\n<p>b</p>")
+        assert_semantically_equal(html, html2, required_substrings=("Witchgrid",))
+        with self.assertRaises(TypeError):
+            _ = a == b  # plain equality would hide a semantic difference
+
+    def test_semantic_comparator_fails_on_client_visible_differences(self):
+        def resp(status=200, body=b'{"id":"x","pid":5,"ok":true,"error":{"code":409,"message":"m"}}', **kw):
+            headers = kw.pop("headers", [("Content-Type", "application/json")])
+            return HttpResponse(status, headers, body, **kw)
+
+        base = resp()
+        cases = {
+            "status class 2xx -> 5xx": (resp(500), r"status 200 != 500"),
+            "201 vs 200": (resp(201), r"status 200 != 201"),
+            "missing field": (resp(body=b'{"id":"x","pid":5,"error":{"code":409,"message":"m"}}'), r"ok: missing"),
+            "extra field": (resp(body=b'{"id":"x","pid":5,"ok":true,"new":1,"error":{"code":409,"message":"m"}}'),
+                            r"new: unexpected field"),
+            "changed type": (resp(body=b'{"id":"x","pid":5,"ok":1,"error":{"code":409,"message":"m"}}'),
+                             r"ok: type bool != int"),
+            "changed value": (resp(body=b'{"id":"y","pid":5,"ok":true,"error":{"code":409,"message":"m"}}'),
+                              r"id: 'x' != 'y'"),
+            "machine-readable error code": (resp(body=b'{"id":"x","pid":5,"ok":true,"error":{"code":500,"message":"m"}}'),
+                                            r"error.code: 409 != 500"),
+            "pid that is not a pid": (resp(body=b'{"id":"x","pid":"5","ok":true,"error":{"code":409,"message":"m"}}'),
+                                      r"volatile 'pid' type changed"),
+            "negative pid": (resp(body=b'{"id":"x","pid":-1,"ok":true,"error":{"code":409,"message":"m"}}'),
+                             r"volatile 'pid' fails its type check"),
+            "content type": (resp(headers=[("Content-Type", "text/plain")]), r"headers: expected-only"),
+            "JSON on one side": (resp(headers=[]), r"JSON on one side only"),
+            "lying Content-Length": (resp(headers=[("Content-Type", "application/json"), ("Content-Length", "3")]),
+                                     r"framing: .*Content-Length '3'"),
+            "body type": (resp(body=b'[1,2]'), r"<body>: type object != array"),
+        }
+        for label, (other, pattern) in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(AssertionError, pattern):
+                    assert_semantically_equal(base, other)
+        with self.assertRaisesRegex(AssertionError, r"\n  0: 1 != 2\n  1: 2 != 1\n"):  # lists are ordered
+            assert_semantically_equal(resp(body=b"[1,2]"), resp(body=b"[2,1]"))
+        # Auth outcome: 401 vs 200, and the challenge header.
+        denied = resp(401, b'{"error":"unauthorized"}',
+                      headers=[("Content-Type", "application/json"), ("WWW-Authenticate", 'Bearer realm="witchgrid"')])
+        allowed = resp(200, b'{"error":"unauthorized"}')
+        with self.assertRaisesRegex(AssertionError, r"status 401 != 200"):
+            assert_semantically_equal(denied, allowed)
+        no_challenge = resp(401, b'{"error":"unauthorized"}')
+        with self.assertRaisesRegex(AssertionError, r"www-authenticate"):
+            assert_semantically_equal(denied, no_challenge)
+        # The opt-in keeps error text where it is the only discriminator.
+        with self.assertRaisesRegex(AssertionError, r"error: 'not found' != 'no such service'"):
+            assert_semantically_equal(resp(404, b'{"error":"not found"}'), resp(404, b'{"error":"no such service"}'),
+                                      compare_error_text=True)
+        assert_semantically_equal(resp(404, b'{"error":"not found"}'), resp(404, b'{"error":"no such service"}'))
+        with self.assertRaisesRegex(AssertionError, r"error: type string != null"):
+            assert_semantically_equal(resp(404, b'{"error":"not found"}'), resp(404, b'{"error":null}'))
+        # Unordered paths are multisets, not sets.
+        with self.assertRaisesRegex(AssertionError, r"unordered"):
+            assert_semantically_equal(resp(body=b'{"s":[1,1,2]}'), resp(body=b'{"s":[1,2,2]}'),
+                                      unordered_paths=("s",))
+        # assert_parity: a non-response leaf and a response leaf both fail.
+        with self.assertRaisesRegex(AssertionError, r"x\[1\]: True != False"):
+            assert_parity({"x": [base, True]}, {"x": [base, False]})
+        with self.assertRaisesRegex(AssertionError, r"(?s)x\[0\]: responses differ.*status 200 != 500"):
+            assert_parity({"x": [base, True]}, {"x": [resp(500), True]})
+        # A side that sent nothing at all is not an HTTP response.
+        with self.assertRaisesRegex(AssertionError, r"status 200 != None"):
+            assert_semantically_equal(base, parse_response(b""))
 
     def test_selection_alias_sse_and_refusals_through_member_ports(self):
         hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
@@ -6766,16 +6879,16 @@ class SharedLoraProxyRelease(unittest.TestCase):
             if key == "luna-array-body":
                 continue  # the recorded hardening difference, asserted below
             with self.subTest(case=key):
-                self.assertEqual(rust[key], hemlock[key])
+                assert_parity(hemlock[key], rust[key], path=key)
         # Hardening (PARITY "Observed mismatches and decisions"): v0.9.7 sends
         # a generation body it cannot pin upstream unchanged, without the
         # member's adapter; Rust answers 400 and sends nothing upstream.
         unpinned = hemlock["luna-array-body"]
-        self.assertTrue(unpinned["response"].startswith("HTTP/1.1 200"), unpinned)
+        self.assertEqual(unpinned["response"].status, 200, unpinned)
         self.assertEqual([u["body"] for u in unpinned["upstream"]], ["[1,2]"])
         refused = rust["luna-array-body"]
-        self.assertTrue(refused["response"].startswith("HTTP/1.1 400 Bad Request\r\n"), refused)
-        self.assertIn("refusing to forward it without this member's adapter selection", refused["response"])
+        self.assertEqual(refused["response"].status, 400, refused)
+        self.assertIn("refusing to forward it without this member's adapter selection", refused["response"].text)
         self.assertEqual(refused["upstream"], [])
         upstream = hemlock["luna-completion-override"]["upstream"][0]["body"]
         self.assertTrue(upstream.endswith(',"lora":[{"id":0,"scale":1.0},{"id":1,"scale":0.0}]}'), upstream)
@@ -6783,9 +6896,9 @@ class SharedLoraProxyRelease(unittest.TestCase):
             '"lora":[{"id":0,"scale":0.0},{"id":1,"scale":0.5}]}'))
         self.assertEqual(hemlock["fam-empty-generation"]["upstream"][0]["body"],
                          '{"lora":[{"id":0,"scale":0.0},{"id":1,"scale":0.0}]}')
-        self.assertIn("riko-narrator", hemlock["riko-v1-models-alias"]["response"])
+        self.assertIn("riko-narrator", hemlock["riko-v1-models-alias"]["response"].text)
         self.assertEqual(hemlock["fam-adapters-post"]["upstream"], [])
-        self.assertTrue(hemlock["fam-adapters-post"]["response"].startswith("HTTP/1.1 403 Forbidden\r\n"))
+        self.assertEqual(hemlock["fam-adapters-post"]["response"].status, 403)
         self.assertTrue(hemlock["sse"]["first_before_gate"])
         self.assertEqual(hemlock["sse"]["upstream_gated"], [{"gated": True}])
         self.assertTrue(hemlock["no_adapter_posts_upstream"])
@@ -6822,7 +6935,7 @@ class SharedLoraLifecycleRelease(unittest.TestCase):
                 return found[0] if found else None
             fresh = deadline(respawned, limit=20)
             completion = deadline(lambda: (r := traffic(ports["luna"], post("/completion", {"prompt": "x"})))
-                                  ["response"].startswith("HTTP/1.1 200") and r)
+                                  ["response"].status == 200 and r)
             # v0.9.7 deletes the superseded server row once the respawn is up.
             deadline(lambda: superseded_gone(lab, server["id"]))
             out["watchdog"] = norm({
@@ -6837,7 +6950,7 @@ class SharedLoraLifecycleRelease(unittest.TestCase):
             out["ports_closed_with_agent"] = [port_closed(p) for p in ports.values()]
             lab.agent(engine, heartbeat_seconds=1, extra_env=env)
             completion = deadline(lambda: (r := traffic(ports["riko"], post("/completion", {"prompt": "y"})))
-                                  ["response"].startswith("HTTP/1.1 200") and r)
+                                  ["response"].status == 200 and r)
             with lab.read_db() as db:
                 pids = {pid for (pid,) in db.execute(
                     "select pid from services where share_role = 'member' and state = 'running'")}
@@ -6860,7 +6973,7 @@ class SharedLoraLifecycleRelease(unittest.TestCase):
         self.maxDiff = None
         for key in hemlock:
             with self.subTest(step=key):
-                self.assertEqual(rust[key], hemlock[key])
+                assert_parity(hemlock[key], rust[key], path=key)
         self.assertTrue(hemlock["watchdog"]["same_launch"])
         self.assertEqual(hemlock["watchdog"]["row"]["restart_count"], 1)
         # Two members plus the one respawned server: no superseded row left.
@@ -6904,7 +7017,7 @@ class SharedLoraHandoffRelease(unittest.TestCase):
             launches = len(launch_records(lab))
             lab.handoff()
             lab.agent(second, heartbeat_seconds=1, extra_env=env)
-            deadline(lambda: traffic(ports["luna"], get("/health"))["response"].startswith("HTTP/1.1 200"))
+            deadline(lambda: traffic(ports["luna"], get("/health"))["response"].status == 200)
             time.sleep(2.5)  # several watchdog ticks: nothing may relaunch.
             after = [traffic(p, d) for p, d in cases]
 
@@ -6916,7 +7029,11 @@ class SharedLoraHandoffRelease(unittest.TestCase):
             label = f"{first}->{second}"
             self.assertEqual(stat(server["pid"]), identity, label)
             self.assertEqual(len(launch_records(lab)), launches, label)
-            self.assertEqual(after, before, label)
+            # The same server answers before and after the owner swap: PIDs,
+            # ports and the rest of the bodies stay exact (volatile={}); only
+            # the proxying owner's incidental bytes (header order, Date,
+            # reason phrase) may differ.
+            assert_parity(before, after, path=label, volatile={})
             self.assertNotIn("identity_error", listing[server["id"]])
             self.assertEqual(row_view(lab.row(server["id"])), server_row, label)
             for member in members.values():
@@ -9464,16 +9581,17 @@ class HttpEnvelopeRelease(unittest.TestCase):
                 lab.agent(engine, heartbeat_seconds=120)
                 for method, target, body in (("GET", "/settings", b""), ("POST", "/services", b"{}"),
                                              ("GET", "/models/m/blob", b""), ("GET", "/models/transfers", b"")):
-                    line, headers, data = raw_exchange(lab.agent_port, raw_request(
-                        method, target, [JSON_CT, ("Content-Length", len(body))], body))
-                    self.assertEqual(line, "HTTP/1.1 401 OK", target)  # release status_text falls back to OK
-                    self.assertEqual(data, b'{"error":"unauthorized"}')
-                    expected = {"content-type": "application/json", "www-authenticate": 'Bearer realm="witchgrid"',
-                                "content-length": "24", "connection": "close"}
+                    raw = raw_http(lab.agent_port, raw_request(
+                        method, target, [JSON_CT, ("Content-Length", len(body))], body), timeout=6)
+                    # Status code, Content-Type, the challenge and the exact
+                    # body; not the reason phrase (the release's status_text
+                    # falls back to "401 OK") or Connection.
+                    assert_json_wire(self, engine, method, raw, 401, b'{"error":"unauthorized"}',
+                                     what=f"{engine} {method} {target}")
                     if engine == "rust":
                         # Kept: RFC 9110 requires an origin server with a clock to send Date.
-                        self.assertRegex(headers.pop("date"), r"^[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} ")
-                    self.assertEqual(headers, expected)
+                        self.assertRegex(parse_response(raw).header("Date"),
+                                         r"^[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} ")
 
     def test_error_texts_and_uncaught_handler_errors(self):
         for engine in ("hemlock", "rust"):
