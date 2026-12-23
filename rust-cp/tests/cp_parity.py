@@ -565,15 +565,16 @@ def mark_fixed(extra, steps, defect, *, release=500, contains=(), lacks=(), rele
         "content_type": content_type}
 
 
-def mark_split(extra, steps, defect, *, release, rust):
-    """Mark the last step of `steps` as one where the Rust CP fixes the
+def mark_split(extra, steps, defect, *, release, rust, index=None):
+    """Mark the last step of `steps` (or `steps[index]`) as one where the Rust CP fixes the
     release defect `defect` (a rust-agent/DEVIATIONS.md id, e.g. "C77 #37")
     and the two engines' answers are each pinned exactly: see
     Differential.run_split. `release` and `rust` are each engine's expected
     step: for an answer (a Step) a dict with its "status", "headers" (the
     whole compared header dict) and "body" (normalized); for any other step
     {"value": <the whole step>}."""
-    extra.setdefault("split", {})[len(steps) - 1] = {"defect": defect, "release": release, "rust": rust}
+    at = len(steps) - 1 if index is None else index
+    extra.setdefault("split", {})[at] = {"defect": defect, "release": release, "rust": rust}
 
 
 def answer_of(step):
@@ -735,8 +736,25 @@ class Differential(unittest.TestCase):
                                   "hemlock": transcripts["hemlock"][index]
                                   if index < len(transcripts["hemlock"]) else None}, sort_keys=True, default=show),
                       flush=True)
-            assert_steps(self, transcripts["hemlock"], transcripts["rust"], name, **semantic)
-            out[name] = {engine: results[(name, engine)][1] for engine in ENGINES}
+            extras = {engine: results[(name, engine)][1] for engine in ENGINES}
+            # Steps marked with mark_split are pinned per engine, exactly
+            # as in run_split; every other step is compared.
+            split = extras["rust"].get("split", {})
+            self.assertEqual(split, extras["hemlock"].get("split", {}), name)
+            self.assertEqual(len(transcripts["hemlock"]), len(transcripts["rust"]), name)
+            for index, mark in split.items():
+                for engine, side in (("hemlock", "release"), ("rust", "rust")):
+                    got, want = transcripts[engine][index], mark[side]
+                    label = f"{name} step {index} ({mark['defect']}, {engine})"
+                    if isinstance(got, Step):
+                        sem.check_framing(got.wire)
+                        self.assertEqual({k: got[k] for k in ("status", "headers", "body")}, want, label)
+                    else:
+                        self.assertEqual({"value": got}, want, label)
+            rest = [i for i in range(len(transcripts["rust"])) if i not in split]
+            assert_steps(self, [transcripts["hemlock"][i] for i in rest],
+                         [transcripts["rust"][i] for i in rest], name, **semantic)
+            out[name] = extras
         return out
 
 
@@ -2946,12 +2964,32 @@ class HangingAgent:
                 conn.close()
 
 
+OUTAGE_ANSWER = b'{"answer":42}'
+OUTAGE_UPSTREAM_TYPE = "application/json"
+
+
+def mark_outage_stream(extra, steps, start):
+    """C77 #37 at the "stream" read of the outage_reads block starting at
+    steps[start] (a proxied 200): the release labels it text/event-stream
+    because the request asked to stream; Rust relays the upstream's own
+    Content-Type."""
+    index = start + 1
+    assert steps[index]["case"].endswith(": stream"), steps[index]["case"]
+    answer = {"status": 200, "body": json.loads(OUTAGE_ANSWER)}
+    mark_split(extra, steps, "C77 #37", index=index,
+               release=dict(answer, headers={"cache-control": "no-cache", "content-type": "text/event-stream"}),
+               rust=dict(answer, headers={"cache-control": "no-cache", "content-type": OUTAGE_UPSTREAM_TYPE}))
+
+
 def outage_fleet(l):
     """One GPU node whose agent lists a live `chat` service on the workload,
     with a catalog entry so a cold start can place on it."""
     l.start()
     agent = l.fake("agent")
     work = workload(l, "work")
+    # RawWorkload's own answer, spelled out: OUTAGE_UPSTREAM_TYPE is what
+    # the Rust CP relays for a streamed request (C77 #37).
+    work.act = json_act(200, OUTAGE_ANSWER, OUTAGE_UPSTREAM_TYPE.encode())
     work.ready_in(0)
     agent.answer("/port_check", port_check)
     agent.set("/services", 200, [{"id": "s1", "profile": "chat", "alive": True, "port": work.port}], method="GET")
@@ -2990,9 +3028,13 @@ class AgentOutage(Differential):
     heartbeats again."""
 
     def test_routing_while_the_agent_is_down_hung_stale_and_back(self):
+        """The proxied streamed reads (live, after the heartbeat) are pinned
+        per engine for the fixed release defect C77 #37 (mark_outage_stream);
+        every other step is compared."""
         def scenario(l, extra):
             agent, work, heartbeat = outage_fleet(l)
             steps = outage_reads(l, "live")
+            mark_outage_stream(extra, steps, 0)
             routed = len(work.seen())
             # 1. The agent's port is closed; its node is still fresh. The
             #    CP cannot see the live workload, so it tries a cold start on
@@ -3032,7 +3074,9 @@ class AgentOutage(Differential):
             steps += outage_reads(l, "agent back, node stale")
             # 4. The next heartbeat makes it routable again.
             l.call("POST", "/register", heartbeat)
+            back_at = len(steps)
             steps += outage_reads(l, "heartbeat")
+            mark_outage_stream(extra, steps, back_at)
             steps.append({"workload_requests_total": len(work.seen())})
             steps.append(agent_logs(l, back))
             return steps
