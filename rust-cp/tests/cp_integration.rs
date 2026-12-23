@@ -3278,7 +3278,7 @@ struct BenchFleet {
     workload: Workload,
 }
 
-async fn bench_fleet(secret: &str, ready_iterations: i64) -> BenchFleet {
+async fn bench_fleet(secret: &str, ready_timeout_s: i64) -> BenchFleet {
     let cp = start_cp_tuned(
         AuthConfig {
             shared_secret: secret.into(),
@@ -3286,7 +3286,7 @@ async fn bench_fleet(secret: &str, ready_iterations: i64) -> BenchFleet {
         },
         None,
         Tuning {
-            bench_ready_iterations: ready_iterations,
+            bench_ready_timeout_s: ready_timeout_s,
             ..Tuning::default()
         },
     )
@@ -3462,6 +3462,41 @@ async fn bench_spawns_measures_stops_and_records_medians() {
     let r = get(fleet.cp.port, &format!("/api/bench/{id}?x=1")).await;
     assert_eq!(r.status, 404);
     assert_eq!(r.json()["error"], format!("no such bench: {id}?x=1"));
+}
+
+/// C70 (#68): bench readiness is a wall-clock budget. An upstream that
+/// accepts and never answers holds each probe for the 5 s client timeout;
+/// v0.9.7 counts probes, so its 120 "seconds" can last ~12 minutes. Here a
+/// 2 s budget ends at 2 s, with the release's error text, and the service
+/// is stopped.
+#[tokio::test]
+async fn bench_readiness_is_wall_clock_bounded_against_a_hanging_upstream_c70() {
+    let fleet = bench_fleet("", 2).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_port = listener.local_addr().unwrap().port();
+    let hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let profile = json!({"binary": "llama-server", "intent": {"gpu_layers": 99}, "context": 4096,
+                         "kv_type": "f16", "default_port": hang_port, "model_alias": "m7"});
+    create_profile_with(&fleet.cp, &[("Authorization", "Bearer ")], "hang", profile).await;
+    let started = Instant::now();
+    let row = fleet
+        .run(bench(json!({"profile_name": "hang"})), &["error"])
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        row["error"].as_str(),
+        Some("service didn't become ready in 2s")
+    );
+    assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+    // Budget + one probe timeout (5 s) + 1 s margin; v0.9.7 takes ~12 s.
+    assert!(elapsed < Duration::from_secs(2 + 5 + 1), "{elapsed:?}");
+    assert_eq!(fleet.agent.seen("/services/stop").len(), 1);
+    hold.abort();
 }
 
 #[tokio::test]

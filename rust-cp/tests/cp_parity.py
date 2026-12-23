@@ -3128,6 +3128,56 @@ class Layout(Differential):
             self.assertEqual(step["body"], bound, value)
             self.assertEqual(count, 1, value)
 
+    def test_apply_health_wait_is_wall_clock_bounded_on_rust_c70(self):
+        """Fixed release defect (C70, issue #45; rust-cp/PARITY.md "Fixed
+        release defects"): v0.9.7 counts `health_timeout_s` probes, not
+        seconds, and each probe may take its whole 5 s client timeout. Against
+        a workload that accepts the connection and never answers, a 3 s
+        health wait lasts ~3 x (5 s + 1 s) on the release. Rust ends it at
+        3 s. Same scenario on both engines, the run's outcome compared and
+        its duration asserted per engine."""
+        budget, probe = 3, 5
+
+        def scenario(l):
+            a, b, work, sick, profiles = layout_fleet(l)
+            # Accepted by the kernel (listen backlog), never read or answered.
+            hang = socket.socket()
+            hang.bind(("127.0.0.1", 0))
+            hang.listen(32)
+            l.names[hang.getsockname()[1]] = "w-hang"
+            try:
+                l.call("POST", "/api/profiles", {"name": "hang", "profile": {
+                    "binary": "llama-server", "vram_mb": 1000, "model_alias": "m7",
+                    "default_port": hang.getsockname()[1]}})
+                body = {"desired": [entry("chat", "a", [0], work["chat"].port), entry("hang", "a", [1])],
+                        "confirm": True, "pin": False, "health_timeout_s": budget, "wait_s": 120}
+                started = time.monotonic()
+                step = layout_call(l, "POST", "/api/layout/apply", body)
+                elapsed = time.monotonic() - started
+            finally:
+                hang.close()
+            return {"apply": step, "runs": run_rows(l), "elapsed": elapsed}
+        transcripts = {}
+        for engine in ENGINES:
+            with lab(engine) as instance:
+                transcripts[engine] = scenario(instance)
+        print(json.dumps(transcripts, sort_keys=True, default=show), flush=True)
+        hemlock, rust = transcripts["hemlock"], transcripts["rust"]
+        # The outcome is the release's: the start never became healthy and
+        # the run rolled back.
+        assert_steps(self, [hemlock["apply"], {"runs": hemlock["runs"]}],
+                     [rust["apply"], {"runs": rust["runs"]}], "hanging health wait")
+        self.assertEqual(len(rust["runs"]), 1, rust["runs"])
+        self.assertNotEqual(rust["runs"][0]["status"], "completed", rust["runs"])
+        self.assertIn(f"did not become healthy within {budget}s", json.dumps(rust["runs"]))
+        # The release oracle keeps its defect: the wait outlasts the budget
+        # plus a whole probe timeout.
+        self.assertGreater(hemlock["elapsed"], budget + probe, hemlock["elapsed"])
+        # Rust (C70): the wait ends at its budget; the apply (spawn, wait,
+        # rollback) ends within budget + one probe timeout.
+        self.assertGreaterEqual(rust["elapsed"], budget, rust["elapsed"])
+        self.assertLess(rust["elapsed"], budget + probe, rust["elapsed"])
+
 
 class ProfileVram(Differential):
     def test_measurements_est_mb_refresh_and_sizing(self):

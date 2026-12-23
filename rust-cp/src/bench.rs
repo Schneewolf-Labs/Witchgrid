@@ -7,7 +7,7 @@
 //! `POST /api/bench` inserts a `queued` row and starts a detached task that
 //! resolves the model on the target node, picks a GPU subset, spawns the
 //! profile there through the agent (`pick_port`, `cp_post_json`), waits for
-//! `/health` (120 probes), fires `repetitions` sequential `/completion`
+//! `/health` (120 s wall clock, C70), fires `repetitions` sequential `/completion`
 //! requests, stops the service and records the medians. Spawn, port and
 //! readiness reuse the placement and inference-proxy code paths
 //! (`placement::pick_port`, `llama::spawn_payload`,
@@ -477,7 +477,7 @@ impl Run {
             other => return Err(hrt::property_error("id", hrt::type_name(other))),
         };
         let host = extract_host(&agent_url).to_owned();
-        let iterations = self.app.tuning.bench_ready_iterations;
+        let iterations = self.app.tuning.bench_ready_timeout_s;
         if !llama::wait_for_service_ready(&host, &port, "/health", iterations).await {
             self.stop(&agent_url, &svc_id).await;
             return self.set_error(&format!("service didn't become ready in {iterations}s"));

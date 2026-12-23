@@ -288,8 +288,14 @@ impl http_body::Body for SseBody {
 
 // ── auto-spawn ────────────────────────────────────────────────────────
 
-/// `wait_for_service_ready`: probe once per iteration, sleep a second, and
-/// give up after `timeout_seconds` iterations. HTTP 200 is ready.
+/// `wait_for_service_ready`: probe, sleep a second, repeat until HTTP 200
+/// (ready) or `timeout_seconds` of wall-clock time have passed. Fixed
+/// release defect C70 (issues #45, #68): v0.9.7 counts `timeout_seconds`
+/// probes, and each probe may take its whole 5 s client timeout, so an
+/// upstream that accepts and then hangs stretches the budget to ~6x. Here
+/// the deadline is fixed when the wait starts, and every probe and pause
+/// is clipped to the time left, so the wait ends at the deadline.
+/// `timeout_seconds <= 0` answers false without a probe.
 pub async fn wait_for_service_ready(
     host: &str,
     port: &Value,
@@ -297,18 +303,31 @@ pub async fn wait_for_service_ready(
     timeout_seconds: i64,
 ) -> bool {
     let url = format!("http://{host}:{}{health_path}", concat(port));
-    let mut waited = 0;
-    while waited < timeout_seconds {
+    let budget = Duration::from_secs(u64::try_from(timeout_seconds).unwrap_or(0));
+    // None: a budget past the clock's range, i.e. no deadline at all.
+    let deadline = tokio::time::Instant::now().checked_add(budget);
+    let left = || deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+    loop {
+        let remaining = left();
+        if remaining.is_some_and(|r| r.is_zero()) || budget.is_zero() {
+            return false;
+        }
+        let clip = |d: Duration| remaining.map_or(d, |r| d.min(r));
+        let probe = client::Timeouts {
+            connect: clip(client::PROBE.connect),
+            total: clip(client::PROBE.total),
+        };
         if let Ok(response) =
-            client::request("GET", &url, &[], None, client::PROBE, client::Reach::Any).await
+            client::request("GET", &url, &[], None, probe, client::Reach::Any).await
             && response.status == 200
         {
             return true;
         }
-        tokio::time::sleep(READY_POLL).await;
-        waited += 1;
+        match left() {
+            Some(r) if r.is_zero() => return false,
+            r => tokio::time::sleep(r.map_or(READY_POLL, |r| READY_POLL.min(r))).await,
+        }
     }
-    false
 }
 
 type Spawned = Result<Target, Reply>;
@@ -1240,6 +1259,64 @@ mod tests {
         assert!(elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(4));
         assert_eq!(probes.load(Ordering::SeqCst), 2);
         assert!(!wait_for_service_ready("127.0.0.1", &port, "/health", 0).await);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    /// C70 (#45, #68): an upstream that accepts and never answers holds
+    /// each probe for its whole client timeout; the wait still ends at its
+    /// wall-clock budget, not at budget x (probe timeout + pause).
+    #[tokio::test]
+    async fn readiness_is_wall_clock_bounded_against_a_hanging_upstream_c70() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = json!(listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        for budget in [2_i64, 7] {
+            let started = std::time::Instant::now();
+            assert!(!wait_for_service_ready("127.0.0.1", &port, "/health", budget).await);
+            let elapsed = started.elapsed();
+            let budget = Duration::from_secs(budget.unsigned_abs());
+            assert!(elapsed >= budget, "{elapsed:?}");
+            // Within budget + one probe timeout + 1 s; in fact at the budget.
+            assert!(
+                elapsed < budget + client::PROBE.total + Duration::from_secs(1),
+                "{elapsed:?}"
+            );
+            assert!(elapsed < budget + Duration::from_millis(500), "{elapsed:?}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn readiness_succeeds_once_health_answers_200() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = json!(listener.local_addr().unwrap().port());
+        let probes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&probes);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // The first probe is "loading", the second is ready.
+                let reply: &[u8] = if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    b"HTTP/1.1 503 X\r\nContent-Length: 7\r\n\r\nloading"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                };
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(reply).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        assert!(wait_for_service_ready("127.0.0.1", &port, "/health", 5).await);
+        assert!(started.elapsed() < Duration::from_secs(3));
         assert_eq!(probes.load(Ordering::SeqCst), 2);
         server.abort();
     }

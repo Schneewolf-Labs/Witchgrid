@@ -66,8 +66,9 @@ pub struct Tuning {
     pub sse_poll: Duration,
     /// `SSE_KEEPALIVE_TICKS` (8): unchanged ticks before `: keepalive`.
     pub sse_keepalive_ticks: u32,
-    /// `BENCH_READY_TIMEOUT_SECONDS` (120): readiness probe iterations.
-    pub bench_ready_iterations: i64,
+    /// `BENCH_READY_TIMEOUT_SECONDS` (120): readiness budget, wall-clock
+    /// seconds (C70; v0.9.7 counts that many probes).
+    pub bench_ready_timeout_s: i64,
     /// One "minute" of the backup loop (60 s).
     pub backup_minute: Duration,
 }
@@ -77,7 +78,7 @@ impl Default for Tuning {
         Tuning {
             sse_poll: Duration::from_secs(2),
             sse_keepalive_ticks: 8,
-            bench_ready_iterations: 120,
+            bench_ready_timeout_s: 120,
             backup_minute: Duration::from_secs(60),
         }
     }
