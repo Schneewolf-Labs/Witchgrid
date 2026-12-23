@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
@@ -4954,12 +4955,51 @@ class Normalizer:
             return self.ports[value]
         if isinstance(value, str):
             value = value.replace(self.root, "<root>")
-            # Ports embedded in text (log lines, default_port in profile_json).
-            for port, name in self.ports.items():
-                if isinstance(port, int):
-                    value = re.sub(rf"(?<!\d){port}(?!\d)", name, value)
-            return re.sub(r"pid \d+", "pid <pid>", value)
+            # One pass: "pid N" in text (log lines) is a PID even when N
+            # equals a port picked this run; other digit runs that are a
+            # port (log lines, default_port in profile_json) become its label.
+            return TEXT_PID_OR_NUMBER.sub(
+                lambda m: "pid <pid>" if m.group(0).startswith("pid") else self.ports.get(m.group(0), m.group(0)),
+                value)
         return value
+
+
+# "pid N" first (leftmost match wins over the bare digit run inside it).
+TEXT_PID_OR_NUMBER = re.compile(r"pid \d+|(?<!\d)\d+(?!\d)")
+
+
+def pin_content_length(head, body, what):
+    """`head` with each Content-Length value replaced by "<len>", after
+    asserting it equals the byte length of `body` (the raw bytes that
+    followed it). The value is checked per side here because the compared,
+    normalized body can hold a different number of bytes than the raw one
+    (a PID or ID of another digit count)."""
+    def pin(m):
+        if int(m.group(2)) != len(body):
+            raise AssertionError(f"{what}: Content-Length {m.group(2)} but {len(body)} body bytes: {head!r}")
+        return m.group(1) + "<len>"
+    return re.sub(r"(?im)^(content-length:[ \t]*)(\d+)(?=[ \t]*\r?$)", pin, head)
+
+
+def pin_response_lengths(raw, what, errors="replace"):
+    """A raw HTTP/1.x response stream read to EOF (Connection: close), as
+    text, with the final response's Content-Length pinned to its body by
+    pin_content_length; interim 1xx responses carry no body. A response
+    without Content-Length (close-delimited, SSE) passes through as is."""
+    out = []
+    while True:
+        head, sep, rest = raw.partition(b"\r\n\r\n")
+        if not sep:
+            out.append(raw.decode("utf-8", errors))
+            break
+        text = head.decode("utf-8", errors)
+        if re.match(r"HTTP/1\.\d 1\d\d ", text):
+            out.append(text + "\r\n\r\n")
+            raw = rest
+            continue
+        out.append(pin_content_length(text, rest, what) + "\r\n\r\n" + rest.decode("utf-8", errors))
+        break
+    return "".join(out)
 
 
 def launch_view(rec):
@@ -6434,8 +6474,11 @@ class SharedTraffic:
         records = fake_requests(self.lab)
         upstream = [{k: r[k] for k in ("server_pid", "method", "target", "head", "body")}
                     for r in records[self.seen:]]
+        for r in upstream:
+            r["head"] = pin_content_length(r["head"], r["body"].encode(), f"upstream {r['target']}")
         self.seen = len(records)
-        return self.norm({"response": response.decode("utf-8", "replace"), "upstream": upstream})
+        return self.norm({"response": pin_response_lengths(response, f"port {port} {data[:40]!r}"),
+                          "upstream": upstream})
 
 
 class SharedLoraJoinRelease(unittest.TestCase):
@@ -6661,8 +6704,10 @@ class SharedLoraProxyRelease(unittest.TestCase):
                 ("garbage", L, b"GARBAGE\r\n\r\n"),
             )
             out = {label: traffic(port, data) for label, port, data in cases}
-            probe = raw_http(L, get("/__witchgrid/lora-proxy")).decode()
-            head, _, body = probe.partition("\r\n\r\n")
+            # The body holds the agent PID, whose digit count differs between
+            # the two runs: Content-Length is checked against it, then pinned.
+            head, _, body = raw_http(L, get("/__witchgrid/lora-proxy")).partition(b"\r\n\r\n")
+            head = pin_content_length(head.decode(), body, "lora-proxy probe")
             out["probe"] = norm({"head": head, "body": json.loads(body),
                                  "is_member": json.loads(body)["member_id"] == members["luna"]["id"],
                                  "is_agent": json.loads(body)["agent_pid"] == lab.owner.pid})
@@ -6685,12 +6730,34 @@ class SharedLoraProxyRelease(unittest.TestCase):
             sse = [json.loads(p.read_text()) for p in (lab.root / "work").glob("sse-*.json")]
             records = fake_requests(lab)
             traffic.seen = len(records)
-            out["sse"] = norm({"response": got.decode(), "first_before_gate": first_before_gate,
+            out["sse"] = norm({"response": pin_response_lengths(got, "sse", errors="strict"), "first_before_gate": first_before_gate,
                                "upstream_gated": sse, "upstream_body": records[-1]["body"]})
             out["adapters_after"] = traffic(L, get("/lora-adapters"))
             out["no_adapter_posts_upstream"] = not any(
                 r["method"] == "POST" and r["target"].startswith("/lora-adapters") for r in fake_requests(lab))
             return out
+
+    def test_normalizer_pid_vs_port_and_content_length(self):
+        # No processes: the two harness flakes of CI run 51197571470.
+        norm = SharedNormalizer(types.SimpleNamespace(root="/tmp/wg-selftest"))
+        norm.port(41234, "luna")
+        self.assertEqual(norm("fake engine pid 41234 on 127.0.0.1:41234"),
+                         "fake engine pid <pid> on 127.0.0.1:<port:luna>")
+        self.assertEqual(norm({"pid": 41234, "port": 41234}), {"pid": "<pid:0>", "port": "<port:luna>"})
+        bodies = (b'{"agent_pid":99999,"member_id":"m"}', b'{"agent_pid":100000,"member_id":"m"}')
+        heads = [f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: close" for b in bodies]
+        self.assertEqual(*(pin_content_length(h, b, "probe") for h, b in zip(heads, bodies)))
+        self.assertEqual(pin_content_length(heads[0], bodies[0], "probe"),
+                         "HTTP/1.1 200 OK\r\nContent-Length: <len>\r\nConnection: close")
+        with self.assertRaisesRegex(AssertionError, "Content-Length 35 but 36 body bytes"):
+            pin_content_length(heads[0], bodies[1], "probe")
+        stream = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        self.assertEqual(pin_response_lengths(stream, "s"),
+                         "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: <len>\r\n\r\nok")
+        with self.assertRaises(AssertionError):
+            pin_response_lengths(stream + b"!", "s")
+        sse = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: 1\n\n"
+        self.assertEqual(pin_response_lengths(sse, "s"), sse.decode())
 
     def test_selection_alias_sse_and_refusals_through_member_ports(self):
         hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")

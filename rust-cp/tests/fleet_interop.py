@@ -85,6 +85,13 @@ STALE_S = 4
 HEARTBEAT_BOUND_S = 3.5
 CP_ENV = {"WITCHGRID_STALE_NODE_SECONDS": str(STALE_S), "WITCHGRID_MEASURE_MIN_UPTIME_S": "1"}
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d+)?Z?")
+# A digit run, or a placeholder already written by norm_text (left as is,
+# so the digits of "<id:chatx#1>" are never read as a PID or port).
+DIGITS = re.compile(r"<(?:id|pid|port):[^<>]*>|(?<!\d)\d+(?!\d)")
+# Text just before a number that makes it a PID ("pid 41", "pid=41",
+# "\"pid\": 41", "server_pid 41", "pgid 41"). Searched with an end bound at
+# the number, so `$` anchors to the number's start.
+PID_CONTEXT = re.compile(r"(?:pid|pgid)\W{0,4}$", re.I)
 AGE = re.compile(r"\b\d+(\.\d+)?\s?(s|m|h|d)( ago)?\b")
 LIVE_BAR = re.compile(r'(<div class="bar-)\w+" style="width: [\d.]+%;"></div></div><span class="gpu-mem">'
                       r'(?:\d+ \u00b0C|[\d.]+ GB / [\d.]+ GB)</span>')
@@ -360,11 +367,23 @@ class Cell:
         for sid, label in self.ids.items():
             text = text.replace(sid, label)
         text = TIMESTAMP.sub("<ts>", text)
-        for port, name in sorted(self.names.items(), key=lambda kv: -len(str(kv[0]))):
-            text = re.sub(rf"(?<!\d){port}(?!\d)", f"<port:{name}>", text)
-        for pid, label in self.pids.items():
-            text = re.sub(rf"(?<!\d){pid}(?!\d)", label, text)
-        return text
+        # One pass over every digit run, resolved by context: a raw PID can
+        # equal an allocated port number (CI run 51197571470: "pid
+        # <port:wl-image>"), so substitution order must not decide it, and
+        # a label already written (e.g. "<pid:chatx#1>") is never rescanned.
+        ports = {str(port): f"<port:{name}>" for port, name in self.names.items()}
+        pids = {str(pid): label for pid, label in self.pids.items()}
+
+        def number(m):
+            digits = m.group(0)
+            if digits.startswith("<"):
+                return digits
+            if PID_CONTEXT.search(text, max(0, m.start() - 16), m.start()):
+                order = (pids, ports)  # "pid N", "pid=N", "\"pid\": N", "pgid N"
+            else:
+                order = (ports, pids)  # "host:N", "--port N", bare numbers
+            return next((names[digits] for names in order if digits in names), digits)
+        return DIGITS.sub(number, text)
 
     def norm(self, value, key=None):
         if isinstance(value, dict):
@@ -980,6 +999,43 @@ class Matrix(unittest.TestCase):
 
     def test_cp_rust_agents_mixed(self):
         self.check("cp-rust/agents-mixed")
+
+
+class NormalizerSelfTest(unittest.TestCase):
+    """Cell.norm_text / Cell.norm without processes: a raw PID that equals
+    an allocated port number must still normalize as the PID in PID
+    contexts and as the port in port contexts (CI run 51197571470, step
+    6.log: "fake engine pid <port:wl-image> starting")."""
+
+    def cell(self):
+        c = Cell.__new__(Cell)  # no oracles, no processes
+        c.root = Path("/tmp/witchgrid-interop-selftest")
+        c.names, c.ids, c.pids, c.fps = {}, {}, {}, {}
+        return c
+
+    def test_pid_equal_to_a_port_resolves_by_context(self):
+        c = self.cell()
+        c.names.update({41234: "wl-image", 4123: "short", 412345: "long"})
+        c.label_service("svc-chatx-1", "chatx#1", pid=41234)
+        c.ids["svc-wl-4123"] = "<id:wl#4123>"  # a label's own digits are never rescanned
+        cases = {
+            "fake engine pid 41234 starting": "fake engine pid <pid:chatx#1> starting",
+            "PID=41234": "PID=<pid:chatx#1>",
+            '{"pid": 41234, "port": 41234}': '{"pid": <pid:chatx#1>, "port": <port:wl-image>}',
+            '{"server_pid":41234}': '{"server_pid":<pid:chatx#1>}',
+            "listening on 127.0.0.1:41234": "listening on 127.0.0.1:<port:wl-image>",
+            '["--port", "41234", "-a", "x"]': '["--port", "<port:wl-image>", "-a", "x"]',
+            "ports 4123 41234 412345 0412": "ports <port:short> <port:wl-image> <port:long> 0412",
+            "svc-chatx-1 pid 41234 on :4123 at 2026-01-02 03:04:05Z":
+                "<id:chatx#1> pid <pid:chatx#1> on :<port:short> at <ts>",
+            "svc-wl-4123 on 4123": "<id:wl#4123> on <port:short>",
+        }
+        for raw, want in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(c.norm_text(raw), want)
+        self.assertEqual(c.norm({"pid": 41234, "port": 41234, "line": "pid 41234 bound :41234"}),
+                         {"pid": "<pid:chatx#1>", "port": "<port:wl-image>",
+                          "line": "pid <pid:chatx#1> bound :<port:wl-image>"})
 
 
 # ── model distribution between real agents ───────────────────────────────
