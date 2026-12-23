@@ -290,8 +290,13 @@ pub async fn resolve(host: &str, port: u16, reach: Reach) -> Result<Vec<SocketAd
 /// Connect to `target`, completing the TLS handshake for `https://`.
 /// Callers bound the whole thing with their connect/total timeouts.
 async fn connect(target: &Target, reach: Reach) -> Result<Conn, String> {
+    #[cfg(test)]
+    if target.host == memory::HOST {
+        return memory::connect(target.port).map(|half| Conn::Tls(Box::new(half)));
+    }
     // Each resolved address in turn, as `TcpStream::connect((host, port))`
-    // does; the last error is reported.
+    // does; the last error is reported. One attempt per address: a refused
+    // connection fails at once, with no retry or backoff.
     let mut last = String::new();
     let mut tcp = None;
     for addr in resolve(&target.host, target.port, reach).await? {
@@ -317,6 +322,82 @@ async fn connect(target: &Target, reach: Reach) -> Result<Conn, String> {
         .await
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
     Ok(Conn::Tls(Box::new(stream)))
+}
+
+/// An in-process transport for paused-clock deadline tests (C61):
+/// `connect` to [`memory::HOST`] reaches a [`memory::Listener`] over a
+/// `tokio::io::duplex` pair instead of a socket.
+///
+/// Why not loopback TCP: with `start_paused`, tokio advances the clock as
+/// soon as every task is waiting and the I/O driver has no ready event.
+/// Loopback readiness comes from the kernel (epoll, kqueue), and on macOS
+/// a refused non-blocking connect or freshly written bytes can still be in
+/// flight in the kernel at that check, so the clock jumped to the timer
+/// wheel's next deadline (CI run 51398324141: a refused connect "took"
+/// 16.384 s, headers sent at 25 s were read at 41 s). A duplex write wakes
+/// the reader's task directly, inside the runtime, before the runtime can
+/// look idle: the clock only moves when every task is really waiting on a
+/// timer (a script's `Wait` or a CP deadline), on every OS.
+#[cfg(test)]
+pub(crate) mod memory {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    use tokio::io::DuplexStream;
+    use tokio::sync::mpsc;
+
+    /// The host name routed here (`.invalid` never resolves, RFC 6761).
+    pub(crate) const HOST: &str = "in-memory.invalid";
+
+    type Listeners = Mutex<HashMap<u16, mpsc::UnboundedSender<DuplexStream>>>;
+
+    fn listeners() -> &'static Listeners {
+        static LISTENERS: std::sync::OnceLock<Listeners> = std::sync::OnceLock::new();
+        LISTENERS.get_or_init(Default::default)
+    }
+
+    /// A fresh port number, unique in this test process.
+    pub(crate) fn free_port() -> u16 {
+        static NEXT: AtomicU16 = AtomicU16::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Accepts the connections made to `HOST:port` until dropped.
+    pub(crate) struct Listener {
+        pub(crate) port: u16,
+        accepted: mpsc::UnboundedReceiver<DuplexStream>,
+    }
+
+    impl Listener {
+        pub(crate) fn bind() -> Listener {
+            let port = free_port();
+            let (sender, accepted) = mpsc::unbounded_channel();
+            listeners().lock().unwrap().insert(port, sender);
+            Listener { port, accepted }
+        }
+
+        pub(crate) async fn accept(&mut self) -> DuplexStream {
+            self.accepted.recv().await.expect("listener registered")
+        }
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            listeners().lock().unwrap().remove(&self.port);
+        }
+    }
+
+    /// The client half of a new connection to `port`; nothing listening is
+    /// refused at once, as a closed loopback port.
+    pub(super) fn connect(port: u16) -> Result<DuplexStream, String> {
+        let refused = || "connect failed: Connection refused".to_owned();
+        let listeners = listeners().lock().unwrap();
+        let sender = listeners.get(&port).ok_or_else(refused)?;
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        sender.send(server).map_err(|_| refused())?;
+        Ok(client)
+    }
 }
 
 /// A TLS peer that closes without `close_notify` makes tokio-rustls report

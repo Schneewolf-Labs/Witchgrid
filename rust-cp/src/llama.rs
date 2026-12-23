@@ -1392,15 +1392,18 @@ pub(crate) mod fake_workload {
         Hang,
     }
 
-    /// A raw loopback workload that answers one request with `script`,
-    /// then closes the connection. Its waits run on the test's (paused)
-    /// clock, so a 70 s gap costs no wall time.
+    /// A raw HTTP workload that answers one request with `script`, then
+    /// closes the connection. Its waits run on the test's (paused) clock,
+    /// so a 70 s gap costs no wall time. It is reached over the in-process
+    /// transport (`client::memory`), not loopback TCP: under a paused
+    /// clock, kernel socket readiness races tokio's auto-advance (macOS,
+    /// CI run 51398324141), an in-memory pipe cannot.
     pub(crate) async fn scripted_workload(script: Vec<Act>) -> Target {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let mut listener = crate::client::memory::Listener::bind();
+        let port = listener.port;
         tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut socket = listener.accept().await;
             let mut request = Vec::new();
             let mut buf = [0u8; 4096];
             loop {
@@ -1431,6 +1434,25 @@ pub(crate) mod fake_workload {
                 }
             }
         });
+        Target {
+            host: crate::client::memory::HOST.into(),
+            port: json!(port),
+        }
+    }
+
+    /// A target nothing listens on (in memory): refused at once.
+    pub(crate) fn refusing_workload() -> Target {
+        Target {
+            host: crate::client::memory::HOST.into(),
+            port: json!(crate::client::memory::free_port()),
+        }
+    }
+
+    /// A loopback TCP port nothing listens on, for real-clock checks.
+    pub(crate) fn refusing_loopback() -> Target {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
         Target {
             host: "127.0.0.1".into(),
             port: json!(port),
@@ -1791,7 +1813,7 @@ mod tests {
             let target = scripted_workload(vec![Act::Send(cut)]).await;
             let reply = fwd(&target, "/c", "POST", b"{}").await;
             assert_eq!(reply.status, 502);
-            let url = format!("http://127.0.0.1:{}/c", concat(&target.port));
+            let url = format!("http://{}:{}/c", target.host, concat(&target.port));
             assert_eq!(
                 serde_json::from_str::<Value>(&reply.body).unwrap(),
                 json!({"error": format!("llama-server at {url} sent an incomplete response: {TRUNCATED}")})
@@ -2026,7 +2048,7 @@ mod tests {
             assert_eq!(secs(start.elapsed()), 600, "{failure}");
             assert_eq!(reply.status, 502);
             assert!(reply.stream.is_none());
-            let url = format!("http://127.0.0.1:{}/c", concat(&target.port));
+            let url = format!("http://{}:{}/c", target.host, concat(&target.port));
             let expected =
                 json!({"error": format!("llama-server unreachable at {url}: {failure}")});
             assert_eq!(
@@ -2055,19 +2077,54 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_refused_connection_is_still_an_immediate_502() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let target = Target {
-            host: "127.0.0.1".into(),
-            port: json!(port),
-        };
-        for body in [&b"{}"[..], &br#"{"stream":true}"#[..]] {
+        // On the paused clock, over the in-memory transport: nothing in the
+        // proxy waits after a refused connect (no retry, no backoff, not
+        // the 20 s UPSTREAM_CONNECT, not the 600 s budget).
+        let target = super::fake_workload::refusing_workload();
+        for (body, failure) in [
+            (&b"{}"[..], BUFFERED_FAILURE),
+            (&br#"{"stream":true}"#[..], STREAM_FAILURE),
+        ] {
             let start = tokio::time::Instant::now();
             let reply = fwd(&target, "/c", "POST", body).await;
             assert_eq!(reply.status, 502);
+            assert!(
+                reply.body.ends_with(&format!("{failure}\"}}")),
+                "{}",
+                reply.body
+            );
             assert_eq!(start.elapsed(), Duration::ZERO);
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_loopback_connection_is_an_immediate_502_in_real_time() {
+        // The same over a real closed loopback port, on the real clock (a
+        // paused clock races kernel readiness, see client::memory): the
+        // kernel's refusal is answered well inside one second, far below
+        // the 20 s connect bound a retry or backoff loop would run into.
+        let target = super::fake_workload::refusing_loopback();
+        for body in [&b"{}"[..], &br#"{"stream":true}"#[..]] {
+            let start = std::time::Instant::now();
+            let reply = fwd(&target, "/c", "POST", body).await;
+            assert_eq!(reply.status, 502);
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn the_upstream_deadlines_are_the_c61_values() {
+        // The paused-clock tests above assert elapsed times against these
+        // production constants: 600 s for headers, a buffered exchange and
+        // a stream gap (v0.9.7: 20 s and 60 s), 20 s to connect.
+        assert_eq!(UPSTREAM_HEADERS, Duration::from_secs(600));
+        assert_eq!(BUFFERED_TOTAL, Duration::from_secs(600));
+        assert_eq!(STREAM_IDLE, Duration::from_secs(600));
+        assert_eq!(UPSTREAM_CONNECT, Duration::from_secs(20));
     }
 
     #[tokio::test(start_paused = true)]

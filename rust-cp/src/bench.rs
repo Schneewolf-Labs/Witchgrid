@@ -1019,8 +1019,12 @@ mod tests {
     const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"content\":\"ok\"}";
 
     async fn timed_completion(target: &crate::services::Target) -> (Option<(u16, Vec<u8>)>, u64) {
-        let url = format!("http://127.0.0.1:{}/completion", hval::concat(&target.port));
-        let head = llama::upstream_head("POST", "/completion", "127.0.0.1", 2, false);
+        let url = format!(
+            "http://{}:{}/completion",
+            target.host,
+            hval::concat(&target.port)
+        );
+        let head = llama::upstream_head("POST", "/completion", &target.host, 2, false);
         let start = tokio::time::Instant::now();
         let answer = completion(&url, &head, b"{}").await;
         (answer, start.elapsed().as_secs())
@@ -1051,14 +1055,27 @@ mod tests {
             assert_eq!(answer, None);
             assert_eq!(waited, BENCH_REQUEST_TIMEOUT.as_secs());
         }
-        // A refused connection is the same failure, at once.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let target = crate::services::Target {
-            host: "127.0.0.1".into(),
-            port: serde_json::json!(port),
-        };
+        // A refused connection is the same failure, at once (in memory:
+        // see client::memory for why not loopback on a paused clock).
+        let target = crate::llama::fake_workload::refusing_workload();
         assert_eq!(timed_completion(&target).await, (None, 0));
+    }
+
+    #[tokio::test]
+    async fn a_refused_loopback_completion_fails_at_once_in_real_time() {
+        let target = crate::llama::fake_workload::refusing_loopback();
+        let start = std::time::Instant::now();
+        assert_eq!(timed_completion(&target).await.0, None);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_completion_deadlines_are_the_c61_values() {
+        assert_eq!(BENCH_UPSTREAM_HEADERS, Duration::from_secs(600));
+        assert_eq!(BENCH_REQUEST_TIMEOUT, Duration::from_secs(120));
     }
 }
