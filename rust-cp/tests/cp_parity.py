@@ -2,14 +2,33 @@
 """Differential CP suite: the v0.9.7 Hemlock CP release binary vs the Rust CP.
 
 Every scenario runs once per engine against fresh fake agents, fake
-workloads and a private data directory, then compares status codes,
-selected headers and normalized JSON bodies (and, where relevant, SQLite
-rows). All state, sockets and traffic are disposable and loopback-only.
+workloads and a private data directory, then compares the two transcripts.
+All state, sockets and traffic are disposable and loopback-only.
+
+The comparison is SEMANTIC: feature parity with v0.9.7, not byte parity
+(Nina, 2026-12-22). Every CP answer is recorded as a `Step` and compared by
+rust-agent/tests/semantic_http.py (see `assert_steps`): the exact status
+code; every application header (Content-Type, WWW-Authenticate,
+X-Witchgrid-*, Allow, Cache-Control, ...) as a multiset; each side's
+Content-Length against its own body; JSON field names, JSON types and
+values (bool vs int is a difference). Not compared: the reason phrase,
+header order and case, Date/Server/Connection/Content-Length/
+Transfer-Encoding, JSON key order and whitespace, and error-message text
+(a string under "error", "message" inside an "error" object) except in the
+tests whose subject is that text (compare_error_text=True). Run-specific
+values are normalized before comparing (ports and fake listeners to their
+names, the lab root, SQLite timestamps, layout run ids, recorded
+durations), so everything left is compared exactly (volatile={}).
+Everything else in a transcript (SQLite rows, fake-agent request logs,
+flags a scenario computes) is compared with == and the same JSON type.
+HTML fragments and other text bodies compare as normalized text.
 """
 
 import contextlib
 import hashlib
 import http.client
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -19,6 +38,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -40,8 +60,148 @@ if not RUST.is_absolute():
 ENGINES = ("hemlock", "rust")
 SECRET = "s3cret-parity"
 TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
-COMPARED_HEADERS = ("content-type", "www-authenticate", "x-witchgrid-unreachable",
-                    "x-witchgrid-stale", "connection")
+
+
+def _load_semantic_http():
+    """rust-agent/tests/semantic_http.py by its path (the suite runs under
+    `python3 -I`, which keeps the script directory off sys.path); one module
+    for every suite that imports this one."""
+    path = (CRATE.parent / "rust-agent/tests/semantic_http.py").resolve()
+    module = sys.modules.get("semantic_http")
+    if module is not None and Path(getattr(module, "__file__", "")).resolve() == path:
+        return module
+    spec = importlib.util.spec_from_file_location("semantic_http", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["semantic_http"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+sem = _load_semantic_http()
+# Options for every transcript comparison. Ports, the lab root, timestamps,
+# run ids and durations are normalized at receipt, so what is left (fixed
+# ports in fake listings, PIDs the fakes report, ...) is deterministic and
+# compared exactly: nothing is volatile.
+SEMANTIC = {"volatile": {}}
+
+
+class Step(dict):
+    """One CP answer in a transcript. A dict, so scenarios read and annotate
+    it as before: step["request"] ("METHOD /path"), ["status"], ["headers"]
+    (the compared headers by lower-case name, normalized), ["body"] (the
+    normalized parsed JSON, else the text, else None) and any key a scenario
+    adds ("case", "probes", ...). `wire` is the parsed response
+    (semantic_http.HttpResponse, headers normalized) that `assert_steps`
+    checks semantically, with whatever ["body"] holds by then as its body.
+    Plain == is refused: compare with assert_steps."""
+
+    __slots__ = ("wire", "parsed")
+    __hash__ = None
+
+    def __eq__(self, other):
+        raise TypeError("compare Steps with assert_steps / step_differences, not ==")
+
+    __ne__ = __eq__
+
+    def remap(self, fn):
+        """A Step with the same response and `fn` applied to every value."""
+        out = Step({k: fn(v) for k, v in self.items()})
+        out.wire, out.parsed = self.wire, self.parsed
+        return out
+
+
+def make_step(request_label, status, headers, data, *, norm, reason="", errors="replace", head_request=False):
+    """A Step from one answer: `headers` as (name, value) pairs or a dict,
+    `data` the (de-chunked) body bytes. Compared header values get `norm`
+    (e.g. X-Witchgrid-Unreachable naming an agent); framing headers stay raw
+    for the per-side Content-Length check. The body is parsed as JSON
+    whatever its Content-Type (which is compared on its own), else kept as
+    text, both through `norm`."""
+    norm = norm or (lambda value: value)
+    items = headers.items() if isinstance(headers, dict) else headers
+    items = [(k, v if k.lower() in sem.IGNORED_HEADERS else norm(v)) for k, v in items]
+    wire = sem.HttpResponse(status, items, data, reason=reason, head_request=head_request, errors=errors,
+                            what=request_label)
+    parsed = True
+    try:
+        body = norm(json.loads(data)) if data else None
+    except ValueError:
+        parsed, body = False, norm(data.decode("utf-8", errors))
+    step = Step(request=request_label, status=status,
+                headers={k.lower(): v for k, v in items if k.lower() not in sem.IGNORED_HEADERS}, body=body)
+    step.wire, step.parsed = wire, parsed and data != b""
+    return step
+
+
+def response_view(step):
+    """The semantic_http view of a Step: its status, every header it got and
+    the raw body for framing, with the (possibly narrowed) ["body"] as the
+    compared JSON or text."""
+    wire = step.wire
+    view = sem.HttpResponse(step["status"], wire.headers, wire.body, reason=wire.reason, interim=wire.interim,
+                            head_request=wire.head_request, what=step["request"])
+    body = step["body"]
+    if step.parsed:
+        view.json, view.text = body, ""
+    else:
+        view.json, view.text = sem._MISSING, body if isinstance(body, str) else ""
+        if body is not None and not isinstance(body, str):
+            view.json = body  # a scenario's own view of a non-JSON answer
+    return view
+
+
+def expand(value):
+    """A transcript as semantic_http.assert_parity walks it: each Step as
+    {"response": <HttpResponse>, "request": ..., <scenario keys>...}."""
+    if isinstance(value, Step):
+        out = {"response": response_view(value)}
+        out.update((k, expand(v)) for k, v in value.items() if k not in ("status", "headers", "body"))
+        return out
+    if isinstance(value, dict):
+        return {k: expand(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(expand(v) for v in value)
+    return value
+
+
+def step_differences(expected, actual, **options):
+    """{step index: reason} for each step of `actual` (a transcript, usually
+    Rust's) not semantically equal to `expected`'s (v0.9.7's), plus "steps"
+    when the lengths differ. Steps go through semantic_http.assert_parity
+    with strict_types (True vs 1 fails) and SEMANTIC updated by `options`
+    (e.g. compare_error_text=True)."""
+    options = {**SEMANTIC, **options}
+    failures = {}
+    if len(expected) != len(actual):
+        failures["steps"] = f"{len(expected)} steps != {len(actual)}"
+    for index, (e, a) in enumerate(zip(expected, actual)):
+        try:
+            sem.assert_parity(expand(e), expand(a), path=f"[{index}]", strict_types=True, **options)
+        except AssertionError as exc:
+            failures[index] = str(exc)
+    return failures
+
+
+def show(value):
+    """json.dumps default for failure reports."""
+    if isinstance(value, bytes):
+        return value.decode("latin-1")
+    return repr(value)
+
+
+def assert_steps(test, expected, actual, label, **options):
+    """Fail unless the transcripts are semantically equal (step_differences);
+    each differing step is printed with both sides first."""
+    failures = step_differences(expected, actual, **options)
+    for key, why in failures.items():
+        sides = {}
+        if isinstance(key, int):
+            sides = {"expected": expected[key], "actual": actual[key]}
+        print(json.dumps({"compare": label, "step": key, "difference": why.split("\nexpected ")[0], **sides},
+                         sort_keys=True, default=show), flush=True)
+    test.assertEqual(list(failures), [], f"{label}: steps differing semantically (printed above)")
 
 
 def copy_verified_oracle(destination):
@@ -77,7 +237,9 @@ def available_port():
         return sock.getsockname()[1]
 
 
-def request(port, method, path, body=None, headers=None, *, timeout=20):
+def exchange(port, method, path, body=None, headers=None, *, timeout=20):
+    """One request over http.client (which enforces the answer's framing):
+    (status, reason, [(header, value), ...] as sent, body bytes)."""
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         if body is not None and not isinstance(body, (bytes, str)):
@@ -87,9 +249,15 @@ def request(port, method, path, body=None, headers=None, *, timeout=20):
         connection.request(method, path, body, all_headers)
         response = connection.getresponse()
         data = response.read()
-        return response.status, response.reason, {k.lower(): v for k, v in response.getheaders()}, data
+        return response.status, response.reason, response.getheaders(), data
     finally:
         connection.close()
+
+
+def request(port, method, path, body=None, headers=None, *, timeout=20):
+    """exchange() with the headers as a {lower-case name: value} dict."""
+    status, reason, headers, data = exchange(port, method, path, body, headers, timeout=timeout)
+    return status, reason, {k.lower(): v for k, v in headers}, data
 
 
 class FakeHandler(BaseHTTPRequestHandler):
@@ -265,6 +433,8 @@ class Lab:
             db.commit()
 
     def normalize(self, value):
+        if isinstance(value, Step):
+            return value.remap(self.normalize)
         if isinstance(value, dict):
             return {k: self.normalize(v) for k, v in value.items()}
         if isinstance(value, list):
@@ -287,14 +457,9 @@ class Lab:
         return value
 
     def call(self, method, path, body=None, headers=None, *, timeout=20):
-        status, reason, response_headers, data = request(self.port, method, path, body, headers, timeout=timeout)
-        try:
-            parsed = json.loads(data) if data else None
-        except ValueError:
-            parsed = {"<raw>": data.decode("utf-8", "replace")}
-        observed = {k: self.normalize(response_headers[k]) for k in COMPARED_HEADERS if k in response_headers}
-        return {"request": f"{method} {path}", "status": status, "headers": observed,
-                "body": self.normalize(parsed), "reason": reason}
+        """A Step, normalized by `normalize` at receipt."""
+        status, reason, response_headers, data = exchange(self.port, method, path, body, headers, timeout=timeout)
+        return make_step(f"{method} {path}", status, response_headers, data, norm=self.normalize, reason=reason)
 
 
 @contextlib.contextmanager
@@ -311,15 +476,13 @@ def lab(engine):
             instance.close()
 
 
-def strip_reason(transcript):
-    return [{k: v for k, v in step.items() if k != "reason"} if isinstance(step, dict) else step
-            for step in transcript]
-
-
 class Differential(unittest.TestCase):
     maxDiff = None
 
-    def run_both(self, scenario):
+    def run_both(self, scenario, **semantic):
+        """Run `scenario(lab, extra)` on each engine and compare the
+        transcripts with assert_steps (options: `semantic`, e.g.
+        compare_error_text=True). Returns (transcripts, extras) by engine."""
         transcripts = {}
         extras = {}
         for engine in ENGINES:
@@ -327,14 +490,16 @@ class Differential(unittest.TestCase):
                 extra = {}
                 transcripts[engine] = scenario(instance, extra)
                 extras[engine] = extra
+        name = self.id().rsplit(".", 1)[-1]
         for index, step in enumerate(transcripts["rust"]):
-            print(json.dumps({"scenario": self.id().rsplit(".", 1)[-1], "step": index,
+            print(json.dumps({"scenario": name, "step": index,
                               "rust": step, "hemlock": transcripts["hemlock"][index]
-                              if index < len(transcripts["hemlock"]) else None}, sort_keys=True), flush=True)
-        self.assertEqual(strip_reason(transcripts["rust"]), strip_reason(transcripts["hemlock"]))
+                              if index < len(transcripts["hemlock"]) else None}, sort_keys=True, default=show),
+                  flush=True)
+        assert_steps(self, transcripts["hemlock"], transcripts["rust"], name, **semantic)
         return transcripts, extras
 
-    def run_concurrently(self, scenarios):
+    def run_concurrently(self, scenarios, **semantic):
         """Like run_both for several named scenarios, with every (scenario,
         engine) pair in its own lab and thread at once: for scenarios that
         mostly wait on the release's real-time budgets. Returns each
@@ -363,8 +528,9 @@ class Differential(unittest.TestCase):
             for index, step in enumerate(transcripts["rust"]):
                 print(json.dumps({"scenario": name, "step": index, "rust": step,
                                   "hemlock": transcripts["hemlock"][index]
-                                  if index < len(transcripts["hemlock"]) else None}, sort_keys=True), flush=True)
-            self.assertEqual(strip_reason(transcripts["rust"]), strip_reason(transcripts["hemlock"]), name)
+                                  if index < len(transcripts["hemlock"]) else None}, sort_keys=True, default=show),
+                      flush=True)
+            assert_steps(self, transcripts["hemlock"], transcripts["rust"], name, **semantic)
             out[name] = {engine: results[(name, engine)][1] for engine in ENGINES}
         return out
 
@@ -397,7 +563,9 @@ class Routing(Differential):
                 ("GET", "/healthz"), ("GET", "/nope"), ("POST", "/nodes"), ("GET", "/nodes?x=1"),
                 ("GET", "/healthz/"), ("GET", "/resolve"), ("PUT", "/services/stop"), ("GET", "/nodes"),
             )]
-        self.run_both(scenario)
+        # Error text kept: it is what tells a route miss from a handler's
+        # own 404/405 here.
+        self.run_both(scenario, compare_error_text=True)
 
 
 class Registry(Differential):
@@ -917,7 +1085,8 @@ class Profiles(Differential):
             steps.append(tables(l, ("profiles", "select name, profile_json from profiles "
                                                 "where name like 'p%' order by name")))
             return steps
-        self.run_both(scenario)
+        # The embedded runtime messages are this test's subject: text kept.
+        self.run_both(scenario, compare_error_text=True)
 
     def test_aliases_and_collisions(self):
         def scenario(l, _):
@@ -1414,7 +1583,7 @@ class Database(unittest.TestCase):
             finally:
                 a.close()
                 b.close()
-        self.assertEqual(strip_reason(after), strip_reason(before))
+        assert_steps(self, before, after, f"{first} DB read by {second}")
         self.assertEqual(kept["body"][0]["state"], "draining")
         self.assertEqual(kept["body"][0]["agent_version"], "0.9.7")
 
@@ -1554,7 +1723,15 @@ def workload(l, name, **options):
 
 def raw_exchange(port, method, path, body=b"", headers=b"", *, timeout=120):
     """Send one request and return (status, headers, framing, pieces): the
-    decoded body as (arrival seconds, bytes) pieces."""
+    decoded body as (arrival seconds, bytes) pieces, headers as a
+    {lower-case name: value} dict."""
+    status, _, pairs, framing, pieces = raw_exchange_full(port, method, path, body, headers, timeout=timeout)
+    return status, {k.lower(): v for k, v in pairs}, framing, pieces
+
+
+def raw_exchange_full(port, method, path, body=b"", headers=b"", *, timeout=120):
+    """raw_exchange, returning (status, reason, [(header, value), ...] as
+    sent, framing, pieces)."""
     sock = socket.create_connection(("127.0.0.1", port))
     sock.settimeout(timeout)
     if isinstance(body, str):
@@ -1577,10 +1754,12 @@ def raw_exchange(port, method, path, body=b"", headers=b"", *, timeout=120):
     head, _, rest = raw.partition(b"\r\n\r\n")
     lines = head.decode("latin-1").split("\r\n")
     status = int(lines[0].split(" ")[1])
-    response_headers = {}
+    reason = lines[0].split(" ", 2)[2] if lines[0].count(" ") >= 2 else ""
+    pairs = []
     for line in lines[1:]:
         key, _, value = line.partition(":")
-        response_headers[key.strip().lower()] = value.strip()
+        pairs.append((key.strip(), value.strip()))
+    response_headers = {k.lower(): v for k, v in pairs}
     offset = len(head) + 4
 
     def when(end):
@@ -1608,22 +1787,30 @@ def raw_exchange(port, method, path, body=b"", headers=b"", *, timeout=120):
             if total > previous:
                 pieces.append((t, raw[previous:total]))
                 previous = total
-    return status, response_headers, framing, pieces
-
-
-LLAMA_HEADERS = ("content-type", "www-authenticate", "connection", "cache-control")
+    return status, reason, pairs, framing, pieces
 
 
 def llama_step(l, method, path, body=b"", headers=b"", *, timeout=120):
-    status, response_headers, framing, pieces = raw_exchange(l.port, method, path, body, headers, timeout=timeout)
+    """A Step for one raw-socket exchange (the request bytes as given): the
+    de-chunked body, so close-delimited and chunked answers compare alike;
+    undecodable bytes kept as escapes."""
+    status, reason, pairs, _, pieces = raw_exchange_full(l.port, method, path, body, headers, timeout=timeout)
     data = b"".join(p for _, p in pieces)
-    try:
-        parsed = l.normalize(json.loads(data)) if data else None
-    except ValueError:
-        parsed = {"<raw>": data.decode("utf-8", "backslashreplace")}
-    return {"request": f"{method} {path}", "status": status,
-            "headers": {k: response_headers[k] for k in LLAMA_HEADERS if k in response_headers},
-            "body": parsed}
+    return make_step(f"{method} {path}", status, pairs, data, norm=l.normalize, reason=reason,
+                     errors="backslashreplace")
+
+
+def app_headers(pairs, norm=None):
+    """The compared (application) headers of an answer recorded field by
+    field: sorted (lower-case name, value) pairs, framing headers dropped,
+    Content-Type normalized, values through `norm`."""
+    norm = norm or (lambda value: value)
+    return [(k, norm(v)) for k, v in sem.application_headers(sem.HttpResponse(0, pairs))]
+
+
+def check_length(pairs, data, what):
+    """A Content-Length an answer carries must equal its body's length."""
+    sem.check_framing(sem.HttpResponse(200, pairs, data, what=what))
 
 
 def sse_events(pieces):
@@ -1763,7 +1950,6 @@ class LlamaProxy(Differential):
             work = workload(l, "work")
             agent.set("/services", 200, [{"profile": "chat", "alive": True, "port": work.port}])
             steps = [l.call("POST", "/register", register_body("box", agent.url))]
-            framings = []
             for name, act in (
                 ("close-delimited", sse_act(events, 0.4)),
                 ("chunked", sse_act(events, 0.4, chunked=True)),
@@ -1776,10 +1962,9 @@ class LlamaProxy(Differential):
                 ("no-response", raw_act(b"")),
             ):
                 work.act = act
-                status, response_headers, framing, pieces = raw_exchange(
+                status, _, pairs, _, pieces = raw_exchange_full(
                     l.port, "POST", "/v1/llama/chat/completion", b'{"stream":true}')
-                if name in ("close-delimited", "chunked"):
-                    framings.append(framing)
+                response_headers = {k.lower(): v for k, v in pairs}
                 received = sse_events(pieces)
                 # Flushed as produced: with 0.4 s between events the last
                 # one arrives at least ~1.2 s after the first.
@@ -1787,16 +1972,15 @@ class LlamaProxy(Differential):
                 if name in ("close-delimited", "chunked"):
                     flushed = received[-1][0] - received[0][0] >= 1.0 and received[0][0] < 0.3
                 body = b"".join(p for _, p in pieces)
-                if response_headers.get("content-type") == "application/json":
+                check_length(pairs, body, f"{l.engine} {name}")
+                if sem.is_json_type(response_headers.get("content-type")):
                     events_out = l.normalize(json.loads(body))
                 else:
+                    # The SSE frames as a client splits them, exact text.
                     events_out = [e for _, e in received]
-                steps.append({"case": name, "status": status,
-                              "headers": {k: response_headers[k] for k in LLAMA_HEADERS
-                                          if k in response_headers},
+                steps.append({"case": name, "status": status, "headers": app_headers(pairs, l.normalize),
                               "events": events_out, "flushed": flushed})
             steps.append(upstream_log(l, work))
-            extra["framing"] = sorted(set(framings))
             # Client disconnect mid-stream: what happens to the upstream.
             record = []
             work.act = sse_act([b"data: %d\n\n" % i for i in range(40)], 0.1, record=record)
@@ -1810,11 +1994,10 @@ class LlamaProxy(Differential):
             extra["disconnect"] = record[0]
             return steps
         _, extras = self.run_both(scenario)
-        # Observed difference 15 (framing): the release delimits the stream by
-        # closing the connection; hyper uses chunked transfer coding. Clients
-        # see the same bytes in the same order.
-        self.assertEqual(extras["hemlock"]["framing"], ["close"])
-        self.assertEqual(extras["rust"]["framing"], ["chunked"])
+        # Observed difference 15 (framing: the release delimits the stream by
+        # closing the connection, hyper uses chunked transfer coding) is not
+        # compared: clients see the same frames in the same order, which the
+        # steps above compare.
         # Observed difference 16 (safety): when the client goes away the
         # release keeps reading the upstream to the end (a workload keeps
         # generating for nobody); Rust closes the upstream connection.
@@ -2209,6 +2392,8 @@ def fingerprint(profile):
 def scrub(value):
     """Normalize what differs run to run: run ids, timestamps inside
     strings and recorded durations."""
+    if isinstance(value, Step):
+        return value.remap(scrub)
     if isinstance(value, dict):
         return {k: ("<timing>" if k in TIMINGS and v is not None else scrub(v)) for k, v in value.items()}
     if isinstance(value, list):
@@ -2341,6 +2526,8 @@ def entry(profile, node, gpus, port=None, **extra):
 
 def name_ports(l, value):
     """Ports written as "port N" (not ":N") in layout messages."""
+    if isinstance(value, Step):
+        return value.remap(lambda v: name_ports(l, v))
     if isinstance(value, dict):
         return {k: name_ports(l, v) for k, v in value.items()}
     if isinstance(value, list):
@@ -3306,37 +3493,10 @@ class VramEstimates(Differential):
                          ("unknown", 0), thrown)
 
 
-class KnownDifferences(Differential):
-    @unittest.expectedFailure
-    def test_status_reason_phrases(self):
-        """UNAPPROVED, cosmetic: v0.9.7 `status_text` maps only 200/201/204/400/404/405/500
-        and writes "OK" for every other code (e.g. "HTTP/1.1 401 OK", "502 OK"). Hyper
-        writes canonical phrases ("Unauthorized", "Bad Gateway"). Clients key off the
-        numeric status. Expected to fail until the difference is approved or reproduced."""
-        def scenario(l, _):
-            l.start(WITCHGRID_SHARED_SECRET=SECRET)
-            agent = l.fake("agent")
-            agent.set("/services/stop", 502, "{}")
-            bearer = {"Authorization": f"Bearer {SECRET}"}
-            l.call("POST", "/register", register_body("n", agent.url), bearer)
-            return [{"status": s["status"], "reason": s["reason"]} for s in (
-                l.call("GET", "/services"),
-                l.call("POST", "/services/stop", {"id": "x", "node_id": "n"}, bearer),
-            )]
-        transcripts = {}
-        for engine in ENGINES:
-            with lab(engine) as instance:
-                transcripts[engine] = scenario(instance, {})
-        print(json.dumps({"reason_phrases": transcripts}), flush=True)
-        self.assertEqual(transcripts["rust"], transcripts["hemlock"])
-
-
-def raw_http(port, data, *, timeout=60, keep_raw=False):
-    """Send raw bytes and return what came back: the status code, the
-    response header names (hyper's `date` dropped) and the raw body (any
-    framing kept), plus every received byte as `raw` with keep_raw. A reset
-    after the response (the release closes with unread request bytes) ends
-    the read."""
+def raw_http(port, data, *, timeout=60):
+    """Send raw bytes and return every byte that came back. A reset after
+    the response (the release closes with unread request bytes) ends the
+    read."""
     sock = socket.create_connection(("127.0.0.1", port))
     sock.settimeout(timeout)
     out = b""
@@ -3354,14 +3514,38 @@ def raw_http(port, data, *, timeout=60, keep_raw=False):
         pass
     finally:
         sock.close()
-    head, _, body = out.partition(b"\r\n\r\n")
+    return out
+
+
+def wire_answer(raw, *, head_request=False, what="answer"):
+    """A raw answer as the difference-4/14 pins compare it, by
+    semantic_http's rules but for status numbers parse_response refuses
+    (0, 1000, a 1xx as the final answer): (view, complete). The view is the
+    status code from the status line (None without one), the application
+    headers (app_headers) and the body text, chunked coding removed.
+    `complete` says the whole answer arrived: a terminated head and the
+    whole body by its framing. A Content-Length must not be shorter than
+    the body sent after it (where a body is allowed); the reason phrase,
+    header order and case and framing headers are not compared."""
+    head, sep, rest = raw.partition(b"\r\n\r\n")
     lines = head.decode("latin-1").split("\r\n")
-    status = int(lines[0].split(" ")[1]) if lines[0].startswith("HTTP/") else None
-    names = sorted({line.split(":", 1)[0].strip().lower() for line in lines[1:] if ":" in line} - {"date"})
-    result = {"status": status, "headers": names, "body": body.decode("latin-1")}
-    if keep_raw:
-        result["raw"] = out
-    return result
+    match = re.match(r"HTTP/\d\.\d (\d+)(?: |$)", lines[0])
+    status = int(match.group(1)) if match else None
+    pairs = [(name.strip(), value.strip()) for name, _, value in (line.partition(":") for line in lines[1:]
+                                                                  if ":" in line)]
+    fields = {k.lower(): v for k, v in pairs}
+    body, complete = rest, bool(sep) and status is not None
+    bodiless = head_request or status is None or 100 <= status < 200 or status in (204, 304)
+    if "chunked" in fields.get("transfer-encoding", "").lower():
+        decoded = sem.dechunk(rest)
+        complete = complete and decoded is not None
+        body = rest if decoded is None else decoded
+    elif "content-length" in fields and not bodiless:
+        length = int(fields["content-length"])
+        if len(rest) > length:
+            raise AssertionError(f"{what}: Content-Length {length} but {len(rest)} body bytes: {raw[:400]!r}")
+        complete = complete and len(rest) == length
+    return {"status": status, "headers": app_headers(pairs), "body": body.decode("latin-1")}, complete
 
 
 def put_settings_raw(head, body=b""):
@@ -3459,147 +3643,101 @@ def set_stored_profile(l, name, **members):
     l.execute("update profiles set profile_json = ? where name = ?", (json.dumps(profile), name))
 
 
+# Application headers of the pinned answers below.
+JSON = [("content-type", "application/json")]
+SSE = [("cache-control", "no-cache"), ("content-type", "text/event-stream")]
+
 # Observed on the v0.9.7 binary and the Rust CP (difference 4): the
 # release's lenient request parser (any request line with a space, header
 # lines without a colon ignored, any HTTP version, the last Content-Length
 # wins, no chunked decoding, a body read with one ~128 KiB read) against
-# hyper's strict HTTP/1.1 parser and the 32 MiB cap. Kept: C27.
-DIFF_04_HEMLOCK = {'1 MiB body': {'body': '{"error":"internal"}',
-                'headers': ['connection', 'content-length', 'content-type'],
-                'status': 500},
- 'HTTP/9.9': {'body': '{"status":"ok","version":"0.9.7"}',
-              'headers': ['connection', 'content-length', 'content-type'],
-              'status': 200},
- 'chunked body': {'body': '{"error":"internal"}',
-                  'headers': ['connection', 'content-length', 'content-type'],
-                  'status': 500},
- 'duplicate content-length': {'body': '{"updated":[]}',
-                              'headers': ['connection', 'content-length', 'content-type'],
-                              'status': 200},
- 'garbage request line': {'body': '{"error":"bad request"}',
-                          'headers': ['connection', 'content-length', 'content-type'],
-                          'status': 400},
- 'header without colon': {'body': '{"status":"ok","version":"0.9.7"}',
-                          'headers': ['connection', 'content-length', 'content-type'],
-                          'status': 200},
- 'method only': {'body': '{"error":"bad request"}',
-                 'headers': ['connection', 'content-length', 'content-type'],
-                 'status': 400},
- 'nodes': [],
- 'stored': {'db_backup_keep': 2, 'hf_trusted_authors': 71}}
-
-
-def release_answer_writes(status, reason, body):
-    """The write() calls of v0.9.7 cp/http_server.hml write_response for a
-    buffered answer, in order: status line, one per header, blank line,
-    body."""
-    return [b"HTTP/1.1 %d %s\r\n" % (status, reason), b"content-type: application/json\r\n",
-            b"content-length: %d\r\n" % len(body), b"connection: close\r\n", b"\r\n", body]
-
-
-# The answers to the difference-4 requests the release closes on with
-# request bytes unread (observed byte for byte on the v0.9.7 binary).
-DIFF_04_HEMLOCK_WRITES = {
-    "garbage request line": release_answer_writes(400, b"Bad Request", b'{"error":"bad request"}'),
-    "method only": release_answer_writes(400, b"Bad Request", b'{"error":"bad request"}'),
-    "chunked body": release_answer_writes(500, b"Internal Server Error", b'{"error":"internal"}'),
-    "1 MiB body": release_answer_writes(500, b"Internal Server Error", b'{"error":"internal"}'),
+# hyper's strict HTTP/1.1 parser and the 32 MiB cap. Kept: C27. Each answer
+# as `wire_answer` reads it: status code, application headers, body.
+DIFF_04_HEMLOCK = {
+    '1 MiB body': {"status": 500, "headers": JSON, "body": '{"error":"internal"}'},
+    'HTTP/9.9': {"status": 200, "headers": JSON, "body": '{"status":"ok","version":"0.9.7"}'},
+    'chunked body': {"status": 500, "headers": JSON, "body": '{"error":"internal"}'},
+    'duplicate content-length': {"status": 200, "headers": JSON, "body": '{"updated":[]}'},
+    'garbage request line': {"status": 400, "headers": JSON, "body": '{"error":"bad request"}'},
+    'header without colon': {"status": 200, "headers": JSON, "body": '{"status":"ok","version":"0.9.7"}'},
+    'method only': {"status": 400, "headers": JSON, "body": '{"error":"bad request"}'},
+    'nodes': [],
+    'stored': {'db_backup_keep': 2, 'hf_trusted_authors': 71},
 }
 
-DIFF_04_RUST = {'1 MiB body': {'body': '{"updated":["hf_trusted_authors"]}',
-                'headers': ['connection', 'content-length', 'content-type'],
-                'status': 200},
- '33 MiB body': {'body': '{"error":"request body too large or unreadable"}',
-                 'headers': ['connection', 'content-length', 'content-type'],
-                 'status': 413},
- 'HTTP/9.9': {'body': '', 'headers': ['connection', 'content-length'], 'status': 400},
- 'chunked body': {'body': '{"updated":["db_backup_keep"]}',
-                  'headers': ['connection', 'content-length', 'content-type'],
-                  'status': 200},
- 'duplicate content-length': {'body': '', 'headers': ['connection', 'content-length'], 'status': 400},
- 'garbage request line': {'body': '', 'headers': ['connection', 'content-length'], 'status': 400},
- 'header without colon': {'body': '', 'headers': ['connection', 'content-length'], 'status': 400},
- 'method only': {'body': '', 'headers': ['connection', 'content-length'], 'status': 400},
- 'nodes': [],
- 'stored': {'db_backup_keep': 1, 'hf_trusted_authors': 1048550}}
+# The difference-4 requests the release closes on with request bytes unread
+# (cp/http_server.hml: the request line or body is not consumed, then
+# stream.close()); see test_diff_04_malformed_requests_and_body_sizes.
+DIFF_04_HEMLOCK_RESETS = ("garbage request line", "method only", "chunked body", "1 MiB body")
+
+DIFF_04_RUST = {
+    '1 MiB body': {"status": 200, "headers": JSON, "body": '{"updated":["hf_trusted_authors"]}'},
+    '33 MiB body': {"status": 413, "headers": JSON, "body": '{"error":"request body too large or unreadable"}'},
+    'HTTP/9.9': {"status": 400, "headers": [], "body": ''},
+    'chunked body': {"status": 200, "headers": JSON, "body": '{"updated":["db_backup_keep"]}'},
+    'duplicate content-length': {"status": 400, "headers": [], "body": ''},
+    'garbage request line': {"status": 400, "headers": [], "body": ''},
+    'header without colon': {"status": 400, "headers": [], "body": ''},
+    'method only': {"status": 400, "headers": [], "body": ''},
+    'nodes': [],
+    'stored': {'db_backup_keep': 1, 'hf_trusted_authors': 1048550},
+}
 
 # Difference 14: the release writes any upstream status number and a body
-# on HEAD, 1xx, 204 and 304 answers; hyper writes no body there, no
-# content-length on 204/304/1xx, and answers 500 for a status it cannot
-# represent (below 100 or above 999, and 1xx from an upstream). Kept: C27.
-DIFF_14_HEMLOCK = {'DELETE alias': {'body': '', 'headers': ['connection', 'content-length'], 'status': 204},
- 'DELETE profile': {'body': '', 'headers': ['connection', 'content-length'], 'status': 204},
- 'HEAD /healthz': {'body': '{"error":"not found"}',
-                   'headers': ['connection', 'content-length', 'content-type'],
-                   'status': 404},
- 'HEAD /v1/llama': {'body': '{"answer":42}',
-                    'headers': ['connection', 'content-length', 'content-type'],
-                    'status': 200},
- 'upstream 0': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 0},
- 'upstream 0 stream': {'body': '{"s":1}', 'headers': ['cache-control', 'connection', 'content-type'], 'status': 0},
- 'upstream 100': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 100},
- 'upstream 100 stream': {'body': '{"s":1}',
-                         'headers': ['cache-control', 'connection', 'content-type'],
-                         'status': 100},
- 'upstream 1000': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 1000},
- 'upstream 1000 stream': {'body': '{"s":1}',
-                          'headers': ['cache-control', 'connection', 'content-type'],
-                          'status': 1000},
- 'upstream 101': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 101},
- 'upstream 101 stream': {'body': '{"s":1}',
-                         'headers': ['cache-control', 'connection', 'content-type'],
-                         'status': 101},
- 'upstream 204': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 204},
- 'upstream 204 stream': {'body': '{"s":1}',
-                         'headers': ['cache-control', 'connection', 'content-type'],
-                         'status': 204},
- 'upstream 304': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 304},
- 'upstream 304 stream': {'body': '{"s":1}',
-                         'headers': ['cache-control', 'connection', 'content-type'],
-                         'status': 304},
- 'upstream 600': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 600},
- 'upstream 600 stream': {'body': '{"s":1}',
-                         'headers': ['cache-control', 'connection', 'content-type'],
-                         'status': 600},
- 'upstream 99': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 99},
- 'upstream 99 stream': {'body': '{"s":1}', 'headers': ['cache-control', 'connection', 'content-type'], 'status': 99},
- 'upstream 999': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 999},
- 'upstream 999 stream': {'body': '{"s":1}',
-                         'headers': ['cache-control', 'connection', 'content-type'],
-                         'status': 999}}
+# on HEAD, 1xx, 204 and 304 answers; hyper writes no body there and answers
+# 500 for a status it cannot represent (below 100 or above 999, and 1xx from
+# an upstream). Kept: C27. Framing (Content-Length on 204/304/1xx, chunked
+# coding) is not compared; each side's Content-Length is checked against
+# its own body by `wire_answer`.
+DIFF_14_HEMLOCK = {
+    'DELETE alias': {"status": 204, "headers": [], "body": ''},
+    'DELETE profile': {"status": 204, "headers": [], "body": ''},
+    'HEAD /healthz': {"status": 404, "headers": JSON, "body": '{"error":"not found"}'},
+    'HEAD /v1/llama': {"status": 200, "headers": JSON, "body": '{"answer":42}'},
+    'upstream 0': {"status": 0, "headers": JSON, "body": '{"s":1}'},
+    'upstream 0 stream': {"status": 0, "headers": SSE, "body": '{"s":1}'},
+    'upstream 100': {"status": 100, "headers": JSON, "body": '{"s":1}'},
+    'upstream 100 stream': {"status": 100, "headers": SSE, "body": '{"s":1}'},
+    'upstream 1000': {"status": 1000, "headers": JSON, "body": '{"s":1}'},
+    'upstream 1000 stream': {"status": 1000, "headers": SSE, "body": '{"s":1}'},
+    'upstream 101': {"status": 101, "headers": JSON, "body": '{"s":1}'},
+    'upstream 101 stream': {"status": 101, "headers": SSE, "body": '{"s":1}'},
+    'upstream 204': {"status": 204, "headers": JSON, "body": '{"s":1}'},
+    'upstream 204 stream': {"status": 204, "headers": SSE, "body": '{"s":1}'},
+    'upstream 304': {"status": 304, "headers": JSON, "body": '{"s":1}'},
+    'upstream 304 stream': {"status": 304, "headers": SSE, "body": '{"s":1}'},
+    'upstream 600': {"status": 600, "headers": JSON, "body": '{"s":1}'},
+    'upstream 600 stream': {"status": 600, "headers": SSE, "body": '{"s":1}'},
+    'upstream 99': {"status": 99, "headers": JSON, "body": '{"s":1}'},
+    'upstream 99 stream': {"status": 99, "headers": SSE, "body": '{"s":1}'},
+    'upstream 999': {"status": 999, "headers": JSON, "body": '{"s":1}'},
+    'upstream 999 stream': {"status": 999, "headers": SSE, "body": '{"s":1}'},
+}
 
-DIFF_14_RUST = {'DELETE alias': {'body': '', 'headers': ['connection'], 'status': 204},
- 'DELETE profile': {'body': '', 'headers': ['connection'], 'status': 204},
- 'HEAD /healthz': {'body': '', 'headers': ['connection', 'content-length', 'content-type'], 'status': 404},
- 'HEAD /v1/llama': {'body': '', 'headers': ['connection', 'content-length'], 'status': 200},
- 'upstream 0': {'body': '', 'headers': ['connection', 'content-length'], 'status': 500},
- 'upstream 0 stream': {'body': '0\r\n\r\n',
-                       'headers': ['cache-control', 'connection', 'content-type', 'transfer-encoding'],
-                       'status': 500},
- 'upstream 100': {'body': '', 'headers': ['content-length'], 'status': 500},
- 'upstream 100 stream': {'body': '', 'headers': ['content-length'], 'status': 500},
- 'upstream 1000': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 500},
- 'upstream 1000 stream': {'body': '7\r\n{"s":1}\r\n0\r\n\r\n',
-                          'headers': ['cache-control', 'connection', 'content-type', 'transfer-encoding'],
-                          'status': 500},
- 'upstream 101': {'body': '', 'headers': ['connection'], 'status': 101},
- 'upstream 101 stream': {'body': '', 'headers': ['cache-control', 'connection', 'content-type'], 'status': 101},
- 'upstream 204': {'body': '', 'headers': ['connection'], 'status': 204},
- 'upstream 204 stream': {'body': '', 'headers': ['cache-control', 'connection', 'content-type'], 'status': 204},
- 'upstream 304': {'body': '', 'headers': ['connection'], 'status': 304},
- 'upstream 304 stream': {'body': '', 'headers': ['cache-control', 'connection', 'content-type'], 'status': 304},
- 'upstream 600': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 600},
- 'upstream 600 stream': {'body': '7\r\n{"s":1}\r\n0\r\n\r\n',
-                         'headers': ['cache-control', 'connection', 'content-type', 'transfer-encoding'],
-                         'status': 600},
- 'upstream 99': {'body': '', 'headers': ['connection', 'content-length'], 'status': 500},
- 'upstream 99 stream': {'body': '0\r\n\r\n',
-                        'headers': ['cache-control', 'connection', 'content-type', 'transfer-encoding'],
-                        'status': 500},
- 'upstream 999': {'body': '{"s":1}', 'headers': ['connection', 'content-length', 'content-type'], 'status': 999},
- 'upstream 999 stream': {'body': '7\r\n{"s":1}\r\n0\r\n\r\n',
-                         'headers': ['cache-control', 'connection', 'content-type', 'transfer-encoding'],
-                         'status': 999}}
+DIFF_14_RUST = {
+    'DELETE alias': {"status": 204, "headers": [], "body": ''},
+    'DELETE profile': {"status": 204, "headers": [], "body": ''},
+    'HEAD /healthz': {"status": 404, "headers": JSON, "body": ''},
+    'HEAD /v1/llama': {"status": 200, "headers": [], "body": ''},
+    'upstream 0': {"status": 500, "headers": [], "body": ''},
+    'upstream 0 stream': {"status": 500, "headers": SSE, "body": ''},
+    'upstream 100': {"status": 500, "headers": [], "body": ''},
+    'upstream 100 stream': {"status": 500, "headers": [], "body": ''},
+    'upstream 1000': {"status": 500, "headers": JSON, "body": '{"s":1}'},
+    'upstream 1000 stream': {"status": 500, "headers": SSE, "body": '{"s":1}'},
+    'upstream 101': {"status": 101, "headers": [], "body": ''},
+    'upstream 101 stream': {"status": 101, "headers": SSE, "body": ''},
+    'upstream 204': {"status": 204, "headers": [], "body": ''},
+    'upstream 204 stream': {"status": 204, "headers": SSE, "body": ''},
+    'upstream 304': {"status": 304, "headers": [], "body": ''},
+    'upstream 304 stream': {"status": 304, "headers": SSE, "body": ''},
+    'upstream 600': {"status": 600, "headers": JSON, "body": '{"s":1}'},
+    'upstream 600 stream': {"status": 600, "headers": SSE, "body": '{"s":1}'},
+    'upstream 99': {"status": 500, "headers": [], "body": ''},
+    'upstream 99 stream': {"status": 500, "headers": SSE, "body": ''},
+    'upstream 999': {"status": 999, "headers": JSON, "body": '{"s":1}'},
+    'upstream 999 stream': {"status": 999, "headers": SSE, "body": '{"s":1}'},
+}
 
 # Difference 20: the release's curl inherits a blocked SIGTERM, so a
 # TERMed curl that printed "partial" goes on and its output is parsed.
@@ -3740,8 +3878,9 @@ class RcDifferences(Differential):
             step["case"] = "apply wait_s soon"
             steps.append(step)
             return steps
-        transcripts, _ = self.run_both(scenario)
-        texts = [s["tool"]["text"] for s in transcripts["hemlock"] if isinstance(s, dict) and "tool" in s]
+        # The thrown texts are this test's subject: error text kept.
+        transcripts, _ = self.run_both(scenario, compare_error_text=True)
+        texts = [tool_block(s)["text"] for s in transcripts["hemlock"] if isinstance(s, Step) and tool_block(s)]
         self.assertIn({"error": "tool 'spawn_service' failed: Cannot convert string to i32 via type annotation. "
                                 'Use i32("...") instead.'}, texts)
         self.assertIn({"error": "tool 'stop_service' failed: Cannot convert object to string"}, texts)
@@ -3782,7 +3921,9 @@ class RcDifferences(Differential):
             curl.write_text("#!/bin/sh\nprintf 'partial'\nkill -TERM $$\nprintf '\\n200'\n")
             extra["sigterm"] = l.call("POST", *search)["body"]
             return steps
-        transcripts, extras = self.run_both(scenario)
+        # Every case answers 502; the curl exit status inside the error text
+        # is the only thing telling them apart: text kept.
+        transcripts, extras = self.run_both(scenario, compare_error_text=True)
         self.assertEqual(transcripts["hemlock"][0]["body"], {"error": "HF unreachable: curl exit 127: "})
         self.assertEqual(transcripts["hemlock"][-1]["body"], {"error": "HF unreachable: curl exit -1: "})
         # Kept (C27): the release's exec_argv starts curl with every
@@ -3816,39 +3957,40 @@ class RcDifferences(Differential):
         def scenario(l, extra):
             l.start()
             for name, data in cases:
-                extra[name] = raw_http(l.port, data, keep_raw=True)
-                extra[name]["body"] = extra[name]["body"][:200]
+                extra[name] = raw_http(l.port, data)
             with l.db() as db:
                 extra["stored"] = dict(db.execute(
                     "select key, length(value) from cp_settings where key in ('db_backup_keep', 'hf_trusted_authors')"))
             extra["nodes"] = [n["node_id"] for n in l.call("GET", "/nodes")["body"]]
             return [l.call("GET", "/healthz")]
         _, extras = self.run_both(scenario)
-        raw = {engine: {name: extras[engine][name].pop("raw") for name, _ in cases} for engine in extras}
-        print(json.dumps({"diff_04": extras}, sort_keys=True), flush=True)
-        print(json.dumps({"diff_04_raw_hemlock": {name: raw["hemlock"][name].decode("latin-1")
-                                                  for name in DIFF_04_HEMLOCK_WRITES}}, sort_keys=True), flush=True)
+        answers, complete = {}, {}
+        for engine, extra in extras.items():
+            answers[engine], complete[engine] = {"stored": extra["stored"], "nodes": extra["nodes"]}, {}
+            for name, _ in cases:
+                view, complete[engine][name] = wire_answer(extra[name], what=f"{engine} {name}")
+                view["body"] = view["body"][:200]
+                answers[engine][name] = view
+        print(json.dumps({"diff_04": answers, "complete": complete}, sort_keys=True), flush=True)
         # The release answers a 33 MiB body after its first read and closes
         # with the rest unread, so the reset can overtake the 500.
-        huge = extras["hemlock"].pop("33 MiB body")
+        huge = answers["hemlock"].pop("33 MiB body")
         self.assertIn(huge["status"], (500, None), huge)
-        # These four leave request bytes unread when the release closes
-        # (cp/http_server.hml: the request line or body is not consumed, then
-        # stream.close()), so the kernel resets the connection and drops
-        # whatever of the answer it has not sent yet. The release writes
-        # the answer with one write() per line (write_response), and Nagle
-        # holds each small write until the one before it is acknowledged,
-        # so a loaded host can lose anything after the status line. What
-        # arrives must be exactly the release's answer cut at one of its
-        # write boundaries, status line included; only a complete answer is
-        # compared field by field.
-        for name, writes in DIFF_04_HEMLOCK_WRITES.items():
-            prefixes = [b"".join(writes[:end]) for end in range(1, len(writes) + 1)]
-            self.assertIn(raw["hemlock"][name], prefixes, name)
-            if raw["hemlock"][name] != prefixes[-1]:
-                extras["hemlock"][name] = DIFF_04_HEMLOCK[name]
-        self.assertEqual(extras["hemlock"], DIFF_04_HEMLOCK)
-        self.assertEqual(extras["rust"], DIFF_04_RUST)
+        # These four leave request bytes unread when the release closes, so
+        # the kernel resets the connection and drops whatever of the answer
+        # it has not sent yet. The release writes the answer with one write()
+        # per line (write_response), and Nagle holds each small write until
+        # the one before it is acknowledged, so a loaded host can lose
+        # anything after the status line. The status line always arrives and
+        # must carry the release's status; only a complete answer is
+        # compared header by header and by body.
+        for name in DIFF_04_HEMLOCK_RESETS:
+            self.assertEqual(answers["hemlock"][name]["status"], DIFF_04_HEMLOCK[name]["status"], name)
+            if not complete["hemlock"][name]:
+                answers["hemlock"][name] = DIFF_04_HEMLOCK[name]
+        self.assertEqual([n for n, done in complete["rust"].items() if not done], [])
+        self.assertEqual(answers["hemlock"], DIFF_04_HEMLOCK)
+        self.assertEqual(answers["rust"], DIFF_04_RUST)
 
     def test_diff_14_response_extras(self):
         def scenario(l, extra):
@@ -3860,8 +4002,13 @@ class RcDifferences(Differential):
             l.call("POST", "/api/profiles", {"name": "zz", "profile": {"binary": "llama-server", "default_port": 1}})
 
             def raw(method, path, body=b""):
-                return raw_http(l.port, b"%s %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\nConnection: close"
+                data = raw_http(l.port, b"%s %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\nConnection: close"
                                 b"\r\n\r\n%s" % (method, path, len(body), body))
+                view, complete = wire_answer(data, head_request=method == b"HEAD",
+                                             what=f"{l.engine} {method} {path} {body!r}")
+                if not complete:
+                    raise AssertionError(f"{l.engine}: incomplete answer to {method} {path}: {data[:400]!r}")
+                return view
             extra["HEAD /healthz"] = raw(b"HEAD", b"/healthz")
             extra["DELETE profile"] = raw(b"DELETE", b"/api/profiles/zz")
             extra["DELETE alias"] = raw(b"DELETE", b"/api/profile-aliases/zz")
@@ -3954,6 +4101,156 @@ class OracleValidation(unittest.TestCase):
                 copy_verified_oracle(destination)
             self.assertEqual(destination.read_bytes(), data)
             self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
+
+
+class SemanticCompareSelfTest(unittest.TestCase):
+    """assert_steps / step_differences / wire_answer without processes:
+    transcripts must PASS when only incidental bytes differ (reason phrase,
+    header order and case, Date/Server/Connection, Content-Length of a
+    longer body, chunked vs length framing, JSON key order and whitespace,
+    error text) and FAIL on every client-visible difference (status code,
+    an application header, a field, a JSON type, a value, list order, an
+    error code, a port or PID left exact, a scenario key, the step count,
+    a lying Content-Length)."""
+
+    names = {41234: "work", 41236: "agent"}
+
+    def norm(self, value):
+        lab = Lab.__new__(Lab)  # no processes: only the normalizer
+        lab.root, lab.names = Path("/tmp/witchgrid-cp-parity-selftest"), self.names
+        return lab.normalize(value)
+
+    def answer(self, *, status=200, body=None, headers=None, incidental=False, reason="OK", request="GET /nodes"):
+        body = {"nodes": [{"node_id": "a", "alive": True, "port": 18080, "pid": 901,
+                           "url": "http://127.0.0.1:41236"}], "error": "agent unreachable"} if body is None else body
+        if incidental:
+            body = dict(reversed(list(body.items()))) if isinstance(body, dict) else body
+            body = dict(body, error="a different message") if isinstance(body, dict) and "error" in body else body
+        data = body if isinstance(body, bytes) else json.dumps(
+            body, separators=(",", ":") if incidental else (", ", ": ")).encode()
+        if headers is None:
+            headers = [("Content-Type", "application/json"), ("X-Witchgrid-Unreachable", "a 127.0.0.1:41236")]
+        headers = list(headers) + [("Content-Length", str(len(data))), ("Connection", "close")]
+        if incidental:
+            headers = [(k.lower(), v) for k, v in reversed(headers)] + [
+                ("date", "Tue, 22 Dec 2026 10:00:07 GMT"), ("server", "x")]
+            headers = [(k, "keep-alive" if k == "connection" else v) for k, v in headers]
+            reason = "Unauthorized" if status == 401 else "Fine"
+        return make_step(request, status, headers, data, norm=self.norm, reason=reason)
+
+    def test_incidental_differences_pass(self):
+        base = [self.answer(), self.answer(status=401, body={"error": "unauthorized"},
+                                           headers=[("Content-Type", "application/json"),
+                                                    ("WWW-Authenticate", 'Bearer realm="witchgrid"')]),
+                {"agent_requests": [{"method": "GET", "path": "/services"}]}]
+        other = [self.answer(incidental=True),
+                 self.answer(status=401, body={"error": "missing or invalid bearer token"}, incidental=True,
+                             headers=[("Content-Type", "application/json"),
+                                      ("WWW-Authenticate", 'Bearer realm="witchgrid"')]),
+                 {"agent_requests": [{"method": "GET", "path": "/services"}]}]
+        self.assertEqual(step_differences(base, other), {})
+        assert_steps(self, base, other, "selftest")
+        # A chunked, close-delimited or length-framed answer is the same
+        # answer once de-chunked (llama_step); only the framing header differs.
+        framed = make_step("POST /v1/llama/chat/x", 200, [("Content-Type", "text/event-stream")], b"data: 1\n\n",
+                           norm=self.norm)
+        chunked = make_step("POST /v1/llama/chat/x", 200, [("Transfer-Encoding", "chunked"),
+                                                           ("Content-Type", "text/event-stream")], b"data: 1\n\n",
+                            norm=self.norm)
+        self.assertEqual(step_differences([framed], [chunked]), {})
+        # A scenario's narrowed body is what is compared; remap keeps the answer.
+        a, b = self.answer(), self.answer(body={"nodes": [], "error": "agent unreachable"})
+        a["body"], b["body"] = {"n": 1}, {"n": 1}
+        self.assertEqual(step_differences([a.remap(lambda v: v)], [b]), {})
+
+    def test_client_visible_differences_fail(self):
+        def nodes(**change):
+            node = {"node_id": "a", "alive": True, "port": 18080, "pid": 901, "url": "http://127.0.0.1:41236"}
+            node.update(change)
+            return {"nodes": [node], "error": "agent unreachable"}
+        base = self.answer()
+        cases = {
+            "status": (self.answer(status=500), {}, r"status 200 != 500"),
+            "content type": (self.answer(headers=[("Content-Type", "text/plain"),
+                                                  ("X-Witchgrid-Unreachable", "a 127.0.0.1:41236")]), {},
+                             r"headers: expected-only"),
+            "unreachable header": (self.answer(headers=[("Content-Type", "application/json"),
+                                                        ("X-Witchgrid-Unreachable", "b 127.0.0.1:41236")]), {},
+                                   r"x-witchgrid-unreachable"),
+            "missing field": (self.answer(body={"nodes": [{"node_id": "a", "alive": True, "port": 18080,
+                                                           "pid": 901}], "error": "agent unreachable"}), {},
+                              r"url: missing"),
+            "extra field": (self.answer(body=dict(nodes(), extra=1)), {}, r"extra: unexpected field"),
+            "bool vs int": (self.answer(body=nodes(alive=1)), {}, r"alive: type bool != int"),
+            "value": (self.answer(body=nodes(node_id="b")), {}, r"'a' != 'b'"),
+            "fixed port": (self.answer(body=nodes(port=18081)), {}, r"port: 18080 != 18081"),
+            "named port": (self.answer(body=nodes(url="http://127.0.0.1:41234")), {},
+                           r"<port:agent>' != .*<port:work>"),
+            "pid": (self.answer(body=nodes(pid=902)), {}, r"pid: 901 != 902"),
+            "error text where kept": (self.answer(body=dict(nodes(), error="other")), {"compare_error_text": True},
+                                      r"error: 'agent unreachable' != 'other'"),
+            "request": (self.answer(request="GET /nodes?x=1"), {}, r"\[0\]\.request"),
+        }
+        for label, (other, options, pattern) in cases.items():
+            with self.subTest(case=label):
+                failures = step_differences([base], [other], **options)
+                self.assertEqual(list(failures), [0])
+                self.assertRegex(failures[0], pattern)
+        # Lists are ordered.
+        self.assertRegex(step_differences([self.answer(body={"nodes": [1, 2]})],
+                                          [self.answer(body={"nodes": [2, 1]})])[0], r"nodes\.0: 1 != 2")
+        # A machine-readable error code stays exact; its message does not.
+        coded = self.answer(body={"jsonrpc": "2.0", "id": 1, "error": {"code": -32600, "message": "a"}})
+        self.assertEqual(step_differences([coded], [self.answer(body={"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32600, "message": "b"}})]), {})
+        self.assertRegex(step_differences([coded], [self.answer(body={"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32700, "message": "a"}})])[0], r"error\.code: -32600 != -32700")
+        # Scenario keys, the step count and non-response steps.
+        annotated, other = self.answer(), self.answer()
+        annotated["case"], other["case"] = "cold start", "warm"
+        self.assertRegex(step_differences([annotated], [other])[0], r"case: 'cold start' != 'warm'")
+        self.assertEqual(list(step_differences([base, base], [base])), ["steps"])
+        self.assertRegex(step_differences([{"n": True}], [{"n": 1}])[0], r"type bool != int")
+        # A Content-Length that lies about its own body.
+        liar = make_step("GET /nodes", 200, [("Content-Type", "application/json"), ("Content-Length", "3")],
+                         b'{"a":1}', norm=self.norm)
+        self.assertRegex(step_differences([liar], [liar])[0], r"framing: .*Content-Length '3'")
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            with self.assertRaisesRegex(AssertionError, r"steps differing semantically"):
+                assert_steps(self, [base], [self.answer(status=500)], "selftest")
+        self.assertIn('"step": 0', report.getvalue())
+        with self.assertRaises(TypeError):
+            _ = base == self.answer()  # plain equality would hide the comparison
+
+    def test_wire_answer_and_tool_block(self):
+        hemlock = (b"HTTP/1.1 1000 OK\r\ncontent-type: application/json\r\ncontent-length: 7\r\n"
+                   b"connection: close\r\n\r\n{\"s\":1}")
+        rust = (b"HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\n"
+                b"Content-Type: text/event-stream\r\ndate: x\r\n\r\n7\r\n{\"s\":1}\r\n0\r\n\r\n")
+        self.assertEqual(wire_answer(hemlock), ({"status": 1000, "headers": [("content-type", "application/json")],
+                                                 "body": '{"s":1}'}, True))
+        self.assertEqual(wire_answer(rust), ({"status": 500, "headers": [("cache-control", "no-cache"),
+                                                                         ("content-type", "text/event-stream")],
+                                              "body": '{"s":1}'}, True))
+        # Bodies where none is allowed are kept as sent (difference 14).
+        self.assertEqual(wire_answer(b"HTTP/1.1 100 OK\r\ncontent-length: 7\r\n\r\n{\"s\":1}")[0]["body"], '{"s":1}')
+        self.assertEqual(wire_answer(b"HTTP/1.1 0 OK\r\n\r\n")[0]["status"], 0)
+        # An answer cut by a reset: the status line, then not complete.
+        cut = b"HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n"
+        self.assertEqual(wire_answer(cut), ({"status": 400, "headers": [("content-type", "application/json")],
+                                             "body": ""}, False))
+        self.assertFalse(wire_answer(hemlock[:-2])[1])
+        self.assertFalse(wire_answer(rust[:-5])[1])
+        self.assertEqual(wire_answer(b""), ({"status": None, "headers": [], "body": ""}, False))
+        with self.assertRaisesRegex(AssertionError, r"Content-Length 3 but 7 body bytes"):
+            wire_answer(hemlock.replace(b"content-length: 7", b"content-length: 3"))
+        # MCP: the text block of a tools/call result, nothing else.
+        envelope = {"jsonrpc": "2.0", "id": 3, "result": {"content": [{"type": "text", "text": "{}"}],
+                                                          "isError": False}}
+        self.assertEqual(tool_block(self.answer(body=envelope)), {"type": "text", "text": "{}"})
+        for body in ({"jsonrpc": "2.0", "id": 3, "result": {}}, {"jsonrpc": "2.0", "id": 3,
+                                                                 "error": {"code": -32601, "message": "x"}}, b""):
+            self.assertIsNone(tool_block(self.answer(body=body)))
 
 
 
@@ -4211,16 +4508,17 @@ class Events(Differential):
             return steps
 
         _, extras = self.run_both(scenario)
-        self.assertEqual(extras["hemlock"]["head"],
-                         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n"
-                         b"connection: keep-alive\r\nx-accel-buffering: no")
-        # Framing difference (as for /v1/llama streams): hyper adds chunked
-        # transfer encoding and a date; the four release headers are kept.
-        rust = extras["rust"]["head"].split(b"\r\n")
-        self.assertEqual(rust[:5], [b"HTTP/1.1 200 OK", b"content-type: text/event-stream",
-                                    b"cache-control: no-cache", b"connection: keep-alive",
-                                    b"x-accel-buffering: no"])
-        self.assertIn(b"transfer-encoding: chunked", rust)
+        # The stream's status and application headers, as an EventSource
+        # (and any proxy honoring X-Accel-Buffering) acts on them. Framing
+        # (the release's close-delimited stream vs hyper's chunked coding,
+        # Connection, Date) and header order and case are not compared.
+        heads = {engine: wire_answer(extra["head"] + b"\r\n\r\n", what=f"{engine} GET /events")[0]
+                 for engine, extra in extras.items()}
+        want = {"status": 200, "body": "", "headers": [("cache-control", "no-cache"),
+                                                      ("content-type", "text/event-stream"),
+                                                      ("x-accel-buffering", "no")]}
+        self.assertEqual(heads["hemlock"], want)
+        self.assertEqual(heads["rust"], want)
 
 
 BENCH_ROWS = ("bench_runs", "select id, node_id, typeof(node_id) as t_node, profile_name, build_hash, "
@@ -4235,6 +4533,8 @@ BENCH_ID = re.compile(r"^[0-9A-F]{16}$")
 
 def scrub_bench(value):
     """Random ids and wall-clock totals are replaced by their shape."""
+    if isinstance(value, Step):
+        return value.remap(scrub_bench)
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
@@ -4348,9 +4648,10 @@ class Bench(Differential):
                     with l.db() as db:
                         rows = [dict(x) for x in db.execute(BENCH_ROWS[1].replace(
                             "order by rowid", "where id = ?"), (bench_id,))]
-                steps.append(scrub_bench({"request": body, "status": r["status"], "body": r["body"],
-                                          "row": l.normalize(rows), "agent": l.normalize(log),
-                                          "upstream": [l.normalize(x) for x in w.seen()[upstream_before:]]}))
+                step = scrub_bench(r)
+                step.update(scrub_bench({"sent": body, "row": l.normalize(rows), "agent": l.normalize(log),
+                                         "upstream": [l.normalize(x) for x in w.seen()[upstream_before:]]}))
+                steps.append(step)
 
             def b(**k):
                 return dict({"target_node": "n1", "profile_name": "b1", "prompt": "p", "repetitions": 1}, **k)
@@ -4406,7 +4707,8 @@ class Bench(Differential):
             def by_id(path):
                 # The id is random per run: name it in the request and in
                 # error text, exactly where it was interpolated.
-                return json.loads(json.dumps(scrub_bench(l.call("GET", path))).replace(some, "<id>"))
+                return scrub_bench(l.call("GET", path)).remap(
+                    lambda v: json.loads(json.dumps(v).replace(some, "<id>")))
 
             steps += [by_id(f"/api/bench/{some}"), by_id(f"/api/bench/{some}?x=1")]
             l.stop()
@@ -4657,8 +4959,6 @@ class BackupEdges(Differential):
 
 # ── MCP ───────────────────────────────────────────────────────────────
 
-TOOL_ENVELOPE = re.compile(r'\{"jsonrpc":"2\.0","id":(.*?),"result":\{"content":\[\{"type":"text","text":"(.*)"\}\],'
-                           r'"isError":(true|false)\}\}', re.S)
 MCP_FRAMING = [
     b"", b" ", b"null", b"5", b'"abc"', b"true", b"[]", b'[{"jsonrpc":"2.0","id":1,"method":"ping"}]',
     b"{}", b'{"id":1}', b'{"id":null}', b'{"id":1,"method":null}', b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
@@ -4714,32 +5014,41 @@ MCP_FRAMING = [
 
 
 def mcp_step(l, body, headers=None, *, timeout=150):
-    """POST /mcp: status, headers and the answer. Envelopes are compared
-    byte for byte; a tool's text block is parsed and normalized (ports,
-    timestamps, run ids, durations), since member order inside the wrapped
-    handler's JSON is difference 2."""
+    """POST /mcp as a Step. The JSON-RPC envelope is compared as JSON as
+    sent (no normalization: ids, codes and result members exact; error
+    `message` text not). A tool result's text block (JSON inside a JSON
+    string) is parsed and normalized (ports, timestamps, run ids,
+    durations), since member order inside the wrapped handler's JSON is
+    difference 2."""
     raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-    status, _, response_headers, data = request(l.port, "POST", "/mcp", raw, headers, timeout=timeout)
+    status, reason, response_headers, data = exchange(l.port, "POST", "/mcp", raw, headers, timeout=timeout)
     shown = scrub(raw.decode("utf-8", "replace"))
     for port, name in l.names.items():
         shown = re.sub(rf"\b{port}\b", f"<port:{name}>", shown)
-    step = {"request": "POST /mcp " + shown[:300], "status": status,
-            "headers": {k: response_headers[k] for k in COMPARED_HEADERS + ("allow",) if k in response_headers}}
-    text = data.decode("utf-8", "replace")
-    match = TOOL_ENVELOPE.fullmatch(text)
-    if match is None:
-        step["body"] = text
-        return step
-    inner = json.loads(text)["result"]["content"][0]["text"]
-    try:
-        parsed = json.loads(inner) if inner else None
-    except ValueError:
-        parsed = {"<raw>": inner}
-    parsed = name_ports(l, scrub(l.normalize(parsed)))
-    if isinstance(parsed, dict) and parsed.get("status") == "running":
-        parsed = {k: v for k, v in parsed.items() if k in ("run_id", "status", "note")}
-    step["tool"] = {"id": match.group(1), "isError": match.group(3), "text": parsed}
+    step = make_step("POST /mcp " + shown[:300], status, response_headers, data, norm=None, reason=reason)
+    block = tool_block(step)
+    if block is not None:
+        try:
+            parsed = json.loads(block["text"]) if block["text"] else None
+        except ValueError:
+            parsed = {"<raw>": block["text"]}
+        parsed = name_ports(l, scrub(l.normalize(parsed)))
+        if isinstance(parsed, dict) and parsed.get("status") == "running":
+            parsed = {k: v for k, v in parsed.items() if k in ("run_id", "status", "note")}
+        block["text"] = parsed
     return step
+
+
+def tool_block(step):
+    """The single text content block of an MCP tools/call result envelope
+    (its "text" parsed by mcp_step), or None for any other answer."""
+    body = step["body"] if step.parsed else None
+    result = body.get("result") if isinstance(body, dict) else None
+    content = result.get("content") if isinstance(result, dict) else None
+    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) \
+            and content[0].get("type") == "text" and "text" in content[0] and "isError" in result:
+        return content[0]
+    return None
 
 
 def tool_call(l, request_id, name, arguments=None, headers=None):
@@ -5284,9 +5593,13 @@ class UiFragments(Differential):
                               "hemlock": transcripts["hemlock"][index]}, sort_keys=True), flush=True)
         self.assertEqual(len(transcripts["rust"]), len(transcripts["hemlock"]))
         seen = set()
-        for release, rust in zip(transcripts["hemlock"], transcripts["rust"]):
-            if release == rust:
+        for index, (release, rust) in enumerate(zip(transcripts["hemlock"], transcripts["rust"])):
+            if not step_differences([release], [rust]):
                 continue
+            if isinstance(rust, Step) or not isinstance(rust.get("body"), str):
+                # Only html_step fragments carry renderings; anything else
+                # must match semantically.
+                assert_steps(self, [release], [rust], f"step {index}")
             body = rust["body"]
             for index, (unsafe, safe) in enumerate(renderings):
                 if safe in body:
@@ -5299,7 +5612,7 @@ class UiFragments(Differential):
         # Independently of the release: no injected tag, javascript: link or
         # unquoted payload survives in any Rust fragment.
         for rust in transcripts["rust"]:
-            if isinstance(rust.get("body"), str):
+            if isinstance(rust, dict) and isinstance(rust.get("body"), str):
                 self.assertNotRegex(rust["body"], r"<(i|b|img)[ >]|javascript:|[,(]1\);alert", rust["request"])
 
 
@@ -5480,16 +5793,9 @@ class Comparing(unittest.TestCase):
     maxDiff = None
 
     def same(self, label, got, want):
-        """Equal transcripts; on a mismatch print each differing step."""
-        got, want = strip_reason(got), strip_reason(want)
-        if got != want:
-            for index in range(max(len(got), len(want))):
-                g = got[index] if index < len(got) else None
-                w = want[index] if index < len(want) else None
-                if g != w:
-                    print(json.dumps({"compare": label, "step": index, "got": g, "want": w}, sort_keys=True),
-                          flush=True)
-        self.assertEqual(got, want, label)
+        """Semantically equal transcripts (assert_steps, `want` as the
+        expected side); on a mismatch each differing step is printed."""
+        assert_steps(self, want, got, label)
 
     def same_dump(self, label, l, got, want):
         self.assertEqual(got["integrity"], "ok", label)
@@ -6422,9 +6728,9 @@ class AgentTransport(unittest.TestCase):
         transcripts = {}
         for engine in ENGINES:
             with lab(engine) as l:
-                transcripts[engine] = strip_reason(self.https_fleet(l, trust=False))
+                transcripts[engine] = self.https_fleet(l, trust=False)
         print(json.dumps(transcripts, sort_keys=True), flush=True)
-        self.assertEqual(transcripts["rust"], transcripts["hemlock"])
+        assert_steps(self, transcripts["hemlock"], transcripts["rust"], "untrusted")
         steps = transcripts["hemlock"]
         self.assertEqual(steps[0]["status"], 200)
         self.assertEqual(steps[2]["headers"].get("x-witchgrid-unreachable"), "tls")
@@ -6442,7 +6748,7 @@ class AgentTransport(unittest.TestCase):
         transcripts = {}
         for engine in ENGINES:
             with lab(engine) as l:
-                transcripts[engine] = strip_reason(self.https_fleet(l, trust=True, fixture="ca"))
+                transcripts[engine] = self.https_fleet(l, trust=True, fixture="ca")
         print(json.dumps(transcripts, sort_keys=True), flush=True)
         hemlock, rust = transcripts["hemlock"], transcripts["rust"]
         auth = f"Bearer {SECRET}"
@@ -6454,9 +6760,9 @@ class AgentTransport(unittest.TestCase):
         self.assertEqual(hemlock[-2]["status"], 502)
         self.assertTrue(hemlock[-1]["agent_requests"])
         self.assertEqual({(m, a) for m, _, a in hemlock[-1]["agent_requests"]}, {("GET", auth)})
-        # Rust: every step before the stop is the release's, byte for byte,
+        # Rust: every step before the stop is the release's (semantically),
         # and the same GETs reach the agent with the bearer.
-        self.assertEqual(rust[:-2], hemlock[:-2])
+        assert_steps(self, hemlock[:-2], rust[:-2], "trusted CA, before the stop")
         gets = [r for r in rust[-1]["agent_requests"] if r[0] == "GET"]
         self.assertEqual(sorted(gets), sorted(hemlock[-1]["agent_requests"]))
         # Deviation: the Rust stop arrives (once, with the bearer) and the
@@ -6474,7 +6780,7 @@ class AgentTransport(unittest.TestCase):
         for variable in ("CURL_CA_BUNDLE", "SSL_CERT_FILE"):
             for engine in ENGINES:
                 with lab(engine) as l:
-                    steps = strip_reason(self.https_fleet(l, trust=True, fixture="ca", variables=(variable,)))
+                    steps = self.https_fleet(l, trust=True, fixture="ca", variables=(variable,))
                     seen[(variable, engine)] = steps
         print(json.dumps({f"{v}/{e}": t for (v, e), t in seen.items()}, sort_keys=True), flush=True)
         auth = f"Bearer {SECRET}"
@@ -6489,7 +6795,7 @@ class AgentTransport(unittest.TestCase):
         # v0.9.7 with SSL_CERT_FILE alone: curl and OpenSSL both trust the
         # CA, so every GET matches the Rust CP's (the stop deviates as above).
         hemlock, rust = seen[("SSL_CERT_FILE", "hemlock")], seen[("SSL_CERT_FILE", "rust")]
-        self.assertEqual(rust[:-2], hemlock[:-2])
+        assert_steps(self, hemlock[:-2], rust[:-2], "SSL_CERT_FILE alone, before the stop")
         self.assertEqual(hemlock[-2]["status"], 502)
         self.assertEqual(sorted(r for r in rust[-1]["agent_requests"] if r[0] == "GET"),
                          sorted(hemlock[-1]["agent_requests"]))
@@ -6502,8 +6808,8 @@ class AgentTransport(unittest.TestCase):
         self.assertEqual(hemlock[4]["body"], {})
         self.assertEqual({(m, p, a) for m, p, a in hemlock[-1]["agent_requests"]}, {("GET", "/services", auth)})
         self.assertEqual(hemlock[-2]["status"], 502)
-        self.assertEqual(rust[:4], hemlock[:4])
-        self.assertEqual(rust[5:-2], hemlock[5:-2])
+        assert_steps(self, hemlock[:4], rust[:4], "CURL_CA_BUNDLE alone, before capabilities")
+        assert_steps(self, hemlock[5:-2], rust[5:-2], "CURL_CA_BUNDLE alone, after capabilities")
 
     def test_https_agent_with_a_trusted_self_signed_certificate(self):
         """Self-signed certificates, trusted through SSL_CERT_FILE and
@@ -6517,8 +6823,7 @@ class AgentTransport(unittest.TestCase):
         for fixture in ("self-signed", "self-signed-leaf"):
             for engine in ENGINES:
                 with lab(engine) as l:
-                    transcripts[f"{fixture}/{engine}"] = strip_reason(
-                        self.https_fleet(l, trust=True, fixture=fixture))
+                    transcripts[f"{fixture}/{engine}"] = self.https_fleet(l, trust=True, fixture=fixture)
         print(json.dumps(transcripts, sort_keys=True), flush=True)
         auth = f"Bearer {SECRET}"
         hemlock, rust = transcripts["self-signed/hemlock"], transcripts["self-signed/rust"]
@@ -6528,15 +6833,15 @@ class AgentTransport(unittest.TestCase):
         self.assertEqual({(m, a) for m, _, a in hemlock[-1]["agent_requests"]}, {("GET", auth)})
         # Rust: the untrusted transcript, nothing reaches the agent.
         with lab("rust") as l:
-            untrusted = strip_reason(self.https_fleet(l, trust=False))
-        self.assertEqual(rust, untrusted)
+            untrusted = self.https_fleet(l, trust=False)
+        assert_steps(self, untrusted, rust, "trusted self-signed CA:TRUE vs untrusted")
         self.assertEqual(rust[2]["headers"].get("x-witchgrid-unreachable"), "tls")
         self.assertEqual(rust[-1], {"agent_requests": []})
         # A self-signed CA:FALSE leaf: GETs identical, the stop deviates as
         # in test_https_agent_with_a_trusted_certificate.
         hemlock, rust = transcripts["self-signed-leaf/hemlock"], transcripts["self-signed-leaf/rust"]
         self.assertNotIn("x-witchgrid-unreachable", hemlock[2]["headers"])
-        self.assertEqual(rust[:-2], hemlock[:-2])
+        assert_steps(self, hemlock[:-2], rust[:-2], "self-signed CA:FALSE leaf, before the stop")
         self.assertEqual(hemlock[-2]["status"], 502)
         self.assertEqual((rust[-2]["status"], rust[-2]["body"]), (200, {"found": True}))
         self.assertEqual(sorted(r for r in rust[-1]["agent_requests"] if r[0] == "GET"),

@@ -168,6 +168,12 @@ def normalize_content_type(value):
     return "; ".join(out)
 
 
+def dechunk(body):
+    """The payload of a complete chunked body (chunk extensions dropped,
+    trailers not supported), or None when it is truncated or malformed."""
+    return _dechunk(body)
+
+
 def _dechunk(body):
     out, rest = b"", body
     while True:
@@ -244,6 +250,14 @@ def _header_view(response, ignore):
             continue
         view.append((name, normalize_content_type(value) if name == "content-type" else value))
     return sorted(view)
+
+
+def application_headers(response, ignore_headers=()):
+    """The header view assert_semantically_equal compares: sorted
+    (lower-case name, value) pairs without IGNORED_HEADERS (and
+    `ignore_headers`), Content-Type normalized. For callers that pin or
+    compare headers of answers they record in another shape."""
+    return _header_view(response, IGNORED_HEADERS | {h.lower() for h in ignore_headers})
 
 
 def _path_text(path):
@@ -367,8 +381,8 @@ def semantic_differences(expected, actual, *, ignore_fields=(), unordered_paths=
         out.append(f"status {expected.status} != {actual.status}")
     if expected.interim != actual.interim:
         out.append(f"interim 1xx {list(expected.interim)} != {list(actual.interim)}")
-    ignore = IGNORED_HEADERS | {h.lower() for h in ignore_headers}
-    e_headers, a_headers = _header_view(expected, ignore), _header_view(actual, ignore)
+    e_headers = application_headers(expected, ignore_headers)
+    a_headers = application_headers(actual, ignore_headers)
     if e_headers != a_headers:
         out.append(f"headers: expected-only {sorted(set(e_headers) - set(a_headers))}, "
                    f"actual-only {sorted(set(a_headers) - set(e_headers))}")

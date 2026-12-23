@@ -68,9 +68,10 @@ def _load(name, path):
 cpp = _load("cp_parity", HERE / "cp_parity.py")
 agp = _load("hemlock_parity", REPO / "rust-agent/tests/hemlock_parity.py")
 # Feature parity, not byte parity (Nina, 2026-12-22): every HTTP answer a
-# step records is compared semantically (see that module's docstring). Loaded
-# from this explicit path: the suite runs under `python3 -I`.
-sem = _load("semantic_http", REPO / "rust-agent/tests/semantic_http.py")
+# step records is compared semantically (see that module's docstring). The
+# instance cp_parity loaded from rust-agent/tests/semantic_http.py (the suite
+# runs under `python3 -I`), so both suites share one HttpResponse class.
+sem = cpp.sem
 
 SECRET = cpp.SECRET
 RUST_AGENT = agp.RUST

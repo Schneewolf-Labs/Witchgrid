@@ -6889,6 +6889,29 @@ class SharedLoraProxyRelease(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"r: responses differ"):
             assert_parity({"r": resp()}, {"r": resp(201)}, strict_types=True)
 
+    def test_application_headers_and_dechunk(self):
+        # No processes: the public helpers cp_parity uses for answers it
+        # reads off a raw socket (status codes parse_response refuses).
+        hemlock = HttpResponse(200, [("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+                                     ("connection", "keep-alive"), ("x-accel-buffering", "no")], b"")
+        rust = HttpResponse(200, [("Date", "Tue, 22 Dec 2026 10:00:00 GMT"), ("X-Accel-Buffering", "no"),
+                                  ("Content-Type", "Text/Event-Stream"), ("Transfer-Encoding", "chunked"),
+                                  ("Cache-Control", "no-cache")], b"")
+        want = [("cache-control", "no-cache"), ("content-type", "text/event-stream"), ("x-accel-buffering", "no")]
+        self.assertEqual(semantic_http.application_headers(hemlock), want)
+        self.assertEqual(semantic_http.application_headers(rust), want)
+        self.assertEqual(semantic_http.application_headers(rust, ("Cache-Control",)), [want[1], want[2]])
+        # A changed value or a missing application header shows.
+        self.assertNotEqual(semantic_http.application_headers(HttpResponse(200, [("Cache-Control", "max-age=1"),
+                                                                                  ("Content-Type", "text/event-stream"),
+                                                                                  ("X-Accel-Buffering", "no")])), want)
+        self.assertNotEqual(semantic_http.application_headers(HttpResponse(200, want[1:])), want)
+        self.assertEqual(semantic_http.dechunk(b'7;x=1\r\n{"s":1}\r\n0\r\n\r\n'), b'{"s":1}')
+        self.assertEqual(semantic_http.dechunk(b"0\r\n\r\n"), b"")
+        for broken in (b"", b"7\r\n{\"s\"", b"zz\r\n", b"3\r\nabcd\r\n0\r\n\r\n"):
+            with self.subTest(broken=broken):
+                self.assertIsNone(semantic_http.dechunk(broken))
+
     def test_selection_alias_sse_and_refusals_through_member_ports(self):
         hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
         self.maxDiff = None
