@@ -163,6 +163,31 @@ struct Identity {
     leader: Option<File>,
 }
 
+/// Whether this procfs numbers processes in the agent's own PID namespace,
+/// judged from the agent's own `/proc/<pid>/status`.
+///
+/// `NSpid:` lists the process's PID in each namespace from the procfs
+/// mount's PID namespace (first field) down to the process's own namespace
+/// (last field), tab-separated: `NSpid:\t12345\t1` is PID 1 of a nested
+/// namespace read through an ancestor's procfs. The last field is always
+/// `getpid()` for our own status, so comparing it proves nothing. What the
+/// agent needs is for `/proc/<n>` to mean the process it knows as `n` (its
+/// own and its children's `getpid()`-space PIDs), which holds only when the
+/// procfs namespace IS the agent's namespace: exactly one field, equal to
+/// `pid`. A nested line is refused even if its first field happens to equal
+/// `pid`, because child PIDs from spawn would still be looked up in the
+/// wrong namespace.
+fn procfs_in_own_namespace(status: &str, pid: u32) -> bool {
+    let Some(pids) = status.lines().find_map(|line| line.strip_prefix("NSpid:")) else {
+        return false;
+    };
+    let mut fields = pids.split_whitespace();
+    matches!(
+        (fields.next().map(str::parse::<u32>), fields.next()),
+        (Some(Ok(only)), None) if only == pid
+    )
+}
+
 fn probe_proc_identity() -> io::Result<Identity> {
     let pid = std::process::id();
     // SAFETY: getpgrp takes no arguments and queries the calling process.
@@ -170,11 +195,7 @@ fn probe_proc_identity() -> io::Result<Identity> {
     let own = File::open(format!("/proc/{pid}"))?;
     let path = proc_path(&own);
     let status = fs::read_to_string(path.join("status"))?;
-    let namespace_pid = status
-        .lines()
-        .find_map(|line| line.strip_prefix("NSpid:"))
-        .and_then(|pids| pids.trim().parse().ok());
-    if namespace_pid != Some(pid) || !same_file(&path, Path::new("/proc/self"))? {
+    if !procfs_in_own_namespace(&status, pid) || !same_file(&path, Path::new("/proc/self"))? {
         return Err(refused("procfs does not match the current PID namespace"));
     }
     let own_stat = stat(&path)?;
@@ -972,6 +993,29 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn nspid_must_name_only_our_namespace() {
+        let status = |nspid: &str| format!("Name:\tagent\nPid:\t42\nNSpid:{nspid}\nPPid:\t1\n");
+        // procfs of our own namespace: one field, our pid.
+        assert!(procfs_in_own_namespace(&status("\t42"), 42));
+        assert!(procfs_in_own_namespace(&status("\t42 "), 42));
+        assert!(!procfs_in_own_namespace(&status("\t43"), 42));
+        // Nested, read through an ancestor's procfs (outer to inner): the
+        // innermost field is our getpid(), but /proc/<pid> would name some
+        // other process, so it is refused whichever field matches.
+        assert!(!procfs_in_own_namespace(&status("\t12345\t1"), 1));
+        assert!(!procfs_in_own_namespace(&status("\t12345\t1"), 12345));
+        assert!(!procfs_in_own_namespace(&status("\t7\t9\t7"), 7));
+        // Missing or malformed.
+        assert!(!procfs_in_own_namespace("Name:\tagent\nPid:\t42\n", 42));
+        assert!(!procfs_in_own_namespace(&status(""), 42));
+        assert!(!procfs_in_own_namespace(&status("\tx"), 42));
+        // The real thing: this test process reads its own status.
+        let pid = std::process::id();
+        let own = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(procfs_in_own_namespace(&own, pid), "{own}");
+    }
 
     /// A `/bin/sh -c script` session leader captured in the fallback mode,
     /// whatever the preflight chose on this host.

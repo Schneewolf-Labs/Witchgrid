@@ -56,6 +56,14 @@ const MAX_REQUEST_BYTES: usize = MAX_HEADER_BYTES + MAX_BODY_BYTES + MAX_BODY_BY
 const REQUEST_DEADLINE: Duration = Duration::from_secs(300);
 #[cfg(test)]
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
+/// Connections one member port serves at once. Each one can hold up to
+/// ~2× `MAX_BODY_BYTES` for `REQUEST_DEADLINE` (plus an upstream relay), and
+/// each accept costs a SQLite lookup, so the port takes no more than this;
+/// further clients wait in the kernel's listen backlog until a slot frees.
+#[cfg(not(test))]
+const MAX_CONNECTIONS: usize = 256;
+#[cfg(test)]
+const MAX_CONNECTIONS: usize = 4;
 const HOP_BY_HOP: [&[u8]; 10] = [
     b"connection",
     b"keep-alive",
@@ -119,7 +127,13 @@ fn short(id: &str) -> &str {
 }
 
 async fn accept_loop(listener: TcpListener, member: Arc<Member>, port: u16) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
+        // Backpressure: at the cap, stop accepting until a worker finishes.
+        // The semaphore is never closed, so acquiring cannot fail.
+        let Ok(permit) = slots.clone().acquire_owned().await else {
+            break;
+        };
         match listener.accept().await {
             Ok((stream, _)) => {
                 if !still_ours(&member).await {
@@ -127,6 +141,8 @@ async fn accept_loop(listener: TcpListener, member: Arc<Member>, port: u16) {
                 }
                 let member = member.clone();
                 tokio::spawn(async move {
+                    // Held for the worker's lifetime, released on return.
+                    let _permit = permit;
                     if let Err(error) = handle_one(stream, &member).await {
                         eprintln!("[lora-proxy] {}: {error}", short(&member.id));
                     }

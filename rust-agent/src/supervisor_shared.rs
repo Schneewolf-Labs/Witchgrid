@@ -368,7 +368,7 @@ impl Supervisor {
             return;
         };
         task.abort();
-        let address = SocketAddr::new(self.proxy_host, port);
+        let address = SocketAddr::new(probe_host(self.proxy_host), port);
         for _ in 0..20 {
             if std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err() {
                 return;
@@ -598,5 +598,34 @@ impl Supervisor {
             "server_alive": alive, "adapters": adapters,
             "alias": profile_alias(&profile).ok().flatten(),
         }))
+    }
+}
+
+/// Where to connect to see whether a listener bound on `bind` is still up.
+/// A wildcard bind (`0.0.0.0` / `::`) is probed on loopback of the same
+/// family: connecting to the unspecified address itself fails at once on
+/// macOS (EADDRNOTAVAIL), which would end the port-release wait early.
+fn probe_host(bind: IpAddr) -> IpAddr {
+    match bind {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod probe_host_tests {
+    use super::probe_host;
+    use std::net::IpAddr;
+
+    #[test]
+    fn wildcard_binds_are_probed_on_loopback() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(probe_host(ip("0.0.0.0")), ip("127.0.0.1"));
+        assert_eq!(probe_host(ip("::")), ip("::1"));
+        assert_eq!(probe_host(ip("127.0.0.1")), ip("127.0.0.1"));
+        assert_eq!(probe_host(ip("192.168.1.20")), ip("192.168.1.20"));
+        assert_eq!(probe_host(ip("::1")), ip("::1"));
+        assert_eq!(probe_host(ip("fe80::1")), ip("fe80::1"));
     }
 }

@@ -689,3 +689,39 @@ async fn chunked_bodies_extensions_trailers_and_slow_clients_are_bounded() {
     assert_eq!(r.seen.lock().unwrap().len(), 1);
     r.task.abort();
 }
+
+/// `MAX_CONNECTIONS` idle clients fill the member port; the next client
+/// waits in the backlog (not reset, not served) until one of them leaves.
+#[tokio::test]
+async fn connections_past_the_cap_wait_for_a_free_slot() {
+    let r = running(MEMBER).await;
+    let mut idle = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        idle.push(TcpStream::connect(("127.0.0.1", r.port)).await.unwrap());
+    }
+    // Let the accept loop take every idle connection.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut extra = TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+    extra
+        .write_all(format!("GET {PROBE_PATH} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    // Well under REQUEST_DEADLINE, so no idle worker has given up yet.
+    let early = timeout(Duration::from_millis(500), extra.read_to_end(&mut got)).await;
+    assert!(early.is_err(), "served past the cap: {got:?}");
+    // One idle client leaves: its worker sees EOF and frees the slot.
+    idle.pop();
+    timeout(Duration::from_secs(5), extra.read_to_end(&mut got))
+        .await
+        .expect("the waiting client was never served")
+        .unwrap();
+    assert_eq!(
+        body_of(&got),
+        format!(
+            "{{\"member_id\":\"MEMBER0001\",\"agent_pid\":{}}}",
+            std::process::id()
+        )
+    );
+    r.task.abort();
+}

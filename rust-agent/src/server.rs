@@ -13,6 +13,11 @@
 //!   waiting for its next request) and disarms it once the head is parsed.
 //!   It never applies to a request body or a response, so long stops,
 //!   `/models/pull`, blob transfers and log reads are not cut.
+//! - a request-body read deadline. Once a request head is parsed, the
+//!   handler has `body_read_timeout` to receive the whole body; a client
+//!   that sends `Content-Length` and stalls gets a 408 and the connection
+//!   is closed instead of holding a slot forever. A handler that never
+//!   reads the body (a 404, a GET) is not affected.
 //! - a cap on open connections. When it is reached the loop stops calling
 //!   `accept` until a connection closes; new clients wait in the kernel
 //!   backlog instead of being reset.
@@ -26,10 +31,16 @@ use std::future::Future;
 use std::io;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use hyper::body::{Frame, SizeHint};
 use hyper::server::conn::http1::Builder;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
@@ -37,11 +48,21 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 
+/// Longest a request body may take to arrive, counted from the parsed head.
+/// The agent's bodies are small JSON documents (a few MiB at most), so 30 s
+/// is generous on a LAN.
+#[cfg(not(test))]
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Connection limits for [`serve`].
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Longest wait for a complete request head.
     pub header_read_timeout: Duration,
+    /// Longest wait for a complete request body once the head is parsed.
+    pub body_read_timeout: Duration,
     /// Most connections open at once.
     pub max_connections: usize,
 }
@@ -50,6 +71,7 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             header_read_timeout: Duration::from_secs(30),
+            body_read_timeout: BODY_READ_TIMEOUT,
             max_connections: 1024,
         }
     }
@@ -63,6 +85,10 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
     // Dropping `signal_rx` closes the channel: the shutdown broadcast.
+    let body_timeout = limits.body_read_timeout;
+    let router = router.layer(axum::middleware::from_fn(move |req, next| {
+        body_deadline(body_timeout, req, next)
+    }));
     let (signal_tx, signal_rx) = watch::channel(());
     tokio::spawn(async move {
         shutdown.await;
@@ -123,6 +149,65 @@ pub async fn serve(
     drop(close_rx);
     drop(listener);
     close_tx.closed().await;
+}
+
+/// Wrap the request body in a [`Deadline`]. If reading it ran out of time,
+/// whatever the handler made of the failed read (a 400, the auth fallback's
+/// 401) is replaced by a 408 that closes the connection.
+async fn body_deadline(limit: Duration, req: Request, next: axum::middleware::Next) -> Response {
+    let expired = Arc::new(AtomicBool::new(false));
+    let (parts, body) = req.into_parts();
+    let body = Body::new(Deadline {
+        inner: body,
+        sleep: Box::pin(tokio::time::sleep(limit)),
+        expired: expired.clone(),
+    });
+    let response = next.run(Request::from_parts(parts, body)).await;
+    if expired.load(Ordering::Acquire) {
+        return (
+            StatusCode::REQUEST_TIMEOUT,
+            [(header::CONNECTION, "close")],
+            axum::Json(serde_json::json!({"error": "request body timeout"})),
+        )
+            .into_response();
+    }
+    response
+}
+
+/// A request body that fails once its deadline passes with data still
+/// outstanding. Frames that arrive in time pass through unchanged.
+struct Deadline {
+    inner: Body,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    expired: Arc<AtomicBool>,
+}
+
+impl hyper::body::Body for Deadline {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if let Poll::Ready(frame) = Pin::new(&mut self.inner).poll_frame(cx) {
+            return Poll::Ready(frame);
+        }
+        ready!(self.sleep.as_mut().poll(cx));
+        self.expired.store(true, Ordering::Release);
+        Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "request body timeout",
+        )))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// Most bytes a closing connection reads and discards.
@@ -311,6 +396,7 @@ mod tests {
     fn short() -> Limits {
         Limits {
             header_read_timeout: Duration::from_millis(400),
+            body_read_timeout: Duration::from_secs(5),
             max_connections: 64,
         }
     }
@@ -431,10 +517,51 @@ mod tests {
         assert!(reply.ends_with("abcdef"), "{reply}");
     }
 
+    /// Headers with a Content-Length and then silence: the body read times
+    /// out, the client gets a 408 and the connection (and its slot) is freed.
+    #[tokio::test]
+    async fn a_stalled_request_body_gets_408_and_frees_its_slot() {
+        let limits = Limits {
+            header_read_timeout: Duration::from_secs(30),
+            body_read_timeout: Duration::from_millis(500),
+            max_connections: 1,
+        };
+        let (addr, _stop, _task) = start(limits, Duration::from_millis(1)).await;
+        for _ in 0..2 {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let began = Instant::now();
+            stream
+                .write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nab")
+                .await
+                .unwrap();
+            let reply = read_to_close(&mut stream, Duration::from_secs(5))
+                .await
+                .expect("a stalled body held the connection open");
+            assert!(reply.starts_with("HTTP/1.1 408 "), "{reply}");
+            assert!(
+                reply.contains(r#"{"error":"request body timeout"}"#),
+                "{reply}"
+            );
+            assert!(began.elapsed() >= Duration::from_millis(450));
+        }
+        // The only slot is free again: a normal request is served.
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        let reply = read_to_close(&mut stream, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.ends_with("ok"), "{reply}");
+    }
+
     #[tokio::test]
     async fn connections_past_the_cap_wait_instead_of_being_reset() {
         let limits = Limits {
             header_read_timeout: Duration::from_secs(30),
+            body_read_timeout: Duration::from_secs(30),
             max_connections: 2,
         };
         let (addr, _stop, _task) = start(limits, Duration::from_millis(1)).await;
