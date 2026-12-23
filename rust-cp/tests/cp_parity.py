@@ -7047,6 +7047,10 @@ class Bench(Differential):
             with l.db() as db:
                 extra["excerpts"] = {r[0]: r[1] for r in db.execute(
                     "select id, output_excerpt from bench_runs where output_excerpt is not null")}
+                # The release stores a row for `repetitions` 0 and -1; Rust
+                # refuses them (C71) and stores none.
+                extra["bad_reps"] = {r[0] for r in db.execute(
+                    "select id from bench_runs where repetitions in (0, -1)")}
             extra["served"] = {x["id"]: x["output_excerpt"] for x in l.call("GET", "/api/bench")["body"]
                                if x["output_excerpt"] is not None}
             steps += [listing, scrub_bench(l.call("GET", "/api/bench/")), l.call("GET", "/api/bench/nope"),
@@ -7185,8 +7189,12 @@ class Bench(Differential):
             stored, served = extras[engine]["excerpts"], extras[engine]["served"]
             self.assertEqual(served, {k: served_as(v) for k, v in stored.items()}, engine)
             self.assertTrue(any("\0" in v for v in stored.values()), engine)
+        self.assertEqual(extras["rust"]["bad_reps"], set())
+        self.assertEqual(len(extras["hemlock"]["bad_reps"]), 2)
+        release_kept = [v for k, v in extras["hemlock"]["excerpts"].items()
+                        if k not in extras["hemlock"]["bad_reps"]]
         self.assertEqual(sorted(nul_cut(v) for v in extras["rust"]["excerpts"].values()),
-                         sorted([nul_cut(v) for v in extras["hemlock"]["excerpts"].values()] + ["hello"]))
+                         sorted([nul_cut(v) for v in release_kept] + ["hello"]))
 
         def complete(entries, rust_side):
             out = [{k: v for k, v in x.items() if k != "output_excerpt"} for x in entries
