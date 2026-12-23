@@ -579,14 +579,17 @@ async fn inventory_refresh_and_gpu_usage_view() {
         .unwrap();
     assert_eq!(aliases, ["c"]);
 
-    // Malformed inventory fails after the node upsert, as in the release.
+    // Fixed release defect C81 (#19): a GPU entry without index or total_mb
+    // is stored as sent, answers 200 (v0.9.7: 500 after the upsert) and is
+    // left out of GET /nodes (v0.9.7: 500 for every later listing);
+    // nodes_survive_malformed_hardware_c81 covers the shapes.
     let r = post(
         cp.port,
         "/register",
         &json!({"node_id": "bad", "hostname": "h", "hardware": {"gpus": [{"free_mb": 1}]}}),
     )
     .await;
-    assert_eq!(r.status, 500);
+    assert_eq!(r.status, 200);
     let stored: String = cp
         .app
         .db()
@@ -597,9 +600,129 @@ async fn inventory_refresh_and_gpu_usage_view() {
         )
         .unwrap();
     assert_eq!(stored, r#"{"gpus":[{"free_mb":1}]}"#);
-    // Reproduced v0.9.7 defect: the stored GPU entry lacks total_mb, so
-    // every later GET /nodes fails until the node re-registers cleanly.
-    assert_eq!(get(cp.port, "/nodes").await.status, 500);
+    let r = get(cp.port, "/nodes").await;
+    assert_eq!(r.status, 200);
+    let nodes = r.json();
+    let bad = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["node_id"] == "bad")
+        .unwrap();
+    assert_eq!(bad["hardware"], json!({"gpus": []}));
+}
+
+/// Fixed release defect C81 (#19): one node's malformed hardware no longer
+/// fails its heartbeat or `GET /nodes` (and MCP `list_nodes`) for the
+/// whole fleet. Well-formed nodes and entries are listed as before; the
+/// unreadable GPU entries, samples and service attributions are left out.
+#[tokio::test]
+async fn nodes_survive_malformed_hardware_c81() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let good = json!({
+        "node_id": "good", "hostname": "g", "agent_url": "http://127.0.0.1:1",
+        "hardware": {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 4000}]},
+        "service_vram": [{"id": "s1", "profile": "chat", "port": 18080, "state": "running",
+                          "vram_mb": {"0": 15000}, "vram_total_mb": 15000, "uptime_s": 1}],
+        "gpu_usage": [{"index": 0, "used_mb": 20000}]
+    });
+    assert_eq!(post(cp.port, "/register", &good).await.status, 200);
+    let good_view = json!([{"index": 0, "total_mb": 24000, "free_mb": 4000, "used_mb": 20000,
+        "services": [{"id": "s1", "profile": "chat", "port": 18080, "mb": 15000, "state": "running"}],
+        "services_mb": 15000, "other_mb": 5000}]);
+    let listed = |nodes: &Value, id: &str| {
+        nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    // Each of these heartbeats is a 500 on v0.9.7 (after the node row is
+    // written) or makes every later GET /nodes a 500.
+    let cases = [
+        (
+            json!({"gpus": [{"index": 0, "free_mb": 1}, {"index": 1, "total_mb": 8, "free_mb": 2},
+                            {"free_mb": 3}, {"index": 2, "total_mb": "x", "free_mb": 1},
+                            {"index": 3, "used_mb": "lots"}, "gpu", 5],
+                   "disks": [{"path": "/"}, {"path": "/m", "free_mb": 9}],
+                   "ram_free_mb": {"x": 1}}),
+            json!([{"index": 1, "total_mb": 8, "free_mb": 2, "used_mb": 6}]),
+        ),
+        (json!({"gpus": "ab"}), json!([])),
+        (json!({"gpus": 5}), json!([])),
+    ];
+    for (hardware, gpus) in cases {
+        let body = json!({"node_id": "bad", "hostname": "b", "hardware": hardware});
+        let r = post(cp.port, "/register", &body).await;
+        assert_eq!(r.status, 200, "{hardware}");
+        let r = get(cp.port, "/nodes").await;
+        assert_eq!(r.status, 200, "{hardware}");
+        let nodes = r.json();
+        assert_eq!(listed(&nodes, "good")["hardware"]["gpus"], good_view);
+        let mut want = hardware.clone();
+        want["gpus"] = gpus;
+        assert_eq!(listed(&nodes, "bad")["hardware"], want, "{hardware}");
+    }
+    // Only the readable samples were stored: every GPU with an index and
+    // a free_mb (GPU 2 is sampled although it cannot be listed) and the
+    // /m disk.
+    let samples: Vec<(String, Option<String>, i64)> = cp
+        .app
+        .db()
+        .prepare(
+            "select metric, series, value from node_samples where node_id = 'bad' \
+             order by metric, series",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        samples,
+        [
+            ("disk_free_mb".to_owned(), Some("/m".to_owned()), 9),
+            ("gpu_free_mb".to_owned(), Some("0".to_owned()), 1),
+            ("gpu_free_mb".to_owned(), Some("1".to_owned()), 2),
+            ("gpu_free_mb".to_owned(), Some("2".to_owned()), 1),
+        ]
+    );
+    // A hardware that is not an object is listed as sent; a stored
+    // hardware_json that is not JSON is listed as {}.
+    let body = json!({"node_id": "bad", "hostname": "b", "hardware": []});
+    assert_eq!(post(cp.port, "/register", &body).await.status, 200);
+    assert_eq!(
+        listed(&get(cp.port, "/nodes").await.json(), "bad")["hardware"],
+        json!([])
+    );
+    exec(
+        &cp,
+        "update nodes set hardware_json = 'not json' where node_id = 'bad'",
+    );
+    let nodes = get(cp.port, "/nodes").await.json();
+    assert_eq!(listed(&nodes, "bad")["hardware"], json!({}));
+    assert_eq!(listed(&nodes, "good")["hardware"]["gpus"], good_view);
+    // A service_vram entry that cannot be read is not attributed; the GPU stays.
+    let mut heartbeat = good.clone();
+    heartbeat["service_vram"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!("junk"), json!({"id": "s2", "vram_mb": {"0": 10}})]);
+    assert_eq!(post(cp.port, "/register", &heartbeat).await.status, 200);
+    let nodes = get(cp.port, "/nodes").await.json();
+    assert_eq!(listed(&nodes, "good")["hardware"]["gpus"], good_view);
+    // MCP list_nodes shares the handler.
+    let r = post(
+        cp.port,
+        "/mcp",
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "list_nodes", "arguments": {}}}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert!(r.json()["result"]["isError"] != json!(true), "{}", r.body);
 }
 
 #[tokio::test]

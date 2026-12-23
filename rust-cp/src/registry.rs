@@ -5,7 +5,10 @@
 //!
 //! Statements run in the release order without an enclosing transaction,
 //! so a payload that fails halfway leaves the same partial state and the
-//! same 500 as the release.
+//! same 500 as the release. Hardware is the exception (fixed release
+//! defect C81, #19): a sample the CP cannot read is skipped, not a 500, and
+//! `GET /nodes` leaves out a GPU entry it cannot build instead of failing
+//! the whole listing.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -445,45 +448,25 @@ pub fn register(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         }
     }
 
-    // Hardware time series, pruned to the retention window.
-    let empty = json!({});
-    let hw = opt(&payload, "hardware")?.unwrap_or(&empty);
-    let sample = |metric: &str, series: Sql, value: &Value| -> HResult<()> {
+    // Hardware time series, pruned to the retention window. Fixed release
+    // defect C81 (#19): v0.9.7 throws on a sample it cannot read (a GPU
+    // entry without `index` or `free_mb`, a disk without `path`, a value
+    // that is an array, an object or null, a list it cannot walk, a
+    // `hardware` that is not an object) after the node row and its
+    // `hardware_json` are written, so the heartbeat answers 500 and every
+    // later `GET /nodes` fails. Here each unreadable sample is skipped.
+    let sample = |metric: &str, series: Sql, value: Sql| -> HResult<()> {
         exec(
             &db,
             &format!(
                 "insert into node_samples (node_id, metric, series, value, sampled_at) \
                  values (?, '{metric}', ?, ?, ?)"
             ),
-            vec![node_key.clone(), series, bind(value)?, text(now.clone())],
+            vec![node_key.clone(), series, value, text(now.clone())],
         )
     };
-    if let Some(gpus) = opt(hw, "gpus")? {
-        for g in iterate(gpus)? {
-            let series = text(concat(field(g, "index")?));
-            sample("gpu_free_mb", series.clone(), field(g, "free_mb")?)?;
-            if let Some(power) = opt(g, "power_draw_w")? {
-                sample("gpu_power_w", series.clone(), power)?;
-            }
-            if let Some(temp) = opt(g, "temp_c")? {
-                sample("gpu_temp_c", series.clone(), temp)?;
-            }
-        }
-    }
-    if let Some(ram) = opt(hw, "ram_free_mb")? {
-        sample("ram_free_mb", Sql::Null, ram)?;
-    }
-    if let Some(temp) = opt(hw, "cpu_temp_c")? {
-        sample("cpu_temp_c", Sql::Null, temp)?;
-    }
-    if let Some(disks) = opt(hw, "disks")? {
-        for d in iterate(disks)? {
-            sample(
-                "disk_free_mb",
-                bind(field(d, "path")?)?,
-                field(d, "free_mb")?,
-            )?;
-        }
+    for (metric, series, value) in hardware_samples(opt(&payload, "hardware")?) {
+        sample(metric, series, value)?;
     }
     exec(
         &db,
@@ -521,6 +504,63 @@ fn iterate(value: &Value) -> HResult<Box<dyn Iterator<Item = &Value> + '_>> {
     }
 }
 
+/// The hardware time-series samples of one heartbeat, as
+/// `(metric, series, value)` in the release's insert order (per GPU
+/// `gpu_free_mb`, `gpu_power_w`, `gpu_temp_c`; then `ram_free_mb`,
+/// `cpu_temp_c`, per disk `disk_free_mb`). Fixed release defect C81 (#19):
+/// where v0.9.7 throws, the sample is skipped and the rest kept. A GPU
+/// needs `index` and a storable `free_mb`, a disk `path` and `free_mb`; an
+/// optional value (`power_draw_w`, `temp_c`, `ram_free_mb`, `cpu_temp_c`)
+/// that cannot be stored is left out alone. A list that cannot be walked,
+/// or a `hardware` that is not an object, yields nothing. Readable values
+/// are stored exactly as the release stores them.
+fn hardware_samples(hardware: Option<&Value>) -> Vec<(&'static str, Sql, Sql)> {
+    fn entries(list: Option<&Value>) -> Vec<&Value> {
+        list.and_then(|l| iterate(l).ok())
+            .map(|it| it.collect())
+            .unwrap_or_default()
+    }
+    // A value the release binds into the `not null` value column.
+    let value = |v: Option<&Value>| match v.map(bind) {
+        Some(Ok(Sql::Null)) | Some(Err(_)) | None => None,
+        Some(Ok(sql)) => Some(sql),
+    };
+    let mut out = Vec::new();
+    let Some(Value::Object(hw)) = hardware else {
+        return out;
+    };
+    let get = |key: &str| hw.get(key).filter(|v| !v.is_null());
+    for g in entries(get("gpus")) {
+        let (Ok(index), Ok(free)) = (field(g, "index"), field(g, "free_mb")) else {
+            continue;
+        };
+        let Some(free) = value(Some(free)) else {
+            continue;
+        };
+        let series = text(concat(index));
+        out.push(("gpu_free_mb", series.clone(), free));
+        for (metric, key) in [("gpu_power_w", "power_draw_w"), ("gpu_temp_c", "temp_c")] {
+            if let Some(v) = value(opt(g, key).ok().flatten()) {
+                out.push((metric, series.clone(), v));
+            }
+        }
+    }
+    for (metric, key) in [("ram_free_mb", "ram_free_mb"), ("cpu_temp_c", "cpu_temp_c")] {
+        if let Some(v) = value(get(key)) {
+            out.push((metric, Sql::Null, v));
+        }
+    }
+    for d in entries(get("disks")) {
+        let (Ok(path), Ok(free)) = (field(d, "path"), field(d, "free_mb")) else {
+            continue;
+        };
+        if let (Ok(series), Some(free)) = (bind(path), value(Some(free))) {
+            out.push(("disk_free_mb", series, free));
+        }
+    }
+    out
+}
+
 fn parse_opt(text: Option<String>) -> Option<Value> {
     text.and_then(|t| serde_json::from_str(&t).ok())
 }
@@ -540,59 +580,95 @@ fn number(value: f64, integral: bool) -> Value {
 }
 
 /// `gpus_with_usage`: per-GPU view with measured per-service usage.
-fn gpus_with_usage(gpus: &Value, gusage: Option<&Value>, svram: Option<&Value>) -> HResult<Value> {
-    let mut out = Vec::new();
-    let empty = json!([]);
-    for g in iterate(gpus)? {
-        let used = match opt(g, "used_mb")? {
-            Some(used) => used.clone(),
-            None => {
-                let total = field(g, "total_mb")?;
-                let free = field(g, "free_mb")?;
-                let integral = total.is_i64() && free.is_i64();
-                number(as_number(total)? - as_number(free)?, integral)
-            }
+///
+/// Fixed release defect C81 (#19): v0.9.7 throws (and `GET /nodes` answers
+/// 500 for the whole fleet) on one entry it cannot read. Here a GPU entry
+/// whose own view cannot be built (not an object; no `used_mb` and a
+/// missing or non-numeric `total_mb`/`free_mb`; a non-numeric `used_mb`)
+/// is left out of its node's list, a `gpus` that cannot be walked is an
+/// empty list, a `service_vram` entry that cannot be read (not an object, a
+/// `vram_mb` that is not an object, a value `i32()` refuses, no `id`,
+/// `profile` or `port`) is not attributed to the GPU, and a GPU without
+/// `index` has no services attributed to it. Every entry v0.9.7 can build
+/// is built exactly as it builds it.
+fn gpus_with_usage(gpus: &Value, gusage: Option<&Value>, svram: Option<&Value>) -> Value {
+    let entries: Vec<&Value> = iterate(gpus).map(|it| it.collect()).unwrap_or_default();
+    let services: Vec<&Value> = svram
+        .and_then(|s| iterate(s).ok())
+        .map(|it| it.collect())
+        .unwrap_or_default();
+    Value::Array(
+        entries
+            .into_iter()
+            .filter_map(|g| gpu_view(g, gusage.is_some(), &services).ok())
+            .collect(),
+    )
+}
+
+/// One GPU entry of `gpus_with_usage`; an error leaves the entry out.
+fn gpu_view(g: &Value, with_usage: bool, svram: &[&Value]) -> HResult<Value> {
+    let used = match opt(g, "used_mb")? {
+        Some(used) => used.clone(),
+        None => {
+            let total = field(g, "total_mb")?;
+            let free = field(g, "free_mb")?;
+            let integral = total.is_i64() && free.is_i64();
+            number(as_number(total)? - as_number(free)?, integral)
+        }
+    };
+    let used_number = as_number(&used)?;
+    // The release evaluates `"" + g.index` per service entry only, so a
+    // GPU without `index` and no per-GPU service usage is listed as is.
+    let key = field(g, "index").ok().map(concat);
+    let mut services = Vec::new();
+    let mut services_mb: i64 = 0;
+    for e in svram {
+        let Ok(Some(svc)) = service_on_gpu(e, key.as_deref()) else {
+            continue;
         };
-        let mut services = Vec::new();
-        let mut services_mb: i64 = 0;
-        for e in iterate(svram.unwrap_or(&empty))? {
-            // The release evaluates `"" + g.index` per service entry only.
-            let mb = match opt(e, "vram_mb")? {
-                Some(map) => opt(map, &concat(field(g, "index")?))?,
-                None => None,
-            };
-            let Some(mb) = mb else { continue };
-            let mb = hval::to_i64(mb)?;
-            if mb <= 0 {
-                continue;
-            }
-            let mut svc = Map::new();
-            svc.insert("id".into(), field(e, "id")?.clone());
-            svc.insert("profile".into(), field(e, "profile")?.clone());
-            svc.insert("port".into(), field(e, "port")?.clone());
-            svc.insert("mb".into(), json!(mb));
-            svc.insert(
-                "state".into(),
-                opt(e, "state")?.cloned().unwrap_or(Value::Null),
-            );
-            services.push(Value::Object(svc));
-            services_mb += mb;
-        }
-        let used_number = as_number(&used)?;
-        let other = (used_number - services_mb as f64).max(0.0);
-        let mut g = g.clone();
-        let map = g
-            .as_object_mut()
-            .ok_or_else(|| Internal("gpu entry is not an object".to_owned()))?;
-        map.insert("used_mb".into(), used.clone());
-        if gusage.is_some() {
-            map.insert("services".into(), Value::Array(services));
-            map.insert("services_mb".into(), json!(services_mb));
-            map.insert("other_mb".into(), number(other, used.is_i64()));
-        }
-        out.push(g);
+        services_mb += svc.1;
+        services.push(svc.0);
     }
-    Ok(Value::Array(out))
+    let other = (used_number - services_mb as f64).max(0.0);
+    let mut g = g.clone();
+    let map = g
+        .as_object_mut()
+        .ok_or_else(|| Internal("gpu entry is not an object".to_owned()))?;
+    map.insert("used_mb".into(), used.clone());
+    if with_usage {
+        map.insert("services".into(), Value::Array(services));
+        map.insert("services_mb".into(), json!(services_mb));
+        map.insert("other_mb".into(), number(other, used.is_i64()));
+    }
+    Ok(g)
+}
+
+/// A `service_vram` entry's share of the GPU whose `index` spells `key`:
+/// `None` when it holds nothing there (as in the release), an error when
+/// the entry cannot be read (the release throws; here it is skipped).
+fn service_on_gpu(e: &Value, key: Option<&str>) -> HResult<Option<(Value, i64)>> {
+    let mb = match opt(e, "vram_mb")? {
+        Some(map) => {
+            let key = key.ok_or_else(|| Internal("gpu entry has no index".to_owned()))?;
+            opt(map, key)?
+        }
+        None => None,
+    };
+    let Some(mb) = mb else { return Ok(None) };
+    let mb = hval::to_i64(mb)?;
+    if mb <= 0 {
+        return Ok(None);
+    }
+    let mut svc = Map::new();
+    svc.insert("id".into(), field(e, "id")?.clone());
+    svc.insert("profile".into(), field(e, "profile")?.clone());
+    svc.insert("port".into(), field(e, "port")?.clone());
+    svc.insert("mb".into(), json!(mb));
+    svc.insert(
+        "state".into(),
+        opt(e, "state")?.cloned().unwrap_or(Value::Null),
+    );
+    Ok(Some((Value::Object(svc), mb)))
 }
 
 pub fn list_nodes(app: &Arc<App>) -> HResult<Reply> {
@@ -613,18 +689,17 @@ pub fn list_nodes(app: &Arc<App>) -> HResult<Reply> {
             Sql::Text(t) => Some(t.clone()),
             _ => None,
         };
-        let mut hardware: Value = serde_json::from_str(
-            as_text(3)
-                .as_deref()
-                .ok_or_else(|| Internal("hardware_json".into()))?,
-        )?;
+        // C81 (#19): a stored `hardware_json` that is not JSON is listed as
+        // `{}` (what a node that reports no hardware stores), and one that
+        // is not an object as stored; v0.9.7 answers 500 for the fleet.
+        let mut hardware: Value = parse_opt(as_text(3)).unwrap_or_else(|| json!({}));
         let svram = parse_opt(as_text(12));
         let gusage = parse_opt(as_text(13));
-        if let Some(gpus) = opt(&hardware, "gpus")?.cloned() {
-            let view = gpus_with_usage(&gpus, gusage.as_ref(), svram.as_ref())?;
-            if let Some(map) = hardware.as_object_mut() {
-                map.insert("gpus".into(), view);
-            }
+        if let Value::Object(map) = &mut hardware
+            && let Some(gpus) = map.get("gpus").filter(|g| !g.is_null())
+        {
+            let view = gpus_with_usage(gpus, gusage.as_ref(), svram.as_ref());
+            map.insert("gpus".into(), view);
         }
         let runtime = parse_opt(as_text(8)).unwrap_or(Value::Null);
         let local_services = match as_text(11) {
@@ -861,6 +936,117 @@ mod tests {
         assert_eq!(walk(json!("")).unwrap(), Vec::<Value>::new());
         assert!(walk(json!("ab")).is_err());
         assert!(walk(json!(5)).is_err());
+    }
+
+    /// C81 (#19): the samples v0.9.7 stores are stored the same; the ones
+    /// it throws on are skipped, each alone.
+    #[test]
+    fn hardware_samples_skip_what_cannot_be_read_c81() {
+        let samples = |hw: Value| {
+            hardware_samples(Some(&hw))
+                .into_iter()
+                .map(|(metric, series, value)| {
+                    (metric, hval::from_sql(series), hval::from_sql(value))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            samples(json!({
+                "gpus": [
+                    {"index": 0, "free_mb": 5, "power_draw_w": 1.5, "temp_c": true},
+                    {"free_mb": 1},
+                    {"index": 1, "total_mb": 9},
+                    {"index": 2, "free_mb": null},
+                    {"index": 3, "free_mb": [1]},
+                    {"index": 4, "free_mb": 7, "power_draw_w": {"w": 1}, "temp_c": 40},
+                    "x", 5
+                ],
+                "ram_free_mb": {"a": 1}, "cpu_temp_c": 40.5,
+                "disks": [{"path": "/", "free_mb": 2}, {"free_mb": 3}, {"path": ["/"], "free_mb": 4},
+                          {"path": "/m"}, {"path": null, "free_mb": 6}]
+            })),
+            vec![
+                ("gpu_free_mb", json!("0"), json!(5)),
+                ("gpu_power_w", json!("0"), json!(1.5)),
+                ("gpu_temp_c", json!("0"), json!(1)),
+                ("gpu_free_mb", json!("4"), json!(7)),
+                ("gpu_temp_c", json!("4"), json!(40)),
+                ("cpu_temp_c", Value::Null, json!(40.5)),
+                ("disk_free_mb", json!("/"), json!(2)),
+                ("disk_free_mb", Value::Null, json!(6)),
+            ]
+        );
+        // Object lists walk their values, as the release does.
+        assert_eq!(
+            samples(json!({"gpus": {"a": {"index": 7, "free_mb": 1}}})),
+            vec![("gpu_free_mb", json!("7"), json!(1))]
+        );
+        // Lists that cannot be walked, and a non-object hardware, store nothing.
+        for hw in [
+            json!({"gpus": "ab", "disks": 5}),
+            json!([]),
+            json!("x"),
+            json!(null),
+        ] {
+            assert!(samples(hw.clone()).is_empty(), "{hw}");
+        }
+        assert!(hardware_samples(None).is_empty());
+    }
+
+    /// C81 (#19): an entry v0.9.7 can build is built exactly as it builds
+    /// it; one it throws on is left out (a GPU) or not attributed (a
+    /// service), and every other entry is kept.
+    #[test]
+    fn gpu_view_skips_unbuildable_entries_c81() {
+        let svram = json!([
+            {"id": "s1", "profile": "chat", "port": 1, "state": "running", "vram_mb": {"0": 300, "1": 50}},
+            {"id": "s2", "profile": "x", "vram_mb": {"0": 10}},
+            {"id": "s3", "profile": "y", "port": 3, "vram_mb": [1]},
+            {"id": "s4", "profile": "z", "port": 4, "vram_mb": {"0": "abc"}},
+            "junk",
+            {"id": "s5", "profile": "w", "port": 5}
+        ]);
+        let gpus = json!([
+            {"index": 0, "total_mb": 1000, "free_mb": 400},
+            {"index": 1, "total_mb": "x", "free_mb": 4},
+            {"index": 2, "free_mb": 4},
+            {"index": 3, "used_mb": "lots"},
+            {"total_mb": 100, "free_mb": 40},
+            "gpu",
+            {"index": 4, "used_mb": 10.5}
+        ]);
+        let view = gpus_with_usage(&gpus, Some(&json!([])), Some(&svram));
+        assert_eq!(
+            view,
+            json!([
+                {"index": 0, "total_mb": 1000, "free_mb": 400, "used_mb": 600,
+                 "services": [{"id": "s1", "profile": "chat", "port": 1, "mb": 300, "state": "running"}],
+                 "services_mb": 300, "other_mb": 300},
+                {"total_mb": 100, "free_mb": 40, "used_mb": 60,
+                 "services": [], "services_mb": 0, "other_mb": 60},
+                {"index": 4, "used_mb": 10.5, "services": [], "services_mb": 0, "other_mb": 10.5}
+            ])
+        );
+        // Without gpu_usage the view only adds used_mb.
+        assert_eq!(
+            gpus_with_usage(&gpus, None, Some(&svram))[0],
+            json!({"index": 0, "total_mb": 1000, "free_mb": 400, "used_mb": 600})
+        );
+        // A gpus list that cannot be walked is an empty list.
+        for bad in [json!("ab"), json!(5), json!(true)] {
+            assert_eq!(gpus_with_usage(&bad, None, None), json!([]), "{bad}");
+        }
+        // An object walks its values (release); an unwalkable service_vram
+        // attributes nothing.
+        assert_eq!(
+            gpus_with_usage(
+                &json!({"k": {"index": 0, "total_mb": 3, "free_mb": 1}}),
+                Some(&json!([])),
+                Some(&json!(5))
+            ),
+            json!([{"index": 0, "total_mb": 3, "free_mb": 1, "used_mb": 2,
+                    "services": [], "services_mb": 0, "other_mb": 2}])
+        );
     }
 
     /// C52: IP literals the release took for hostnames are judged by the

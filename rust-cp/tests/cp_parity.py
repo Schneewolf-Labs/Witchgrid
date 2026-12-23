@@ -596,6 +596,30 @@ def c79_query(error):
     return {"status": 404, "headers": C79_JSON, "body": {"error": error}}
 
 
+# C81 #19: the release's 500 where it cannot read a hardware sample or
+# build a GPU entry of GET /nodes.
+C81_INTERNAL = {"status": 500, "headers": C79_JSON, "body": {"error": "internal"}}
+# Registrations whose hardware the release cannot read
+# (Registry.test_register_validation).
+C81_REGISTER = ("bad4", "bad6")
+
+
+def c81_registered(node, catalog_count=0):
+    """Rust's /register answer where the release fails on the hardware
+    (C81 #19)."""
+    return {"status": 200, "headers": C79_JSON,
+            "body": {"catalog_count": catalog_count, "node_id": node, "registered_at": "<ts>",
+                     "welcome": "joined the grid"}}
+
+
+def c81_node(node, hardware, hostname="h"):
+    """A normalized GET /nodes entry of a node registered with only
+    node_id, hostname and hardware (C81 #19)."""
+    return {"agent_url": None, "agent_version": None, "auto_restart": None, "hardware": hardware,
+            "hostname": hostname, "last_seen_at": "<ts>", "local_services": [],
+            "node_id": node, "registered_at": "<ts>", "role": "worker", "runtime": None, "state": "active"}
+
+
 class Differential(unittest.TestCase):
     maxDiff = None
 
@@ -797,6 +821,11 @@ class Routing(Differential):
 
 class Registry(Differential):
     def test_register_validation(self):
+        """Fixed release defect C81 #19 (rust-agent/DEVIATIONS.md): a
+        `hardware` that is not an object (bad4) or a disk without `free_mb`
+        (bad6) is a 500 on the release after the node row is written; Rust
+        skips the unreadable sample and answers 200 (pinned per engine; the
+        stored rows are compared)."""
         bodies = [
             "nope", "", "[1]", "null", '"text"', "{}", '{"node_id":"a"}', '{"hostname":"h"}',
             '{"node_id":null,"hostname":"h"}',
@@ -823,16 +852,24 @@ class Registry(Differential):
             '{"node_id":"bad6","hostname":"h","hardware":{"disks":[{"path":"/"}]}}',
         ]
 
-        def scenario(l, _):
+        def scenario(l, extra):
             l.start()
-            steps = [l.call("POST", "/register", body) for body in bodies]
+            steps = []
+            for body in bodies:
+                steps.append(l.call("POST", "/register", body))
+                node = json.loads(body).get("node_id") if body.startswith("{") else None
+                if node in C81_REGISTER:
+                    # C81 #19: unreadable hardware is a 500 after the node
+                    # row is written on the release; Rust skips the sample.
+                    mark_split(extra, steps, "C81 #19", release=C81_INTERNAL, rust=c81_registered(node))
             with l.db() as db:
                 rows = [dict(r) for r in db.execute(
                     "select node_id, typeof(node_id) as t, hostname, role, hardware_json, agent_url, state, "
                     "runtime_json, auto_restart, agent_version, local_services_json from nodes order by node_id")]
+            # The rows are written alike: the release fails after the upsert.
             steps.append({"nodes_table": l.normalize(rows)})
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
     def test_agent_url_userinfo_and_connected_host(self):
         # Safety deviation (rust-cp difference 34): the release accepts these
@@ -979,6 +1016,69 @@ class Registry(Differential):
             steps.append(l.call("GET", "/resolve/p"))
             return steps
         self.run_both(scenario)
+
+
+    def test_malformed_hardware_keeps_heartbeats_and_listing_on_rust_c81(self):
+        """Fixed release defect C81 #19 (rust-agent/DEVIATIONS.md): on the
+        release a GPU entry without `total_mb` is stored and then makes
+        every GET /nodes a 500 for the whole fleet, one without `index` is a
+        500 on /register after the node row is written, and a stored
+        `hardware_json` that is not JSON is a 500 too. Rust answers the
+        heartbeat 200, leaves the entries it cannot build out of that node's
+        `gpus` (the other GPUs and nodes listed as on the release) and lists
+        unparsable hardware as `{}`. Those steps are pinned per engine;
+        the stored rows, samples and the listings after a clean heartbeat
+        are compared."""
+        good_hw = {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 4000}]}
+        good_view = {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 4000, "used_mb": 20000,
+                               "services": [{"id": "s1", "profile": "chat", "port": 18080, "mb": 15000,
+                                             "state": "running"}],
+                               "services_mb": 15000, "other_mb": 5000}]}
+        good = {"node_id": "good", "hostname": "good-host", "hardware": good_hw,
+                "service_vram": [{"id": "s1", "profile": "chat", "port": 18080, "state": "running",
+                                  "vram_mb": {"0": 15000}, "vram_total_mb": 15000, "uptime_s": 1}],
+                "gpu_usage": [{"index": 0, "used_mb": 20000}]}
+
+        def listing(bad_hardware):
+            return {"status": 200, "headers": C79_JSON,
+                    "body": [c81_node("bad", bad_hardware, "bad-host"),
+                             c81_node("good", good_view, "good-host")]}
+
+        def scenario(l, extra):
+            l.start()
+            no_total = {"gpus": [{"index": 0, "free_mb": 1}, {"index": 1, "total_mb": 8, "free_mb": 2}]}
+            steps = [l.call("POST", "/register", good),
+                     # Readable samples: the release stores them and answers 200.
+                     l.call("POST", "/register", {"node_id": "bad", "hostname": "bad-host",
+                                                  "hardware": no_total})]
+            order_registrations(l, "bad", "good")
+            steps.append(l.call("GET", "/nodes"))
+            mark_split(extra, steps, "C81 #19", release=C81_INTERNAL, rust=listing(
+                {"gpus": [{"index": 1, "total_mb": 8, "free_mb": 2, "used_mb": 6}]}))
+            # No index: the release throws on the sample after the upsert.
+            no_index = {"gpus": [{"free_mb": 1}, "gpu"], "disks": [{"path": "/"}]}
+            steps.append(l.call("POST", "/register", {"node_id": "bad", "hostname": "bad-host",
+                                                      "hardware": no_index}))
+            mark_split(extra, steps, "C81 #19", release=C81_INTERNAL, rust=c81_registered("bad"))
+            steps.append(l.call("GET", "/nodes"))
+            mark_split(extra, steps, "C81 #19", release=C81_INTERNAL,
+                       rust=listing({"gpus": [], "disks": [{"path": "/"}]}))
+            stored = tables(l, ("nodes", "select node_id, hardware_json from nodes order by node_id"),
+                            ("node_samples", "select node_id, metric, series, value from node_samples "
+                                             "order by node_id, metric, series"))
+            for row in stored["nodes"]:
+                row["hardware_json"] = json.loads(row["hardware_json"])  # member order is difference 2
+            steps.append(stored)
+            # A clean heartbeat: both list the node again, alike.
+            steps.append(l.call("POST", "/register", {"node_id": "bad", "hostname": "bad-host",
+                                                      "hardware": good_hw}))
+            steps.append(l.call("GET", "/nodes"))
+            # Unparsable stored hardware (a hand-edited or legacy row).
+            l.execute("update nodes set hardware_json = 'not json' where node_id = 'bad'")
+            steps.append(l.call("GET", "/nodes"))
+            mark_split(extra, steps, "C81 #19", release=C81_INTERNAL, rust=listing({}))
+            return steps
+        self.run_split(scenario)
 
 
 class Auth(Differential):
@@ -5294,12 +5394,24 @@ class RcDifferences(Differential):
     (rust-agent/DEVIATIONS.md C27)."""
 
     def test_diff_09_inventory_shapes_no_agent_sends(self):
-        def scenario(l, _):
+        """Fixed release defect C81 #19: a `gpus` or `disks` string the
+        release cannot walk (g3, d2) is a 500 on its /register, and g3's
+        stored `gpus` a 500 on every later GET /nodes; Rust stores no sample
+        for it, answers 200 and lists `gpus: []` (pinned per engine; the
+        tables are compared)."""
+        def scenario(l, extra):
             l.start(WITCHGRID_MEASURE_MIN_UPTIME_S="10")
             steps = []
             for body in INVENTORY_SHAPES:
+                node = json.loads(body)["node_id"]
                 steps.append(l.call("POST", "/register", body))
+                if node in ("g3", "d2"):
+                    mark_split(extra, steps, "C81 #19", release=C81_INTERNAL, rust=c81_registered(node))
                 steps.append(l.call("GET", "/nodes"))
+                if node == "g3":
+                    mark_split(extra, steps, "C81 #19", release=C81_INTERNAL,
+                               rust={"status": 200, "headers": C79_JSON,
+                                     "body": [c81_node("g3", {"gpus": []})]})
                 dump = tables(l, *((t, f"select * from {t} order by 1, 2") for t in (
                     "nodes", "node_models", "node_unmanaged_procs", "node_samples", "profile_vram")))
                 for rows in dump.values():
@@ -5311,7 +5423,7 @@ class RcDifferences(Differential):
                 for table in ("nodes", "node_models", "node_unmanaged_procs", "node_samples", "profile_vram"):
                     l.execute(f"delete from {table}")
             return steps
-        transcripts, _ = self.run_both(scenario)
+        transcripts, _ = self.run_split(scenario)
         # Not parity of nothing: object values are walked (rows inserted)
         # before the release's `models.length` fails.
         first = transcripts["hemlock"][2]
