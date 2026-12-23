@@ -71,6 +71,9 @@ pub struct Tuning {
     pub bench_ready_timeout_s: i64,
     /// One "minute" of the backup loop (60 s).
     pub backup_minute: Duration,
+    /// How long a card built from a failed HF fetch is served from memory
+    /// before HF is asked again (C74, #51; 5 min). Never persisted.
+    pub hf_card_retry: Duration,
 }
 
 impl Default for Tuning {
@@ -80,6 +83,7 @@ impl Default for Tuning {
             sse_keepalive_ticks: 8,
             bench_ready_timeout_s: 120,
             backup_minute: Duration::from_secs(60),
+            hf_card_retry: Duration::from_secs(300),
         }
     }
 }
@@ -91,6 +95,8 @@ pub struct App {
     pub sse_streams: AtomicUsize,
     /// In-flight `/v1/llama` cold starts, one per profile.
     pub cold_starts: llama::ColdStarts,
+    /// Cards built from a failed HF fetch, kept in memory only (C74, #51).
+    pub failed_cards: hf::FailedCards,
     db: Mutex<Connection>,
     /// The main database file (`None` for an in-memory database), so the
     /// backup can open its own connection to it.
@@ -111,6 +117,7 @@ impl App {
             tuning,
             sse_streams: AtomicUsize::new(0),
             cold_starts: llama::ColdStarts::default(),
+            failed_cards: hf::FailedCards::default(),
             db: Mutex::new(db),
             db_path,
             shutdown: watch::channel(false).0,

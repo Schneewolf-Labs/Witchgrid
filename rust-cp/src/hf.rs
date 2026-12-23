@@ -15,10 +15,23 @@
 //! Safety difference: v0.9.7 buffers curl's output without a limit. Rust
 //! stops reading at [`MAX_CURL_OUTPUT`], kills curl and reports a curl
 //! failure.
+//!
+//! Fixed release defects (rust-cp/PARITY.md "Fixed release defects"):
+//! - C74 #51: `POST /api/hf/card` writes `hf_card_cache` only for a card
+//!   whose fetches succeeded ([`card_fetch_ok`]); a card built from a failed
+//!   fetch is kept in memory ([`FailedCards`]) for `Tuning::hf_card_retry`.
+//! - C74 #52: card metadata that is not an object is read as `{}`, `tags`
+//!   that is not an array as absent, and non-string tags are skipped, so
+//!   the card is a 200 instead of a 500.
+//! - C74 #53: a non-200 HF answer to search, files and discover is the same
+//!   `502 {"error": "<label> <status>", "body": <upstream body>}`, the body
+//!   cut to [`MAX_ERROR_BODY`] bytes on a UTF-8 boundary.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rusqlite::types::Value as Sql;
 
@@ -36,6 +49,14 @@ pub const HF_API_BASE: &str = "https://huggingface.co/api";
 
 /// Upper bound on curl's captured stdout (the release has none).
 pub const MAX_CURL_OUTPUT: usize = 64 * 1024 * 1024;
+
+/// Upstream bodies quoted in a non-200 error reply are cut to this many
+/// bytes (C74, #53; the release quotes all of it for search and files and
+/// none of it for discover).
+pub const MAX_ERROR_BODY: usize = 4096;
+
+/// At most this many failed cards are kept in memory (C74, #51).
+pub const FAILED_CARD_SLOTS: usize = 256;
 
 pub const ALIAS_ERROR: &str = "invalid alias: single segment of [A-Za-z0-9._-], no '..'";
 
@@ -374,14 +395,31 @@ fn unreachable(e: &str) -> Reply {
     error(502, &format!("HF unreachable: {e}"))
 }
 
-fn upstream_error(label: &str, reply: &CurlReply, with_body: bool) -> Reply {
-    let mut fields = vec![(
-        "error".to_owned(),
-        HValue::Str(format!("{label} {}", reply.status)),
-    )];
-    if with_body {
-        fields.push(("body".into(), HValue::Str(reply.body.clone())));
+/// `body` cut to at most [`MAX_ERROR_BODY`] bytes, on a char boundary.
+pub fn bounded_body(body: &str) -> &str {
+    if body.len() <= MAX_ERROR_BODY {
+        return body;
     }
+    let mut end = MAX_ERROR_BODY;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    &body[..end]
+}
+
+/// A non-200 HF answer: the same shape on search, files and discover (C74,
+/// #53): `502 {"error": "<label> <status>", "body": <bounded body>}`.
+fn upstream_error(label: &str, reply: &CurlReply) -> Reply {
+    let fields = vec![
+        (
+            "error".to_owned(),
+            HValue::Str(format!("{label} {}", reply.status)),
+        ),
+        (
+            "body".to_owned(),
+            HValue::Str(bounded_body(&reply.body).to_owned()),
+        ),
+    ];
     Reply::json(502, HValue::Obj(fields).stringify())
 }
 
@@ -430,7 +468,7 @@ pub async fn search(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         Err(e) => return Ok(unreachable(&e)),
     };
     if reply.status != 200 {
-        return Ok(upstream_error("HF search", &reply, true));
+        return Ok(upstream_error("HF search", &reply));
     }
     Ok(
         match hjson::parse_str(&reply.body).and_then(|raw| shape_search(&raw)) {
@@ -482,7 +520,7 @@ pub async fn files(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         Err(e) => return Ok(unreachable(&e)),
     };
     if reply.status != 200 {
-        return Ok(upstream_error("HF tree", &reply, true));
+        return Ok(upstream_error("HF tree", &reply));
     }
     Ok(
         match hjson::parse_str(&reply.body).and_then(|raw| shape_files(&raw)) {
@@ -492,30 +530,41 @@ pub async fn files(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     )
 }
 
-/// The card's `(license, display tags)` from the repo metadata. This runs
-/// before the README fetch, as in the release, so metadata that throws
-/// here (a non-object, non-iterable tags) answers 500 without fetching it.
-pub fn card_tags(meta: &HValue) -> Result<(String, Vec<HValue>), String> {
-    let tags = hrt::opt(meta, "tags")?
-        .cloned()
-        .unwrap_or(HValue::Arr(Vec::new()));
+/// The card's `(license, display tags)` from the repo metadata. C74 (#52):
+/// metadata that is not an object, or `tags` that is not an array, has no
+/// tags, and tags that are not strings are skipped (v0.9.7 answers 500 to
+/// the first two, iterates a string's characters and stringifies the rest).
+pub fn card_tags(meta: &HValue) -> (String, Vec<HValue>) {
     let mut license = String::new();
     let mut disp_tags = Vec::new();
-    for t in hrt::for_in(&tags)? {
-        let ts = t.concat_text();
+    let Some(HValue::Arr(tags)) = meta_field(meta, "tags") else {
+        return (license, disp_tags);
+    };
+    for t in tags {
+        let HValue::Str(ts) = t else {
+            continue;
+        };
         if let Some(rest) = ts.strip_prefix("license:") {
             license = rest.to_owned();
         } else if disp_tags.len() < 8 {
-            disp_tags.push(HValue::Str(ts));
+            disp_tags.push(HValue::Str(ts.clone()));
         }
     }
-    Ok((license, disp_tags))
+    (license, disp_tags)
+}
+
+/// `meta?.key`, with metadata that is not an object read as `{}` (C74).
+fn meta_field<'a>(meta: &'a HValue, key: &str) -> Option<&'a HValue> {
+    match meta {
+        HValue::Obj(_) => meta.field(key),
+        _ => None,
+    }
 }
 
 /// Build the card from the repo metadata (`{}` when unavailable) and the
-/// README (when it answered 200). An `Err` is a release throw (500).
-pub fn build_card(repo: &str, meta: &HValue, readme: Option<&str>) -> Result<HValue, String> {
-    let (license, disp_tags) = card_tags(meta)?;
+/// README (when it answered 200). Never fails (C74, #52).
+pub fn build_card(repo: &str, meta: &HValue, readme: Option<&str>) -> HValue {
+    let (license, disp_tags) = card_tags(meta);
     let (image, summary) = match readme {
         Some(body) => (
             resolve_card_image(&readme_first_image(body), repo),
@@ -523,23 +572,116 @@ pub fn build_card(repo: &str, meta: &HValue, readme: Option<&str>) -> Result<HVa
         ),
         None => (String::new(), String::new()),
     };
-    Ok(HValue::Obj(vec![
+    HValue::Obj(vec![
         ("id".into(), HValue::Str(repo.to_owned())),
-        ("downloads".into(), or_int(hrt::opt(meta, "downloads")?, 0)),
-        ("likes".into(), or_int(hrt::opt(meta, "likes")?, 0)),
+        ("downloads".into(), or_int(meta_field(meta, "downloads"), 0)),
+        ("likes".into(), or_int(meta_field(meta, "likes"), 0)),
         (
             "pipeline_tag".into(),
-            or_null(hrt::opt(meta, "pipeline_tag")?),
+            or_null(meta_field(meta, "pipeline_tag")),
         ),
         ("license".into(), HValue::Str(license)),
         ("tags".into(), HValue::Arr(disp_tags)),
         ("summary".into(), HValue::Str(summary)),
         ("image".into(), HValue::Str(image)),
-    ]))
+    ])
+}
+
+/// The metadata fetch: `Some(meta)` when it succeeded (curl exit 0, HTTP
+/// 200, a body that parses as JSON, whatever its type), `None` when it
+/// failed (curl/transport error, any other status, an unparsable body).
+pub fn card_meta(fetch: &Result<CurlReply, String>) -> Option<HValue> {
+    match fetch {
+        Ok(reply) if reply.status == 200 => hjson::parse_str(&reply.body).ok(),
+        _ => None,
+    }
+}
+
+/// The README fetch: `Some(Some(body))` on HTTP 200, `Some(None)` on 404
+/// (the repo has no README: a valid card without summary or image),
+/// `None` when it failed (curl/transport error, any other status).
+pub fn card_readme(fetch: Result<CurlReply, String>) -> Option<Option<String>> {
+    match fetch {
+        Ok(reply) if reply.status == 200 => Some(Some(reply.body)),
+        Ok(reply) if reply.status == 404 => Some(None),
+        _ => None,
+    }
+}
+
+/// Whether a card may be written to `hf_card_cache` (C74, #51): both
+/// fetches succeeded ([`card_meta`], [`card_readme`]).
+pub fn card_fetch_ok(meta: &Option<HValue>, readme: &Option<Option<String>>) -> bool {
+    meta.is_some() && readme.is_some()
+}
+
+/// Cards built from a failed fetch, by repo, served from memory until
+/// their retry time so an HF outage is not asked again on every view
+/// (C74, #51). Bounded at [`FAILED_CARD_SLOTS`]; never written to the DB,
+/// so a v0.9.7 CP rolled back onto the database never sees them.
+#[derive(Default)]
+pub struct FailedCards(Mutex<HashMap<String, (Instant, String)>>);
+
+impl FailedCards {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, String)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The card kept for `repo`, if its retry time has not come.
+    pub fn get(&self, repo: &str) -> Option<String> {
+        let mut map = self.map();
+        match map.get(repo) {
+            Some((until, card)) if Instant::now() < *until => Some(card.clone()),
+            Some(_) => {
+                map.remove(repo);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Keep `card` for `repo` for `retry` (not at all when it is zero).
+    pub fn put(&self, repo: &str, card: &str, retry: Duration) {
+        if retry.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = self.map();
+        if !map.contains_key(repo) && map.len() >= FAILED_CARD_SLOTS {
+            map.retain(|_, (until, _)| now < *until);
+            while map.len() >= FAILED_CARD_SLOTS {
+                let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (until, _))| *until)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest);
+            }
+        }
+        map.insert(repo.to_owned(), (now + retry, card.to_owned()));
+    }
+
+    pub fn forget(&self, repo: &str) {
+        self.map().remove(repo);
+    }
+
+    pub fn len(&self) -> usize {
+        self.map().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// `POST /api/hf/card {repo}`: served from `hf_card_cache` when fetched
-/// within 14 days, else scraped and cached.
+/// within 14 days, else scraped. Only a card whose fetches succeeded is
+/// written to the cache (C74, #51). After a failed fetch the answer is the
+/// stale row when there is one (left unchanged), else the card v0.9.7
+/// builds from the failure; either is kept in [`FailedCards`] only.
 pub async fn card(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let payload = parse_payload(req)?;
     let repo = hrt::opt(&payload, "repo").map_err(Internal)?;
@@ -547,49 +689,62 @@ pub async fn card(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         return Ok(error(400, "invalid repo"));
     }
     let repo = repo.and_then(HValue::as_str).unwrap_or_default().to_owned();
-    let cached: Option<Sql> = app
+    // The row whatever its age, and whether it is fresh (v0.9.7's test).
+    let cached: Option<(Sql, bool)> = app
         .db()
         .query_row(
-            "select card_json from hf_card_cache where repo = ? \
-             and fetched_at > datetime('now', '-14 days')",
+            "select card_json, coalesce(fetched_at > datetime('now', '-14 days'), 0) \
+             from hf_card_cache where repo = ?",
             [&repo],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
         )
         .map(Some)
         .or_else(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             other => Err(other),
         })?;
-    if let Some(cell) = cached {
-        let text = crate::hval::concat(&crate::hval::from_sql(cell));
+    let cached =
+        cached.map(|(cell, fresh)| (crate::hval::concat(&crate::hval::from_sql(cell)), fresh));
+    if let Some((text, true)) = cached {
         return Ok(Reply::json(200, text).header("content-type", "application/json"));
     }
-    let mut meta = HValue::Obj(Vec::new());
-    if let Ok(reply) = hf_get(app, &format!("{HF_API_BASE}/models/{repo}")).await
-        && reply.status == 200
-        && let Ok(parsed) = hjson::parse_str(&reply.body)
-    {
-        meta = parsed;
+    if let Some(card) = app.failed_cards.get(&repo) {
+        return Ok(Reply::json(200, card).header("content-type", "application/json"));
     }
-    card_tags(&meta).map_err(Internal)?;
-    let readme = match hf_get(
-        app,
-        &format!("https://huggingface.co/{repo}/raw/main/README.md"),
+    let meta = card_meta(&hf_get(app, &format!("{HF_API_BASE}/models/{repo}")).await);
+    let readme = card_readme(
+        hf_get(
+            app,
+            &format!("https://huggingface.co/{repo}/raw/main/README.md"),
+        )
+        .await,
+    );
+    let empty = HValue::Obj(Vec::new());
+    let card = build_card(
+        &repo,
+        meta.as_ref().unwrap_or(&empty),
+        readme.as_ref().and_then(Option::as_deref),
     )
-    .await
-    {
-        Ok(reply) if reply.status == 200 => Some(reply.body),
-        _ => None,
-    };
-    let card = build_card(&repo, &meta, readme.as_deref())
-        .map_err(Internal)?
-        .stringify();
-    let db = app.db();
-    db.execute(
-        "insert into hf_card_cache (repo, card_json, fetched_at) values (?, ?, ?) \
-         on conflict(repo) do update set card_json=excluded.card_json, fetched_at=excluded.fetched_at",
-        (&repo, &card, iso_now(&db)?),
-    )?;
+    .stringify();
+    if card_fetch_ok(&meta, &readme) {
+        app.failed_cards.forget(&repo);
+        let db = app.db();
+        db.execute(
+            "insert into hf_card_cache (repo, card_json, fetched_at) values (?, ?, ?) \
+             on conflict(repo) do update set card_json=excluded.card_json, fetched_at=excluded.fetched_at",
+            (&repo, &card, iso_now(&db)?),
+        )?;
+        return Ok(Reply::json(200, card).header("content-type", "application/json"));
+    }
+    eprintln!(
+        "[hf] card for {repo} not cached: metadata {}, README {}",
+        if meta.is_some() { "ok" } else { "failed" },
+        if readme.is_some() { "ok" } else { "failed" }
+    );
+    // A stale row the refetch could not replace is still a better answer
+    // than a card built from the failure; the row is left as it was.
+    let card = cached.map_or(card, |(stale, _)| stale);
+    app.failed_cards.put(&repo, &card, app.tuning.hf_card_retry);
     Ok(Reply::json(200, card).header("content-type", "application/json"))
 }
 
@@ -673,7 +828,7 @@ pub async fn discover(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         Err(e) => return Ok(unreachable(&e)),
     };
     if reply.status != 200 {
-        return Ok(upstream_error("HF discover", &reply, false));
+        return Ok(upstream_error("HF discover", &reply));
     }
     Ok(
         match hjson::parse_str(&reply.body).and_then(|raw| shape_discover(&raw, &trusted)) {
@@ -968,19 +1123,151 @@ mod tests {
             r#"{"downloads":12,"likes":3,"pipeline_tag":"text-generation","tags":["gguf","license:apache-2.0","a","b",5,"c","d","e","f","g","h"]}"#,
         )
         .unwrap();
+        // C74 (#52): the non-string tag 5 is skipped (v0.9.7: "5").
         assert_eq!(
-            build_card("o/n", &meta, None).unwrap().stringify(),
-            r#"{"id":"o/n","downloads":12,"likes":3,"pipeline_tag":"text-generation","license":"apache-2.0","tags":["gguf","a","b","5","c","d","e","f"],"summary":"","image":""}"#
+            build_card("o/n", &meta, None).stringify(),
+            r#"{"id":"o/n","downloads":12,"likes":3,"pipeline_tag":"text-generation","license":"apache-2.0","tags":["gguf","a","b","c","d","e","f","g"],"summary":"","image":""}"#
         );
-        let runes = hjson::parse_str(r#"{"tags":"xy"}"#).unwrap();
-        assert!(
-            build_card("o/m", &runes, None)
-                .unwrap()
-                .stringify()
-                .contains(r#""tags":["x","y"]"#)
+    }
+
+    #[test]
+    fn non_object_metadata_and_odd_tags_give_a_card_c74() {
+        let empty = r#"{"id":"o/a","downloads":0,"likes":0,"pipeline_tag":null,"license":"","tags":[],"summary":"","image":""}"#;
+        // v0.9.7 throws (500) on the first ones and iterates a string's
+        // characters; here each is metadata without tags.
+        for meta in [
+            "[1]",
+            "5",
+            "\"text\"",
+            "true",
+            "null",
+            r#"{"tags":5}"#,
+            r#"{"tags":"xy"}"#,
+            r#"{"tags":{"a":"b"}}"#,
+            r#"{"tags":null}"#,
+            r#"{"tags":[1,2.5,null,true,[],{}]}"#,
+        ] {
+            let card = build_card("o/a", &hjson::parse_str(meta).unwrap(), None);
+            assert_eq!(card.stringify(), empty, "{meta}");
+        }
+        let meta =
+            hjson::parse_str(r#"{"tags":[7,"license:mit",{"x":1},"ok"],"likes":2}"#).unwrap();
+        let card = build_card("o/a", &meta, Some("x"));
+        assert_eq!(
+            card.stringify(),
+            r#"{"id":"o/a","downloads":0,"likes":2,"pipeline_tag":null,"license":"mit","tags":["ok"],"summary":"","image":""}"#
         );
-        assert!(build_card("o/a", &hjson::parse_str("[1]").unwrap(), None).is_err());
-        assert!(build_card("o/a", &hjson::parse_str(r#"{"tags":5}"#).unwrap(), None).is_err());
-        assert!(build_card("o/a", &HValue::Null, None).is_ok());
+        // Only eight display tags, counted after the skipped ones.
+        let many = format!(
+            r#"{{"tags":[1,{}]}}"#,
+            (0..12)
+                .map(|i| format!("\"t{i}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let (_, tags) = card_tags(&hjson::parse_str(&many).unwrap());
+        assert_eq!(tags.len(), 8);
+        assert_eq!(tags[0], HValue::Str("t0".into()));
+    }
+
+    fn reply(status: i64, body: &str) -> Result<CurlReply, String> {
+        Ok(CurlReply {
+            status,
+            body: body.into(),
+        })
+    }
+
+    #[test]
+    fn card_fetch_outcomes_c74() {
+        // Metadata: only a 200 with a JSON body succeeded.
+        assert_eq!(
+            card_meta(&reply(200, r#"{"likes":1}"#)),
+            Some(hjson::parse_str(r#"{"likes":1}"#).unwrap())
+        );
+        assert_eq!(
+            card_meta(&reply(200, "[1]")),
+            Some(HValue::Arr(vec![HValue::Int(1)]))
+        );
+        for failed in [
+            reply(200, "oops"),
+            reply(200, ""),
+            reply(404, "{}"),
+            reply(429, "{}"),
+            reply(503, "{}"),
+            reply(0, "{}"),
+            Err("curl exit 7: ".to_owned()),
+        ] {
+            assert_eq!(card_meta(&failed), None, "{failed:?}");
+        }
+        // README: 200 is the README, 404 is "none", the rest failed.
+        assert_eq!(card_readme(reply(200, "# r")), Some(Some("# r".into())));
+        assert_eq!(card_readme(reply(404, "nf")), Some(None));
+        for failed in [
+            reply(401, ""),
+            reply(500, ""),
+            reply(0, ""),
+            Err("curl exit 28: ".to_owned()),
+        ] {
+            assert_eq!(card_readme(failed), None);
+        }
+        let ok = Some(HValue::Obj(Vec::new()));
+        assert!(card_fetch_ok(&ok, &Some(None)));
+        assert!(card_fetch_ok(&ok, &Some(Some("r".into()))));
+        assert!(!card_fetch_ok(&None, &Some(None)));
+        assert!(!card_fetch_ok(&ok, &None));
+    }
+
+    #[test]
+    fn failed_cards_expire_and_are_bounded_c74() {
+        let cards = FailedCards::default();
+        cards.put("o/a", "{}", Duration::ZERO);
+        assert!(cards.is_empty());
+        cards.put("o/a", "A", Duration::from_secs(60));
+        assert_eq!(cards.get("o/a").as_deref(), Some("A"));
+        cards.forget("o/a");
+        assert_eq!(cards.get("o/a"), None);
+        cards.put("o/gone", "G", Duration::from_nanos(1));
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(cards.get("o/gone"), None);
+        assert!(cards.is_empty());
+        for i in 0..FAILED_CARD_SLOTS + 10 {
+            cards.put(&format!("o/{i}"), "c", Duration::from_secs(60 + i as u64));
+        }
+        assert_eq!(cards.len(), FAILED_CARD_SLOTS);
+        // The ones due soonest made room.
+        assert_eq!(cards.get("o/0"), None);
+        assert_eq!(
+            cards
+                .get(&format!("o/{}", FAILED_CARD_SLOTS + 9))
+                .as_deref(),
+            Some("c")
+        );
+    }
+
+    #[test]
+    fn upstream_error_bodies_are_bounded_on_a_char_boundary_c74() {
+        assert_eq!(bounded_body("short"), "short");
+        let exact = "a".repeat(MAX_ERROR_BODY);
+        assert_eq!(bounded_body(&exact), exact);
+        // 4095 ASCII bytes then a 2-byte char straddling the bound.
+        let straddle = format!("{}é{}", "a".repeat(MAX_ERROR_BODY - 1), "b".repeat(100));
+        assert_eq!(bounded_body(&straddle), "a".repeat(MAX_ERROR_BODY - 1));
+        let wide = "€".repeat(2000);
+        let cut = bounded_body(&wide);
+        assert!(cut.len() <= MAX_ERROR_BODY && cut.len() > MAX_ERROR_BODY - 3);
+        assert!(cut.chars().all(|c| c == '€'));
+        for label in ["HF search", "HF tree", "HF discover"] {
+            let r = upstream_error(
+                label,
+                &CurlReply {
+                    status: 503,
+                    body: wide.clone(),
+                },
+            );
+            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+            assert_eq!(v["error"], format!("{label} 503"));
+            assert_eq!(v["body"], cut);
+            assert_eq!(v.as_object().unwrap().len(), 2);
+        }
     }
 }

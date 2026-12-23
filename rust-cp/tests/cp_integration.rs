@@ -2901,9 +2901,10 @@ async fn hf_routes_exec_curl_from_path_with_the_release_argv() {
         &json!({"sort": "likes", "author": "TheBloke"}),
     )
     .await;
+    // C74 (#53): discover quotes the upstream body like search and files.
     assert_eq!(
         (r.status, r.json()),
-        (502, json!({"error": "HF discover 500"}))
+        (502, json!({"error": "HF discover 500", "body": "{}"}))
     );
     assert_eq!(
         curl.urls().last().unwrap(),
@@ -2914,6 +2915,218 @@ async fn hf_routes_exec_curl_from_path_with_the_release_argv() {
         (r.status, r.json()),
         (400, json!({"error": "invalid author"}))
     );
+}
+
+fn card_row(cp: &Cp, repo: &str) -> Option<(String, String)> {
+    cp.app
+        .db()
+        .query_row(
+            "select card_json, fetched_at from hf_card_cache where repo = ?",
+            [repo],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()
+}
+
+/// C74 (#51): only a card whose fetches succeeded is written to
+/// hf_card_cache; one built from a failed fetch is answered, kept in memory
+/// for `hf_card_retry` and never persisted (v0.9.7 caches it for 14 days).
+#[tokio::test]
+async fn hf_card_failed_fetch_is_not_persisted_c74() {
+    let curl = FakeCurl::new();
+    let cp = start_cp_tuned(
+        AuthConfig::default(),
+        Some(curl.search_path()),
+        Tuning {
+            hf_card_retry: Duration::ZERO,
+            ..Tuning::default()
+        },
+    )
+    .await;
+    let readme = "A summary line that is long enough to be picked as the card text.";
+    curl.routes(json!([
+        {"match": "/api/models/o/good", "status": 200, "body": "{\"likes\":4,\"tags\":[\"license:mit\"]}"},
+        {"match": "co/o/good/raw/main/README.md", "status": 200, "body": readme},
+        {"match": "/api/models/o/noreadme", "status": 200, "body": "{\"likes\":1}"},
+        {"match": "co/o/noreadme/raw", "status": 404, "body": "Entry not found"},
+        {"match": "/api/models/o/metadown", "stdout": "", "exit": 7},
+        {"match": "co/o/metadown/raw", "status": 200, "body": readme},
+        {"match": "/api/models/o/meta503", "status": 503, "body": "busy"},
+        {"match": "/api/models/o/metajunk", "status": 200, "body": "<html>captive</html>"},
+        {"match": "/api/models/o/readme500", "status": 200, "body": "{}"},
+        {"match": "co/o/readme500/raw", "status": 500, "body": "oops"},
+        {"match": "/api/models/o/readmedown", "status": 200, "body": "{}"},
+        {"match": "co/o/readmedown/raw", "stdout": "", "exit": 28},
+        {"match": "/api/models/o/gated", "status": 200, "body": "{}"},
+        {"match": "co/o/gated/raw", "status": 401, "body": "gated"},
+        {"match": "/api/models/o/", "status": 200, "body": "{}"},
+    ]));
+    let r = post(cp.port, "/api/hf/card", &json!({"repo": "o/good"})).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["license"], "mit");
+    let (stored, _) = card_row(&cp, "o/good").expect("a good card is cached");
+    assert_eq!(stored, r.body);
+    // A repo without a README whose metadata fetched fine is a valid card.
+    let r = post(cp.port, "/api/hf/card", &json!({"repo": "o/noreadme"})).await;
+    assert_eq!((r.status, r.json()["likes"].clone()), (200, json!(1)));
+    assert_eq!(card_row(&cp, "o/noreadme").map(|c| c.0), Some(r.body));
+    for repo in [
+        "o/metadown",
+        "o/meta503",
+        "o/metajunk",
+        "o/readme500",
+        "o/readmedown",
+        "o/gated",
+    ] {
+        let r = post(cp.port, "/api/hf/card", &json!({ "repo": repo })).await;
+        assert_eq!(r.status, 200, "{repo}");
+        assert_eq!(r.json()["id"], repo);
+        assert_eq!(card_row(&cp, repo), None, "{repo}");
+    }
+    // The card the client got from the failed metadata fetch still has its
+    // README part, as v0.9.7 builds it.
+    let r = post(cp.port, "/api/hf/card", &json!({"repo": "o/metadown"})).await;
+    assert_eq!(r.json()["summary"], readme);
+    // Not cached, so it is fetched again; once HF answers it is persisted.
+    let before = curl.argv().len();
+    curl.routes(json!([
+        {"match": "/api/models/o/metadown", "status": 200, "body": "{\"likes\":9}"},
+        {"match": "co/o/metadown/raw", "status": 200, "body": readme},
+    ]));
+    let r = post(cp.port, "/api/hf/card", &json!({"repo": "o/metadown"})).await;
+    assert_eq!(curl.argv().len(), before + 2);
+    assert_eq!(r.json()["likes"], 9);
+    assert_eq!(card_row(&cp, "o/metadown").map(|c| c.0), Some(r.body));
+    // A failed refetch of a stale row answers the stale card and leaves
+    // the row as it was (not refreshed, so it stays stale and is retried;
+    // v0.9.7 overwrites it with the empty card for 14 days).
+    exec(
+        &cp,
+        "update hf_card_cache set fetched_at = '2020-01-01 00:00:00' where repo = 'o/good'",
+    );
+    let (good, _) = card_row(&cp, "o/good").unwrap();
+    curl.routes(json!([{"match": "huggingface.co", "stdout": "", "exit": 6}]));
+    let before = curl.argv().len();
+    let r = post(cp.port, "/api/hf/card", &json!({"repo": "o/good"})).await;
+    assert_eq!(curl.argv().len(), before + 2);
+    assert_eq!((r.status, r.body.as_str()), (200, good.as_str()));
+    assert_eq!(
+        card_row(&cp, "o/good"),
+        Some((good, "2020-01-01 00:00:00".to_owned()))
+    );
+}
+
+/// C74 (#51): with the default retry time a failed card is answered from
+/// memory, so an outage is not asked again on every view.
+#[tokio::test]
+async fn hf_card_failed_fetch_is_retried_from_memory_c74() {
+    let curl = FakeCurl::new();
+    let cp = start_cp_with(AuthConfig::default(), Some(curl.search_path())).await;
+    curl.routes(json!([{"match": "huggingface.co", "stdout": "", "exit": 6}]));
+    let first = post(cp.port, "/api/hf/card", &json!({"repo": "o/down"})).await;
+    assert_eq!(curl.argv().len(), 2);
+    let again = post(cp.port, "/api/hf/card", &json!({"repo": "o/down"})).await;
+    assert_eq!((again.status, again.body), (200, first.body));
+    assert_eq!(curl.argv().len(), 2);
+    assert_eq!(card_row(&cp, "o/down"), None);
+    assert_eq!(cp.app.failed_cards.len(), 1);
+}
+
+/// C74 (#52): metadata that is not an object, `tags` that is not an
+/// array and non-string tags give a 200 card from what is valid (v0.9.7:
+/// 500 and nothing cached). These fetches succeeded, so the card is cached.
+#[tokio::test]
+async fn hf_card_odd_metadata_and_tags_are_200_c74() {
+    let curl = FakeCurl::new();
+    let cp = start_cp_with(AuthConfig::default(), Some(curl.search_path())).await;
+    curl.routes(json!([
+        {"match": "/api/models/o/arr", "status": 200, "body": "[1]"},
+        {"match": "/api/models/o/num", "status": 200, "body": "5"},
+        {"match": "/api/models/o/tagnum", "status": 200, "body": "{\"tags\":5,\"likes\":2}"},
+        {"match": "/api/models/o/tagobj", "status": 200, "body": "{\"tags\":{\"a\":\"b\"}}"},
+        {"match": "/api/models/o/tagstr", "status": 200, "body": "{\"tags\":\"xy\"}"},
+        {"match": "/api/models/o/mixed", "status": 200,
+         "body": "{\"tags\":[5,\"gguf\",null,\"license:mit\",[\"x\"],{\"y\":1}],\"pipeline_tag\":\"text-generation\"}"},
+        {"match": "/raw/main/README.md", "status": 404, "body": "nf"},
+    ]));
+    let bare = |repo: &str, likes: i64| {
+        json!({"id": repo, "downloads": 0, "likes": likes, "pipeline_tag": null, "license": "",
+               "tags": [], "summary": "", "image": ""})
+    };
+    for (repo, likes) in [
+        ("o/arr", 0),
+        ("o/num", 0),
+        ("o/tagnum", 2),
+        ("o/tagobj", 0),
+        ("o/tagstr", 0),
+    ] {
+        let r = post(cp.port, "/api/hf/card", &json!({ "repo": repo })).await;
+        assert_eq!((r.status, r.json()), (200, bare(repo, likes)), "{repo}");
+        assert_eq!(card_row(&cp, repo).map(|c| c.0), Some(r.body), "{repo}");
+    }
+    let r = post(cp.port, "/api/hf/card", &json!({"repo": "o/mixed"})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            200,
+            json!({"id": "o/mixed", "downloads": 0, "likes": 0, "pipeline_tag": "text-generation",
+                   "license": "mit", "tags": ["gguf"], "summary": "", "image": ""})
+        )
+    );
+}
+
+/// C74 (#53): a non-200 HF answer is the same 502 `{error, body}` on
+/// search, files and discover, the body cut to 4 KiB on a UTF-8 boundary.
+#[tokio::test]
+async fn hf_upstream_errors_share_a_bounded_shape_c74() {
+    let curl = FakeCurl::new();
+    let cp = start_cp_with(AuthConfig::default(), Some(curl.search_path())).await;
+    let long = format!("{}é{}", "a".repeat(4095), "z".repeat(5000));
+    curl.routes(json!([
+        {"match": "search=small", "status": 404, "body": "Not Found"},
+        {"match": "search=big", "status": 503, "body": long},
+        {"match": "/api/models/o/small/tree", "status": 404, "body": "Not Found"},
+        {"match": "/api/models/o/big/tree", "status": 503, "body": long},
+        {"match": "author=small", "status": 404, "body": "Not Found"},
+        {"match": "author=big", "status": 503, "body": long},
+    ]));
+    let cut = "a".repeat(4095);
+    for (path, small, big, label) in [
+        (
+            "/api/hf/search",
+            json!({"q": "small"}),
+            json!({"q": "big"}),
+            "HF search",
+        ),
+        (
+            "/api/hf/files",
+            json!({"repo": "o/small"}),
+            json!({"repo": "o/big"}),
+            "HF tree",
+        ),
+        (
+            "/api/hf/discover",
+            json!({"author": "small"}),
+            json!({"author": "big"}),
+            "HF discover",
+        ),
+    ] {
+        let r = post(cp.port, path, &small).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (
+                502,
+                json!({"error": format!("{label} 404"), "body": "Not Found"})
+            ),
+            "{path}"
+        );
+        let r = post(cp.port, path, &big).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (502, json!({"error": format!("{label} 503"), "body": cut})),
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test]

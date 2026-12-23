@@ -3628,6 +3628,16 @@ class Distribute(Differential):
         self.run_both(scenario)
 
 
+# A non-200 HF body over the C74 bound (#53): 4095 ASCII bytes, then a
+# 2-byte character straddling the 4096-byte cut, then more.
+HF_LONG_BODY = "a" * 4095 + "é" + "z" * 5000
+HF_ERROR_BODY_BOUND = 4096
+# The card both engines build when the fetches give nothing usable.
+def hf_empty_card(repo):
+    return {"id": repo, "downloads": 0, "likes": 0, "pipeline_tag": None, "license": "", "tags": [],
+            "summary": "", "image": ""}
+
+
 class HfDiscovery(Differential):
     def routes(self):
         tree = [{"type": "file", "path": "a/Q4-00001-of-00002.gguf", "size": 10},
@@ -3657,6 +3667,7 @@ class HfDiscovery(Differential):
             {"match": "search=nonl", "stdout": "[]"},
             {"match": "search=s500", "body": '{"error":"x"}', "status": 500},
             {"match": "search=s404", "body": "Not Found", "status": 404},
+            {"match": "search=sbig", "body": HF_LONG_BODY, "status": 503},
             {"match": "search=sabc", "stdout": "[]\nabc"},
             {"match": "search=spaces", "stdout": "[]\n 200 \n"},
             {"match": "search=multi", "stdout": '[\n{"id":"q"}\n]\n200'},
@@ -3668,6 +3679,7 @@ class HfDiscovery(Differential):
             {"match": "/api/models/o/n/tree/main", "body": json.dumps(tree), "status": 200},
             {"match": "/api/models/o/bad/tree/main", "body": '[{"type":"file","path":5}]', "status": 200},
             {"match": "/api/models/o/down/tree/main", "body": "gone", "status": 410},
+            {"match": "/api/models/o/big/tree/main", "body": HF_LONG_BODY, "status": 503},
             {"match": "/api/models/o/fail/tree/main", "stdout": "x", "exit": 7},
             {"match": "/api/models/o/n", "status": 200, "body": json.dumps(
                 {"id": "o/n", "downloads": 12, "likes": 3, "pipeline_tag": "text-generation",
@@ -3708,17 +3720,38 @@ class HfDiscovery(Differential):
         ]
 
     def test_search_files_card_and_discover(self):
-        def scenario(l, _):
+        """Fixed release defects C74 (#51-#53; rust-cp/PARITY.md "Fixed
+        release defects"). The steps they touch are kept out of the compared
+        transcript (in `extra["c74"]`) and asserted per engine below: the
+        release must still show each defect and Rust the fix; every other
+        step is compared between the engines as before.
+        #51: v0.9.7 caches a card built from a failed fetch (o/f: metadata
+        curl exit 7; o/badmeta: an unparsable 200) for 14 days; Rust
+        answers the same card but does not write the row (it serves it from
+        memory for 5 min, so the second o/f is answered without curl on
+        both). #52: metadata that is not an object (o/arr) or `tags` that
+        cannot be iterated (o/tagnum) is a 500 on v0.9.7; Rust answers 200
+        from what is valid and caches it; `tags` that is not an array (o/m's
+        "xy", which v0.9.7 iterates by character) is absent and non-string
+        tags (o/n's 5) are skipped. #53: a non-200 discover answer drops the
+        upstream body on v0.9.7; Rust quotes it like search and files, all
+        three cut to 4 KiB on a UTF-8 boundary."""
+        def scenario(l, extra):
             curl = FakeCurl(l)
             l.start(WITCHGRID_SHARED_SECRET=SECRET, PATH=curl.path)
             curl.routes(self.routes())
             bearer = {"Authorization": f"Bearer {SECRET}"}
             steps = []
+            c74 = extra["c74"] = {}
             call = lambda path, body, headers=bearer: steps.append(l.call("POST", path, body, headers))
+
+            def fixed(name, path, body):
+                c74[name] = l.call("POST", path, body, bearer)
             for q in ("hello", "a b+c&d/é~*!'()_.-%", "err", "timeout", "badjson", "trail", "empty", "obj",
                       "ints", "big", "float", "bool", "nest", "strs", "text", "num", "nul", "nonl", "s500",
                       "s404", "sabc", "spaces", "multi", "types"):
                 call("/api/hf/search", {"q": q})
+            fixed("search sbig", "/api/hf/search", {"q": "sbig"})
             for body in ({}, {"q": ""}, {"q": None}, {"q": 5}, {"q": []}, {"q": {}}, "", "nope", "[1]", "null"):
                 call("/api/hf/search", body)
             call("/api/hf/search", {"q": "x"}, {})
@@ -3726,30 +3759,111 @@ class HfDiscovery(Differential):
                          "o/n/x", "o/n?x", "o/n é", "o/" + "n" * 119, "o/" + "n" * 118, None, 5, [], {}, ["a"],
                          True):
                 call("/api/hf/files", {"repo": repo})
+            fixed("files o/big", "/api/hf/files", {"repo": "o/big"})
             call("/api/hf/files", "")
             for repo in ("o/n", "o/n", "o/m", "o/f", "o/arr", "o/tagnum", "o/badmeta", "o/nullmeta",
                          "q/long", "q/tags", "q/imgs", "q/cdn", "q/space", "q/fm", "x", "5", None, 5, []):
-                call("/api/hf/card", {"repo": repo})
+                if repo in ("o/n", "o/m", "o/arr", "o/tagnum", "o/nullmeta"):
+                    fixed(f"card {repo} {len(c74)}", "/api/hf/card", {"repo": repo})
+                else:
+                    call("/api/hf/card", {"repo": repo})
             call("/api/hf/card", "{}")
             # A cached card older than 14 days is fetched again.
             l.execute("update hf_card_cache set fetched_at = datetime('now', '-15 days') where repo = 'o/m'")
             l.execute("update hf_card_cache set fetched_at = datetime('now', '-13 days') where repo = 'o/f'")
-            call("/api/hf/card", {"repo": "o/m"})
+            fixed("card o/m refetched", "/api/hf/card", {"repo": "o/m"})
             call("/api/hf/card", {"repo": "o/f"})
-            steps.append(tables(l, ("cards", "select repo, card_json, fetched_at from hf_card_cache "
-                                             "order by repo")))
+            c74["cards"] = tables(l, ("cards", "select repo, card_json, fetched_at from hf_card_cache "
+                                               "order by repo"))["cards"]
             for body in ({}, {"sort": "newest"}, {"sort": "likes"}, {"sort": "downloads"},
                          {"sort": "bogus", "author": "TheBloke"}, {"sort": 5}, {"author": ""},
                          {"author": "a b"}, {"author": "a" * 61}, {"author": "x.y_z-1"}, {"author": "fail"},
                          {"author": []}, {"author": {}}, {"author": 5}, "", "[1]"):
-                call("/api/hf/discover", body)
+                if body == {"sort": "downloads"}:
+                    fixed("discover 503", "/api/hf/discover", body)
+                else:
+                    call("/api/hf/discover", body)
             steps.append(l.call("PUT", "/api/settings", {"hf_trusted_authors": "ÉCOLE, BARTOWSKI ,,other"},
                                 bearer))
             call("/api/hf/discover", {"sort": "likes"})
             call("/api/hf/discover", {})
-            steps.append({"curl_argv": curl.argv()})
+            extra["curl_argv"] = curl.argv()
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_both(scenario)
+        release, rust = extras["hemlock"]["c74"], extras["rust"]["c74"]
+        self.assertEqual(sorted(release), sorted(rust))
+
+        # #53: search and files quote the upstream body on both, discover
+        # only on Rust; Rust cuts each to 4 KiB on a character boundary.
+        cut = HF_LONG_BODY.encode()[:HF_ERROR_BODY_BOUND].decode("utf-8", "ignore")
+        self.assertEqual(cut, "a" * 4095)
+        for name, label in (("search sbig", "HF search 503"), ("files o/big", "HF tree 503")):
+            self.assertEqual((release[name]["status"], release[name]["body"]),
+                             (502, {"error": label, "body": HF_LONG_BODY}), name)
+            self.assertEqual((rust[name]["status"], rust[name]["body"]),
+                             (502, {"error": label, "body": cut}), name)
+        self.assertEqual((release["discover 503"]["status"], release["discover 503"]["body"]),
+                         (502, {"error": "HF discover 503"}))
+        self.assertEqual((rust["discover 503"]["status"], rust["discover 503"]["body"]),
+                         (502, {"error": "HF discover 503", "body": "[]"}))
+        # Small bodies (s500, s404, o/down) stay in the compared transcript.
+
+        # #52: o/arr (metadata `[1]`) and o/tagnum (`{"tags":5}`): 500 on
+        # the release, the empty card on Rust.
+        cards = {}
+        for name in release:
+            if name.startswith("card ") and name != "card o/m refetched":
+                cards.setdefault(name.split()[1], []).append(name)
+        for repo in ("o/arr", "o/tagnum"):
+            (name,) = cards[repo]
+            self.assertEqual(release[name]["status"], 500, name)
+            self.assertIn(release[name]["body"], ({"error": "internal"}, '{"error":"internal"}'), name)
+            self.assertEqual((rust[name]["status"], rust[name]["body"]), (200, hf_empty_card(repo)), name)
+            self.assertEqual(rust[name]["headers"].get("content-type"), "application/json", name)
+        # Tags: o/n's non-string 5 skipped (release: "5"), o/m's string
+        # "xy" absent (release: its characters); the rest of the card equal.
+        # (o/nullmeta's metadata URL also matches the o/n route.)
+        n_release = ["gguf", "a", "b", "5", "c", "d", "e", "f"]
+        n_rust = ["gguf", "a", "b", "c", "d", "e", "f", "g"]
+        for name in cards["o/n"] + cards["o/nullmeta"] + cards["o/m"] + ["card o/m refetched"]:
+            want = (["x", "y"], []) if "o/m" in name else (n_release, n_rust)
+            self.assertEqual(release[name]["status"], 200, name)
+            self.assertEqual(release[name]["body"]["tags"], want[0], name)
+            self.assertEqual(rust[name]["body"]["tags"], want[1], name)
+            self.assertEqual(rust[name]["body"]["license"], release[name]["body"]["license"], name)
+            untagged = lambda step: step.remap(lambda v: {**v, "tags": None} if isinstance(v, dict)
+                                               and "summary" in v else v)
+            assert_steps(self, [untagged(release[name])], [untagged(rust[name])], name)
+        self.assertEqual((len(cards["o/n"]), len(cards["o/m"]), len(cards["o/nullmeta"])), (2, 1, 1))
+
+        # #51 (and #52's now-cached cards): the cache table per engine.
+        rows = {engine: {r["repo"]: r for r in extras[engine]["c74"]["cards"]} for engine in ENGINES}
+        only_release, only_rust = set(rows["hemlock"]) - set(rows["rust"]), set(rows["rust"]) - set(rows["hemlock"])
+        self.assertEqual(only_release, {"o/f", "o/badmeta"})
+        self.assertEqual(only_rust, {"o/arr", "o/tagnum"})
+        for repo in only_release:
+            # The release keeps the card built from the failure for 14 days.
+            self.assertEqual(json.loads(rows["hemlock"][repo]["card_json"]), hf_empty_card(repo), repo)
+        for repo in only_rust:
+            self.assertEqual(json.loads(rows["rust"][repo]["card_json"]), hf_empty_card(repo), repo)
+        for repo in ("o/n", "o/m", "o/nullmeta"):
+            for engine in ENGINES:
+                last = extras[engine]["c74"]["card o/m refetched" if repo == "o/m" else cards[repo][0]]
+                self.assertEqual(json.loads(rows[engine][repo]["card_json"]), last["body"], (engine, repo))
+        common = sorted(set(rows["rust"]) & set(rows["hemlock"]) - {"o/n", "o/m", "o/nullmeta"})
+        self.assertIn("q/long", common)
+        assert_steps(self, [[rows["hemlock"][r] for r in common]], [[rows["rust"][r] for r in common]],
+                     "hf_card_cache rows")
+
+        # curl: the same calls in the same order, except that Rust also
+        # fetches the README of o/arr and o/tagnum (v0.9.7 throws on the
+        # metadata first).
+        readmes = [f"https://huggingface.co/{r}/raw/main/README.md" for r in ("o/arr", "o/tagnum")]
+        rust_argv = extras["rust"]["curl_argv"]
+        for url in readmes:
+            self.assertIn(url, [a[-1] for a in rust_argv])
+            self.assertNotIn(url, [a[-1] for a in extras["hemlock"]["curl_argv"]])
+        self.assertEqual([a for a in rust_argv if a[-1] not in readmes], extras["hemlock"]["curl_argv"])
 
     def test_card_image_authority_tricks(self):
         """SAFETY DEVIATION (rust-cp difference 35, review r31 #9): the
@@ -7079,6 +7193,23 @@ def running_run_ids(dump):
             if dict(zip(names, r))["status"] == "running"]
 
 
+def uncached_card(test, label, rust_dump, release_dump, repo="o/f"):
+    """Fixed release defect C74 (issue #51; rust-cp/PARITY.md "Fixed
+    release defects"): a card built from a failed HF fetch (persist_reads'
+    write of o/f: metadata curl exit 7) is cached by v0.9.7 for 14 days and
+    not written by Rust. Assert the release dump holds that row (the empty
+    card) and the Rust dump does not, and return a copy of the release dump
+    without it, so the rest is compared as before."""
+    cards = release_dump["rows"]["hf_card_cache"]
+    release_rows = [r for r in cards if r[0] == repo]
+    test.assertEqual(len(release_rows), 1, (label, cards))
+    test.assertEqual(json.loads(release_rows[0][1]), hf_empty_card(repo), label)
+    test.assertEqual([r for r in rust_dump["rows"]["hf_card_cache"] if r[0] == repo], [], label)
+    out = copy.deepcopy(release_dump)
+    out["rows"]["hf_card_cache"] = [r for r in cards if r[0] != repo]
+    return out
+
+
 def unsweep(test, label, ids, steps=(), dumps=()):
     """Fixed release defect C68 (issue #48; rust-cp/PARITY.md "Fixed
     release defects"): the Rust CP finishes, at startup, every layout run
@@ -7257,7 +7388,9 @@ class Handoff(Comparing):
             rust_middle = (middle["rust"][0], middle["rust"][1], None, copy.deepcopy(middle["rust"][3]))
             self.unsweep_result("hemlock->rust (with writes)", in_flight, rust_middle, ctx)
             self.same("hemlock->rust vs hemlock->hemlock (with writes)", rust_middle[1], middle["hemlock"][1])
-            self.same_dump("middle dump", middle["rust"][0], rust_middle[3], middle["hemlock"][3])
+            # C74: the o/f card written through Rust (a failed fetch) has no row.
+            self.same_dump("middle dump", middle["rust"][0], rust_middle[3],
+                           uncached_card(self, "middle dump", rust_middle[3], middle["hemlock"][3]))
             final = {}
             for engine in ("rust", "hemlock"):
                 back = c.lab(f"back-from-{engine}", "hemlock", middle[engine][0])
@@ -7268,8 +7401,11 @@ class Handoff(Comparing):
         self.check_pending("hemlock->rust->hemlock", final["rust"], swept=True)
         self.check_pending("hemlock->hemlock->hemlock", final["hemlock"], swept=False)
         self.unsweep_result("hemlock->rust->hemlock", in_flight, final["rust"], ctx)
+        # C74: nor after the rollback; the release reads the rest as its own.
+        release_final = final["hemlock"][:3] + (
+            uncached_card(self, "final dump", final["rust"][3], final["hemlock"][3]),) + final["hemlock"][4:]
         self.check_pair("hemlock->rust->hemlock vs hemlock->hemlock->hemlock", None, final["rust"],
-                        final["hemlock"])
+                        release_final)
         # What was written under Rust is there after the rollback.
         listing = next(s for s in final["rust"][1] if s.get("request") == "GET /api/profiles")
         self.assertIn('"added"', json.dumps(listing["body"]))
