@@ -16,7 +16,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::{ExecWrapper, LaunchMatch, UnmanagedTerm};
+use super::UnmanagedTerm;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stat {
@@ -613,11 +613,7 @@ impl Group {
     /// Evidence that a row launched by another agent is this exact group:
     /// start time, UID, executable + argv (`program` is argv[0] resolved
     /// as the launcher's exec did), every `expected_env` pair, and a live
-    /// member owning the row's TCP listener. With [`ExecWrapper::Allow`], a
-    /// `#!` argv[0] whose process has since exec'd into another program is
-    /// accepted in place of the executable + argv match; every other check
-    /// still applies.
-    #[allow(clippy::too_many_arguments)]
+    /// member owning the row's TCP listener.
     pub fn validate_legacy(
         &self,
         boot: &Boot,
@@ -626,22 +622,20 @@ impl Group {
         argv: &[String],
         port: u16,
         expected_env: &[(&str, &str)],
-        wrapper: ExecWrapper,
-    ) -> io::Result<LaunchMatch> {
+    ) -> io::Result<()> {
         let start = boot.start_epoch(self.ticks)?;
         if !self.leader_live()? || !(start - 1..=start + 15).contains(&started_epoch) {
             return Err(refused(
                 "legacy leader start time does not match the persisted launch",
             ));
         }
-        self.validate(boot, program, argv, port, expected_env, wrapper)
+        self.validate_launch(boot, program, argv, port, expected_env)
     }
 
     /// Every `validate_legacy` check except the start time: same UID,
     /// executable and argv, environment and a group-owned listener. Boot
     /// orphan adoption uses this: the adopted row's `started_at` may predate
     /// the surviving process (v0.9.7 picks the newest matching history row).
-    /// Never accepts an exec wrapper.
     pub fn validate_launch(
         &self,
         boot: &Boot,
@@ -650,19 +644,6 @@ impl Group {
         port: u16,
         expected_env: &[(&str, &str)],
     ) -> io::Result<()> {
-        self.validate(boot, program, argv, port, expected_env, ExecWrapper::Refuse)
-            .map(drop)
-    }
-
-    fn validate(
-        &self,
-        boot: &Boot,
-        program: &Path,
-        argv: &[String],
-        port: u16,
-        expected_env: &[(&str, &str)],
-        wrapper: ExecWrapper,
-    ) -> io::Result<LaunchMatch> {
         let path = proc_path(&self.proc_dir);
         if !self.leader_live()? {
             return Err(refused("leader is not live"));
@@ -681,14 +662,11 @@ impl Group {
         if uid.len() != 4 || uid.iter().any(|&uid| uid != boot.uid) {
             return Err(refused("legacy leader UID does not match the agent"));
         }
-        let matched = if command_matches(&path, program, argv)? {
-            LaunchMatch::Exact
-        } else if wrapper == ExecWrapper::Allow && super::shebang_file(program).unwrap_or(false) {
-            let exe = fs::read_link(path.join("exe")).map_err(|_| refused(COMMAND_MISMATCH))?;
-            LaunchMatch::ExecWrapper { exe }
-        } else {
-            return Err(refused(COMMAND_MISMATCH));
-        };
+        if !command_matches(&path, program, argv)? {
+            return Err(refused(
+                "legacy leader executable or argv does not match the persisted launch",
+            ));
+        }
         let env = read_bounded(&path.join("environ"), 1_048_576)?;
         if expected_env
             .iter()
@@ -703,12 +681,9 @@ impl Group {
                 "legacy group does not own the persisted TCP listener",
             ));
         }
-        Ok(matched)
+        Ok(())
     }
 }
-
-const COMMAND_MISMATCH: &str =
-    "legacy leader executable or argv does not match the persisted launch";
 
 fn proc_path(dir: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
@@ -1141,234 +1116,6 @@ mod tests {
         assert!(group.signal(libc::SIGKILL).unwrap());
         assert!(super::super::wait_gone(&group, &mut None, Duration::from_secs(5)).unwrap());
         assert!(!live(descendant));
-    }
-
-    /// A `#!/bin/sh` launcher that `exec`s python, as a v0.9.7 local service
-    /// declaration may name in argv[0]: once python is running the PID is the
-    /// launch's but cmdline and exe are python's.
-    struct Wrapper {
-        dir: PathBuf,
-        script: PathBuf,
-        argv: Vec<String>,
-        port: u16,
-        child: Child,
-        group: Group,
-        boot: Boot,
-    }
-
-    const LISTENER: &str = r#"
-import os, signal, socket, sys
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-signal.alarm(30)
-if os.environ["LISTEN"] == "1":
-    s = socket.socket()
-    s.bind(("127.0.0.1", int(os.environ["PORT"])))
-    s.listen()
-print("ready", flush=True)
-while True:
-    signal.pause()
-"#;
-
-    static WRAPPER_DIRS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-    impl Wrapper {
-        fn spawn(listen: bool) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "witchgrid-exec-wrapper-{}-{}",
-                std::process::id(),
-                WRAPPER_DIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            fs::create_dir(&dir).unwrap();
-            let listener = dir.join("listener.py");
-            fs::write(&listener, LISTENER).unwrap();
-            let script = dir.join("wan-host");
-            crate::test_exe::write_executable(
-                &script,
-                format!(
-                    "#!/bin/sh\nexec /usr/bin/python3 -I {} \"$@\"\n",
-                    listener.display()
-                ),
-            );
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let argv = vec![script.to_string_lossy().into_owned(), "--flag".into()];
-            let mut command = Command::new(&script);
-            command
-                .arg("--flag")
-                .current_dir(&dir)
-                .env("PORT", port.to_string())
-                .env("LISTEN", if listen { "1" } else { "0" })
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let mut child = super::super::spawn(&mut command).unwrap();
-            let mut line = String::new();
-            BufReader::new(child.stdout.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            assert_eq!(line, "ready\n");
-            let group = Group::capture(child.id() as i32).unwrap();
-            Self {
-                dir,
-                script,
-                argv,
-                port,
-                child,
-                group,
-                boot: Boot::read().unwrap(),
-            }
-        }
-
-        fn start(&self) -> i64 {
-            self.boot.start_epoch(self.group.ticks).unwrap()
-        }
-
-        fn legacy(
-            &self,
-            started: i64,
-            program: &Path,
-            env: &[(&str, &str)],
-            wrapper: ExecWrapper,
-        ) -> io::Result<LaunchMatch> {
-            self.group.validate_legacy(
-                &self.boot, started, program, &self.argv, self.port, env, wrapper,
-            )
-        }
-    }
-
-    impl Drop for Wrapper {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    fn refusal(result: io::Result<LaunchMatch>, reason: &str) {
-        let error = result.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
-        assert!(error.to_string().contains(reason), "{error}");
-    }
-
-    #[test]
-    fn handoff_adopts_an_exec_wrapper_only_when_allowed() {
-        let w = Wrapper::spawn(true);
-        let port = w.port.to_string();
-        let env = [("PORT", port.as_str())];
-        // Precondition: the plain identity check really fails for this row.
-        refusal(
-            w.legacy(w.start(), &w.script, &env, ExecWrapper::Refuse),
-            "executable or argv",
-        );
-        let Ok(LaunchMatch::ExecWrapper { exe }) =
-            w.legacy(w.start(), &w.script, &env, ExecWrapper::Allow)
-        else {
-            panic!("exec wrapper was not adopted");
-        };
-        assert!(same_file(&exe, Path::new("/usr/bin/python3")).unwrap());
-        for started in [w.start() - 1, w.start() + 15] {
-            assert!(
-                w.legacy(started, &w.script, &env, ExecWrapper::Allow)
-                    .is_ok()
-            );
-        }
-    }
-
-    #[test]
-    fn exec_wrapper_outside_the_start_window_fails_closed() {
-        let w = Wrapper::spawn(true);
-        let port = w.port.to_string();
-        let env = [("PORT", port.as_str())];
-        for started in [w.start() - 2, w.start() + 16] {
-            refusal(
-                w.legacy(started, &w.script, &env, ExecWrapper::Allow),
-                "start time",
-            );
-        }
-    }
-
-    #[test]
-    fn exec_wrapper_with_a_different_port_env_fails_closed() {
-        let w = Wrapper::spawn(true);
-        let other = (w.port ^ 1).to_string();
-        refusal(
-            w.legacy(
-                w.start(),
-                &w.script,
-                &[("PORT", other.as_str())],
-                ExecWrapper::Allow,
-            ),
-            "port or pinned GPU environment",
-        );
-        let port = w.port.to_string();
-        refusal(
-            w.legacy(
-                w.start(),
-                &w.script,
-                &[("PORT", port.as_str()), ("CUDA_VISIBLE_DEVICES", "0")],
-                ExecWrapper::Allow,
-            ),
-            "port or pinned GPU environment",
-        );
-    }
-
-    #[test]
-    fn exec_wrapper_without_the_group_owning_the_listener_fails_closed() {
-        let w = Wrapper::spawn(false);
-        // Someone else (this test process) holds the row's port.
-        let foreign = std::net::TcpListener::bind(("127.0.0.1", w.port)).unwrap();
-        let port = w.port.to_string();
-        refusal(
-            w.legacy(
-                w.start(),
-                &w.script,
-                &[("PORT", port.as_str())],
-                ExecWrapper::Allow,
-            ),
-            "TCP listener",
-        );
-        drop(foreign);
-    }
-
-    #[test]
-    fn exec_wrapper_argv0_must_be_a_shebang_file() {
-        let w = Wrapper::spawn(true);
-        let port = w.port.to_string();
-        let env = [("PORT", port.as_str())];
-        let text = w.dir.join("no-shebang");
-        fs::write(&text, "exec /usr/bin/python3\n#!/bin/sh\n").unwrap();
-        let short = w.dir.join("one-byte");
-        fs::write(&short, "#").unwrap();
-        let directory = w.dir.join("a-directory");
-        fs::create_dir(&directory).unwrap();
-        // An ELF, a text file without `#!`, a 1-byte file and a directory.
-        for program in [Path::new("/bin/sh"), &text, &short, &directory] {
-            let result = w.legacy(w.start(), program, &env, ExecWrapper::Allow);
-            assert!(result.is_err(), "{program:?} adopted");
-            if program != directory {
-                refusal(result, "executable or argv");
-            }
-        }
-        // A relative argv[0] naming the same script.
-        let relative = Path::new("wan-host");
-        refusal(
-            w.legacy(w.start(), relative, &env, ExecWrapper::Allow),
-            "executable or argv",
-        );
-    }
-
-    #[test]
-    fn boot_orphan_validation_never_accepts_an_exec_wrapper() {
-        let w = Wrapper::spawn(true);
-        let port = w.port.to_string();
-        let error = w
-            .group
-            .validate_launch(&w.boot, &w.script, &w.argv, w.port, &[("PORT", &port)])
-            .unwrap_err();
-        assert!(error.to_string().contains("executable or argv"), "{error}");
     }
 
     #[test]

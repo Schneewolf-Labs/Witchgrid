@@ -35,7 +35,7 @@ use witchgrid_rust_agent::macos::{
     netstat_has_listener, parse_lsof_pids, parse_procargs2, ps_argv, vnode_path,
 };
 
-use super::{ExecWrapper, LaunchMatch, UnmanagedTerm};
+use super::UnmanagedTerm;
 
 /// `<sys/proc.h>` `SZOMB`.
 const SZOMB: u32 = 5;
@@ -572,9 +572,7 @@ impl Group {
     }
 
     /// As on Linux: start time within the persisted launch window, then
-    /// every [`Group::validate_launch`] check, accepting an exec wrapper in
-    /// place of the executable + argv match only with [`ExecWrapper::Allow`].
-    #[allow(clippy::too_many_arguments)]
+    /// every [`Group::validate_launch`] check.
     pub fn validate_legacy(
         &self,
         boot: &Boot,
@@ -583,20 +581,18 @@ impl Group {
         argv: &[String],
         port: u16,
         expected_env: &[(&str, &str)],
-        wrapper: ExecWrapper,
-    ) -> io::Result<LaunchMatch> {
+    ) -> io::Result<()> {
         let start = i64::try_from(self.ticks / 1_000_000).map_err(|_| bad_data("start"))?;
         if !self.leader_live()? || !(start - 1..=start + 15).contains(&started_epoch) {
             return Err(refused(
                 "legacy leader start time does not match the persisted launch",
             ));
         }
-        self.validate(boot, program, argv, port, expected_env, wrapper)
+        self.validate_launch(boot, program, argv, port, expected_env)
     }
 
     /// Same UID (effective, real, saved), executable and argv, environment
-    /// and a group member owning the TCP listener. Never accepts an exec
-    /// wrapper.
+    /// and a group member owning the TCP listener.
     pub fn validate_launch(
         &self,
         boot: &Boot,
@@ -605,19 +601,6 @@ impl Group {
         port: u16,
         expected_env: &[(&str, &str)],
     ) -> io::Result<()> {
-        self.validate(boot, program, argv, port, expected_env, ExecWrapper::Refuse)
-            .map(drop)
-    }
-
-    fn validate(
-        &self,
-        boot: &Boot,
-        program: &Path,
-        argv: &[String],
-        port: u16,
-        expected_env: &[(&str, &str)],
-        wrapper: ExecWrapper,
-    ) -> io::Result<LaunchMatch> {
         let Leader::Verified(info) = self.leader()? else {
             return Err(refused("leader is not live"));
         };
@@ -629,16 +612,11 @@ impl Group {
         }
         let raw = procargs(self.pid)?;
         let args = parse_procargs2(&raw).ok_or_else(|| bad_data("KERN_PROCARGS2 layout"))?;
-        let exe = executable_path(self.pid)?;
-        let matched = if command_matches(&args.argv, &exe, program, argv)? {
-            LaunchMatch::Exact
-        } else if wrapper == ExecWrapper::Allow && super::shebang_file(program).unwrap_or(false) {
-            LaunchMatch::ExecWrapper { exe }
-        } else {
+        if !command_matches(&args.argv, &executable_path(self.pid)?, program, argv)? {
             return Err(refused(
                 "legacy leader executable or argv does not match the persisted launch",
             ));
-        };
+        }
         if expected_env
             .iter()
             .any(|(key, value)| env_value(&args.env, key.as_bytes()) != Some(value.as_bytes()))
@@ -652,7 +630,7 @@ impl Group {
                 "legacy group does not own the persisted TCP listener",
             ));
         }
-        Ok(matched)
+        Ok(())
     }
 
     fn owns_listener(&self, port: u16) -> io::Result<bool> {
