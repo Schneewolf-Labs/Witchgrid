@@ -6872,6 +6872,23 @@ class SharedLoraProxyRelease(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"status 200 != None"):
             assert_semantically_equal(base, parse_response(b""))
 
+    def test_assert_parity_strict_types(self):
+        # No processes: plain == lets True == 1 and 1 == 1.0 through; the
+        # opt-in strict_types (fleet_interop's structured views) does not.
+        def resp(status=200):
+            return HttpResponse(status, [("Content-Type", "application/json")], b'{"alive":true}')
+        assert_parity({"alive": True, "mb": 1}, {"alive": 1, "mb": 1.0})
+        for expected, actual, pattern in (({"alive": True}, {"alive": 1}, r"alive: type bool != int"),
+                                          ([1], [1.0], r"\[0\]: type int != float"),
+                                          ({"x": (0, None)}, {"x": (0, False)}, r"x\[1\]: type NoneType != bool")):
+            with self.subTest(expected=expected):
+                with self.assertRaisesRegex(AssertionError, pattern):
+                    assert_parity(expected, actual, strict_types=True)
+        assert_parity({"alive": True, "gpus": [0, 1], "r": resp()}, {"alive": True, "gpus": [0, 1], "r": resp()},
+                      strict_types=True)
+        with self.assertRaisesRegex(AssertionError, r"r: responses differ"):
+            assert_parity({"r": resp()}, {"r": resp(201)}, strict_types=True)
+
     def test_selection_alias_sse_and_refusals_through_member_ports(self):
         hemlock, rust = self.run_engine("hemlock"), self.run_engine("rust")
         self.maxDiff = None

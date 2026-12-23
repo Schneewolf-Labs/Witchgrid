@@ -407,9 +407,12 @@ def assert_semantically_equal(expected, actual, *, ignore_fields=(), unordered_p
                              f"expected {expected!r}\nactual   {actual!r}")
 
 
-def assert_parity(expected, actual, *, path="", **options):
+def assert_parity(expected, actual, *, path="", strict_types=False, **options):
     """Walk two result trees (dicts, lists, tuples). HttpResponse leaves go
-    through assert_semantically_equal(**options); other leaves must be ==."""
+    through assert_semantically_equal(**options); other leaves must be ==.
+    strict_types=True also requires the same type for those other leaves, so
+    True vs 1 and 1 vs 1.0 (equal under ==) fail as they would in a JSON
+    body; use it for trees built from parsed JSON or SQLite rows."""
     where = path or "<root>"
     if isinstance(expected, HttpResponse) or isinstance(actual, HttpResponse):
         if not (isinstance(expected, HttpResponse) and isinstance(actual, HttpResponse)):
@@ -419,12 +422,16 @@ def assert_parity(expected, actual, *, path="", **options):
         if list(expected) != list(actual) and set(expected) != set(actual):
             raise AssertionError(f"{where}: keys {sorted(map(str, expected))} != {sorted(map(str, actual))}")
         for key in expected:
-            assert_parity(expected[key], actual[key], path=f"{path}.{key}" if path else str(key), **options)
+            assert_parity(expected[key], actual[key], path=f"{path}.{key}" if path else str(key),
+                          strict_types=strict_types, **options)
     elif isinstance(expected, (list, tuple)) and isinstance(actual, (list, tuple)) and \
             type(expected) is type(actual):
         if len(expected) != len(actual):
             raise AssertionError(f"{where}: {len(expected)} items != {len(actual)}: {expected!r} vs {actual!r}")
         for i, (e, a) in enumerate(zip(expected, actual)):
-            assert_parity(e, a, path=f"{path}[{i}]", **options)
+            assert_parity(e, a, path=f"{path}[{i}]", strict_types=strict_types, **options)
+    elif strict_types and type(expected) is not type(actual):
+        raise AssertionError(f"{where}: type {type(expected).__name__} != {type(actual).__name__}: "
+                             f"{expected!r} vs {actual!r}")
     elif expected != actual:
         raise AssertionError(f"{where}: {expected!r} != {actual!r}")

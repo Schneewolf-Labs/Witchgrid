@@ -9,6 +9,15 @@ come from the fake nvidia-smi of hemlock_parity.py. Each Rust-containing
 cell is compared to the all-v0.9.7 cell after normalization (ports, temp
 roots, timestamps, PIDs, service IDs, build labels).
 
+The comparison is SEMANTIC (feature parity with v0.9.7, not byte parity):
+every HTTP answer is recorded as a `Reply` and checked by
+rust-agent/tests/semantic_http.py (exact status code, application headers
+such as Content-Type / WWW-Authenticate / X-Witchgrid-*, JSON field names,
+types and values; not Date/Server/Connection/Content-Length, header order,
+JSON key order or error-message text). The structured views the steps build
+(node and service rows, agent rows, metrics lines, argv) are compared with
+== after normalization; see `compare`.
+
 Oracles (SHA-256 checked, copied to a private path before use):
   WITCHGRID_HEMLOCK_CP_ORACLE  v0.9.7 witchgrid-cp-linux-x86_64
   WITCHGRID_HEMLOCK_ORACLE     v0.9.7 witchgrid-agent-linux-x86_64
@@ -29,6 +38,7 @@ import contextlib
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -57,6 +67,10 @@ def _load(name, path):
 
 cpp = _load("cp_parity", HERE / "cp_parity.py")
 agp = _load("hemlock_parity", REPO / "rust-agent/tests/hemlock_parity.py")
+# Feature parity, not byte parity (Nina, 2026-12-22): every HTTP answer a
+# step records is compared semantically (see that module's docstring). Loaded
+# from this explicit path: the suite runs under `python3 -I`.
+sem = _load("semantic_http", REPO / "rust-agent/tests/semantic_http.py")
 
 SECRET = cpp.SECRET
 RUST_AGENT = agp.RUST
@@ -119,6 +133,55 @@ BUILD_KEYS = {"agent_version", "version", "build", "build_hash", "cp_version"}
 
 def gguf_bytes():
     return agp.gguf_file(agp.llama_kvs("Tiny"))
+
+
+class Reply(sem.HttpResponse):
+    """One HTTP answer recorded as a step value. `compare` checks it with
+    sem.assert_semantically_equal: exact status code and application
+    headers, JSON fields/types/values after `norm` (Cell.norm: labelled PIDs,
+    ports and service IDs, so the identity of a service is still compared),
+    non-JSON bodies as normalized text. Item access keeps the scenario's
+    dict view: reply["status"], reply["body"] (the normalized JSON, else the
+    text, else None) and reply["body"] = narrowed view."""
+
+    __slots__ = ("request",)
+
+    def __init__(self, request, status, headers, data, *, norm=None, reason=""):
+        items = headers.items() if isinstance(headers, dict) else headers
+        # Compared header values (e.g. X-Witchgrid-Unreachable naming an
+        # agent's port) get the same normalizer as the body; the ignored
+        # framing headers stay raw so each side's framing check sees them.
+        items = [(k, v if k.lower() in sem.IGNORED_HEADERS or norm is None else norm(v)) for k, v in items]
+        super().__init__(status, items, data, reason=reason, norm=norm, what=request)
+        self.request = request
+
+    def has_json(self):
+        return self.json is not sem._MISSING
+
+    def __getitem__(self, key):
+        if key == "status":
+            return self.status
+        if key == "body":
+            return self.json if self.has_json() else (self.text or None)
+        if key == "content-type":
+            return self.header("content-type")
+        if key == "request":
+            return self.request
+        raise KeyError(key)
+
+    def __setitem__(self, key, value):
+        if key != "body" or not self.has_json():
+            raise KeyError(key)
+        self.json = value
+
+
+def describe(value):
+    """json.dumps default for failure reports."""
+    if isinstance(value, sem.HttpResponse):
+        return {"request": getattr(value, "request", value.what), "status": value.status,
+                "headers": sem._header_view(value, sem.IGNORED_HEADERS),
+                "body": value.json if value.json is not sem._MISSING else value.text}
+    raise TypeError(f"not JSON serializable: {value!r}")
 
 
 def port_open(port):
@@ -342,14 +405,16 @@ class Cell:
         all_headers.update(headers or {})
         return cpp.request(self.cp_port, method, path, body, all_headers, timeout=timeout)
 
-    def call(self, method, path, body=None, *, timeout=60, headers=None):
-        status, _, response_headers, data = self.raw(method, path, body, headers, timeout=timeout)
-        try:
-            parsed = json.loads(data) if data else None
-        except ValueError:
-            parsed = data.decode("utf-8", "replace")
-        return {"request": f"{method} {self.norm(path)}", "status": status,
-                "content-type": response_headers.get("content-type"), "body": self.norm(parsed)}
+    def call(self, method, path, body=None, *, timeout=60, headers=None, norm=None):
+        """A Reply normalized by `norm` (default Cell.norm) at receipt, so
+        label what it names before calling."""
+        status, reason, response_headers, data = self.raw(method, path, body, headers, timeout=timeout)
+        return Reply(f"{method} {self.norm(path)}", status, response_headers, data, reason=reason,
+                     norm=norm or self.norm)
+
+    def scrubbed(self, value):
+        """Cell.norm then cp_parity.scrub (layout run ids, durations)."""
+        return cpp.scrub(self.norm(value))
 
     def json(self, method, path, body=None, **kw):
         status, _, _, data = self.raw(method, path, body, **kw)
@@ -433,6 +498,15 @@ def cell(label, cells=CELLS, cell_class=Cell, prefix="witchgrid-interop"):
 
 
 # ── scenario ──────────────────────────────────────────────────────────────
+
+def log_lines(c):
+    """A Reply normalizer for a service log body: Cell.norm, then the
+    sorted set of lines."""
+    def norm(value):
+        value = c.norm(value)
+        return "\n".join(sorted(set(value.splitlines()))) if isinstance(value, str) else value
+    return norm
+
 
 def must(condition, message):
     if not condition:
@@ -558,12 +632,14 @@ class Run:
         return sorted(out)
 
     def html(self, path):
-        status, _, _, data = self.c.raw("GET", path)
-        text = AGE.sub("<age>", self.c.norm_text(data.decode("utf-8", "replace")))
-        # Host CPU temperature and free RAM bars: live readings.
-        text = re.sub(r'class="spark spark-\w+"', 'class="spark <live>"', text)  # host CPU/RAM history
-        text = LIVE_BAR.sub(r'\1<live>"></div></div><span class="gpu-mem"><live></span>', text)
-        return {"status": status, "html": text}
+        """A dashboard fragment: status, Content-Type and the HTML HTMX swaps
+        in, compared as text after normalizing ages and live readings."""
+        def norm(text):
+            text = AGE.sub("<age>", self.c.norm_text(text))
+            # Host CPU temperature and free RAM bars: live readings.
+            text = re.sub(r'class="spark spark-\w+"', 'class="spark <live>"', text)  # host CPU/RAM history
+            return LIVE_BAR.sub(r'\1<live>"></div></div><span class="gpu-mem"><live></span>', text)
+        return self.c.call("GET", path, norm=lambda v: norm(v) if isinstance(v, str) else self.c.norm(v))
 
     # Steps.
     def boot(self):
@@ -581,10 +657,10 @@ class Run:
         ui = self.html("/ui/nodes")
         # A Rust agent reports its own build (witchgrid-rust-agent/x.y.z), so
         # both CPs badge it as version drift against 0.9.7.
-        drift = len(DRIFT_BADGE.findall(ui["html"]))
+        drift = len(DRIFT_BADGE.findall(ui.text))
         rust_agents = sum(node.engine == "rust" for node in c.nodes.values())
         self.record("1.ui-drift-badges-equal-rust-agents", drift == rust_agents)
-        ui["html"] = AGENT_LABEL.sub("agent <build></span>", DRIFT_BADGE.sub("", ui["html"]))
+        ui.text = AGENT_LABEL.sub("agent <build></span>", DRIFT_BADGE.sub("", ui.text))
         self.record("1.ui-nodes", ui)
 
     def define_profiles(self):
@@ -638,11 +714,12 @@ class Run:
             buffered = c.call("POST", f"/v1/llama/{name}/v1/chat/completions", chat)
             must(buffered["status"] == 200, f"buffered chat via CP: {buffered}")
             self.record(f"3.chat-{name}", buffered)
-            status, _, headers, data = c.raw("POST", f"/v1/llama/{name}/v1/chat/completions",
-                                             dict(chat, stream=True))
-            must(status == 200 and data.endswith(b"data: [DONE]\n\n"), f"SSE via CP: {status} {data!r}")
-            self.record(f"3.sse-{name}", {"status": status, "content-type": headers.get("content-type"),
-                                          "data": data.decode()})
+            # The SSE frames as the client parses them: exact text, not
+            # normalized (the fake engine's frames hold no run-specific value).
+            sse = c.call("POST", f"/v1/llama/{name}/v1/chat/completions", dict(chat, stream=True),
+                         norm=lambda v: v)
+            must(sse.status == 200 and sse.body.endswith(b"data: [DONE]\n\n"), f"SSE via CP: {sse!r}")
+            self.record(f"3.sse-{name}", sse)
         for name in self.profiles:
             status, body = agp.request(self.ports[name], "GET", "/health")
             must(status == 200, f"direct {name}: {status}")
@@ -717,10 +794,12 @@ class Run:
     def logs_and_stop(self):
         c = self.c
         node, sid = self.ids["chatx"]
-        log = c.call("GET", f"/services/log/{node}/{sid}")
-        if isinstance(log["body"], str):
-            log["body"] = sorted(set(log["body"].splitlines()))
-        self.record("6.log", log)
+        # The log tail as the dashboard shows it: status, Content-Type and
+        # the set of normalized lines (the PID resolves by context to the
+        # chatx label, so a PID equal to a port number cannot flip it; CI run
+        # 51197571470). Line order and repeats between the engine's own
+        # writes are incidental.
+        self.record("6.log", c.call("GET", f"/services/log/{node}/{sid}", norm=log_lines(c)))
         reply = c.call("POST", "/services/stop", {"id": sid, "node_id": node, "grace_s": 2})
         must(reply["status"] in (200, 204), f"stop: {reply}")
         self.record("6.stop", reply)
@@ -771,20 +850,21 @@ class Run:
         home = self.ids["chat"][0]
         other = "node-b" if home == "node-a" else "node-a"
         must(home == "node-a", f"auto-spawn placed chat on {home}")
-        self.record("8.layout", cpp.scrub(c.call("GET", "/api/layout")))
+        self.record("8.layout", c.call("GET", "/api/layout", norm=c.scrubbed))
         desired = [{"profile": "chat", "node_id": home, "gpus": [1]},
                    {"profile": "image", "node_id": "node-b", "gpus": [0]},
                    {"profile": "chatx", "node_id": other, "gpus": [1]}]
-        plan = c.call("POST", "/api/layout/plan", {"desired": desired})
-        must(plan["status"] == 200 and plan["body"].get("ok"), f"plan: {plan}")
-        self.record("8.plan", cpp.scrub(plan))
+        plan = c.call("POST", "/api/layout/plan", {"desired": desired}, norm=c.scrubbed)
+        must(plan["status"] == 200 and plan["body"].get("ok"), f"plan: {plan!r}")
+        self.record("8.plan", plan)
+        # Normalized (not scrubbed) first: the raw run id is needed below.
         apply = c.call("POST", "/api/layout/apply", {"desired": desired, "confirm": True, "wait_s": 1,
                                                      "health_timeout_s": 30}, timeout=150)
-        must(apply["status"] in (200, 202), f"apply: {apply}")
+        must(apply["status"] in (200, 202), f"apply: {apply!r}")
         run_id = apply["body"].get("run_id") if isinstance(apply["body"], dict) else None
-        must(run_id, f"apply run id: {apply}")
-        apply["body"] = {k: v for k, v in apply["body"].items() if k in ("run_id", "status", "note", "ok")}
-        self.record("8.apply", cpp.scrub(apply))
+        must(run_id, f"apply run id: {apply!r}")
+        apply["body"] = cpp.scrub({k: v for k, v in apply["body"].items() if k in ("run_id", "status", "note", "ok")})
+        self.record("8.apply", apply)
         last = []
 
         def finished():
@@ -950,18 +1030,34 @@ def run_cell(label, **kw):
         return Run(c).scenario(**kw)
 
 
+def step_differences(baseline, other):
+    """{step label: reason} for every step of `other` not semantically equal
+    to the baseline's. sem.assert_parity walks the recorded trees: Reply
+    leaves go through sem.assert_semantically_equal (default options: PIDs,
+    ports and timestamps left unlabelled by Cell.norm only need the right
+    type; error-message text is not compared), every other leaf must have
+    the same type and be == (strict_types: True vs 1 fails as in JSON)."""
+    base = dict(baseline)
+    failures = {}
+    for key, value in other:
+        try:
+            sem.assert_parity(base[key], value, path=str(key), strict_types=True)
+        except AssertionError as exc:
+            failures[key] = str(exc)
+    return failures
+
+
 def compare(test, baseline, other, label):
     base = dict(baseline)
-    mine = dict(other)
     test.assertEqual([k for k, _ in other], [k for k, _ in baseline], f"{label}: step labels")
-    failures = []
+    failures = step_differences(baseline, other)
     for key, value in other:
-        if value != base[key]:
-            failures.append(key)
-            print(json.dumps({"cell": label, "step": key, "baseline": base[key], "cell_value": value},
-                             sort_keys=True), flush=True)
-    test.assertEqual(failures, [], f"{label}: steps differing from {BASELINE}")
-    return mine
+        if key in failures:
+            print(json.dumps({"cell": label, "step": key, "difference": failures[key].split("\nexpected ")[0],
+                              "baseline": base[key], "cell_value": value}, sort_keys=True, default=describe),
+                  flush=True)
+    test.assertEqual(list(failures), [], f"{label}: steps differing from {BASELINE}")
+    return dict(other)
 
 
 class Matrix(unittest.TestCase):
@@ -1001,6 +1097,13 @@ class Matrix(unittest.TestCase):
         self.check("cp-rust/agents-mixed")
 
 
+def bare_cell():
+    c = Cell.__new__(Cell)  # no oracles, no processes
+    c.root = Path("/tmp/witchgrid-interop-selftest")
+    c.names, c.ids, c.pids, c.fps = {}, {}, {}, {}
+    return c
+
+
 class NormalizerSelfTest(unittest.TestCase):
     """Cell.norm_text / Cell.norm without processes: a raw PID that equals
     an allocated port number must still normalize as the PID in PID
@@ -1008,10 +1111,7 @@ class NormalizerSelfTest(unittest.TestCase):
     6.log: "fake engine pid <port:wl-image> starting")."""
 
     def cell(self):
-        c = Cell.__new__(Cell)  # no oracles, no processes
-        c.root = Path("/tmp/witchgrid-interop-selftest")
-        c.names, c.ids, c.pids, c.fps = {}, {}, {}, {}
-        return c
+        return bare_cell()
 
     def test_pid_equal_to_a_port_resolves_by_context(self):
         c = self.cell()
@@ -1036,6 +1136,91 @@ class NormalizerSelfTest(unittest.TestCase):
         self.assertEqual(c.norm({"pid": 41234, "port": 41234, "line": "pid 41234 bound :41234"}),
                          {"pid": "<pid:chatx#1>", "port": "<port:wl-image>",
                           "line": "pid <pid:chatx#1> bound :<port:wl-image>"})
+
+
+class FleetCompareSelfTest(unittest.TestCase):
+    """compare / step_differences without processes: a cell must PASS
+    against the baseline when only incidental bytes differ (header order and
+    case, Date/Server/Connection, Content-Length of a longer PID, JSON key
+    order, raw PIDs/ports/IDs, error text, log line order) and FAIL on every
+    client-visible difference (a node field, a status code, a GPU set, an
+    alive flag or its type, a missing field, which process a PID is, the
+    auth outcome and challenge, a Content-Type)."""
+
+    def side(self, *, pid, port, sid, incidental=False, **change):
+        c = bare_cell()
+        c.names[port] = "wl-chatx"
+        c.label_service(sid, "chatx#1", pid=pid)
+        node = {"node_id": "node-a", "state": "active", "auto_restart": True,
+                "gpus": [{"index": 1, "total_mb": 12288, "services_mb": 1024}]}
+        node.update(change.get("node", {}))
+        spawn = {"id": sid, "profile": "chatx", "node_id": "node-a", "pid": change.get("reply_pid", pid), "port": port,
+                 "gpus": [1], "state": "running", "alive": True}
+        spawn.update(change.get("spawn", {}))
+        for key in change.get("drop", ()):
+            del spawn[key]
+        if incidental:
+            spawn = dict(reversed(list(spawn.items())))
+        body = json.dumps(spawn, separators=(",", ":") if incidental else (", ", ": ")).encode()
+        headers = [("Content-Type", "application/json"), ("Content-Length", str(len(body))),
+                   ("Connection", "close"), ("Date", "Tue, 22 Dec 2026 10:00:00 GMT")]
+        if incidental:
+            headers = [("server", "witchgrid-rust-cp"), ("date", "Tue, 22 Dec 2026 10:00:07 GMT"),
+                       ("content-length", str(len(body))), ("content-type", "Application/JSON"),
+                       ("connection", "keep-alive")]
+        lines = [f"fake engine pid {change.get('log_pid', pid)} starting", f"listening on 127.0.0.1:{port}"]
+        if incidental:
+            lines = lines[::-1] + lines[1:]  # another order, one line twice
+        log = ("\n".join(lines) + "\n").encode()
+        status, challenge = change.get("auth", (401, [("WWW-Authenticate", 'Bearer realm="witchgrid"')]))
+        denied = b'{"error":"missing or invalid bearer token"}' if incidental else b'{"error":"unauthorized"}'
+        return [
+            ("1.nodes", [c.norm(node)]),
+            ("3.spawn-chatx", Reply("POST /services", change.get("status", 201), headers, body, norm=c.norm)),
+            ("6.log", Reply("GET /services/log/node-a/<id:chatx#1>", 200,
+                            [("Content-Type", change.get("log_type", "text/plain; charset=utf-8"))], log,
+                            norm=log_lines(c))),
+            ("auth", Reply("GET /nodes", status, [("Content-Type", "application/json")] + challenge, denied,
+                           norm=c.norm)),
+        ]
+
+    def baseline(self):
+        return self.side(pid=4242, port=41234, sid="svc-0123456789abcdef")
+
+    def test_incidental_differences_pass(self):
+        # The other side's PID equals its own port number (the CI 51197571470
+        # 6.log flake) and has another digit count (another Content-Length).
+        other = self.side(pid=51234, port=51234, sid="svc-fedcba9876543210", incidental=True)
+        self.assertEqual(step_differences(self.baseline(), other), {})
+        compare(self, self.baseline(), other, "selftest")
+
+    def test_client_visible_differences_fail(self):
+        same = dict(pid=51234, port=51234, sid="svc-fedcba9876543210", incidental=True)
+        cases = {
+            "node state": ({"node": {"state": "stale"}}, "1.nodes", r"'active' != 'stale'"),
+            "node GPU usage": ({"node": {"gpus": [{"index": 1, "total_mb": 12288, "services_mb": 0}]}},
+                               "1.nodes", r"1024 != 0"),
+            "auto_restart type": ({"node": {"auto_restart": 1}}, "1.nodes", r"type bool != int"),
+            "spawn status": ({"status": 200}, "3.spawn-chatx", r"status 201 != 200"),
+            "gpu assignment": ({"spawn": {"gpus": [0]}}, "3.spawn-chatx", r"gpus.0: 1 != 0"),
+            "alive flag": ({"spawn": {"alive": False}}, "3.spawn-chatx", r"alive: True != False"),
+            "alive type": ({"spawn": {"alive": 1}}, "3.spawn-chatx", r"alive: type bool != int"),
+            "missing field": ({"drop": ("state",)}, "3.spawn-chatx", r"state: missing"),
+            "pid of another process": ({"reply_pid": 999}, "3.spawn-chatx", r"'<pid:chatx#1>' .* '<pid>'"),
+            "log of another process": ({"log_pid": 999}, "6.log", r"body text"),
+            "log content type": ({"log_type": "text/html"}, "6.log", r"headers: expected-only"),
+            "auth outcome": ({"auth": (200, [])}, "auth", r"status 401 != 200"),
+            "auth challenge": ({"auth": (401, [])}, "auth", r"www-authenticate"),
+        }
+        for label, (change, step, pattern) in cases.items():
+            with self.subTest(case=label):
+                failures = step_differences(self.baseline(), self.side(**same, **change))
+                self.assertEqual(list(failures), [step])
+                self.assertRegex(failures[step], pattern)
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            with self.assertRaisesRegex(AssertionError, r"steps differing"):
+                compare(self, self.baseline(), self.side(**same, status=200), "selftest")
+        self.assertIn('"step": "3.spawn-chatx"', report.getvalue())
 
 
 # ── model distribution between real agents ───────────────────────────────
@@ -1333,11 +1518,26 @@ class V092PeerCp(cpp.Differential):
     """A v0.9.2-shaped agent (fake, loopback) against both CPs: register and
     heartbeats in the v0.9.2 shape, a downgrade from a v0.9.7 heartbeat, the
     reads that consume them, the layout's missing /vram, and the requests
-    each CP sends that agent (explicit spawn with a model, stop)."""
+    each CP sends that agent (explicit spawn with a model, stop). Compared
+    step by step with `compare` (CP answers as Replies; the requests the
+    fake agent received as parsed JSON, from cp_parity.Fake.log)."""
+
+    def run_both(self, scenario):
+        transcripts = {}
+        for engine in cpp.ENGINES:
+            with cpp.lab(engine) as instance:
+                transcripts[engine] = list(enumerate(scenario(instance, {})))
+        compare(self, transcripts["hemlock"], transcripts["rust"], "v0.9.2 peer vs CPs")
 
     def test_v092_register_heartbeat_and_agent_calls(self):
         def scenario(l, _):
             bearer = {"Authorization": f"Bearer {SECRET}"}
+
+            def call(method, path, body=None, headers=None):
+                status, reason, response_headers, data = cpp.request(l.port, method, path, body, headers)
+                return Reply(f"{method} {path}", status, response_headers, data, reason=reason,
+                             norm=lambda v: cpp.scrub(l.normalize(v)))
+            l.call = call  # this lab only
             l.start(WITCHGRID_SHARED_SECRET=SECRET, WITCHGRID_STALE_NODE_SECONDS="60")
             agent = l.fake("v092")
             work_port = agp.available_port()
@@ -1415,42 +1615,46 @@ def v092_cp_requests(engine):
         out = []
 
         def send(method, path, body=None):
+            """The raw answer; record() normalizes it once labels are known."""
             if body is not None:
                 body = dict(body, _auth_token=SECRET)
-            status, _, _, data = cpp.request(node.port, method, path, body,
-                                             bearer if body is not None else {"Authorization": bearer["Authorization"]})
-            try:
-                parsed = json.loads(data) if data else None
-            except ValueError:
-                parsed = data.decode("utf-8", "replace")
-            return status, parsed
+            status, reason, headers, data = cpp.request(
+                node.port, method, path, body,
+                bearer if body is not None else {"Authorization": bearer["Authorization"]})
+            return f"{method} {path}", status, headers, data, reason
 
-        def record(label, status, body, keys=None):
-            if keys is not None and isinstance(body, dict):
-                body = {k: body.get(k, "<absent>") for k in keys}
-            out.append((label, c.norm({"status": status, "body": body})))
+        def parsed(raw):
+            return json.loads(raw[3]) if raw[3] else None
 
-        record("port_check", *send("POST", "/port_check", {"port": port}))
+        def record(label, raw, view=None):
+            request, status, headers, data, reason = raw
+            reply = Reply(request, status, headers, data, reason=reason, norm=c.norm)
+            if view is not None:
+                reply["body"] = view(reply["body"])
+            out.append((label, reply))
+
+        def keys(*names):
+            return lambda body: {k: body.get(k, "<absent>") for k in names} if isinstance(body, dict) else body
+
+        record("port_check", send("POST", "/port_check", {"port": port}))
         profile = {"binary": "llama-server", "intent": {"context": 2048, "gpu_layers": 99}, "model_alias": "tiny",
                    "default_port": port, "context": 2048, "kv_type": "f16", "__name": "chat92", "__version": 1}
         model = str(node.root / "models/tiny.gguf")
-        status, svc = send("POST", "/services", {"profile_name": "chat92", "profile": profile, "model": model,
-                                                  "port": port, "gpus": [0], "tensor_split": None})
-        must(status == 201, f"{engine}: v0.9.2-shaped spawn {status} {svc}")
+        spawn = send("POST", "/services", {"profile_name": "chat92", "profile": profile, "model": model,
+                                           "port": port, "gpus": [0], "tensor_split": None})
+        svc = parsed(spawn)
+        must(spawn[1] == 201, f"{engine}: v0.9.2-shaped spawn {spawn[1]} {svc}")
         c.label_service(svc["id"], "chat92#1", svc.get("pid"))
-        record("spawn", status, svc, ("id", "profile", "model_path", "port", "gpus", "state", "alive", "pid"))
+        record("spawn", spawn, keys("id", "profile", "model_path", "port", "gpus", "state", "alive", "pid"))
         wait(lambda: port_open(port) == 200, "v0.9.2-spawned workload serves")
-        status, listing = send("GET", "/services")
-        record("list", status, [{k: e.get(k, "<absent>") for k in ("id", "profile", "model_path", "port", "gpus",
-                                                                    "state", "alive", "pid", "profile_version")}
-                                for e in listing])
-        record("settings-put", *send("PUT", "/settings", {"auto_restart": False}))
-        status, settings = send("GET", "/settings")
-        record("settings-get", status, settings, ("auto_restart",))
-        record("capabilities-kinds", 200, sorted(send("GET", "/capabilities")[1]))
-        record("stop", *send("POST", "/services/stop", {"id": svc["id"]}))
+        one = keys("id", "profile", "model_path", "port", "gpus", "state", "alive", "pid", "profile_version")
+        record("list", send("GET", "/services"), lambda listing: [one(e) for e in listing])
+        record("settings-put", send("PUT", "/settings", {"auto_restart": False}))
+        record("settings-get", send("GET", "/settings"), keys("auto_restart"))
+        out.append(("capabilities-kinds", sorted(parsed(send("GET", "/capabilities")))))
+        record("stop", send("POST", "/services/stop", {"id": svc["id"]}))
         wait(lambda: port_open(port) is None, "stopped")
-        record("stop-again", *send("POST", "/services/stop", {"id": svc["id"]}))
+        record("stop-again", send("POST", "/services/stop", {"id": svc["id"]}))
         launches = [c.norm_text(json.dumps(r["argv"])) for r in node.launches().values()]
         out.append(("argv", launches))
         return out
@@ -1461,12 +1665,7 @@ class V092PeerAgent(unittest.TestCase):
     maxDiff = None
 
     def test_v092_cp_request_shapes(self):
-        hemlock = v092_cp_requests("hemlock")
-        rust = v092_cp_requests("rust")
-        for (label, h), (_, r) in zip(hemlock, rust):
-            if h != r:
-                print(json.dumps({"step": label, "hemlock": h, "rust": r}, sort_keys=True), flush=True)
-        self.assertEqual(rust, hemlock)
+        compare(self, v092_cp_requests("hemlock"), v092_cp_requests("rust"), "v0.9.2 CP vs agents")
 
 
 if __name__ == "__main__":
