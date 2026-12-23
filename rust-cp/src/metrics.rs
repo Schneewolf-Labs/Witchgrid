@@ -21,6 +21,16 @@
 //! subtracted), when `gpus` cannot be iterated, or when the stored report
 //! is not an object. Here such a GPU entry, that node's `gpus` member or
 //! its hardware series are skipped; every other series is emitted.
+//!
+//! Fixed release defect (C63): the release prints whatever the agent
+//! reported as the sample value (`"8"`, `true`, `"hot"`, `[1,2]`), which
+//! is not valid Prometheus text and fails the whole scrape for most
+//! parsers. Here a sample whose value is not a finite JSON number is
+//! omitted; its series' other samples and every other series are emitted.
+//!
+//! Fixed release defect (C64): an unparsable stored hardware report (bad
+//! JSON in `nodes.hardware_json`) is a 500 in the release. Here that node is
+//! exported without hardware series.
 
 use std::sync::Arc;
 
@@ -47,7 +57,8 @@ pub struct NodeRow {
 }
 
 /// `nodes_for_dashboard`: every node, `registered_at desc`, with the age of
-/// its last heartbeat in whole seconds. Unparsable hardware is a 500.
+/// its last heartbeat in whole seconds. Unparsable hardware reads as no
+/// report (C64).
 pub fn dashboard_nodes(db: &rusqlite::Connection) -> HResult<Vec<NodeRow>> {
     let mut statement = db.prepare(
         "select node_id, hardware_json, auto_restart, \
@@ -60,7 +71,10 @@ pub fn dashboard_nodes(db: &rusqlite::Connection) -> HResult<Vec<NodeRow>> {
     let mut out = Vec::with_capacity(rows.len());
     for (node_id, hardware, auto_restart, age) in rows {
         let text = crate::settings::sql_value(hardware).concat_text();
-        let hardware = hemlock_stored(&hjson::parse_str(&text).map_err(Internal)?)?;
+        let hardware = hjson::parse_str(&text)
+            .map_err(Internal)
+            .and_then(|parsed| hemlock_stored(&parsed))
+            .unwrap_or(HValue::Null);
         let auto_restart = match auto_restart {
             Sql::Null => None,
             Sql::Integer(i) => Some(i == 1),
@@ -135,6 +149,21 @@ fn gpu_memory(g: &Item) -> Result<(&HValue, &HValue, &HValue, HValue), String> {
     Ok((index, free, total, subtract(total, free)?))
 }
 
+/// The sample text of a value, or none when it is not a finite JSON
+/// number (C63): the release prints strings, bools, arrays and objects.
+/// The printed text must read back as a finite number too: the release's
+/// 15-digit float form rounds a value near `f64::MAX` past it, which a
+/// Prometheus parser rejects as out of range.
+fn sample(value: &HValue) -> Option<String> {
+    if !crate::dashboard::is_finite_number(value) {
+        return None;
+    }
+    let text = value.concat_text();
+    text.parse::<f64>()
+        .is_ok_and(f64::is_finite)
+        .then_some(text)
+}
+
 /// `"" + n.age_seconds < STALE_NODE_SECONDS`.
 fn is_up(age: &HValue, stale_seconds: i64) -> Result<bool, String> {
     match age {
@@ -199,8 +228,8 @@ pub fn render(nodes: &[NodeRow], stale_seconds: i64) -> Result<String, String> {
                 "witchgrid_node_cpu_temp_celsius",
             ),
         ] {
-            if let Some(v) = field(key)? {
-                out.push_str(&format!("{name}{nl} {}\n", v.concat_text()));
+            if let Some(v) = field(key)?.and_then(sample) {
+                out.push_str(&format!("{name}{nl} {v}\n"));
             }
         }
         let gpus = field("gpus")?.cloned().unwrap_or(HValue::Arr(Vec::new()));
@@ -210,29 +239,24 @@ pub fn render(nodes: &[NodeRow], stale_seconds: i64) -> Result<String, String> {
             };
             let index = label_value(&index.concat_text());
             let gl = format!("{{node=\"{node}\",gpu=\"{index}\"}}");
-            gpu_free.push_str(&format!(
-                "witchgrid_gpu_free_mb{gl} {}\n",
-                free.concat_text()
-            ));
-            gpu_total.push_str(&format!(
-                "witchgrid_gpu_total_mb{gl} {}\n",
-                total.concat_text()
-            ));
-            gpu_used.push_str(&format!(
-                "witchgrid_gpu_used_mb{gl} {}\n",
-                used.concat_text()
-            ));
-            if let Some(p) = g.opt("power_draw_w")? {
-                gpu_power.push_str(&format!(
-                    "witchgrid_gpu_power_watts{gl} {}\n",
-                    p.concat_text()
-                ));
-            }
-            if let Some(t) = g.opt("temp_c")? {
-                gpu_temp.push_str(&format!(
-                    "witchgrid_gpu_temp_celsius{gl} {}\n",
-                    t.concat_text()
-                ));
+            for (value, out, name) in [
+                (Some(free), &mut gpu_free, "witchgrid_gpu_free_mb"),
+                (Some(total), &mut gpu_total, "witchgrid_gpu_total_mb"),
+                (Some(&used), &mut gpu_used, "witchgrid_gpu_used_mb"),
+                (
+                    g.opt("power_draw_w")?,
+                    &mut gpu_power,
+                    "witchgrid_gpu_power_watts",
+                ),
+                (
+                    g.opt("temp_c")?,
+                    &mut gpu_temp,
+                    "witchgrid_gpu_temp_celsius",
+                ),
+            ] {
+                if let Some(v) = value.and_then(sample) {
+                    out.push_str(&format!("{name}{gl} {v}\n"));
+                }
             }
         }
     }
@@ -382,19 +406,21 @@ mod tests {
             "witchgrid_node_auto_restart{node=\"old\"} 0",
             "witchgrid_node_ram_free_mb{node=\"n1\"} 1",
             "witchgrid_node_ram_total_mb{node=\"n1\"} 1.5",
-            "witchgrid_node_cpu_cores{node=\"n1\"} 8",
             "witchgrid_node_cpu_temp_celsius{node=\"n1\"} 1e+20",
             "witchgrid_gpu_used_mb{node=\"n1\",gpu=\"0\"} 250.0",
             "witchgrid_gpu_free_mb{node=\"n1\",gpu=\"x\"} 10",
             "witchgrid_gpu_used_mb{node=\"n1\",gpu=\"x\"} 10",
             "witchgrid_gpu_used_mb{node=\"n1\",gpu=\"1\"} -9007199254740990",
             "witchgrid_gpu_power_watts{node=\"n1\",gpu=\"0\"} 0.1",
-            "witchgrid_gpu_temp_celsius{node=\"n1\",gpu=\"0\"} true",
-            "witchgrid_gpu_temp_celsius{node=\"n1\",gpu=\"1\"} hot",
         ] {
             assert!(lines.contains(&expected), "{expected} missing from\n{text}");
         }
         assert_eq!(text.matches("witchgrid_gpu_power_watts{").count(), 1);
+        // C63: the release prints these as `8`, `true` and `hot`; a value
+        // that is not a finite number is omitted.
+        assert!(!text.contains("witchgrid_node_cpu_cores{"), "{text}");
+        assert!(!text.contains("witchgrid_gpu_temp_celsius{"), "{text}");
+        assert_exposition(&text);
         assert!(!text.contains("witchgrid_node_ram_free_mb{node=\"old\"}"));
     }
 
@@ -407,8 +433,10 @@ mod tests {
             0,
         );
         let text = render(&[objects], 90).unwrap();
-        assert!(text.contains("witchgrid_node_cpu_cores{node=\"n\"} [1,2]\n"));
-        assert!(text.contains("witchgrid_node_ram_total_mb{node=\"n\"} {\"x\":1}\n"));
+        // C63: the release prints `[1,2]` and `{"x":1}` as sample values.
+        assert!(!text.contains("witchgrid_node_cpu_cores{"), "{text}");
+        assert!(!text.contains("witchgrid_node_ram_total_mb{"), "{text}");
+        assert_exposition(&text);
         assert!(!text.contains("witchgrid_node_auto_restart{"));
         let gpus_object = node(
             "n",
@@ -495,6 +523,109 @@ mod tests {
                 assert!(value.is_some_and(|v| !v.is_empty()), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn non_numeric_and_non_finite_samples_are_omitted() {
+        // C63: each bad sample is omitted on its own; the node's and GPU's
+        // other samples and the other nodes' series are emitted.
+        let bad = node(
+            "bad",
+            r#"{"ram_free_mb":"1024","ram_total_mb":true,"cpu_cores":null,"cpu_temp_c":[50],
+                "gpus":[{"index":0,"free_mb":1,"total_mb":3,"power_draw_w":"120W","temp_c":{"c":1}},
+                        {"index":1,"free_mb":2,"total_mb":4,"power_draw_w":75.5,"temp_c":false}]}"#,
+            Some(true),
+            0,
+        );
+        let good = node(
+            "good",
+            r#"{"ram_free_mb":7,"ram_total_mb":8,"cpu_cores":2,"cpu_temp_c":40.5,
+                "gpus":[{"index":0,"free_mb":1,"total_mb":3,"power_draw_w":10,"temp_c":30}]}"#,
+            None,
+            0,
+        );
+        let text = render(&[bad, good], 90).unwrap();
+        let lines = series(&text);
+        assert_eq!(
+            lines,
+            [
+                "witchgrid_build_info{version=\"0.9.7\"} 1",
+                "witchgrid_up 1",
+                "witchgrid_nodes_total 2",
+                "witchgrid_node_up{node=\"bad\"} 1",
+                "witchgrid_node_up{node=\"good\"} 1",
+                "witchgrid_node_last_seen_seconds{node=\"bad\"} 0",
+                "witchgrid_node_last_seen_seconds{node=\"good\"} 0",
+                "witchgrid_node_auto_restart{node=\"bad\"} 1",
+                "witchgrid_node_cpu_cores{node=\"good\"} 2",
+                "witchgrid_node_ram_free_mb{node=\"good\"} 7",
+                "witchgrid_node_ram_total_mb{node=\"good\"} 8",
+                "witchgrid_gpu_free_mb{node=\"bad\",gpu=\"0\"} 1",
+                "witchgrid_gpu_free_mb{node=\"bad\",gpu=\"1\"} 2",
+                "witchgrid_gpu_free_mb{node=\"good\",gpu=\"0\"} 1",
+                "witchgrid_gpu_total_mb{node=\"bad\",gpu=\"0\"} 3",
+                "witchgrid_gpu_total_mb{node=\"bad\",gpu=\"1\"} 4",
+                "witchgrid_gpu_total_mb{node=\"good\",gpu=\"0\"} 3",
+                "witchgrid_gpu_used_mb{node=\"bad\",gpu=\"0\"} 2",
+                "witchgrid_gpu_used_mb{node=\"bad\",gpu=\"1\"} 2",
+                "witchgrid_gpu_used_mb{node=\"good\",gpu=\"0\"} 2",
+                "witchgrid_gpu_power_watts{node=\"bad\",gpu=\"1\"} 75.5",
+                "witchgrid_gpu_power_watts{node=\"good\",gpu=\"0\"} 10",
+                "witchgrid_gpu_temp_celsius{node=\"good\",gpu=\"0\"} 30",
+                "witchgrid_node_cpu_temp_celsius{node=\"good\"} 40.5",
+            ]
+        );
+        assert_exposition(&text);
+        // Non-finite floats (an overflowed report, or a subtraction that
+        // overflows) are never printed as `inf`/`NaN`.
+        let mut huge = node("huge", r#"{"gpus":[{"index":0}]}"#, None, 0);
+        huge.hardware = HValue::Obj(vec![
+            ("ram_free_mb".into(), HValue::Float(f64::INFINITY)),
+            ("cpu_temp_c".into(), HValue::Float(f64::NAN)),
+            (
+                "gpus".into(),
+                HValue::Arr(vec![HValue::Obj(vec![
+                    ("index".into(), HValue::Int(0)),
+                    ("free_mb".into(), HValue::Float(-f64::MAX)),
+                    ("total_mb".into(), HValue::Float(f64::MAX)),
+                    ("temp_c".into(), HValue::Float(f64::NEG_INFINITY)),
+                ])]),
+            ),
+        ]);
+        let text = render(&[huge], 90).unwrap();
+        for line in series(&text) {
+            let value = line.rsplit_once(' ').unwrap().1;
+            assert!(value.parse::<f64>().unwrap().is_finite(), "{line}");
+        }
+        assert!(!text.contains("witchgrid_gpu_used_mb{"), "{text}");
+        assert!(!text.contains("witchgrid_gpu_total_mb{"), "{text}");
+        assert!(!text.contains("witchgrid_gpu_free_mb{"), "{text}");
+        assert!(!text.contains("witchgrid_node_ram_free_mb{"), "{text}");
+        assert_exposition(&text);
+    }
+
+    #[test]
+    fn unparsable_stored_hardware_reads_as_no_report() {
+        // C64: the release answers 500 for the whole scrape.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table nodes (node_id text, hardware_json text, auto_restart integer, \
+             last_seen_at text, registered_at text);
+             insert into nodes values ('bad', 'not json', 1, datetime('now'), '2000-01-02');
+             insert into nodes values ('null', null, null, datetime('now'), '2000-01-01');
+             insert into nodes values ('good', '{\"ram_free_mb\":5}', 0, datetime('now'), '2000-01-03');",
+        )
+        .unwrap();
+        let rows = dashboard_nodes(&db).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].hardware, HValue::Null);
+        assert_eq!(rows[2].hardware, HValue::Null);
+        let text = render(&rows, 90).unwrap();
+        assert!(text.contains("witchgrid_node_ram_free_mb{node=\"good\"} 5\n"));
+        assert!(text.contains("witchgrid_node_up{node=\"bad\"} 1\n"));
+        assert!(text.contains("witchgrid_node_auto_restart{node=\"bad\"} 1\n"));
+        assert!(text.contains("witchgrid_node_up{node=\"null\"} 1\n"));
+        assert_exposition(&text);
     }
 
     #[test]

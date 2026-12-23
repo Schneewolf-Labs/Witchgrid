@@ -477,14 +477,15 @@ def lab(engine):
 
 
 def mark_fixed(extra, steps, defect, *, release=500, contains=(), lacks=(), release_lacks=(),
-               content_type="text/html; charset=utf-8"):
+               release_contains=(), content_type="text/html; charset=utf-8"):
     """Mark the last step of `steps` as one where the Rust CP fixes the
     release defect `defect` (a rust-agent/DEVIATIONS.md id): see
     Differential.run_fixed. `release` is the status the release must still
     answer there (500 also requires its `{"error":"internal"}` body)."""
     extra.setdefault("fixed", {})[len(steps) - 1] = {
         "defect": defect, "release": release, "contains": list(contains), "lacks": list(lacks),
-        "release_lacks": list(release_lacks), "content_type": content_type}
+        "release_lacks": list(release_lacks), "release_contains": list(release_contains),
+        "content_type": content_type}
 
 
 class Differential(unittest.TestCase):
@@ -515,7 +516,8 @@ class Differential(unittest.TestCase):
         release defect (rust-cp/PARITY.md "Fixed release defects"; the C47
         pattern): `scenario` marks each such step with `mark_fixed`. At a
         marked step the release must still show its defect (a 500
-        `{"error":"internal"}`, or a 200 missing `release_lacks`; a mark
+        `{"error":"internal"}`, or a 200 missing `release_lacks` and showing
+        `release_contains`; a mark
         whose `release` is another status, e.g. C61's 502, requires exactly
         that status) and Rust must answer 200 with the listed content; every
         other step must be equal between the engines (assert_steps). Returns
@@ -538,7 +540,7 @@ class Differential(unittest.TestCase):
         self.assertEqual(fixed, extras["hemlock"].get("fixed"))
         for index, mark in fixed.items():
             release, ours = hemlock[index], rust[index]
-            label = f"{name} step {index} ({mark['defect']}, {ours['request']})"
+            label = f"{name} step {index} ({mark['defect']}, {ours.get('request')})"
             # The release oracle keeps its defect.
             if mark["release"] == 500:
                 self.assertEqual(release["status"], 500, label)
@@ -547,6 +549,8 @@ class Differential(unittest.TestCase):
                 self.assertEqual(release["status"], mark["release"], label)
             for text in mark["release_lacks"]:
                 self.assertNotIn(text, release["body"], label)
+            for text in mark["release_contains"]:
+                self.assertIn(text, release["body"], label)
             # Rust: the view is served, with the expected content.
             self.assertEqual(ours["status"], 200, label)
             if mark["content_type"] is not None:
@@ -4435,14 +4439,23 @@ def age_buckets(text):
 
 
 CONTENT_TYPE_METRICS = "text/plain; version=0.0.4; charset=utf-8"
+# The release's samples for the reported `cpu_cores: "8"` and `temp_c`
+# `true`/`"hot"` in Metrics: not numbers, so Rust omits them (C63).
+NON_NUMERIC = ('witchgrid_node_cpu_cores{node="gpu"} 8',
+               'witchgrid_gpu_temp_celsius{node="gpu",gpu="0"} true',
+               'witchgrid_gpu_temp_celsius{node="gpu",gpu="2"} hot')
 
 
 class Metrics(Differential):
     def test_exposition_numbers_staleness_and_label_injection(self):
-        """Fixed release defect at two steps (C60, rust-cp/PARITY.md "Fixed
-        release defects"): a GPU entry without `free_mb`, or one whose
-        `free_mb` cannot be subtracted, makes the release's whole scrape
-        500; Rust skips that entry and emits every other series."""
+        """Fixed release defects (rust-cp/PARITY.md "Fixed release
+        defects"): a GPU entry without `free_mb`, or one whose `free_mb`
+        cannot be subtracted, makes the release's whole scrape 500; Rust
+        skips that entry and emits every other series (C60). The release
+        prints non-numeric reported values (`"8"`, `true`, `"hot"`) as
+        sample values; Rust omits those samples (C63). An unparsable stored
+        report makes the release's scrape 500; Rust exports that node
+        without hardware series (C64)."""
         hardware = {"ram_free_mb": 1.0, "ram_total_mb": 1.5, "cpu_cores": "8", "cpu_temp_c": 1e20,
                     "gpus": [{"index": 0, "free_mb": 0.5, "total_mb": 250.5, "power_draw_w": 0.1, "temp_c": True},
                              {"index": "x", "free_mb": 10.0, "total_mb": 20, "power_draw_w": None},
@@ -4475,6 +4488,13 @@ class Metrics(Differential):
                 text = unescape_labels(text)
             steps.append({"status": status, "content-type": response_headers.get("content-type"),
                           "body": age_buckets(text)})
+            # The release prints the reported strings and bool as samples.
+            mark_fixed(extra, steps, "C63", release=200, content_type=None,
+                       release_contains=[f"\n{line}\n" for line in NON_NUMERIC],
+                       lacks=[f"\n{line}\n" for line in NON_NUMERIC],
+                       contains=['witchgrid_node_ram_total_mb{node="gpu"} 1.5\n',
+                                 'witchgrid_gpu_used_mb{node="gpu",gpu="0"} 250.0\n',
+                                 'witchgrid_gpu_power_watts{node="gpu",gpu="0"} 0.1\n'])
             steps += [l.call("GET", "/metrics?x=1"), l.call("POST", "/metrics")]
             # A GPU entry the release cannot subtract (or without free_mb)
             # fails its whole scrape; Rust skips that entry (C60).
@@ -4486,8 +4506,13 @@ class Metrics(Differential):
                 mark_fixed(extra, steps, "C60", content_type=CONTENT_TYPE_METRICS, lacks=[gone], contains=[
                     'witchgrid_node_up{node="old"} 0\n', 'witchgrid_gpu_used_mb{node="gpu",gpu="0"} 250.0\n',
                     'witchgrid_gpu_free_mb{node="cpu",gpu="7"} 1\n'])
+            # An unparsable stored report fails the release's scrape; Rust
+            # exports that node without hardware series (C64).
             l.execute("update nodes set hardware_json = 'not json' where node_id = 'old'")
             steps.append(l.call("GET", "/metrics"))
+            mark_fixed(extra, steps, "C64", content_type=CONTENT_TYPE_METRICS, lacks=[gone], contains=[
+                'witchgrid_node_up{node="old"} 0\n', 'witchgrid_gpu_used_mb{node="gpu",gpu="0"} 250.0\n',
+                'witchgrid_gpu_free_mb{node="cpu",gpu="7"} 1\n'])
             l.execute("delete from nodes where node_id = 'old'")
             # Read tier: a bearer only when reads are protected.
             l.stop()
@@ -4500,10 +4525,21 @@ class Metrics(Differential):
             return steps
 
         transcripts, extras = self.run_fixed(scenario)
-        # Rust's fixed scrapes are the full scrape (equal to the release's)
-        # without the skipped entry's series: every other series is emitted.
-        full = [line for line in transcripts["hemlock"][6]["body"].splitlines() if '{node="old",gpu=' not in line]
+        # Rust's full scrape is the release's without the non-numeric
+        # samples (C63), and nothing else differs.
+        release_full = transcripts["hemlock"][6]["body"].splitlines()
+        numeric = [line for line in release_full if line not in NON_NUMERIC]
+        self.assertEqual(len(numeric), len(release_full) - len(NON_NUMERIC))
+        self.assertEqual(transcripts["rust"][6]["body"].splitlines(), numeric)
+        # Rust's other fixed scrapes are that scrape without the skipped
+        # entry's (C60) or the unparsable report's (C64) series: every
+        # other series is emitted.
+        full = [line for line in numeric if '{node="old",gpu=' not in line]
+        self.assertEqual(sorted(m["defect"] for m in extras["rust"]["fixed"].values()),
+                         ["C60", "C60", "C63", "C64"])
         for index in extras["rust"]["fixed"]:
+            if index == 6:
+                continue
             body = transcripts["rust"][index]["body"]
             self.assertEqual(age_buckets(unescape_labels(body)).splitlines(), full, index)
         hemlock, rust = extras["hemlock"]["raw"], extras["rust"]["raw"]
@@ -4515,7 +4551,12 @@ class Metrics(Differential):
         self.assertIn('witchgrid_node_up{node="q\\"x"} 1\n', rust)
         self.assertIn('witchgrid_node_up{node="inj\\nwitchgrid_up 0"} 1\n', rust)
         self.assertNotIn("\nwitchgrid_up 0", rust)
-        # Same second-boundary normalization as the per-step body above.
+        # Same second-boundary normalization as the per-step body above,
+        # with the release's non-numeric samples (C63) taken out.
+        for line in NON_NUMERIC:
+            self.assertIn(f"\n{line}\n", hemlock)
+            self.assertNotIn(line, rust)
+            hemlock = hemlock.replace(f"\n{line}\n", "\n")
         self.assertEqual(age_buckets(hemlock.replace('"q"x"', "").replace("inj\nwitchgrid_up 0", "")),
                          age_buckets(rust.replace('"q\\"x"', "").replace("inj\\nwitchgrid_up 0", "")))
 
@@ -5836,6 +5877,56 @@ class UiFragments(Differential):
                 steps.append(html_step(l, "/ui/stats"))
                 l.execute("delete from nodes where node_id = ?", (node,))
             steps.append(agent_logs(l, agent))
+            return steps
+        self.run_fixed(scenario)
+
+    def test_stats_and_nodes_survive_bad_gpu_numbers_and_unparsable_hardware(self):
+        """Fixed release defects (rust-cp/PARITY.md "Fixed release
+        defects"): a stored GPU entry without usable `free_mb`/`total_mb`
+        (missing, null or not a number), or a `gpus` that cannot be
+        iterated, makes the release's `/ui/stats` 500; Rust counts the GPU
+        and leaves it out of the VRAM sums (C62). An unparsable stored
+        hardware report makes the release's `/ui/nodes` and `/ui/stats` 500;
+        Rust draws that node without hardware data (C64). Every other step
+        must match the release."""
+        def tile(label, value):
+            return f'<p class="stat-label">{label}</p><p class="stat-value">{value}</p>'
+        vram = tile("VRAM free", '1000 MB<span class="unit">33%</span>')
+
+        def scenario(l, extra):
+            l.start()
+            steps = []
+            for node, hardware in (
+                    ("good", {"ram_free_mb": 7,
+                              "gpus": [{"index": 0, "name": "RTX", "total_mb": 3000, "free_mb": 1000}]}),
+                    ("odd", {"gpus": [{"index": 0, "name": "B", "total_mb": 10, "free_mb": 5}]})):
+                steps.append(l.call("POST", "/register", register_body(node, None, hardware=hardware)))
+            order_registrations(l, "good", "odd")
+            # Well-formed: both GPUs summed, equal between the engines.
+            steps.append(html_step(l, "/ui/stats"))
+            for hardware, gpus in (
+                    ('{"gpus":[{"index":0,"total_mb":10}]}', 2),
+                    ('{"gpus":[{"index":0,"free_mb":10}]}', 2),
+                    ('{"gpus":[{"index":0,"free_mb":null,"total_mb":null}]}', 2),
+                    ('{"gpus":[{"index":0,"free_mb":true,"total_mb":10}]}', 2),
+                    ('{"gpus":[{"index":0,"free_mb":"5","total_mb":"10"}]}', 2),
+                    ('{"gpus":[{"index":0,"free_mb":[1],"total_mb":10}]}', 2),
+                    ('{"gpus":[{"index":0,"total_mb":10},{"index":1,"free_mb":{},"total_mb":5}]}', 3),
+                    ('{"gpus":7}', 1)):
+                l.execute("update nodes set hardware_json = ? where node_id = 'odd'", (hardware,))
+                steps.append(html_step(l, "/ui/stats"))
+                mark_fixed(extra, steps, "C62", contains=[tile("GPUs", gpus), vram,
+                                                          tile("nodes live", '0<span class="unit">/ 2</span>')])
+            l.execute("update nodes set hardware_json = 'not json' where node_id = 'odd'")
+            steps.append(html_step(l, "/ui/nodes"))
+            mark_fixed(extra, steps, "C64", lacks=["unreadable report", "GPU 0 <span class=\"meta\">B</span>"],
+                       contains=['data-detail-key="node-odd"', "odd-host", 'data-detail-key="node-good"',
+                                 'GPU 0 <span class="meta">RTX</span>'])
+            steps.append(html_step(l, "/ui/stats"))
+            mark_fixed(extra, steps, "C64", contains=[tile("GPUs", 1), vram])
+            # Back to a parsable report: equal again.
+            l.execute("update nodes set hardware_json = '{}' where node_id = 'odd'")
+            steps += [html_step(l, "/ui/nodes"), html_step(l, "/ui/stats")]
             return steps
         self.run_fixed(scenario)
 

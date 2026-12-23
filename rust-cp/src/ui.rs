@@ -5,7 +5,8 @@
 //! Every fragment is `200 text/html; charset=utf-8`; a throw anywhere is
 //! the dispatcher's `500 {"error":"internal"}`, as in the release, except
 //! where one malformed agent or profile value made the release fail a
-//! fleet-wide view (fixed release defects C55-C59, rust-agent/DEVIATIONS.md):
+//! fleet-wide view (fixed release defects C55-C59, C62 and C64,
+//! rust-agent/DEVIATIONS.md):
 //! those entries are skipped or drawn with placeholders.
 //!
 //! Reused, not forked: the `/services` collection with its stale cache
@@ -123,7 +124,9 @@ pub fn nodes_for_dashboard(db: &Connection) -> HResult<Vec<DashNode>> {
             node_id,
             hostname,
             role,
-            hardware: parse_stored(&hardware).map_err(e)?,
+            // C64: an unparsable stored report is drawn as no report (the
+            // release throws and answers 500 for the whole fleet view).
+            hardware: parse_stored(&hardware).unwrap_or(HValue::Null),
             age_seconds: age,
             state: if state == HValue::Null {
                 HValue::Str("active".into())
@@ -634,7 +637,8 @@ fn running_in(body: &str) -> i64 {
     running
 }
 
-/// `compute_stats()`.
+/// `compute_stats()`. A GPU entry without usable VRAM numbers is counted
+/// but left out of the VRAM sums (C62).
 async fn compute_stats(app: &Arc<App>) -> HResult<Stats> {
     let mut stats = Stats::default();
     {
@@ -644,16 +648,23 @@ async fn compute_stats(app: &Arc<App>) -> HResult<Stats> {
         let nodes = nodes_for_dashboard(&db)?;
         stats.nodes = nodes.len() as i64;
         for n in &nodes {
-            let empty = HValue::Arr(Vec::new());
-            let gpus = d::opt(&n.hardware, "gpus").map_err(e)?.unwrap_or(&empty);
-            stats.total_gpus += d::len(gpus).map_err(e)?;
-            for g in hrt::for_in(gpus).map_err(e)? {
-                let g = d::value(&g).map_err(e)?;
-                stats.vram_free_mb =
-                    d::add_i64(stats.vram_free_mb, d::get(g, "free_mb").map_err(e)?).map_err(e)?;
-                stats.vram_total_mb =
-                    d::add_i64(stats.vram_total_mb, d::get(g, "total_mb").map_err(e)?)
-                        .map_err(e)?;
+            // C62: every GPU object is counted; its VRAM is summed only when
+            // both `free_mb` and `total_mb` are finite numbers (the release
+            // throws on a missing or non-numeric one, and on a `gpus` that
+            // cannot be iterated, and answers 500).
+            for g in hw_list(&n.hardware, "gpus") {
+                let Item::Value(g @ HValue::Obj(_)) = &g else {
+                    continue;
+                };
+                stats.total_gpus += 1;
+                let (Some(free), Some(total)) = (
+                    g.get("free_mb").filter(|v| d::is_finite_number(v)),
+                    g.get("total_mb").filter(|v| d::is_finite_number(v)),
+                ) else {
+                    continue;
+                };
+                stats.vram_free_mb = d::add_i64(stats.vram_free_mb, free).map_err(e)?;
+                stats.vram_total_mb = d::add_i64(stats.vram_total_mb, total).map_err(e)?;
             }
         }
         let catalog = crate::models::catalog_grouped(&db)?;

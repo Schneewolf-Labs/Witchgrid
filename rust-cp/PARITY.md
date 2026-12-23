@@ -32,7 +32,7 @@ Bar: feature parity with v0.9.7, better where v0.9.7 is defective. Intentional d
 | `/models/distribute` (peer pulls) | Ported | `Distribute.test_sources_validation_and_agent_replies`, `fleet_interop.py` `ModelDistribute` |
 | Hugging Face search, files, card, discover, `pull_hf` | Ported | `HfDiscovery.test_search_files_card_and_discover`, `HfDiscovery.test_card_image_authority_tricks`, `PullHf.test_validation_aliases_and_agent_replies` (fake curl; real HF: B5) |
 | Settings and `/api/config` | Ported | `Settings.test_seed_list_update_config_and_restart` |
-| `/metrics` | Ported | `Metrics.test_exposition_numbers_staleness_and_label_injection`, `metrics_skip_malformed_gpu_entries_for_their_node_only` |
+| `/metrics` | Ported | `Metrics.test_exposition_numbers_staleness_and_label_injection`, `metrics_skip_malformed_gpu_entries_for_their_node_only`, `metrics_omit_non_numeric_samples` (C63), `metrics::tests::non_numeric_and_non_finite_samples_are_omitted` (C63), `metrics::tests::unparsable_stored_hardware_reads_as_no_report` (C64) |
 | `/api/state`, `/events` | Ported | `State.test_snapshot_shapes_unreachable_slow_and_stale_agents`, `Events.test_preamble_changes_keepalive_and_client_disconnect` |
 | Bench | Ported | `Bench.test_validation_lifecycle_error_paths_and_cleanup`, `Bench.test_slow_completion_headers`, `Bench.test_stale_running_rows_are_reaped_at_startup` |
 | DB backup loop | Ported | `Backup.test_interval_naming_stamps_and_pruning`, `BackupEdges.test_unsafe_dir_mkdir_failure_and_unparsable_settings`, `the_shared_connection_stays_usable_while_a_backup_runs` |
@@ -40,13 +40,13 @@ Bar: feature parity with v0.9.7, better where v0.9.7 is defective. Intentional d
 | Graceful shutdown (bounded drain, WAL checkpoint) | Ported | `cp_integration::shutdown_ends_open_event_streams_and_checkpoints_the_wal`, `shutdown_drain_is_bounded_by_the_drain_timeout` |
 | MCP server (`POST`/`GET /mcp`, all tools) | Ported | `Mcp.test_framing_errors_and_tool_argument_shapes`, `McpSdkClient` (Python SDK only; other clients: B7) |
 | Dashboard pages and assets | Ported | `dashboard_browser.py` `DashboardBrowser`, `FirefoxPages`, `PackagedBinary` |
-| `/ui/*` fragments | Ported | `UiFragments.test_hostile_agent_strings`, `UiFragments.test_fragment_edge_values_and_release_errors` |
+| `/ui/*` fragments | Ported | `UiFragments.test_hostile_agent_strings`, `UiFragments.test_fragment_edge_values_and_release_errors`, `UiFragments.test_stats_and_nodes_survive_bad_gpu_numbers_and_unparsable_hardware` (C62, C64), `ui_stats_survive_gpus_without_usable_vram_numbers` (C62), `metrics_ui_nodes_and_stats_survive_unparsable_stored_hardware` (C64) |
 | Dashboard actions, polls, `/events` reconnect | Ported | `dashboard_browser.py` `ActionErrors`, `ProtectedReads`, `EventsReconnect` |
 | CLI (`witchgrid-inspect`, shipped with the agent) | Ported | `../rust-agent/tests/inspect_parity.py` `ByteFixtureParity`, `CommandLineParity` |
 | Fleet interop (CP × agent, six cells) | Ported | `fleet_interop.py` `Matrix`, `AuthBoot` |
 | v0.9.2 peers | Partial | `fleet_interop.py` `V092PeerCp`, `V092PeerAgent` (synthetic; real binaries: B6) |
 | Real llama-server workload (CPU) | Ported | `real_workload.py` `RealWorkload`, `Adoption`, `MixedFleet` |
-| Fixing reproduced v0.9.7 defects | Partial | C47 and C55-C61 fixed (`LlamaProxy.test_concurrent_cold_start_spawns_once`, `UiFragments.test_fragment_edge_values_and_release_errors`); 47 still reproduced (issues #19-#70, list at 03e3352) |
+| Fixing reproduced v0.9.7 defects | Partial | C47 and C55-C64 fixed (`LlamaProxy.test_concurrent_cold_start_spawns_once`, `UiFragments.test_fragment_edge_values_and_release_errors`, `UiFragments.test_stats_and_nodes_survive_bad_gpu_numbers_and_unparsable_hardware`); 47 still reproduced (issues #19-#70, list at 03e3352) |
 | Reports its real version | Missing | none (`/healthz` and MCP `serverInfo` still say `0.9.7`; issue #72) |
 | Linux x86-64 package, reproducible build, glibc floor, unit | Ported | `scripts/check-reproducible.sh`, `scripts/check-glibc-floor.sh`, `scripts/verify-units.sh` |
 | CP install under a real systemd | Missing | none (runbook in `README.md` not run on hardware: B4) |

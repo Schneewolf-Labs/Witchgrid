@@ -48,6 +48,8 @@ Where the Rust agent and CP behave differently from v0.9.7 on purpose. The bar (
 | C51 | Shutdown ends `/events` at once, drains in-flight requests for up to 10 s, then checkpoints the WAL. | Clean, bounded restarts. | Restarts take up to 10 s. |
 | C53 | DB backup runs on its own read-only connection. | Requests aren't stalled during a backup. | None. |
 | C55-C60 | A malformed agent or profile value no longer turns `/ui/profiles`, `/ui/nodes`, `/ui/services`, `/ui/transfers` or `/metrics` into a fleet-wide 500. | One bad node can't blank the dashboard. | Placeholders (`—`) where data is missing. |
+| C62, C64 | A GPU entry without finite `free_mb`/`total_mb` no longer turns `/ui/stats` into a 500 (counted, left out of the VRAM sums). A node whose stored `hardware_json` is not JSON no longer turns `/metrics`, `/ui/nodes` or `/ui/stats` into a 500 (drawn and exported without hardware data). | One bad report can't blank the stats bar or the scrape. | Lower VRAM totals or a node card without hardware rows instead of a 500. |
+| C63 | `/metrics` omits a sample whose value is not a finite number; v0.9.7 prints it as text (`8`, `true`, `hot`). | The exposition stays valid, so the whole scrape isn't rejected. | Missing series for that field instead of a failed scrape. |
 | C61 | `/v1/llama` and bench wait up to 600 s for headers and stream gaps (v0.9.7: 20 s and 60 s). | Long non-streaming generations can be proxied. | Long requests succeed instead of 502. |
 
 Old "rust-cp difference N" numbers in code comments map as follows: 1 → C24; 2 → C25; 3 → C26; 4, 9, 11-14, 18, 20, 28 → C27; 5, 10, 21, 24, 26, 27, 32 → C41; 6 → C28; 7 → C29; 8 → C30; 15, 23 → C31; 16 → C32; 17 → C43; 19 → C33; 22 → C34; 25 → C35; 29-31 → C36; 33 → C44; 34 → C45; 35 → C46.

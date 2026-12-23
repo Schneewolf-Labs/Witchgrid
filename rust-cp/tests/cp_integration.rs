@@ -4606,3 +4606,246 @@ async fn ui_fragments_escape_numeric_slots_and_render_layout_missing_transfers_c
         }
     }
 }
+
+/// The `/ui/stats` tile values `(GPUs, VRAM free + percent)`.
+fn stats_gpus_and_vram(body: &str) -> (String, String) {
+    let gpus = body
+        .split("<p class=\"stat-label\">GPUs</p><p class=\"stat-value\">")
+        .nth(1)
+        .and_then(|rest| rest.split("</p>").next())
+        .unwrap_or_default()
+        .to_owned();
+    let vram = body
+        .split("<p class=\"stat-label\">VRAM free</p><p class=\"stat-value\">")
+        .nth(1)
+        .and_then(|rest| rest.split("</p>").next())
+        .unwrap_or_default()
+        .to_owned();
+    (gpus, vram)
+}
+
+#[tokio::test]
+async fn ui_stats_survive_gpus_without_usable_vram_numbers() {
+    // C62: v0.9.7 answers 500 when one stored GPU entry lacks `free_mb` or
+    // `total_mb` (or has them null or non-numeric), or `gpus` cannot be
+    // iterated. Rust counts the GPU and leaves it out of the VRAM sums.
+    let cp = start_cp(AuthConfig::default()).await;
+    for (node, hardware) in [
+        (
+            "good",
+            json!({"gpus": [{"index": 0, "name": "RTX", "total_mb": 3000, "free_mb": 1000}]}),
+        ),
+        ("odd", json!({})),
+    ] {
+        let r = post(
+            cp.port,
+            "/register",
+            &json!({"node_id": node, "hostname": node, "hardware": hardware}),
+        )
+        .await;
+        assert_eq!(r.status, 200);
+    }
+    let r = get(cp.port, "/ui/stats").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let well_formed = stats_gpus_and_vram(&r.body);
+    assert_eq!(
+        well_formed,
+        ("1".into(), "1000 MB<span class=\"unit\">33%</span>".into())
+    );
+    for (hardware, gpus) in [
+        (r#"{"gpus":[{"index":0,"total_mb":10}]}"#, "2"),
+        (r#"{"gpus":[{"index":0,"free_mb":10}]}"#, "2"),
+        (r#"{"gpus":[{"index":0}]}"#, "2"),
+        (
+            r#"{"gpus":[{"index":0,"free_mb":null,"total_mb":null}]}"#,
+            "2",
+        ),
+        (
+            r#"{"gpus":[{"index":0,"free_mb":"5","total_mb":"10"}]}"#,
+            "2",
+        ),
+        (
+            r#"{"gpus":[{"index":0,"free_mb":true,"total_mb":[10]}]}"#,
+            "2",
+        ),
+        (
+            r#"{"gpus":[{"index":0,"total_mb":10},{"index":1,"free_mb":{},"total_mb":5},null,7,"x"]}"#,
+            "3",
+        ),
+        (r#"{"gpus":7}"#, "1"),
+        (r#"{"gpus":null}"#, "1"),
+        (r#"[1,2]"#, "1"),
+    ] {
+        exec(
+            &cp,
+            &format!(
+                "update nodes set hardware_json = '{}' where node_id = 'odd'",
+                hardware.replace('\'', "''")
+            ),
+        );
+        let r = get(cp.port, "/ui/stats").await;
+        assert_eq!(r.status, 200, "{hardware}: {}", r.body);
+        assert_eq!(
+            r.headers.get("content-type").map(String::as_str),
+            Some("text/html; charset=utf-8")
+        );
+        let (shown_gpus, vram) = stats_gpus_and_vram(&r.body);
+        assert_eq!(shown_gpus, gpus, "{hardware}: {}", r.body);
+        // The other node's VRAM is still summed; the unusable GPU adds none.
+        assert_eq!(vram, well_formed.1, "{hardware}: {}", r.body);
+        assert!(
+            r.body
+                .contains("<p class=\"stat-value\">0<span class=\"unit\">/ 2</span></p>"),
+            "{hardware}: {}",
+            r.body
+        );
+    }
+    // A usable GPU next to an unusable one on the same node is summed.
+    exec(
+        &cp,
+        r#"update nodes set hardware_json =
+             '{"gpus":[{"index":0,"free_mb":1000,"total_mb":1000},{"index":1,"total_mb":5000}]}'
+             where node_id = 'odd'"#,
+    );
+    let r = get(cp.port, "/ui/stats").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        stats_gpus_and_vram(&r.body),
+        ("3".into(), "1.9 GB<span class=\"unit\">50%</span>".into())
+    );
+}
+
+#[tokio::test]
+async fn metrics_omit_non_numeric_samples() {
+    // C63: v0.9.7 prints whatever the agent reported (`"8"`, `true`,
+    // `null`-adjacent garbage, arrays) as the sample value, which is not
+    // valid Prometheus text. Rust omits each such sample on its own.
+    let cp = start_cp(AuthConfig::default()).await;
+    for node in ["good", "junk"] {
+        let r = post(
+            cp.port,
+            "/register",
+            &json!({"node_id": node, "hostname": node}),
+        )
+        .await;
+        assert_eq!(r.status, 200);
+    }
+    exec(
+        &cp,
+        r#"update nodes set registered_at = '2000-01-01 00:00:02',
+             hardware_json = '{"ram_free_mb":5,"ram_total_mb":8,"cpu_cores":4,"cpu_temp_c":41.5,
+               "gpus":[{"index":0,"free_mb":1,"total_mb":3,"power_draw_w":20,"temp_c":40}]}'
+             where node_id = 'good';
+           update nodes set registered_at = '2000-01-01 00:00:01',
+             hardware_json = '{"ram_free_mb":"5","ram_total_mb":true,"cpu_cores":"8","cpu_temp_c":[1],
+               "gpus":[{"index":0,"free_mb":1,"total_mb":3,"power_draw_w":"20W","temp_c":"hot"},
+                       {"index":1,"free_mb":2,"total_mb":4,"power_draw_w":{"w":1},"temp_c":50}]}'
+             where node_id = 'junk';"#,
+    );
+    let r = get(cp.port, "/metrics").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.headers.get("content-type").map(String::as_str),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let series: Vec<&str> = r.body.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(
+        series,
+        [
+            "witchgrid_build_info{version=\"0.9.7\"} 1",
+            "witchgrid_up 1",
+            "witchgrid_nodes_total 2",
+            "witchgrid_node_up{node=\"good\"} 1",
+            "witchgrid_node_up{node=\"junk\"} 1",
+            "witchgrid_node_last_seen_seconds{node=\"good\"} 0",
+            "witchgrid_node_last_seen_seconds{node=\"junk\"} 0",
+            "witchgrid_node_cpu_cores{node=\"good\"} 4",
+            "witchgrid_node_ram_free_mb{node=\"good\"} 5",
+            "witchgrid_node_ram_total_mb{node=\"good\"} 8",
+            "witchgrid_gpu_free_mb{node=\"good\",gpu=\"0\"} 1",
+            "witchgrid_gpu_free_mb{node=\"junk\",gpu=\"0\"} 1",
+            "witchgrid_gpu_free_mb{node=\"junk\",gpu=\"1\"} 2",
+            "witchgrid_gpu_total_mb{node=\"good\",gpu=\"0\"} 3",
+            "witchgrid_gpu_total_mb{node=\"junk\",gpu=\"0\"} 3",
+            "witchgrid_gpu_total_mb{node=\"junk\",gpu=\"1\"} 4",
+            "witchgrid_gpu_used_mb{node=\"good\",gpu=\"0\"} 2",
+            "witchgrid_gpu_used_mb{node=\"junk\",gpu=\"0\"} 2",
+            "witchgrid_gpu_used_mb{node=\"junk\",gpu=\"1\"} 2",
+            "witchgrid_gpu_power_watts{node=\"good\",gpu=\"0\"} 20",
+            "witchgrid_gpu_temp_celsius{node=\"good\",gpu=\"0\"} 40",
+            "witchgrid_gpu_temp_celsius{node=\"junk\",gpu=\"1\"} 50",
+            "witchgrid_node_cpu_temp_celsius{node=\"good\"} 41.5",
+        ]
+    );
+    // Every sample value is a finite number; 15 HELP/TYPE pairs remain.
+    for line in &series {
+        let value = line.rsplit_once(' ').unwrap().1;
+        assert!(value.parse::<f64>().is_ok_and(f64::is_finite), "{line}");
+    }
+    assert_eq!(r.body.matches("# TYPE ").count(), 15);
+    assert_eq!(r.body.matches("# HELP ").count(), 15);
+}
+
+#[tokio::test]
+async fn metrics_ui_nodes_and_stats_survive_unparsable_stored_hardware() {
+    // C64: v0.9.7 answers 500 for /metrics, /ui/nodes and /ui/stats when
+    // one node's stored hardware is not JSON. Rust shows and exports that
+    // node without hardware data.
+    let cp = start_cp(AuthConfig::default()).await;
+    for (node, hardware) in [
+        (
+            "good",
+            json!({"ram_free_mb": 7,
+                   "gpus": [{"index": 0, "name": "RTX", "total_mb": 3000, "free_mb": 1000}]}),
+        ),
+        ("bad", json!({"ram_free_mb": 9})),
+    ] {
+        let r = post(
+            cp.port,
+            "/register",
+            &json!({"node_id": node, "hostname": format!("{node}-host"), "hardware": hardware}),
+        )
+        .await;
+        assert_eq!(r.status, 200);
+    }
+    for stored in ["not json", "{\"gpus\":[", ""] {
+        exec(
+            &cp,
+            &format!("update nodes set hardware_json = '{stored}' where node_id = 'bad'"),
+        );
+        let r = get(cp.port, "/metrics").await;
+        assert_eq!(r.status, 200, "{stored}: {}", r.body);
+        assert!(r.body.contains("witchgrid_nodes_total 2\n"), "{}", r.body);
+        assert!(r.body.contains("witchgrid_node_up{node=\"bad\"} 1\n"));
+        assert!(!r.body.contains("witchgrid_node_ram_free_mb{node=\"bad\"}"));
+        assert!(!r.body.contains("{node=\"bad\",gpu="));
+        assert!(
+            r.body
+                .contains("witchgrid_node_ram_free_mb{node=\"good\"} 7\n")
+        );
+        assert!(
+            r.body
+                .contains("witchgrid_gpu_free_mb{node=\"good\",gpu=\"0\"} 1000\n")
+        );
+
+        let r = get(cp.port, "/ui/nodes").await;
+        assert_eq!(r.status, 200, "{stored}: {}", r.body);
+        assert!(
+            r.body.contains("data-detail-key=\"node-bad\""),
+            "{}",
+            r.body
+        );
+        assert!(r.body.contains("bad-host"));
+        assert!(r.body.contains("data-detail-key=\"node-good\""));
+        assert!(r.body.contains("GPU 0 <span class=\"meta\">RTX</span>"));
+        // Drawn as a node without a report, not as an unreadable one.
+        assert!(!r.body.contains("unreadable report"), "{}", r.body);
+
+        let r = get(cp.port, "/ui/stats").await;
+        assert_eq!(r.status, 200, "{stored}: {}", r.body);
+        assert_eq!(
+            stats_gpus_and_vram(&r.body),
+            ("1".into(), "1000 MB<span class=\"unit\">33%</span>".into())
+        );
+    }
+}

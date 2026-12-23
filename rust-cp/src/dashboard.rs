@@ -488,6 +488,16 @@ pub fn render_stats(s: &Stats) -> String {
     )
 }
 
+/// A JSON number that is finite (not a string, bool, null or overflowed
+/// float).
+pub fn is_finite_number(v: &HValue) -> bool {
+    match v {
+        HValue::Int(_) => true,
+        HValue::Float(f) => f.is_finite(),
+        _ => false,
+    }
+}
+
 /// `total = total + v` into an `i64`-typed variable.
 pub fn add_i64(total: i64, v: &HValue) -> R<i64> {
     match v {
