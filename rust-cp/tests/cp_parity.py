@@ -4484,9 +4484,17 @@ NUL_BODIES = [
 # NUL_BODIES entries cut to invalid JSON at the NUL (C72: 500 → 400).
 NUL_SETTINGS_C72 = (1, 2)
 
+# Arguments that match the tool's inputSchema but make the release's
+# handler throw: the thrown texts are compared.
 MCP_THROWS = [
     ("spawn_service", {"profile": "p-str"}), ("spawn_service", {"profile": "p-null"}),
     ("spawn_service", {"profile": "p-arr"}), ("spawn_service", {"profile": "p-big"}),
+    ("get_layout_run", {"run_id": None}),
+]
+# Arguments that do not match the inputSchema: the release's handler throws
+# (a tool result naming the throw), Rust refuses them with -32602 before the
+# tool runs (C76, #57).
+MCP_SCHEMA_REFUSED = [
     ("spawn_service", {"profile": "chat", "node_id": {"a": 1}, "gpus": [0]}),
     ("spawn_service", {"profile": "chat", "node_id": [1], "gpus": [0]}),
     ("spawn_service", {"profile": {"a": 1}}), ("spawn_service", {"profile": ["chat"]}),
@@ -4496,7 +4504,6 @@ MCP_THROWS = [
     ("stop_service", {"id": {"a": 1}, "node_id": "gpu1"}), ("stop_service", {"id": "s", "node_id": {"a": 1}}),
     ("stop_service", {"id": "s", "node_id": [1, 2]}),
     ("get_layout_run", {"run_id": {"a": 1}}), ("get_layout_run", {"run_id": [1]}),
-    ("get_layout_run", {"run_id": None}),
     ("plan_layout", {"desired": "x"}),
     ("plan_layout", {"desired": [{"profile": "chat", "node_id": "gpu1", "gpus": "x"}]}),
     ("plan_layout", {"desired": [{"profile": "chat", "node_id": "gpu1", "gpus": [0], "port": "abc"}]}),
@@ -4765,6 +4772,14 @@ class RcDifferences(Differential):
                 step["case"] = [tool, arguments]
                 steps.append(step)
             steps.append(agent_logs(l, a, b, c))
+            # C76, asserted per engine below: after the logs, since the
+            # release's tools may reach agents before they throw.
+            refused = []
+            for index, (tool, arguments) in enumerate(MCP_SCHEMA_REFUSED, start=len(MCP_THROWS)):
+                step = tool_call(l, index, tool, arguments)
+                step["case"] = [tool, arguments]
+                refused.append(step)
+            extra["refused"] = refused
             # Asserted per engine below (C67): the release starts a
             # background apply that re-snapshots the fleet, so last, after
             # the logs, and outside the compared transcript.
@@ -4779,18 +4794,28 @@ class RcDifferences(Differential):
         # Fixed release defect (C67, issue #47; rust-cp/PARITY.md "Fixed
         # release defects"): the release throws on wait_s "soon" (a tool
         # error naming the throw) after it has created and started the run;
-        # Rust refuses it with the route's 400 before any run row exists.
+        # Rust refuses it before any run row exists.
         for engine in ENGINES:
             step, runs = extras[engine]["apply_soon"]
             self.assertEqual(step["status"], 200, (engine, step))
-            self.assertIs(step["body"]["result"]["isError"], True, (engine, step))
         hemlock_step, hemlock_runs = extras["hemlock"]["apply_soon"]
+        self.assertIs(hemlock_step["body"]["result"]["isError"], True, hemlock_step)
         self.assertEqual(hemlock_runs, 1, hemlock_step)
         self.assertIn("tool 'apply_layout' failed: ", json.dumps(tool_block(hemlock_step)["text"]), hemlock_step)
+        # Since C76 (#57) a wait_s that is not an integer is refused by the
+        # tool's inputSchema (-32602) before the route is reached; still no run.
         rust_step, rust_runs = extras["rust"]["apply_soon"]
         self.assertEqual(rust_runs, 0, rust_step)
-        self.assertEqual(tool_block(rust_step)["text"], {"error": "wait_s must be an integer (seconds)"}, rust_step)
-        texts = [tool_block(s)["text"] for s in transcripts["hemlock"] if isinstance(s, Step) and tool_block(s)]
+        self.assertEqual(rust_step["body"]["error"]["code"], -32602, rust_step)
+        self.assertIn("arguments.wait_s must be an integer", rust_step["body"]["error"]["message"], rust_step)
+        # C76: schema-refused arguments (the release throws in the tool).
+        for release, rust in zip(extras["hemlock"]["refused"], extras["rust"]["refused"]):
+            self.assertEqual(release["status"], 200, release)
+            self.assertIs(release["body"]["result"]["isError"], True, release)
+            self.assertEqual((rust["status"], rust["body"]["error"]["code"]), (200, -32602), rust)
+            self.assertNotIn("result", rust["body"], rust)
+        release_steps = transcripts["hemlock"] + extras["hemlock"]["refused"]
+        texts = [tool_block(s)["text"] for s in release_steps if isinstance(s, Step) and tool_block(s)]
         self.assertIn({"error": "tool 'spawn_service' failed: Cannot convert string to i32 via type annotation. "
                                 'Use i32("...") instead.'}, texts)
         self.assertIn({"error": "tool 'stop_service' failed: Cannot convert object to string"}, texts)
@@ -6230,57 +6255,98 @@ class BackupEdges(Differential):
 # ── MCP ───────────────────────────────────────────────────────────────
 
 MCP_FRAMING = [
-    b"", b" ", b"null", b"5", b'"abc"', b"true", b"[]", b'[{"jsonrpc":"2.0","id":1,"method":"ping"}]',
-    b"{}", b'{"id":1}', b'{"id":null}', b'{"id":1,"method":null}', b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+    # Answered the same by both CPs.
+    b"", b" ", b"null", b'{"id":1}', b'{"id":1,"method":null}', b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
     b'{"jsonrpc":"2.0","id":null,"method":"ping"}', b'{"jsonrpc":"2.0","method":"ping"}',
     b'{"method":"nope","params":5}', b'{"jsonrpc":"2.0","method":"notifications/initialized"}',
+    b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}',
+    b'{"jsonrpc":"2.0","method":"notifications/no_such_thing"}',
     b'{"jsonrpc":"2.0","id":"x","method":"initialize"}',
     b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}',
-    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":5}}',
+    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}',
+    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}',
     b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":null}}',
-    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":{"x":[1,"a"]}}}',
-    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":5}',
-    b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":[1]}',
-    b'{"jsonrpc":"2.0","id":2.5,"method":"nope"}', b'{"jsonrpc":"2.0","id":2,"method":5}',
-    b'{"jsonrpc":"2.0","id":2,"method":{"a":1}}', b'{"id":1,"method":true}',
-    b'{"jsonrpc":"2.0","id":[1],"method":"ping"}', b'{"id":1,"method":"ping","id":2}',
-    b'{"id":1e400,"method":"ping"}', b'{"id":1.0,"method":"ping"}', b'{"id":12345678901234,"method":"ping"}',
+    b'{"jsonrpc":"2.0","id":2.5,"method":"nope"}', b'{"id":1,"method":"ping","id":2}',
+    b'{"id":1.0,"method":"ping"}', b'{"id":12345678901234,"method":"ping"}',
     b'{"id":"\\u00e9\\n","method":"ping"}', b'{"id":1,"method":"ping"} x',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}', b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":"x"}',
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":null}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"zzz"}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":5}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":1.5}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":true}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":{"a":1}}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_nodes","arguments":[1,2]}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_layout_run","arguments":null}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_layout_run","arguments":{"run_id":5}}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":{"profile":"x"}}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":{"profile":5}}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":{"profile":{"a":1}}}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":[1]}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":"str"}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apply_layout","arguments":[1]}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apply_layout","arguments":"s"}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apply_layout","arguments":{}}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan_layout","arguments":{}}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan_layout","arguments":[]}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan_layout","arguments":{"x":1e400}}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":{}}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":{"profile":"nope"}}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":{}}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":"x"}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":[1]}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":"x"}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":7}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":5000000000}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":2.5}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan_layout","arguments":"x"}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_layout_run","arguments":[1]}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":{"id":"s","node_id":"ghost"}}}',
 ]
+
+# Fixed release defects (C76, issue #57; rust-agent/DEVIATIONS.md C76): the
+# Rust CP follows JSON-RPC 2.0 / MCP 2025-06-18 where v0.9.7 answers 500,
+# 202 or a result. Each entry: (body, Rust status, Rust JSON-RPC error code,
+# what v0.9.7 still answers): "internal" = 500 {"error":"internal"},
+# "silent" = 202, "result" = a 200 result (a tool result for tools/call),
+# ("error", code) = a 200 JSON-RPC error with that code.
+MCP_FRAMING_C76 = [
+    # Rule 1: non-objects, batches included, are -32600 (never a 500).
+    (b"5", 200, -32600, "internal"), (b'"abc"', 200, -32600, "internal"), (b"true", 200, -32600, "internal"),
+    (b"[]", 200, -32600, "internal"), (b'[{"jsonrpc":"2.0","id":1,"method":"ping"}]', 200, -32600, "internal"),
+    # Rule 2: no method and no id is a 400.
+    (b"{}", 400, -32600, "silent"), (b'{"id":null}', 400, -32600, "silent"),
+    # Bad ids and methods are invalid requests.
+    (b'{"jsonrpc":"2.0","id":[1],"method":"ping"}', 200, -32600, "result"),
+    (b'{"id":1e400,"method":"ping"}', 200, -32600, "internal"),
+    (b'{"jsonrpc":"2.0","id":2,"method":5}', 200, -32600, ("error", -32601)),
+    (b'{"jsonrpc":"2.0","id":2,"method":{"a":1}}', 200, -32600, ("error", -32601)),
+    (b'{"id":1,"method":true}', 200, -32600, ("error", -32601)),
+    # Rule 4: a non-string protocolVersion and non-object params are -32602.
+    (b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":5}}', 200, -32602, "result"),
+    (b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":{"x":[1,"a"]}}}', 200, -32602,
+     "result"),
+    (b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":5}', 200, -32602, "internal"),
+    (b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":[1]}', 200, -32602, "internal"),
+    (b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":"x"}', 200, -32602, "internal"),
+] + [
+    # Rule 5: arguments that do not match the tool's inputSchema are -32602
+    # before the tool runs; v0.9.7 runs the tool (a tool result).
+    (b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"%s","arguments":%s}}' % (name, args),
+     200, -32602, "result")
+    for name, args in [
+        (b"list_nodes", b"[1,2]"), (b"get_layout_run", b'{"run_id":5}'), (b"get_layout_run", b"[1]"),
+        (b"resolve_profile", b'{"profile":5}'), (b"resolve_profile", b'{"profile":{"a":1}}'),
+        (b"resolve_profile", b"[1]"), (b"resolve_profile", b'"str"'),
+        (b"apply_layout", b"[1]"), (b"apply_layout", b'"s"'), (b"apply_layout", b"{}"),
+        (b"plan_layout", b"{}"), (b"plan_layout", b"[]"), (b"plan_layout", b'"x"'),
+        (b"spawn_service", b"{}"), (b"spawn_service", b'"x"'), (b"spawn_service", b"7"),
+        (b"spawn_service", b"5000000000"),
+        (b"stop_service", b"{}"), (b"stop_service", b'"x"'), (b"stop_service", b"[1]"), (b"stop_service", b"2.5"),
+    ]
+]
+
+
+def assert_mcp_c76(test, label, release, rust, rust_status, rust_code, release_kind):
+    """One MCP_FRAMING_C76 case: Rust's JSON-RPC error (status, code, no
+    result, JSON content type) and v0.9.7's own answer, asserted apart."""
+    test.assertEqual(rust["status"], rust_status, label)
+    test.assertEqual(rust["headers"].get("content-type"), "application/json", label)
+    test.assertIsInstance(rust["body"], dict, label)
+    test.assertEqual(rust["body"].get("jsonrpc"), "2.0", label)
+    test.assertNotIn("result", rust["body"], label)
+    test.assertEqual(rust["body"]["error"]["code"], rust_code, label)
+    if release_kind == "internal":
+        test.assertEqual(release["status"], 500, label)
+        test.assertIn(release["body"], ({"error": "internal"}, '{"error":"internal"}'), label)
+    elif release_kind == "silent":
+        test.assertEqual(release["status"], 202, label)
+    elif release_kind == "result":
+        test.assertEqual(release["status"], 200, label)
+        test.assertIsInstance(release["body"].get("result"), dict, label)
+    else:
+        test.assertEqual(release["status"], 200, label)
+        test.assertEqual(release["body"]["error"]["code"], release_kind[1], label)
 
 
 def mcp_step(l, body, headers=None, *, timeout=150):
@@ -6381,16 +6447,31 @@ class Mcp(Differential):
         self.run_both(scenario)
 
     def test_framing_errors_and_tool_argument_shapes(self):
-        def scenario(l, _):
+        def scenario(l, extra):
             l.start()
-            return [mcp_step(l, body) for body in MCP_FRAMING]
-        self.run_both(scenario)
+            steps = [mcp_step(l, body) for body in MCP_FRAMING]
+            extra["c76"] = [mcp_step(l, case[0]) for case in MCP_FRAMING_C76]
+            extra["unsupported"] = mcp_step(l, {"jsonrpc": "2.0", "id": 3, "method": "initialize",
+                                                "params": {"protocolVersion": "1999-01-01"}})
+            # The CP is still up and answering after every refusal.
+            steps.append(mcp_step(l, {"jsonrpc": "2.0", "id": 4, "method": "ping"}))
+            return steps
+        _, extras = self.run_both(scenario)
+        # Fixed release defects (C76, #57): asserted per engine.
+        for (body, rust_status, rust_code, release_kind), release, rust in zip(
+                MCP_FRAMING_C76, extras["hemlock"]["c76"], extras["rust"]["c76"]):
+            assert_mcp_c76(self, body.decode(), release, rust, rust_status, rust_code, release_kind)
+        # An unsupported protocol version: the release echoes it, Rust
+        # answers its latest supported one (MCP version negotiation).
+        release, rust = extras["hemlock"]["unsupported"], extras["rust"]["unsupported"]
+        self.assertEqual(release["body"]["result"]["protocolVersion"], "1999-01-01", release)
+        self.assertEqual((rust["status"], rust["body"]["result"]["protocolVersion"]), (200, "2025-06-18"), rust)
 
     def test_client_replay_every_tool(self):
         """An offline replay of what an MCP client sends: initialize,
         notifications/initialized, tools/list, then tools/call for every
         tool, against the stateful layout fleet."""
-        def scenario(l, _):
+        def scenario(l, extra):
             a, b, work, sick, profiles = layout_fleet(l)
             order_registrations(l, "a", "b")
             steps = [
@@ -6406,7 +6487,11 @@ class Mcp(Differential):
                 tool_call(l, 10, "plan_layout", {"desired": [entry("chat", "a", [1])], "pin": False}),
                 tool_call(l, 11, "plan_layout", {"desired": [entry("chat", "a", [0]),
                                                              entry("img", "a", [0], vram_mb=20000)]}),
-                tool_call(l, 12, "apply_layout", {"desired": [entry("chat", "a", [1])]}),
+            ]
+            # C76: no confirm is refused by the inputSchema on Rust, by the
+            # route (before any agent call) on the release; asserted below.
+            extra["no_confirm"] = tool_call(l, 12, "apply_layout", {"desired": [entry("chat", "a", [1])]})
+            steps += [
                 # No wait_s: the tool adds wait_s 120 (stored in request_json).
                 tool_call(l, 13, "apply_layout", {"desired": [entry("chat", "a", [1]), entry("embed", "b", [0])],
                                                   "confirm": True, "health_timeout_s": 5}),
@@ -6420,7 +6505,10 @@ class Mcp(Differential):
             steps.append(tool_call(l, 17, "spawn_service", {"profile": "img", "node_id": "b", "gpus": [0],
                                                             "model": "/srv/img.gguf",
                                                             "port": work["img"].port}))
-            steps.append(tool_call(l, 18, "spawn_service", {"profile": "sick", "device": "tpu"}))
+            # C76: a device outside the schema's enum is refused before the
+            # tool runs (asserted per engine below; the release's handler
+            # refuses it without calling an agent, so the logs still match).
+            extra["tpu"] = tool_call(l, 18, "spawn_service", {"profile": "sick", "device": "tpu"})
             steps.append(tool_call(l, 19, "spawn_service", {"profile": "embed", "device": "cpu"}))
             spawned = [e["id"] for e in b.listing() if e["profile"] == "img"]
             steps.append(tool_call(l, 20, "stop_service", {"id": spawned[0] if spawned else "none",
@@ -6435,7 +6523,17 @@ class Mcp(Differential):
             steps.append({"runs": run_rows(l)})
             steps.append(agent_logs(l, a.fake, b.fake))
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_both(scenario)
+        release, rust = extras["hemlock"]["no_confirm"], extras["rust"]["no_confirm"]
+        self.assertIs(release["body"]["result"]["isError"], True, release)
+        self.assertIn("send confirm: true", json.dumps(tool_block(release)["text"]), release)
+        self.assertEqual((rust["status"], rust["body"]["error"]["code"]), (200, -32602), rust)
+        self.assertIn("arguments.confirm is required", rust["body"]["error"]["message"], rust)
+        release, rust = extras["hemlock"]["tpu"], extras["rust"]["tpu"]
+        self.assertIsNotNone(tool_block(release), release)
+        self.assertIs(release["body"]["result"]["isError"], True, release)
+        self.assertEqual((rust["status"], rust["body"]["error"]["code"]), (200, -32602), rust)
+        self.assertIn("arguments.device must be one of", rust["body"]["error"]["message"], rust)
 
 
 MCP_CLIENT_ENV = "WITCHGRID_MCP_CLIENT_PYTHON"
@@ -6454,17 +6552,41 @@ SDK_CALLS = [
                                                   "vram_mb": 20000}]}},
     {"tool": "get_layout_run"}, {"tool": "get_layout_run", "args": {"run_id": "nope"}},
     # Unknown tool and bad arguments.
-    {"tool": "no_such_tool", "args": {}},
+    {"tool": "no_such_tool", "args": {}}, {"tool": "list_nodes", "args": {"extra": 1}},
+]
+# Arguments that do not match the tool's inputSchema: Rust refuses them
+# with -32602 before the tool runs (C76, #57), the release runs the tool (a
+# tool result). Their own session, after the compared agent logs (the
+# release's tools may reach agents), asserted per engine.
+SDK_CALLS_C76 = [
     {"tool": "resolve_profile", "args": {}}, {"tool": "resolve_profile", "args": {"profile": 7}},
     {"tool": "plan_layout", "args": {"desired": "x"}}, {"tool": "plan_layout", "args": {}},
-    {"tool": "get_layout_run", "args": {"run_id": ["a"]}}, {"tool": "list_nodes", "args": {"extra": 1}},
+    {"tool": "get_layout_run", "args": {"run_id": ["a"]}},
 ]
 
 
-def sdk_session(l, bearer):
-    """One official-SDK client session against l's CP, run in the venv
-    named by WITCHGRID_MCP_CLIENT_PYTHON; returns the normalized transcript."""
-    plan = json.dumps({"bearer": bearer, "calls": SDK_CALLS})
+def mask_negotiated(test, transcript, engine):
+    """Assert and mask the negotiated protocol version of an authorized SDK
+    transcript (C76): the release echoes whatever the SDK asks for; Rust
+    echoes it only if supported, else answers 2025-06-18. Either way the SDK
+    must send the negotiated version on every later request."""
+    negotiated = transcript["initialize"]["protocolVersion"]
+    if engine == "rust":
+        test.assertIn(negotiated, ("2025-06-18", "2025-03-26", "2024-11-05"))
+    sent = {w["mcp-protocol-version"] for w in transcript["wire"]} - {None}
+    test.assertLessEqual(sent, {negotiated}, transcript["wire"])
+    transcript["initialize"]["protocolVersion"] = "<negotiated>"
+    for w in transcript["wire"]:
+        if w["mcp-protocol-version"] is not None:
+            w["mcp-protocol-version"] = "<negotiated>"
+    return transcript
+
+
+def sdk_session(l, bearer, calls=None):
+    """One official-SDK client session against l's CP (`calls`, default
+    SDK_CALLS), run in the venv named by WITCHGRID_MCP_CLIENT_PYTHON;
+    returns the normalized transcript."""
+    plan = json.dumps({"bearer": bearer, "calls": SDK_CALLS if calls is None else calls})
     environment = {"HOME": str(l.root / "home"), "PATH": "/usr/bin:/bin", "LANG": "C", "TMPDIR": str(l.root)}
     done = subprocess.run([os.environ[MCP_CLIENT_ENV], "-I", str(MCP_CLIENT), f"http://127.0.0.1:{l.port}/mcp"],
                           input=plan, capture_output=True, text=True, env=environment, cwd=l.root / "cwd",
@@ -6505,12 +6627,15 @@ class McpSdkClient(Differential):
             self.assertIsNone(transcript["session_id"])
 
     def test_sdk_session_with_and_without_a_secret(self):
-        def scenario(l, _):
+        def scenario(l, extra):
             a, b, _work, _sick, _profiles = layout_fleet(l)
             order_registrations(l, "a", "b")
-            open_session = sdk_session(l, None)
+            open_session = mask_negotiated(self, sdk_session(l, None), l.engine)
             self.check_wire(open_session)
             steps = [open_session, agent_logs(l, a.fake, b.fake)]
+            refused = sdk_session(l, None, SDK_CALLS_C76)
+            self.check_wire(refused)
+            extra["c76"] = refused["calls"]
             l.stop()
             for fake in l.fakes:
                 fake.close()
@@ -6519,13 +6644,19 @@ class McpSdkClient(Differential):
             order_registrations(l, "a", "b")
             for bearer in (SECRET, None, "wrong"):
                 session = sdk_session(l, bearer)
+                if bearer == SECRET:
+                    session = mask_negotiated(self, session, l.engine)
                 self.check_wire(session, authorized=bearer == SECRET)
                 if bearer != SECRET:
                     self.assertEqual(session["failure"], [{"type": "HTTPStatusError", "status": 401}])
                 steps.append(session)
             steps.append(agent_logs(l, a.fake, b.fake))
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_both(scenario)
+        for call, release, rust in zip(SDK_CALLS_C76, extras["hemlock"]["c76"], extras["rust"]["c76"]):
+            self.assertIn("result", release, (call, release))
+            self.assertEqual(rust.get("error", {}).get("type"), "McpError", (call, rust))
+            self.assertEqual(rust["error"]["code"], -32602, (call, rust))
 
 
 PAGES = ("/", "/catalog", "/transfers", "/profiles", "/bench", "/utilities", "/deploy", "/settings",

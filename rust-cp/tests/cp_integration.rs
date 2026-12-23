@@ -2417,16 +2417,32 @@ async fn layout_apply_refuses_bad_wait_s_and_health_timeout_before_starting() {
         assert_eq!(r.json(), json!({"error": message}), "{extra}");
         assert_eq!(layout_run_count(&cp), 0, "{extra}: a run row was created");
     }
-    // The same refusals through the MCP tool: a tool error, no run.
-    let (is_error, text) = tool(
+    // Through the MCP tool: a non-integer is refused by the tool's
+    // inputSchema (C76, -32602), a schema-valid out-of-range value by the
+    // route (a tool error); no run either way.
+    let (code, text) = tool_refused(
         cp.port,
         &[],
         "apply_layout",
         json!({"desired": desired, "confirm": true, "wait_s": "soon"}),
     )
     .await;
+    assert_eq!(
+        (code, text.as_str()),
+        (
+            -32602,
+            "invalid params: apply_layout: arguments.wait_s must be an integer (got string)"
+        )
+    );
+    let (is_error, text) = tool(
+        cp.port,
+        &[],
+        "apply_layout",
+        json!({"desired": desired, "confirm": true, "health_timeout_s": 3601}),
+    )
+    .await;
     assert_eq!(is_error, json!(true), "{text}");
-    assert_eq!(text, r#"{"error":"wait_s must be an integer (seconds)"}"#);
+    assert_eq!(text, format!(r#"{{"error":"{bound}"}}"#));
     assert_eq!(layout_run_count(&cp), 0);
     assert!(fleet.state.lock().unwrap().spawns.is_empty());
     // The bound itself is accepted, and the run goes ahead.
@@ -4901,6 +4917,26 @@ async fn tool(port: u16, headers: &[(&str, &str)], name: &str, args: Value) -> (
     (result["isError"].clone(), text)
 }
 
+/// A tools/call refused before the tool runs: (JSON-RPC code, message).
+async fn tool_refused(
+    port: u16,
+    headers: &[(&str, &str)],
+    name: &str,
+    args: Value,
+) -> (i64, String) {
+    let body = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                      "params": {"name": name, "arguments": args}});
+    let r = mcp(port, headers, &body.to_string()).await;
+    assert_eq!(r.status, 200, "{name}: {}", r.body);
+    let reply = r.json();
+    assert_eq!(reply["id"], 9, "{}", r.body);
+    assert!(reply.get("result").is_none(), "{}", r.body);
+    (
+        reply["error"]["code"].as_i64().unwrap(),
+        reply["error"]["message"].as_str().unwrap().to_owned(),
+    )
+}
+
 #[tokio::test]
 async fn mcp_framing_auth_and_read_tools_match_their_routes() {
     let cp = start_cp(AuthConfig {
@@ -4956,16 +4992,72 @@ async fn mcp_framing_auth_and_read_tools_match_their_routes() {
             200,
             r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request: not an object"}}"#,
         ),
-        ("[]", 500, r#"{"error":"internal"}"#),
+        // Rules 1-3 of #57 (C76): non-objects and batches are -32600 with
+        // a 200, never a 500.
+        (
+            "[]",
+            200,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request: batches are not supported"}}"#,
+        ),
         (
             r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#,
-            500,
-            r#"{"error":"internal"}"#,
+            200,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request: batches are not supported"}}"#,
+        ),
+        (
+            "5",
+            200,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request: not an object"}}"#,
+        ),
+        (
+            r#""abc""#,
+            200,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request: not an object"}}"#,
         ),
         (
             r#"{"id":1e400,"method":"ping"}"#,
-            500,
-            r#"{"error":"internal"}"#,
+            200,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request: id must be a string, number or null"}}"#,
+        ),
+        (
+            "{",
+            400,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error: invalid JSON"}}"#,
+        ),
+        (
+            "{}",
+            400,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request: no method and no id"}}"#,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":null}"#,
+            400,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request: no method and no id"}}"#,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+            202,
+            "",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","method":"notifications/no_such_thing"}"#,
+            202,
+            "",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":5}}"#,
+            200,
+            r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"invalid params: protocolVersion must be a string (got integer)"}}"#,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"resolve_profile","arguments":{"profile":5}}}"#,
+            200,
+            r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"invalid params: resolve_profile: arguments.profile must be a string (got integer)"}}"#,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"zzz"}}"#,
+            200,
+            r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"unknown tool: zzz"}}"#,
         ),
         (
             r#"{"id":1,"method":"nope"}"#,
@@ -5003,6 +5095,14 @@ async fn mcp_framing_auth_and_read_tools_match_their_routes() {
             r#""}}}"#
         )
     );
+    let r = mcp(
+        cp.port,
+        &bearer,
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["result"]["protocolVersion"], "2025-06-18");
     let r = mcp(
         cp.port,
         &bearer,
@@ -5072,12 +5172,27 @@ async fn mcp_framing_auth_and_read_tools_match_their_routes() {
             .await
             .body
     );
-    let (is_error, text) = tool(cp.port, &bearer, "resolve_profile", json!([1])).await;
-    assert_eq!(is_error, json!(true));
-    assert_eq!(
-        text,
-        r#"{"error":"tool 'resolve_profile' failed: Property access requires object (trying to get 'profile' from type array)"}"#
-    );
+    // Arguments that do not match the inputSchema never reach the tool.
+    for (name, args, message) in [
+        (
+            "resolve_profile",
+            json!([1]),
+            "invalid params: resolve_profile: arguments must be an object (got array)",
+        ),
+        (
+            "apply_layout",
+            json!({}),
+            "invalid params: apply_layout: arguments.desired is required",
+        ),
+        (
+            "apply_layout",
+            json!("s"),
+            "invalid params: apply_layout: arguments must be an object (got string)",
+        ),
+    ] {
+        let (code, text) = tool_refused(cp.port, &bearer, name, args).await;
+        assert_eq!((code, text.as_str()), (-32602, message), "{name}");
+    }
     let (is_error, text) = tool(cp.port, &bearer, "get_layout_run", json!({"run_id": "abc"})).await;
     assert_eq!(
         (is_error, text.as_str()),
@@ -5085,15 +5200,16 @@ async fn mcp_framing_auth_and_read_tools_match_their_routes() {
     );
     let (is_error, text) = tool(cp.port, &bearer, "get_layout_run", json!({})).await;
     assert_eq!((is_error, text.as_str()), (json!(false), "[]"));
-    let (is_error, text) = tool(cp.port, &bearer, "apply_layout", json!({})).await;
+    // Schema-valid arguments still get the route handler's own errors.
+    let (is_error, text) = tool(
+        cp.port,
+        &bearer,
+        "apply_layout",
+        json!({"desired": [], "confirm": false}),
+    )
+    .await;
     assert_eq!(is_error, json!(true));
     assert!(text.contains("send confirm: true"), "{text}");
-    let (is_error, text) = tool(cp.port, &bearer, "apply_layout", json!("s")).await;
-    assert_eq!(is_error, json!(true));
-    assert!(
-        text.contains("trying to get 'wait_s' from type string"),
-        "{text}"
-    );
     // The bearer the CP sends agents is its own, not the client's.
     assert!(
         agent
@@ -5161,10 +5277,22 @@ async fn mcp_tools_spawn_stop_plan_and_apply_through_the_route_handlers() {
     let spawned: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(spawned["node_id"], "a");
     let svc = spawned["id"].as_str().unwrap().to_owned();
-    let (is_error, text) = tool(cp.port, &[], "spawn_service", json!({})).await;
+    let (code, text) = tool_refused(cp.port, &[], "spawn_service", json!({})).await;
+    assert_eq!(
+        (code, text.as_str()),
+        (
+            -32602,
+            "invalid params: spawn_service: arguments.profile is required"
+        )
+    );
+    // A schema-valid profile still gets the route's own refusal.
+    let (is_error, text) = tool(cp.port, &[], "spawn_service", json!({"profile": "nope"})).await;
     assert_eq!(
         (is_error, text.as_str()),
-        (json!(true), r#"{"error":"profile required"}"#)
+        (
+            json!(true),
+            r#"{"error":"unknown profile: nope (PUT /api/profiles/nope to create)"}"#
+        )
     );
     let (is_error, text) = tool(
         cp.port,
@@ -5174,10 +5302,25 @@ async fn mcp_tools_spawn_stop_plan_and_apply_through_the_route_handlers() {
     )
     .await;
     assert_eq!(is_error, json!(false), "{text}");
-    let (is_error, text) = tool(cp.port, &[], "stop_service", json!({"id": "x"})).await;
+    let (code, text) = tool_refused(cp.port, &[], "stop_service", json!({"id": "x"})).await;
+    assert_eq!(
+        (code, text.as_str()),
+        (
+            -32602,
+            "invalid params: stop_service: arguments.node_id is required"
+        )
+    );
+    // Schema-valid: the route's own answer.
+    let (is_error, text) = tool(
+        cp.port,
+        &[],
+        "stop_service",
+        json!({"id": "x", "node_id": "ghost"}),
+    )
+    .await;
     assert_eq!(
         (is_error, text.as_str()),
-        (json!(true), r#"{"error":"id+node_id required"}"#)
+        (json!(true), r#"{"error":"no agent for node_id: ghost"}"#)
     );
     let s = fleet.state.lock().unwrap();
     assert_eq!(s.spawns.len(), 2);
