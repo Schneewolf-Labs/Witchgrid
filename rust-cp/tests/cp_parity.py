@@ -4371,7 +4371,7 @@ class RcDifferences(Differential):
         self.assertEqual(statuses[f"cut-{size}-0"], 200)
 
     def test_diff_28_mcp_thrown_texts(self):
-        def scenario(l, _):
+        def scenario(l, extra):
             _, (a, b, c), _ = build_fleet(l)
             for name, port in (("p-str", "abc"), ("p-null", None), ("p-arr", [1]), ("p-big", 5000000000)):
                 l.call("POST", "/api/profiles", {"name": name, "profile": {
