@@ -544,18 +544,25 @@ pub async fn capabilities(app: &Arc<App>) -> HResult<Reply> {
     html(d::render_capabilities(&caps))
 }
 
-fn node_ids(db: &Connection) -> HResult<Vec<HValue>> {
-    Ok(nodes_for_dashboard(db)?
-        .into_iter()
-        .map(|n| n.node_id)
-        .collect())
+/// The nodes the catalog and missing rows offer as distribute/pull targets:
+/// only those `/models/distribute` and `/models/pull_hf` accept (C91, #61;
+/// `registry::pull_target_ids`: an agent URL, a fresh heartbeat, not
+/// disabled), where v0.9.7 offers every registered node. The rows' "on
+/// nodes" column still shows every node holding the model.
+fn target_node_ids(app: &App, db: &Connection) -> HResult<Vec<HValue>> {
+    Ok(
+        crate::registry::pull_target_ids(db, app.config.stale_node_seconds)?
+            .iter()
+            .map(HValue::from_serde)
+            .collect(),
+    )
 }
 
 /// `GET /ui/catalog`.
 pub fn catalog(app: &Arc<App>) -> HResult<Reply> {
     let db = app.db();
     let catalog = crate::models::catalog_grouped(&db)?;
-    let nodes = node_ids(&db)?;
+    let nodes = target_node_ids(app, &db)?;
     html(d::render_catalog(&catalog, &nodes))
 }
 
@@ -613,7 +620,7 @@ fn missing_models(app: &App, db: &Connection) -> HResult<Vec<Missing>> {
 pub fn missing(app: &Arc<App>) -> HResult<Reply> {
     let db = app.db();
     let missing = missing_models(app, &db)?;
-    let nodes = node_ids(&db)?;
+    let nodes = target_node_ids(app, &db)?;
     html(d::render_missing(&missing, &nodes))
 }
 

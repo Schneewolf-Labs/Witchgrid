@@ -64,9 +64,16 @@ standard library only. The tests:
   nothing and stays as loaded).
 - /events (`test_events_pushes_refresh_the_same_on_both_cps`): on every
   page, a node registers, a service fails, recovers, stops and recovers; each is
-  exactly one `state` frame and raises the matching toast (the live panels
-  are not re-requested: the release's htmx.trigger(panel, 'load') is a
-  no-op under htmx 2.0.4, identical on both CPs).
+  exactly one `state` frame and raises the matching toast; the live panels
+  are re-requested on Rust only (C91 #62: the release's
+  htmx.trigger(panel, 'load') is a no-op under htmx 2.0.4).
+- C91 (#61, #62; `c91_normalize`, applied by every comparison): Rust's
+  live panels carry a `wg-refresh` trigger and are re-requested on pushes
+  and after stop/toggle/kill/deploy, its node pickers offer only the nodes
+  the CP accepts as targets (GET /ui/targets). Each asserted per engine,
+  then taken out so the rest compares as before; the live panels in a DOM
+  taken after pushes or actions are compared as of a refresh on both CPs
+  (`c91_with_fresh_panels`).
 - Pico (`test_real_pico_stylesheet_applies_on_both_cps`): the stylesheet
   answers 200 text/css and Pico-only custom properties are in effect.
 - `EventsReconnect` (A15): on every page the CP is SIGKILLed while the
@@ -117,7 +124,8 @@ semantic_http.py; see their docstrings for the full rules. In short:
   (ERROR_STATUSES, PACKAGED_FRAGMENT_STATUS, ProtectedReads' [200]/[401])
   stay exact on each engine. A code a page prints is compared as its text.
 - Content-integrity checks stay exact: PackagedBinary's served pages and
-  assets (SHA-256, equal to the repo files and to v0.9.7) and the vendored
+  assets (SHA-256, equal to the repo files and to v0.9.7, or for the pages
+  C91 changed to the pinned release digests) and the vendored
   libraries' pinned SHA-256s (scripts/ci-oracle.sh).
 - Not compared, because they repeat on timers whatever the CP does: GET
   /events, each page's 3 s/5 s polls and the catalog browser's 15 s reload
@@ -424,8 +432,16 @@ class Chrome:
                 "--no-default-browser-check", "--disable-gpu", "--disable-extensions", "--disable-sync",
                 "--disable-background-networking", "--disable-component-update", "--disable-default-apps",
                 "--disable-domain-reliability", "--no-pings", "--metrics-recording-only", "--mute-audio",
+                # BackForwardCache (both CPs alike): a page left for the next one
+                # stays alive in the back/forward cache with its EventSource
+                # open. With the bearer every /events streams (anonymous ones
+                # are 401 and close), so after six page visits in one tab the
+                # cached pages' streams fill Chrome's six HTTP/1.1 connections
+                # per host and the next page's reads are sent but never go out
+                # (ProtectedReads, bearer /utilities). Each visit must start
+                # with only its own stream open.
                 "--disable-features=OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,"
-                "DialMediaRouteProvider,NetworkTimeServiceQuerying", "about:blank"]
+                "DialMediaRouteProvider,NetworkTimeServiceQuerying,BackForwardCache", "about:blank"]
         env = {"HOME": str(root / "chrome-home"), "PATH": "/usr/bin:/bin", "LANG": "C", "TMPDIR": str(root),
                "XDG_CONFIG_HOME": str(root / "chrome-home"), "XDG_CACHE_HOME": str(root / "chrome-home")}
         (root / "chrome-home").mkdir(mode=0o700)
@@ -1474,6 +1490,7 @@ def page_background(page):
     paths = set(POLLED_FAST.findall(file))
     if page == "/catalog":
         paths |= {"/api/catalog", "/nodes", "/api/profiles"}   # catalogBrowser's setInterval(load, 15000)
+        paths.add(C91_TARGETS)   # and, on Rust, its copy-to targets (C91 #61)
     return paths
 
 
@@ -1864,7 +1881,8 @@ def run_scenario(t, f, page, scenario, downloads, *, statuses=False):
     record = {"scenario": scenario.__name__, "page": page,
               "dialogs": [{"type": d["type"], "message": mask_text(l, d["message"])} for d in t.dialogs()],
               **requests, "agents": agents, "workloads": {k: v for k, v in workloads.items() if v},
-              "downloads": files, "state": cp_state(l), "dom": action_dom(l, t.dom()),
+              "downloads": files, "state": cp_state(l),
+              "dom": c91_with_fresh_panels(l, t, action_dom(l, t.dom())),
               "exercised": [list(k) for k in exercised]}
     if statuses:
         record["write_statuses"] = write_statuses(l, events)
@@ -2094,7 +2112,7 @@ def error_interactions(engine, vendor):
 
 # ── polling: stay past the 30 s period ────────────────────────────────────
 
-POLLED_SLOW = re.compile(r'hx-get="([^"]+)"[^>]*hx-trigger="load, every 30s"')
+POLLED_SLOW = re.compile(r'hx-get="([^"]+)"[^>]*hx-trigger="load, every 30s(?:, wg-refresh)?"')   # C91 #62
 POLL_PAGES = ("/", "/profiles", "/deploy", "/settings")
 POLL_MARK_S = 5      # load, Alpine init, the first /events snapshot and its refresh are done by then
 POLL_CHANGE_S = 9    # state changes the next 30 s poll shows but no /events snapshot carries
@@ -2165,13 +2183,19 @@ def polling(engine, vendor):
 # ── /events: pushes the pages react to ────────────────────────────────────
 
 LIVE_PANELS = ("/ui/services", "/ui/nodes", "/ui/stats")   # refreshLivePanels() in dashboard.js
-# refreshLivePanels() calls htmx.trigger(panel, 'load'), but htmx 2.0.4 fires
-# a `load` trigger once at element init and registers no listener for it, so
-# the call requests nothing: on v0.9.7 (and the Rust CP, which serves the
-# same assets) a push raises toasts and updates the health banner, and the
-# panels catch up at their 30 s poll. Asserted as observed (reproduced
-# release defect in PARITY.md).
-LIVE_REFRESH_AFTER_PUSH = []
+# refreshLivePanels() runs on every pushed snapshot. v0.9.7's calls
+# htmx.trigger(panel, 'load'), but htmx 2.0.4 fires a `load` trigger once at
+# element init and registers no listener for it, so the call requests
+# nothing: a push raises toasts and updates the health banner, and the
+# panels catch up at their 30 s poll. Fixed release defect C91 (#62): the
+# Rust CP's panels declare a `wg-refresh` trigger the call fires, so each
+# push re-requests every live panel on the page. Per engine and page.
+LIVE_REFRESH_AFTER_PUSH = {
+    "hemlock": {page: [] for page in PAGES},
+    "rust": {"/": ["/ui/nodes", "/ui/services", "/ui/stats"], "/catalog": ["/ui/stats"],
+             "/transfers": ["/ui/stats"], "/profiles": ["/ui/stats"], "/bench": ["/ui/stats"],
+             "/utilities": ["/ui/stats"], "/deploy": ["/ui/services", "/ui/stats"], "/settings": []},
+}
 SSE_WAIT_S = 4.5     # > two 2 s producer ticks
 
 
@@ -2208,10 +2232,11 @@ def sse_pushes(engine, vendor):
                     time.sleep(SSE_WAIT_S)
                     requests, sse = split_requests(l, tab.drain(), page_background(page))
                     dom = action_dom(l, tab.dom())
+                    shown = toast_shown(dom, toast)
                     records.append({"page": page, "phase": name, "state_events": len(sse),
                                     "pushed": sse[-1] if sse else None,
                                     "refreshed": sorted(set(requests["reads"]) & set(LIVE_PANELS)),
-                                    "toast": toast_shown(dom, toast), "dom": dom})
+                                    "toast": shown, "dom": c91_with_fresh_panels(l, tab, dom)})
             return records
         finally:
             if chrome is not None:
@@ -2505,7 +2530,7 @@ def events_restart(engine, vendor):
                     "after": [{k: s[k] for k in ("url", "opens", "readyState")} for s in sources],
                     "reconnected_in_time": reconnect_s < RECONNECT_LIMIT_S,
                     "after_restart": after_restart, "phases": phases, "exceptions": exceptions,
-                    "dom": action_dom(l, tab.dom())})
+                    "dom": c91_with_fresh_panels(l, tab, action_dom(l, tab.dom()))})
             return records
         finally:
             if chrome is not None:
@@ -3280,7 +3305,351 @@ def c87_split_prefill_handoff(case, records):
     return split
 
 
+# Fixed release defects C91 (#61, #62; rust-agent/DEVIATIONS.md, rust-cp/PARITY.md
+# "Fixed release defects"). The Rust CP serves the dashboard with:
+# - #62: the live panels (LIVE_PANELS) declare `hx-trigger="load, every 30s,
+#   wg-refresh"` and the scripts fire `wg-refresh` (wgRefreshPanel) where
+#   v0.9.7 fired `load`, which htmx 2.0.4 does not listen for: the panels are
+#   requested on every /events push and after a stop, auto-restart toggle,
+#   unmanaged kill or deploy spawn, not only at their 30 s poll;
+# - #61: the node pickers (spawn form, deploy, bench, HF pull and copy-to
+#   targets) and the /ui/missing pull targets offer only live nodes (the
+#   planner's node_is_live; GET /ui/targets for the pickers, not a release
+#   route): spawn pickers the nodes the planner places on (an agent URL,
+#   state active, a fresh heartbeat), pull pickers those /models/distribute
+#   and /models/pull_hf accept (the same, draining allowed). Of
+#   dashboard_fleet's nodes the release alone offers the stale `old` and the
+#   URL-less `bare` (cpp.C91_NOT_TARGETS), and for a spawn the draining `cpu`
+#   too (cpp.C91_NOT_SPAWN_TARGETS); every other node is offered by both,
+#   and every node is still drawn where it was.
+# c91_normalize asserts each per engine, then takes the difference out of
+# the Rust record (the release's trigger value, reads and statuses without
+# the C91 requests) or the release's (the non-target options), so everything
+# else is compared as before. What the live panels show after pushes and
+# actions is compared as of the same moment on both CPs: c91_refresh_panels
+# requests them on both before such a DOM is taken.
+C91_TRIGGER = "load, every 30s, wg-refresh"
+C91_RELEASE_TRIGGER = "load, every 30s"
+C91_TARGETS = "/ui/targets"
+C91_FETCH_LITERALS = {C91_TARGETS}
+# Pages whose pickers ask /ui/targets as Alpine initializes them.
+C91_PICKER_PAGES = ("/", "/catalog", "/bench", "/utilities", "/deploy")
+# The panel each scenario's own action refreshes on Rust (stopService,
+# toggleAutoRestart, killUnmanaged, deployFlow's spawn); v0.9.7 requests
+# nothing there.
+C91_DIRECT_REFRESH = {
+    "a_index_banner_stop": "/ui/services", "a_index_services_stop": "/ui/services",
+    "a_index_node_card_stop": "/ui/services", "a_index_auto_restart": "/ui/nodes",
+    "a_index_kill": "/ui/nodes", "a_deploy": "/ui/services",
+}
+C91_REFRESH_PANELS = r"""(async () => {
+  if (!window.htmx) return 0;
+  const panels = [...document.querySelectorAll(
+    '[hx-get="/ui/services"],[hx-get="/ui/nodes"],[hx-get="/ui/stats"]')];
+  await Promise.all(panels.map((el) => htmx.ajax('GET', el.getAttribute('hx-get'),
+    {source: el, target: el, swap: 'innerHTML'}).catch(() => null)));
+  return panels.length;
+})()"""
+C91_REFRESH_SETTLE_S = 0.5   # Alpine initializes the swapped-in fragments
+
+
+def c91_refresh_panels(tab):
+    """Request every live panel of the tab's page once (the panel's own GET
+    and swap, through htmx) on either CP, after its traffic is quiet (htmx
+    drops a request on an element with one in flight)."""
+    tab.quiet()
+    tab.js(C91_REFRESH_PANELS)
+    time.sleep(C91_REFRESH_SETTLE_S)
+
+
+def c91_with_fresh_panels(l, tab, dom):
+    """`dom` (an action_dom tree just taken) with each live panel's content
+    replaced by what it shows once c91_refresh_panels has requested it
+    again; everything else (toasts included) stays as first taken."""
+    c91_refresh_panels(tab)
+    fresh = action_dom(l, tab.dom())
+    old = [e for e, _ in c91_elements(dom) if e.attrs.get("hx-get") in LIVE_PANELS]
+    new = [e for e, _ in c91_elements(fresh) if e.attrs.get("hx-get") in LIVE_PANELS]
+    if [e.attrs["hx-get"] for e in old] != [e.attrs["hx-get"] for e in new]:
+        raise AssertionError(f"live panels changed while refreshed: {old} / {new}")
+    for before, after in zip(old, new):
+        before.children = after.children
+    return dom
+
+
+def c91_elements(node, ancestors=()):
+    for child in node.children:
+        if isinstance(child, str):
+            continue
+        yield child, ancestors + (node,)
+        yield from c91_elements(child, ancestors + (node,))
+
+
+def c91_triggers(case, engine, tree, where):
+    """#62 on one DOM tree: every live panel carries C91_TRIGGER on Rust and
+    the release's value on v0.9.7; Rust's is given the release's value."""
+    for element, _ in c91_elements(tree):
+        if element.attrs.get("hx-get") in LIVE_PANELS:
+            want = C91_TRIGGER if engine == "rust" else C91_RELEASE_TRIGGER
+            case.assertEqual(element.attrs.get("hx-trigger"), want, (engine, where, element.attrs["hx-get"]))
+            element.attrs["hx-trigger"] = C91_RELEASE_TRIGGER
+
+
+# The pickers' x-model (spawn form, deploy, bench) offering spawn targets;
+# the HF pull (targets[...]) and copy-to (copyTo[...]) pickers and the
+# /ui/missing and /ui/catalog selects (miss-*, tgt-*) offer pull targets.
+C91_SPAWN_MODELS = ("node_id", "node", "target_node")
+C91_PULL_MODELS = ("targets[", "copyTo[")
+C91_PULL_IDS = ("miss-", "tgt-")
+
+
+def c91_picker_kind(select):
+    model = select.attrs.get("x-model", "")
+    if model in C91_SPAWN_MODELS:
+        return "spawn"
+    if model.startswith(C91_PULL_MODELS) or select.attrs.get("id", "").startswith(C91_PULL_IDS):
+        return "pull"
+    return None
+
+
+def c91_pickers(tree):
+    """(kind, select, ancestors, [(option, parent), ...]) for every node
+    picker of `tree` in document order; options with a value only (the
+    placeholder and x-for template contents are left out)."""
+    out = []
+    for element, ancestors in c91_elements(tree):
+        if element.tag != "select" or c91_picker_kind(element) is None:
+            continue
+        options = [(o, parent[-1]) for o, parent in c91_elements(element, (element,))
+                   if o.tag == "option" and o.attrs.get("value")
+                   and not any(a.tag == "template" for a in parent)]
+        out.append((c91_picker_kind(element), element, ancestors, options))
+    return out
+
+
+def c91_drop_non_targets(case, release_tree, rust_tree, where, may_drop):
+    """#61 on one DOM pair (same markup, pickers paired in document order):
+    each Rust picker offers the release's options in the same order minus
+    some, and each option only the release offers is a node `may_drop(kind,
+    node)` allows (one the CP does not accept as that kind of target). Those
+    options are taken out of the release's tree; where that empties a picker
+    whose container Alpine hides when empty (copy-to), the container's
+    style follows Rust's. Returns {kind: dropped node ids}."""
+    releases, ours = c91_pickers(release_tree), c91_pickers(rust_tree)
+    case.assertEqual([p[0] for p in releases], [p[0] for p in ours], (where, "pickers"))
+    dropped = {"spawn": set(), "pull": set()}
+    for (kind, _, r_anc, r_opts), (_, _, o_anc, o_opts) in zip(releases, ours):
+        offered = [o.attrs["value"] for o, _ in r_opts]
+        kept = [o.attrs["value"] for o, _ in o_opts]
+        case.assertEqual([v for v in offered if v in kept], kept, (where, kind, offered, kept))
+        extra = [v for v in offered if v not in kept]
+        bad = [v for v in extra if not may_drop(kind, v)]
+        case.assertEqual(bad, [], (where, kind, "the release alone offers usable targets", offered, kept))
+        for option, parent in r_opts:
+            if option.attrs["value"] in extra:
+                parent.children = [c for c in parent.children if c is not option]
+        dropped[kind] |= set(extra)
+        if extra and not kept:
+            for r_a, o_a in zip(reversed(r_anc), reversed(o_anc)):
+                if "x-show" in r_a.attrs and r_a.attrs["x-show"] == o_a.attrs.get("x-show"):
+                    r_a.attrs.pop("style", None)
+                    if "style" in o_a.attrs:
+                        r_a.attrs["style"] = o_a.attrs["style"]
+                    break
+    return dropped
+
+
+def c91_fleet_rule(kind, node):
+    """dashboard_fleet: draining `cpu` is a pull target but not a spawn
+    target; stale `old` and URL-less `bare` are neither."""
+    return node in (cpp.C91_NOT_SPAWN_TARGETS if kind == "spawn" else cpp.C91_NOT_TARGETS)
+
+
+def c91_state_rule(record):
+    """For a Fleet action record: a node the CP state afterwards lists as
+    URL-less, or not usable by its state for that kind (Fleet's agents all
+    heartbeat within the 900 s window)."""
+    nodes = {n["node_id"]: n for n in (record.get("state", {}).get("/nodes") or [])}
+
+    def rule(kind, node):
+        n = nodes.get(node)
+        if n is None:
+            return False
+        state = n.get("state") or "active"
+        return n.get("agent_url") is None or (state != "active" if kind == "spawn" else state == "disabled")
+    return rule
+
+
+def c91_prefix_rule(prefix):
+    """Nodes the scenario registers without an agent URL (`late-N`,
+    `after-restart-N`)."""
+    return lambda kind, node: node.startswith(prefix)
+
+
+def c91_never(kind, node):
+    return False
+
+
+# The inline page scripts C91 changed (#61: the pickers' wgLiveTargets;
+# #62: deployFlow's wgRefreshPanel), keyed by how each begins: the repo file
+# the Rust CP serves it from (dashboard/*.html, embedded as is), and the
+# (length, SHA-256) of the release's script text as semantic_dom normalizes
+# it (whitespace runs collapsed; the files at 3e6919c, which v0.9.7 embeds).
+# c91_scripts asserts each side's text exactly, then masks those nodes only;
+# every other script, and any other change to these, is still compared.
+C91_SCRIPTS = {
+    "function hfPull() {": ("dashboard/catalog.html",
+                            (12707, "5e72abf8abf06509be700353b6d3d3beb55cab411f2e923bfeaf310eb2927c82")),
+    "function benchPage() {": ("dashboard/bench.html",
+                               (1253, "449ba7108a985a5031befa4591cad237875cff19b506a68f036284d130f2b4dc")),
+    "function deployFlow() {": ("dashboard/deploy.html",
+                                (3725, "ced1e29b6cfb1214b605d3d12ffb6c62a7c6bb06f99c7a1d5ee7a725f26efd0a")),
+}
+
+
+def c91_inline_scripts(node):
+    """Every inline <script> element (no src) under `node` (an Element, or
+    a record's dicts and lists of them)."""
+    if isinstance(node, dict):
+        for value in node.values():
+            yield from c91_inline_scripts(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from c91_inline_scripts(value)
+    elif isinstance(node, sdom.Element):
+        if node.tag == "script" and "src" not in node.attrs:
+            yield node
+        for child in node.children:
+            yield from c91_inline_scripts(child)
+
+
+def c91_script_key(script):
+    """The C91_SCRIPTS key `script` (an inline <script> Element) begins
+    with, or None."""
+    if len(script.children) == 1 and isinstance(script.children[0], str):
+        for key in C91_SCRIPTS:
+            if script.children[0].startswith(key):
+                return key
+    return None
+
+
+_C91_REPO_SCRIPTS = {}
+
+
+def c91_repo_script(key):
+    """The text of the C91_SCRIPTS[key] script in its repo file, normalized
+    as semantic_dom normalizes a page (what the Rust CP serves)."""
+    if key not in _C91_REPO_SCRIPTS:
+        found = [s.children[0] for s in c91_inline_scripts(
+            sdom.parse_dom((cpp.CRATE.parent / C91_SCRIPTS[key][0]).read_text()))
+            if c91_script_key(s) == key]
+        assert len(found) == 1, (key, C91_SCRIPTS[key][0], len(found))
+        _C91_REPO_SCRIPTS[key] = found[0]
+    return _C91_REPO_SCRIPTS[key]
+
+
+def c91_scripts(case, engine, record, where):
+    """The C91-changed inline scripts in one record: the release's text must
+    be v0.9.7's (pinned digest), Rust's the repo file's; only then is each
+    such node's text replaced by a placeholder naming it, on both sides."""
+    for script in c91_inline_scripts(record):
+        key = c91_script_key(script)
+        if key is None:
+            continue
+        text = script.children[0]
+        if engine == "hemlock":
+            got = (len(text), hashlib.sha256(text.encode()).hexdigest())
+            case.assertEqual(got, C91_SCRIPTS[key][1], (engine, where, key, "v0.9.7 script"))
+        else:
+            case.assertEqual(text, c91_repo_script(key), (engine, where, key, C91_SCRIPTS[key][0]))
+        script.children = [f"<C91 script: {key}>"]
+
+
+def c91_normalize(case, records):
+    """Assert C91 (#61, #62) on every record of both engines and take the
+    difference out (see above). Records are paired by index."""
+    case.assertEqual(len(records["hemlock"]), len(records["rust"]))
+    for release, ours in zip(records["hemlock"], records["rust"]):
+        if not isinstance(ours, dict):
+            continue
+        where = ours.get("scenario") or ours.get("page") or ours.get("request")
+        for engine, record in (("hemlock", release), ("rust", ours)):
+            c91_scripts(case, engine, record, where)
+            if isinstance(record.get("dom"), sdom.Element):
+                c91_triggers(case, engine, record["dom"], where)
+        if ours.get("request") in ("GET /ui/catalog", "GET /ui/missing") \
+                and isinstance(ours.get("body"), sdom.Element):
+            # The packaged binary's served /ui/* fragments, taken before
+            # browse() ages `old` past the 900 s window: only the URL-less
+            # `bare` is not a pull target yet.
+            dropped = c91_drop_non_targets(case, release["body"], ours["body"], where,
+                                           lambda kind, node: node == "bare")
+            case.assertEqual(dropped, {"spawn": set(), "pull": {"bare"}}, where)
+        if "sha256" in ours and "matches_repo_file" in ours:
+            # The packaged binary's served pages: Rust serves the repo files,
+            # v0.9.7 its own bytes, which differ on the pages C91 changed.
+            path = ours["request"].split(" ", 1)[1]
+            if path in cpp.C91_RELEASE_ASSETS:
+                case.assertEqual((release["length"], release["sha256"]), cpp.C91_RELEASE_ASSETS[path], path)
+                case.assertFalse(release["matches_repo_file"], path)
+                case.assertTrue(ours["matches_repo_file"], path)
+                ours.update({k: release[k] for k in ("length", "sha256", "matches_repo_file")})
+        if "cp_paths" in ours and "page" in ours:
+            # A page load over dashboard_fleet (browse, Firefox, packaged).
+            page = ours["page"]
+            rendered = "GET /assets/dashboard.js" in ours["cp_paths"] and any(
+                " /ui/" in p for p in ours["cp_paths"])   # htmx and Alpine ran
+            asked = f"GET {C91_TARGETS}" in ours["cp_paths"]
+            case.assertEqual(asked, rendered and page in C91_PICKER_PAGES, ("rust", page, "asks /ui/targets"))
+            case.assertNotIn(f"GET {C91_TARGETS}", release["cp_paths"], ("hemlock", page))
+            ours["cp_paths"] = [p for p in ours["cp_paths"] if p != f"GET {C91_TARGETS}"]
+            dropped = c91_drop_non_targets(case, release["dom"], ours["dom"], page, c91_fleet_rule)
+            want = {"spawn": set(), "pull": set()}
+            if rendered and page in ("/", "/bench", "/utilities"):
+                want["spawn"] = set(cpp.C91_NOT_SPAWN_TARGETS)
+            if rendered and page == "/catalog":
+                want["pull"] = set(cpp.C91_NOT_TARGETS)
+            case.assertEqual(dropped, want, (page, "release-only targets"))
+            continue
+        if "statuses" in ours:
+            # ProtectedReads: the pickers ask /ui/targets only with a bearer
+            # (without one their /nodes reads are 401 bodies, as before).
+            page = ours["page"]
+            want = [200] if ours.get("mode") == "bearer" and page in C91_PICKER_PAGES else None
+            case.assertEqual(ours["statuses"].get(C91_TARGETS), want, ("rust", ours.get("mode"), page))
+            case.assertNotIn(C91_TARGETS, release["statuses"], ("hemlock", ours.get("mode"), page))
+            ours["statuses"] = {k: v for k, v in ours["statuses"].items() if k != C91_TARGETS}
+        if "scenario" in ours and "reads" in ours:
+            case.assertEqual(release["scenario"], ours["scenario"])
+            extra = set(ours["reads"]) - set(release["reads"])
+            # Only the live panels (refreshed on a push or after the action)
+            # and the pickers' /ui/targets (a scenario that navigates).
+            case.assertLessEqual(extra, set(LIVE_PANELS) | {C91_TARGETS}, ("rust", where))
+            case.assertNotIn(C91_TARGETS, release["reads"], ("hemlock", where))
+            direct = C91_DIRECT_REFRESH.get(ours["scenario"])
+            if direct is not None:
+                case.assertIn(direct, ours["reads"], ("rust", where, "refreshed after the action"))
+                case.assertNotIn(direct, release["reads"], ("hemlock", where, "requests nothing"))
+            if extra:
+                print(json.dumps({"c91_rust_extra_reads": where, "reads": sorted(extra)}), flush=True)
+            ours["reads"] = sorted(set(ours["reads"]) - extra)
+        if "phase" in ours and "refreshed" in ours:
+            # /events pushes (sse_pushes): asserted in the test; the release's.
+            ours["refreshed"] = release["refreshed"]
+        if isinstance(ours.get("dom"), sdom.Element):
+            if "scenario" in ours:
+                rule = c91_state_rule(release)
+            elif "phase" in ours:
+                rule = c91_prefix_rule("late-")
+            elif "phases" in ours:
+                rule = c91_prefix_rule("after-restart-")
+            else:
+                rule = c91_never
+            c91_drop_non_targets(case, release["dom"], ours["dom"], where, rule)
+
+
 def assert_same_on_both(case, records):
+    c91_normalize(case, records)
     view = {engine: [status_views(r) for r in records[engine]] for engine in cpp.ENGINES}
     sdom.assert_same(case, view, unordered_paths=AGENT_UNORDERED)
 
@@ -3340,7 +3709,8 @@ class DashboardBrowser(unittest.TestCase):
             for name, value in attributes:
                 self.assertIn(name, ("hx-get", "hx-trigger"), (file, name, value))
                 if name == "hx-trigger":
-                    self.assertRegex(value, r"^load, every \d+s$", file)
+                    # C91 #62: the live panels also refresh on `wg-refresh`.
+                    self.assertRegex(value, r"^load, every \d+s(, wg-refresh)?$", file)
                 else:
                     loaded.add(value)
         self.assertTrue(set(EXCLUDED_ACTIONS) <= FRAGMENT_ACTIONS | page_keys())
@@ -3372,6 +3742,10 @@ class DashboardBrowser(unittest.TestCase):
             missing = (page_keys() | FRAGMENT_ACTIONS) - set(EXCLUDED_ACTIONS) - exercised
             self.assertEqual(sorted(missing, key=repr), [], engine)
             for literal in sorted(fetch_literals()):
+                # C91 #61: only the Rust CP's pages ask /ui/targets.
+                if engine == "hemlock" and literal in C91_FETCH_LITERALS:
+                    self.assertFalse(any(p.startswith(literal) for p in paths), (engine, literal))
+                    continue
                 self.assertTrue(any(p.startswith(literal) for p in paths), (engine, literal))
             for record in records[engine]:
                 if "scenario" in record:
@@ -3408,10 +3782,11 @@ class DashboardBrowser(unittest.TestCase):
         /events): register a node, let a listed service fail (crash loop),
         recover, go down (stopped), recover.
         Each change must reach the page as exactly one `state` frame and
-        raise the matching toast; the live panels are not re-requested (see
-        LIVE_REFRESH_AFTER_PUSH: the release's htmx.trigger(panel, 'load')
-        is a no-op under htmx 2.0.4). The pushed snapshot and the DOM
-        afterwards must be equal on both CPs."""
+        raise the matching toast. The live panels are re-requested by the
+        push on Rust only (LIVE_REFRESH_AFTER_PUSH, C91 #62: the release's
+        htmx.trigger(panel, 'load') is a no-op under htmx 2.0.4). The pushed
+        snapshot and the DOM afterwards (live panels as of a refresh on
+        both, c91_with_fresh_panels) must be equal on both CPs."""
         vendor = require_browser_run(self)
         records = on_both(sse_pushes, vendor)
         for engine in cpp.ENGINES:
@@ -3419,7 +3794,7 @@ class DashboardBrowser(unittest.TestCase):
             for record in records[engine]:
                 where = (engine, record["page"], record["phase"])
                 self.assertEqual(record["state_events"], 1, where)
-                self.assertEqual(record["refreshed"], LIVE_REFRESH_AFTER_PUSH, where)
+                self.assertEqual(record["refreshed"], LIVE_REFRESH_AFTER_PUSH[engine][record["page"]], where)
                 self.assertTrue(record["toast"], where)
         assert_same_on_both(self, records)
 
@@ -3604,8 +3979,9 @@ class PackagedBinary(unittest.TestCase):
         """A14 part 4. The `cargo build --release --locked` Rust CP, copied
         alone into a temp directory (no repo, no dashboard/ or assets/ on
         disk) and started with an empty cwd elsewhere, serves every page and
-        asset byte-identical to v0.9.7 (and to the repo files), every `/ui/*`
-        fragment equal, and the 8 pages render, poll and run their scripts
+        asset byte-identical to the repo files (and to v0.9.7, except the
+        pages C91 changed, whose release bytes are pinned), every `/ui/*`
+        fragment equal (C91's pull targets aside), and the 8 pages render, poll and run their scripts
         in headless Chrome equal to v0.9.7, which runs the same way."""
         vendor = require_browser_run(self)
         release = release_binary()
@@ -3622,12 +3998,60 @@ class PackagedBinary(unittest.TestCase):
                 path = step["request"].split(" ", 1)[1]
                 self.assertEqual(step["status"], PACKAGED_FRAGMENT_STATUS.get(path, 200), (engine, step["request"]))
                 if "sha256" in step:
+                    # C91 (#61, #62): v0.9.7 serves its own bytes for the pages
+                    # C91 changed (pinned, cpp.C91_RELEASE_ASSETS); see c91_normalize.
+                    if engine == "hemlock" and path in cpp.C91_RELEASE_ASSETS:
+                        self.assertEqual((step["length"], step["sha256"]), cpp.C91_RELEASE_ASSETS[path], path)
+                        continue
                     self.assertTrue(step["matches_repo_file"], (engine, step["request"]))
             for record in records[engine]:
                 if "page" in record:
                     self.assertTrue(all(record["fast_polls_repeated"].values()), (engine, record["page"]))
                     self.assertEqual(record["exceptions"], [], (engine, record["page"]))
         DashboardBrowser.compare(self, records)
+
+
+class C91ScriptsSelfTest(unittest.TestCase):
+    """c91_scripts without a browser: the repo's C91 scripts are found,
+    masked only where each side is exactly as expected, and any other text
+    (a further change on either side) still fails."""
+
+    @staticmethod
+    def page(text, extra="var other = 1;"):
+        return sdom.parse_dom(f"<html><body><script>{extra}</script><script>{text}</script>"
+                              f"<script src=\"/assets/dashboard.js\"></script></body></html>")
+
+    def test_every_c91_script_is_in_its_repo_file(self):
+        for key, (file, (length, digest)) in C91_SCRIPTS.items():
+            with self.subTest(key=key):
+                text = c91_repo_script(key)
+                self.assertTrue(text.startswith(key), file)
+                self.assertNotEqual(hashlib.sha256(text.encode()).hexdigest(), digest, "C91 changed it")
+
+    def test_rust_repo_script_is_masked_and_others_are_kept(self):
+        for key in C91_SCRIPTS:
+            with self.subTest(key=key):
+                dom = self.page(c91_repo_script(key))
+                c91_scripts(self, "rust", {"dom": dom}, "self-test")
+                texts = [s.children for s in c91_inline_scripts(dom)]
+                self.assertEqual(texts, [["var other = 1;"], [f"<C91 script: {key}>"]])
+
+    def test_any_other_text_fails(self):
+        for key in C91_SCRIPTS:
+            with self.subTest(key=key):
+                with self.assertRaises(AssertionError):
+                    c91_scripts(self, "rust", {"dom": self.page(c91_repo_script(key) + " x();")}, "self-test")
+                with self.assertRaises(AssertionError):   # the current script where v0.9.7's must be
+                    c91_scripts(self, "hemlock", {"dom": self.page(c91_repo_script(key))}, "self-test")
+
+    def test_masked_doms_still_compare_the_rest(self):
+        key = next(iter(C91_SCRIPTS))
+        doms = []
+        for other in ("var other = 1;", "var other = 2;"):
+            dom = self.page(c91_repo_script(key), other)
+            c91_scripts(self, "rust", {"dom": dom}, "self-test")
+            doms.append(dom)
+        self.assertTrue(sdom.dom_differences(doms[0], doms[1]))
 
 
 if __name__ == "__main__":

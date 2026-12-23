@@ -4,9 +4,11 @@
 //!
 //! Pages and assets: the release serves `cp/embedded_assets.hml`, which
 //! `scripts/embed_assets.sh` generates from `dashboard/*` and
-//! `assets/logo.svg`; the bytes the v0.9.7 binary serves are identical to
-//! those repository files (pinned by SHA-256 in the tests), so they are
-//! embedded with `include_bytes!`. No templating or bearer injection.
+//! `assets/logo.svg`; the repository files are embedded here with
+//! `include_bytes!`. They are the v0.9.7 bytes except where C91 (#61, #62)
+//! changed them: node pickers that offer only accepted targets
+//! (`GET /ui/targets`) and live panels with a `wg-refresh` trigger. Both
+//! digests are pinned in the tests. No templating or bearer injection.
 //!
 //! Fragments: the renderers below are ports of the release's string
 //! concatenation over Hemlock values ([`HValue`]): `"" + v` spelling
@@ -1753,57 +1755,84 @@ mod tests {
     }
 
     #[test]
-    fn served_assets_match_the_release_bytes() {
-        // SHA-256 of what the v0.9.7 release binary serves on each route.
+    fn served_assets_match_the_release_bytes_except_c91() {
+        // SHA-256 of what the v0.9.7 release binary serves on each route
+        // and of what this CP serves. They differ only on the pages and
+        // script C91 changes (#61 live-only node pickers via /ui/targets,
+        // #62 the panels' `wg-refresh` trigger); cp_parity.py
+        // `DashboardPages` checks the release side against the oracle.
         let pinned = [
             (
                 "/",
                 "807c1b89b25f95830613c16e92b34decff1c6440b55eedd64b3632ab0a99b461",
+                "8d16beeacfd8251a7e39f40289217ad44e26c4887c246b43d5d961e065f26614",
             ),
             (
                 "/catalog",
                 "790353b5f92d1615de6bf01b0dc989ce8949d5afbaf9cd447e9d9dce740b496a",
+                "31610dba08cd2139bc8179e7031ccc6521c266a3f1382571c1cdff72208e4b00",
             ),
             (
                 "/transfers",
                 "c6e3c140e3c0624e06801177bf382d3643b53566726cd54e1f5fda1b1e15857d",
+                "54ea87bb366b3f9029f6028eb00122e6b1e519f246fac543ff6037d327fedf73",
             ),
             (
                 "/profiles",
                 "0b32cf5eb1843b399999bc30455a99b36cb0a043e4b3fefb35d0f7f06adbb3ca",
+                "4098ef8184d010cdbcf999ac4a2104f7068ed747da4111648004ccd5ef1f18ed",
             ),
             (
                 "/bench",
                 "fa226d23de0e028747d7559392ee9745f41b87ac7e6060cef8e4ed2b3e4393d6",
+                "851e46b4011591b1b5f6c2f77c391f86687e443a8d5f7f82838a61ad793fae64",
             ),
             (
                 "/utilities",
                 "fa226d23de0e028747d7559392ee9745f41b87ac7e6060cef8e4ed2b3e4393d6",
+                "851e46b4011591b1b5f6c2f77c391f86687e443a8d5f7f82838a61ad793fae64",
             ),
             (
                 "/deploy",
                 "896cab17e8fae5875c903dc0e9a576f63982fd36ce02b5ed25058a0f538d47ca",
+                "af2bd92a5c8e544298f590063eb533511c990fff4810bf11dc22ec7f1b15b4ee",
             ),
             (
                 "/settings",
+                "b53702553c4b578a9160cee6c73458ef0a2d576e6b09e7f932960cb83f6f49d8",
                 "b53702553c4b578a9160cee6c73458ef0a2d576e6b09e7f932960cb83f6f49d8",
             ),
             (
                 "/assets/styles.css",
                 "2489acab9f09a2b36e145c18eb70f0aabc6d1f4b3a79afad9c53e9c927d2f734",
+                "2489acab9f09a2b36e145c18eb70f0aabc6d1f4b3a79afad9c53e9c927d2f734",
             ),
             (
                 "/assets/dashboard.js",
                 "7be50e38db7c706f04d6bef9457abedda454f57a09ad188c8de8c03e96b86f19",
+                "3ee4ceb94e58d04cd3d1ed588c5273fc5b1cf795e35ab8547283d081c02fefcf",
             ),
             (
                 "/assets/logo.svg",
                 "3604ef66e5657950926e58049291385317df478705c3eb27ab0e67f3124ad1c7",
+                "3604ef66e5657950926e58049291385317df478705c3eb27ab0e67f3124ad1c7",
             ),
         ];
+        let c91 = [
+            "/",
+            "/catalog",
+            "/transfers",
+            "/profiles",
+            "/bench",
+            "/utilities",
+            "/deploy",
+            "/assets/dashboard.js",
+        ];
         assert_eq!(pinned.len(), STATIC.len());
-        for ((path, body, _), (pinned_path, digest)) in STATIC.iter().zip(pinned) {
+        for ((path, body, _), (pinned_path, release, served)) in STATIC.iter().zip(pinned) {
             assert_eq!(*path, pinned_path);
+            assert_eq!(release != served, c91.contains(path), "{path}");
+            let digest = served;
             let got: String = Sha256::digest(body)
                 .iter()
                 .map(|b| format!("{b:02x}"))
@@ -1819,6 +1848,91 @@ mod tests {
                 .any(|(k, v)| k == "content-type" && v == "image/svg+xml")
         );
         assert!(static_page("/nope").is_none());
+    }
+
+    #[test]
+    fn live_panels_refresh_on_a_custom_trigger_c91() {
+        // #62: htmx 2.0.4 fires a `load` trigger once at element init and
+        // registers no listener, so v0.9.7's htmx.trigger(panel, 'load')
+        // requested nothing. Every panel the scripts refresh declares
+        // `wg-refresh` next to its load and 30 s poll, and the scripts fire
+        // that event (dashboard_browser.py checks the requests it makes).
+        let text = |b: &[u8]| std::str::from_utf8(b).unwrap().to_owned();
+        let js = text(DASHBOARD_JS);
+        let deploy = text(DEPLOY_HTML);
+        for source in [&js, &deploy] {
+            assert!(!source.contains("htmx.trigger(panel, 'load')"));
+            assert!(!source.contains("htmx.trigger(el, 'load')"));
+        }
+        assert!(js.contains("window.htmx.trigger(panel, 'wg-refresh');"));
+        // refreshLivePanels, stopService, toggleAutoRestart, killUnmanaged.
+        assert_eq!(js.matches("wgRefreshPanel(panel); }").count(), 3);
+        assert!(js.contains(".forEach((el) => { try { wgRefreshPanel(el); } catch (e) {} });"));
+        assert!(deploy.contains("if (panel && window.htmx) wgRefreshPanel(panel);"));
+        let mut panels = 0;
+        for (path, body, content_type) in STATIC {
+            if content_type != HTML {
+                continue;
+            }
+            let page = text(body);
+            for panel in ["/ui/services", "/ui/nodes", "/ui/stats"] {
+                let open = format!("<div hx-get=\"{panel}\"");
+                for (at, _) in page.match_indices(&open) {
+                    let tag = &page[at..at + page[at..].find('>').unwrap()];
+                    assert!(
+                        tag.contains("hx-trigger=\"load, every 30s, wg-refresh\""),
+                        "{path} {tag}"
+                    );
+                    panels += 1;
+                }
+            }
+        }
+        // /ui/stats on six pages (bench twice: /bench and /utilities), plus
+        // /ui/nodes and /ui/services on / and /ui/services on /deploy.
+        assert_eq!(panels, 10);
+    }
+
+    #[test]
+    fn node_pickers_offer_only_live_targets_c91() {
+        // #61: every node picker filters its GET /nodes listing through
+        // wgLiveTargets (GET /ui/targets: the nodes the CP accepts as spawn
+        // or as pull targets) after
+        // its own v0.9.7 filter, which dropped only `disabled` nodes or
+        // none (kept, so a 401 body fails where it did).
+        let text = |b: &[u8]| std::str::from_utf8(b).unwrap().to_owned();
+        let js = text(DASHBOARD_JS);
+        // Progressive: the /nodes fallback is shown at once and the
+        // /ui/targets answer refines it, so a /ui/targets that never
+        // answers leaves the picker filled, not empty.
+        assert!(js.contains("return fetch('/ui/targets')"));
+        assert!(
+            js.contains("if (!Array.isArray(nodes)) { show(nodes); return Promise.resolve(); }")
+        );
+        assert!(
+            js.contains("show(nodes.filter(n => usable(n.state || 'active') && n.agent_url));")
+        );
+        assert!(js.contains("show(nodes.filter(n => ok.has(n.node_id)));"));
+        assert!(js.contains(
+            "wgLiveTargets((await nr.json()).filter(n => (n.state || 'active') !== 'disabled'), 'spawn', (v) => { this.nodes = v; });"
+        ));
+        assert!(text(DEPLOY_HTML).contains(
+            "wgLiveTargets(n.filter(x => (x.state || 'active') !== 'disabled'), 'spawn', (v) => { this.nodes = v; });"
+        ));
+        assert!(
+            text(BENCH_HTML)
+                .contains("wgLiveTargets(await r1.json(), 'spawn', (v) => { this.nodes = v; });")
+        );
+        let catalog = text(CATALOG_HTML);
+        assert!(catalog.contains(
+            "wgLiveTargets((await r.json()).filter(n => (n.state || 'active') !== 'disabled'), 'pull', (v) => { this.nodes = v; });"
+        ));
+        assert!(
+            catalog.contains("wgLiveTargets(this.nodes, 'pull', (v) => { this.targets = v; });")
+        );
+        assert!(catalog.contains("return this.targets.map(n => n.node_id)"));
+        // The scan-dirs picker (where a node looks for models, not a
+        // target) still lists every node.
+        assert!(catalog.contains("if (rn.ok) { this.nodes = await rn.json();"));
     }
 
     #[test]

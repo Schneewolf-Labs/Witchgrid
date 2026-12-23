@@ -4,6 +4,7 @@ Newest first, one line per chunk: C-number (or commit), what, why. History and t
 
 ## 2026-12-23
 
+- C91: dashboard offers only nodes the CP accepts as spawn/pull targets (`GET /ui/targets`, #61) and refreshes live panels on pushes and after actions via a `wg-refresh` trigger (#62), so stale/disabled/URL-less nodes aren't offered and panels don't lag 30 s.
 - C90: PROGRESS, both PARITY checklists and DEVIATIONS trimmed to changelog / checklist / operator list, to make the parity-and-better bar readable.
 - C89: unpinned catalog placement by first registration, two-instance cross-node layout move converges (#70), so placement is reproducible and moves finish.
 - C88: bench on CPU-only nodes, `build_hash` stored as text, NUL-safe bench reads (#67); `/ui/nodes` drift badge accepts Rust agents at the CP's version (#70 in part).

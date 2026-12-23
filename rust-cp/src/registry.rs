@@ -786,6 +786,59 @@ pub fn node_is_live(db: &Connection, stale_seconds: i64, node_id: &str) -> HResu
         .exists((node_id, format!("-{stale_seconds} seconds")))?)
 }
 
+/// Node ids by the query's `where` clause, in `GET /nodes` order (newest
+/// registration first).
+fn node_ids_where(db: &Connection, stale_seconds: i64, clause: &str) -> HResult<Vec<Value>> {
+    let mut statement = db.prepare(&format!(
+        "select node_id from nodes where {clause} order by registered_at desc"
+    ))?;
+    let rows = statement
+        .query_map([format!("-{stale_seconds} seconds")], |row| {
+            Ok(hval::from_sql(row.get::<_, Sql>(0)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The nodes a spawn may name: those [`node_is_live`] accepts (an agent
+/// URL, operator state `active`, a heartbeat within the stale window).
+pub fn spawn_target_ids(db: &Connection, stale_seconds: i64) -> HResult<Vec<Value>> {
+    node_ids_where(
+        db,
+        stale_seconds,
+        "agent_url is not null and state = 'active' and last_seen_at > datetime('now', ?)",
+    )
+}
+
+/// The nodes a model pull or copy may target: those `hf::pull_target`
+/// accepts (an agent URL, a heartbeat within the stale window, not
+/// `disabled`; draining only stops new spawns).
+pub fn pull_target_ids(db: &Connection, stale_seconds: i64) -> HResult<Vec<Value>> {
+    node_ids_where(
+        db,
+        stale_seconds,
+        "agent_url is not null and last_seen_at > datetime('now', ?) \
+         and (state is null or state != 'disabled')",
+    )
+}
+
+/// `GET /ui/targets` (C91, #61; not in v0.9.7):
+/// `{"spawn": [...], "pull": [...]}`, the node ids the CP accepts as a
+/// spawn target ([`spawn_target_ids`]) and as a pull or copy target
+/// ([`pull_target_ids`]). The dashboard's node pickers offer only these
+/// (spawn form, deploy, bench: `spawn`; HF pull, copy-to: `pull`), where
+/// v0.9.7 offers stale, disabled and URL-less nodes too. `GET /nodes` is
+/// unchanged and still lists every node.
+pub fn ui_targets(app: &Arc<App>) -> HResult<Reply> {
+    let db = app.db();
+    let stale = app.config.stale_node_seconds;
+    let body = json!({
+        "spawn": spawn_target_ids(&db, stale)?,
+        "pull": pull_target_ids(&db, stale)?,
+    });
+    Ok(Reply::value(200, &body))
+}
+
 /// `list_all_agents`: `(node_id, agent_url)` for every node seen within the
 /// stale window, in table scan order.
 pub fn list_all_agents(db: &Connection, stale_seconds: i64) -> HResult<Vec<(Value, String)>> {

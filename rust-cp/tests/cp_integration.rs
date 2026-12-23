@@ -3938,6 +3938,127 @@ async fn catalog_lists_only_reachable_nodes_c75() {
     assert_eq!(rows, 4);
 }
 
+/// The `<option value="…">` values of `html`, the empty placeholder left out.
+fn option_values(html: &str) -> Vec<String> {
+    html.split("<option value=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn dashboard_targets_are_live_nodes_only_but_every_node_is_drawn_c91() {
+    // C91 (#61): v0.9.7's /ui/catalog and /ui/missing offer every registered
+    // node as a distribute/pull target, stale, disabled and URL-less ones
+    // included, and its pickers fill from GET /nodes. Targets are now the
+    // nodes the CP accepts for the action, served to the pickers as
+    // GET /ui/targets: spawn targets as the planner's node_is_live (draining
+    // excluded), pull targets as pull_target (draining allowed). The nodes
+    // are still drawn, and GET /nodes is unchanged.
+    let cp = start_cp(AuthConfig::default()).await;
+    let m = |node: &str| json!([{"alias": "m", "path": format!("/{node}/m.gguf"), "size_mb": 1}]);
+    let _live = agent_with_models(&cp, "live", m("live")).await;
+    let _spare = agent_with_models(&cp, "spare", json!([])).await;
+    let _off = agent_with_models(&cp, "off", m("off")).await;
+    let _old = agent_with_models(&cp, "old", json!([])).await;
+    let _drain = agent_with_models(&cp, "drain", json!([])).await;
+    let body = json!({"node_id": "nourl", "hostname": "nourl", "agent_url": null});
+    assert_eq!(post(cp.port, "/register", &body).await.status, 200);
+    exec(
+        &cp,
+        "update nodes set state = 'disabled' where node_id = 'off'; \
+         update nodes set state = 'draining' where node_id = 'drain'; \
+         update nodes set last_seen_at = datetime('now', '-1 hour') where node_id = 'old'",
+    );
+    let profile = json!({"name": "gone", "profile": {
+        "binary": "llama-server", "model_alias": "gone",
+        "hf_source": {"repo": "org/gone", "file": "gone.gguf"}}});
+    assert_eq!(post(cp.port, "/api/profiles", &profile).await.status, 201);
+    let all = ["drain", "live", "nourl", "off", "old", "spare"];
+
+    let targets = get(cp.port, "/ui/targets").await;
+    assert_eq!(targets.status, 200, "{}", targets.body);
+    assert_eq!(targets.headers["content-type"], "application/json");
+    let targets = targets.json();
+    let sorted = |kind: &str| {
+        let mut ids: Vec<String> = serde_json::from_value(targets[kind].clone()).unwrap();
+        ids.sort();
+        ids
+    };
+    assert_eq!(sorted("spawn"), ["live", "spare"], "{targets}");
+    assert_eq!(sorted("pull"), ["drain", "live", "spare"], "{targets}");
+    assert_eq!(targets.as_object().unwrap().len(), 2, "{targets}");
+
+    // GET /nodes (CLI, v0.9.7 peers) still lists every node, state as stored.
+    let nodes = get(cp.port, "/nodes").await.json();
+    let mut listed: Vec<&str> = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["node_id"].as_str().unwrap())
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(listed, all);
+
+    // /ui/catalog: `m` is drawn on both nodes holding it (the disabled one
+    // too); only the pull targets without it are offered for a copy.
+    let catalog = get(cp.port, "/ui/catalog").await;
+    assert_eq!(catalog.status, 200, "{}", catalog.body);
+    for holder in ["live", "off"] {
+        assert!(
+            catalog.body.contains(&format!(
+                "<div class=\"catalog-node\"><strong>{holder}</strong> <code class=\"meta\">/{holder}/m.gguf</code></div>"
+            )),
+            "{}",
+            catalog.body
+        );
+    }
+    assert!(catalog.body.contains("<select id=\"tgt-m\">"));
+    let mut offered = option_values(&catalog.body);
+    offered.sort();
+    assert_eq!(offered, ["drain", "spare"], "{}", catalog.body);
+
+    // /ui/missing: the HF pull offers the pull targets only.
+    let missing = get(cp.port, "/ui/missing").await;
+    assert_eq!(missing.status, 200, "{}", missing.body);
+    assert!(
+        missing.body.contains("<select id=\"miss-gone\">"),
+        "{}",
+        missing.body
+    );
+    // Every seeded profile's model is missing too; check this row's select
+    // (each row offers the same nodes).
+    let row = missing
+        .body
+        .split("<select id=\"miss-gone\">")
+        .nth(1)
+        .unwrap();
+    let mut offered = option_values(row.split("</select>").next().unwrap());
+    offered.sort();
+    assert!(
+        !option_values(&missing.body)
+            .iter()
+            .any(|v| ["off", "old", "nourl"].contains(&v.as_str()))
+    );
+    assert_eq!(offered, ["drain", "live", "spare"], "{}", missing.body);
+
+    // /ui/nodes still draws every node, the stale one marked stale.
+    let cards = get(cp.port, "/ui/nodes").await;
+    assert_eq!(cards.status, 200, "{}", cards.body);
+    for node in all {
+        assert!(
+            cards
+                .body
+                .contains(&format!("data-detail-key=\"node-{node}\"")),
+            "{node}: {}",
+            cards.body
+        );
+    }
+    assert!(cards.body.contains("<span class=\"node-card-age stale\">"));
+}
+
 #[tokio::test]
 async fn distribute_and_pull_hf_forward_to_the_target_agent() {
     let cp = start_cp(AuthConfig {
@@ -6058,6 +6179,15 @@ async fn dashboard_pages_and_assets_are_public_and_byte_identical() {
         assert_eq!(r.status, 200, "{path}: {}", r.body);
         assert_eq!(r.headers["content-type"], "text/html; charset=utf-8");
     }
+    // C91's /ui/targets (JSON, for the pickers) is on the read tier too.
+    let r = get(cp.port, "/ui/targets").await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (401, r#"{"error":"unauthorized"}"#)
+    );
+    let r = call(cp.port, "GET", "/ui/targets", &bearer, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json(), json!({"spawn": [], "pull": []}));
     let r = call(cp.port, "GET", "/ui/nodes", &bearer, "").await;
     assert_eq!(r.body, "<p class=\"empty\">No nodes registered.</p>");
 }
@@ -6386,11 +6516,15 @@ async fn ui_fragments_escape_numeric_slots_and_render_layout_missing_transfers_c
         "models": [{"alias": "q'x.v1", "path": "/m/q.gguf", "size_mb": 100}],
     });
     assert_eq!(post(cp.port, "/register", &body).await.status, 200);
+    // A second live node without the model, so the catalog row offers a
+    // pull (C91: only live nodes are offered as targets).
+    let h2 = Fake::start().await;
+    h2.set("/services", 200, "[]");
     assert_eq!(
         post(
             cp.port,
             "/register",
-            &json!({"node_id": "h2", "hostname": "h2"})
+            &json!({"node_id": "h2", "hostname": "h2", "agent_url": h2.url()})
         )
         .await
         .status,

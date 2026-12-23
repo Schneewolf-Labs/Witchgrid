@@ -76,6 +76,7 @@ What an operator sees differently from v0.9.7 with the Rust agent and CP, and wh
 - **C87** (#69): the backup loop survives unparsable settings (warning, v0.9.7 defaults), prunes only its own `witchgrid.db.bak.<ms>` files, and backs up 10 s after start unless one is recent. Backups keep happening.
 - **C88** (#67): bench on a GPU-less node runs on CPU; `build_hash` is stored as text; bench rows are served whole (NUL as `\u0000`). CPU boxes can be benched and served rows are what is stored.
 - **C89** (#70): unpinned catalog placement tries nodes by first registration, then `node_id`, and a two-instance cross-node layout move converges. Placement is reproducible and the preview names the spawn's node.
+- **C91** (#61, #62): dashboard node pickers, `/ui/catalog` and `/ui/missing` offer only nodes the CP accepts as targets (new `GET /ui/targets`: spawn = live and active, pull = live and not disabled); live panels refresh on each `/events` push and after stop/toggle/kill/deploy (`wg-refresh` trigger; v0.9.7's `load` trigger requested nothing). Nodes are still drawn; `/nodes` unchanged.
 
 ## Old "rust-cp difference N" numbers
 

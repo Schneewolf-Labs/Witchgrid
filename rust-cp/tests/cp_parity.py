@@ -623,10 +623,13 @@ def c81_node(node, hardware, hostname="h"):
 class Differential(unittest.TestCase):
     maxDiff = None
 
-    def run_both(self, scenario, **semantic):
+    def run_both(self, scenario, adjust=None, **semantic):
         """Run `scenario(lab, extra)` on each engine and compare the
         transcripts with assert_steps (options: `semantic`, e.g.
-        compare_error_text=True). Returns (transcripts, extras) by engine."""
+        compare_error_text=True). `adjust(case, hemlock, rust)`, if given,
+        asserts a fixed release defect on the transcripts first and returns
+        the release transcript with it taken out (c91_adjust). Returns
+        (transcripts, extras) by engine."""
         transcripts = {}
         extras = {}
         for engine in ENGINES:
@@ -640,7 +643,10 @@ class Differential(unittest.TestCase):
                               "rust": step, "hemlock": transcripts["hemlock"][index]
                               if index < len(transcripts["hemlock"]) else None}, sort_keys=True, default=show),
                   flush=True)
-        assert_steps(self, transcripts["hemlock"], transcripts["rust"], name, **semantic)
+        hemlock = transcripts["hemlock"]
+        if adjust is not None:
+            hemlock = adjust(self, hemlock, transcripts["rust"])
+        assert_steps(self, hemlock, transcripts["rust"], name, **semantic)
         return transcripts, extras
 
     def run_fixed(self, scenario, **semantic):
@@ -8116,7 +8122,8 @@ PAGES = ("/", "/catalog", "/transfers", "/profiles", "/bench", "/utilities", "/d
          "/assets/styles.css", "/assets/dashboard.js", "/assets/logo.svg")
 FRAGMENTS = ("/ui/nodes", "/ui/services", "/ui/layout", "/ui/profiles", "/ui/capabilities", "/ui/catalog",
              "/ui/bench", "/ui/transfers", "/ui/missing", "/ui/stats")
-# The repo files the release embeds, pinned: the Rust CP serves the same bytes.
+# The repo files the Rust CP serves. The release embeds the same files as of
+# 3e6919c; C91 changed some of them since (C91_RELEASE_ASSETS).
 ASSET_FILES = {"/": "dashboard/index.html", "/catalog": "dashboard/catalog.html",
                "/transfers": "dashboard/transfers.html", "/profiles": "dashboard/profiles.html",
                "/bench": "dashboard/bench.html", "/utilities": "dashboard/bench.html",
@@ -8149,6 +8156,64 @@ def html_step(l, path, headers=None):
     return {"request": f"GET {path}", "status": status,
             "headers": {k: response_headers.get(k) for k in ("content-type", "cache-control", "www-authenticate")},
             "body": text}
+
+
+# Fixed release defect C91 (#61; rust-agent/DEVIATIONS.md, rust-cp/PARITY.md):
+# the dashboard offers as targets only the nodes the CP accepts for the
+# action; v0.9.7 offers every registered node. Spawn targets: an agent URL,
+# state active, a heartbeat within the stale window (the planner's
+# node_is_live). Pull/copy targets (/ui/catalog, /ui/missing, the HF pull and
+# copy-to pickers): the same with draining allowed (hf::pull_target, C75).
+# Of dashboard_fleet's nodes the release alone offers the stale `old` and the
+# URL-less `bare` as pull targets, and those and the draining `cpu` as spawn
+# targets; the rows still draw every holder.
+C91_TARGET_FRAGMENTS = ("GET /ui/catalog", "GET /ui/missing")
+C91_NOT_TARGETS = ("old", "bare")
+C91_NOT_SPAWN_TARGETS = ("cpu", "old", "bare")
+# GET /ui/targets (for the pickers; not a release route), dashboard_fleet.
+C91_TARGETS = "GET /ui/targets"
+C91_LIVE = {"pull": ["cpu", "dead", "gpu"], "spawn": ["dead", "gpu"]}
+
+
+def c91_option(node):
+    return f'<option value="{node}">{node}</option>'
+
+
+def c91_drop_non_targets(case, release, rust):
+    """Assert C91 #61 on one /ui/catalog or /ui/missing pair (the release
+    offers each of C91_NOT_TARGETS, Rust none) and return the release's
+    step with those options taken out, to compare with Rust's exactly."""
+    label = (release["request"], "C91 #61")
+    case.assertEqual(rust["request"], release["request"], label)
+    case.assertEqual((release["status"], rust["status"]), (200, 200), label)
+    body = release["body"]
+    for node in C91_NOT_TARGETS:
+        case.assertIn(c91_option(node), body, label)
+        case.assertNotIn(c91_option(node), rust["body"], label)
+        body = body.replace(c91_option(node), "")
+    return dict(release, body=body)
+
+
+def c91_adjust(case, hemlock, rust):
+    """run_both `adjust` for dashboard_fleet scenarios: c91_drop_non_targets
+    on every /ui/catalog and /ui/missing step (there must be both)."""
+    case.assertEqual(len(hemlock), len(rust))
+    out, seen = [], set()
+    for release, ours in zip(hemlock, rust):
+        if release.get("request") == C91_TARGETS:
+            # The release has no such route; Rust lists the live nodes.
+            case.assertEqual(release["status"], 404, C91_TARGETS)
+            case.assertEqual(ours["status"], 200, C91_TARGETS)
+            case.assertEqual(ours["headers"].get("content-type"), "application/json", C91_TARGETS)
+            case.assertEqual({k: sorted(v) for k, v in ours["body"].items()}, C91_LIVE, C91_TARGETS)
+            out.append(ours)
+            continue
+        if isinstance(release, dict) and release.get("request") in C91_TARGET_FRAGMENTS:
+            seen.add(release["request"])
+            release = c91_drop_non_targets(case, release, ours)
+        out.append(release)
+    case.assertEqual(seen, set(C91_TARGET_FRAGMENTS))
+    return out
 
 
 def dashboard_fleet(l, hostile=False):
@@ -8279,6 +8344,30 @@ C87_PAGE_QUERIES = ("/profiles?prefill_alias=x",
 C87_NOT_FOUND = b'{"error":"not found"}'
 
 
+# Fixed release defects C91 (#61, #62; rust-agent/DEVIATIONS.md): the pages
+# whose node pickers now fill from GET /ui/targets (live nodes only) and
+# whose live panels refresh on a `wg-refresh` trigger the scripts fire.
+# What v0.9.7 serves on each such route: (length, SHA-256), the repo files
+# at 3e6919c (rust-cp/src/dashboard.rs pins the same digests).
+C91_RELEASE_ASSETS = {
+    "/": (14064, "807c1b89b25f95830613c16e92b34decff1c6440b55eedd64b3632ab0a99b461"),
+    "/catalog": (35239, "790353b5f92d1615de6bf01b0dc989ce8949d5afbaf9cd447e9d9dce740b496a"),
+    "/transfers": (2414, "c6e3c140e3c0624e06801177bf382d3643b53566726cd54e1f5fda1b1e15857d"),
+    "/profiles": (19119, "0b32cf5eb1843b399999bc30455a99b36cb0a043e4b3fefb35d0f7f06adbb3ca"),
+    "/bench": (8132, "fa226d23de0e028747d7559392ee9745f41b87ac7e6060cef8e4ed2b3e4393d6"),
+    "/utilities": (8132, "fa226d23de0e028747d7559392ee9745f41b87ac7e6060cef8e4ed2b3e4393d6"),
+    "/deploy": (11795, "896cab17e8fae5875c903dc0e9a576f63982fd36ce02b5ed25058a0f538d47ca"),
+    "/assets/dashboard.js": (58671, "7be50e38db7c706f04d6bef9457abedda454f57a09ad188c8de8c03e96b86f19"),
+}
+
+
+def c91_release_page(path):
+    """page_step of the release's answer on a page C91 changed: its own
+    bytes, otherwise as Rust's (c87_page)."""
+    length, digest = C91_RELEASE_ASSETS[path]
+    return {**c87_page(path), "length": length, "sha256": digest}
+
+
 def c87_release_page_404(path):
     """page_step of the release's 404 for a page with a query (C87 #63)."""
     return {"request": f"GET {path}", "status": 404,
@@ -8316,7 +8405,12 @@ class DashboardPages(Differential):
                 l.start(**env)
                 for path in PAGES:
                     steps.append(page_step(l, "GET", path))
+                    if path in C91_RELEASE_ASSETS:
+                        mark_split(extra, steps, "C91 #61 #62", release={"value": c91_release_page(path)},
+                                   rust={"value": c87_page(path)})
                 steps.append(page_step(l, "GET", "/", {"Authorization": "Bearer wrong"}))
+                mark_split(extra, steps, "C91 #61 #62", release={"value": c91_release_page("/")},
+                           rust={"value": c87_page("/")})
                 for method, path in (("POST", "/"), ("GET", "/index.html"), ("GET", "/assets/nope.css"),
                                      ("GET", "/assets/"), ("GET", "/catalog/"), ("DELETE", "/assets/logo.svg"),
                                      ("GET", "/ui/nope"), ("GET", "/nope?prefill_alias=x"),
@@ -8367,6 +8461,7 @@ class UiFragments(Differential):
             steps.append(tables(l, *FRAGMENT_ROWS))
             for path in FRAGMENTS:
                 steps.append(html_step(l, path))
+            steps.append(l.call("GET", "/ui/targets"))
             # The fragments only read, except the /services listing cache
             # that /ui/services refreshes (as GET /services does).
             steps.append(tables(l, *FRAGMENT_ROWS))
@@ -8379,7 +8474,7 @@ class UiFragments(Differential):
             steps.append(tables(l, *FRAGMENT_ROWS))
             steps.append(agent_logs(l, *fakes))
             return steps
-        self.run_both(scenario)
+        self.run_both(scenario, adjust=c91_adjust)
 
     def test_fragment_edge_values_and_release_errors(self):
         """Edge values, and fixed release defects (rust-cp/PARITY.md "Fixed
@@ -8541,7 +8636,7 @@ class UiFragments(Differential):
                 steps.append(html_step(l, path))
             steps.append(agent_logs(l, *fakes))
             return steps
-        self.run_hostile(scenario, HOSTILE_RENDERINGS)
+        self.run_hostile(scenario, HOSTILE_RENDERINGS, adjust=c91_adjust)
 
     def test_hostile_numeric_and_operator_slots(self):
         """Strings in slots the release prints raw because it expects
@@ -8560,8 +8655,11 @@ class UiFragments(Differential):
                                "vram_mb": {"<i>g0</i>": 5000}, "state": "running"}],
                 gpu_usage=[{"index": "<i>g0</i>", "used_mb": 12000}],
                 models=[catalog_entry("q'x.v1", "/m/q.gguf", 100)]))]
-            # A second node without the model, so the catalog row offers a pull.
-            steps.append(l.call("POST", "/register", register_body("h2", None)))
+            # A second live node without the model, so the catalog row offers
+            # a pull (C91 #61: Rust offers only live nodes as targets).
+            agent2 = l.fake("agent2")
+            agent2.set("/services", 200, [])
+            steps.append(l.call("POST", "/register", register_body("h2", agent2.url)))
             order_registrations(l, "h", "h2")
             agent.set("/services", 200, [
                 {"id": "svc-h", "profile": "chat-mahou", "alive": True, "port": 18080, "pid": "<b>77</b>",
@@ -8581,11 +8679,11 @@ class UiFragments(Differential):
             return steps
         self.run_hostile(scenario, HOSTILE_SLOT_RENDERINGS)
 
-    def run_hostile(self, scenario, renderings):
+    def run_hostile(self, scenario, renderings, adjust=None):
         """Run `scenario` on both engines. Every step must match exactly once
         each (v0.9.7, Rust) pair in `renderings` is substituted back into
         the Rust body; every pair must occur, the unsafe form only in the
-        release's body."""
+        release's body. `adjust`: as for run_both, applied first."""
         transcripts = {}
         for engine in ENGINES:
             with lab(engine) as instance:
@@ -8594,6 +8692,8 @@ class UiFragments(Differential):
             print(json.dumps({"scenario": self.id().rsplit(".", 1)[-1], "step": index, "rust": step,
                               "hemlock": transcripts["hemlock"][index]}, sort_keys=True), flush=True)
         self.assertEqual(len(transcripts["rust"]), len(transcripts["hemlock"]))
+        if adjust is not None:
+            transcripts["hemlock"] = adjust(self, transcripts["hemlock"], transcripts["rust"])
         seen = set()
         for index, (release, rust) in enumerate(zip(transcripts["hemlock"], transcripts["rust"])):
             if not step_differences([release], [rust]):

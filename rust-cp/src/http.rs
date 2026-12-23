@@ -227,6 +227,8 @@ pub enum Handler {
     UiTransfers,
     UiMissing,
     UiStats,
+    /// `GET /ui/targets` (C91, #61; not in the release table).
+    UiTargets,
 }
 
 pub struct Route {
@@ -330,6 +332,8 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/ui/transfers", Read, UiTransfers),
     route("GET", "/ui/missing", Read, UiMissing),
     route("GET", "/ui/stats", Read, UiStats),
+    // C91 (#61): the live nodes the dashboard's pickers offer as targets.
+    route("GET", "/ui/targets", Read, UiTargets),
     prefix("*", crate::llama::LLAMA_PREFIX, Inference, Llama),
 ];
 
@@ -432,6 +436,7 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         UiTransfers => crate::ui::transfers(app).await,
         UiMissing => crate::ui::missing(app),
         UiStats => crate::ui::stats(app).await,
+        UiTargets => crate::registry::ui_targets(app),
     };
     result.unwrap_or_else(|Internal(error)| {
         eprintln!("[error] {} {}: {}", req.method, req.path, error);
@@ -807,8 +812,11 @@ mod tests {
         assert_eq!(find_route("GET", "/ui/transfers").unwrap().tier, Read);
         assert_eq!(find_route("GET", "/assets/logo.svg").unwrap().tier, Public);
         assert_eq!(find_route("GET", "/").unwrap().tier, Public);
-        // The release table's 69 routes, every one served (no 501 handler).
-        assert_eq!(ROUTES.len(), 69);
+        assert_eq!(find_route("GET", "/ui/targets").unwrap().handler, UiTargets);
+        assert_eq!(find_route("GET", "/ui/targets").unwrap().tier, Read);
+        // The release table's 69 routes, every one served (no 501 handler),
+        // plus C91's `/ui/targets`.
+        assert_eq!(ROUTES.len(), 70);
         for (path, _, _) in crate::dashboard::STATIC {
             assert_eq!(find_route("GET", path).unwrap().handler, Page, "{path}");
         }

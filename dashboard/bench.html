@@ -40,7 +40,7 @@
       </button>
     </div>
 
-    <div hx-get="/ui/stats" hx-trigger="load, every 30s" class="stats-wrap">
+    <div hx-get="/ui/stats" hx-trigger="load, every 30s, wg-refresh" class="stats-wrap">
       <div class="stats">
         <div class="stat"><p class="stat-label">loading</p><p class="stat-value">·</p></div>
       </div>
@@ -159,7 +159,7 @@
         async init() {
           try {
             const [r1, r2] = await Promise.all([fetch('/nodes'), fetch('/api/profiles')]);
-            this.nodes = await r1.json();
+            wgLiveTargets(await r1.json(), 'spawn', (v) => { this.nodes = v; });
             this.profiles = await r2.json();
           } catch (e) { this.msg = 'error: ' + e; }
         },
