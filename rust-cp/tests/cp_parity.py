@@ -5074,13 +5074,78 @@ def settle(l, bench_id, *, limit=6.0, quiet=2.0):
         time.sleep(0.05)
 
 
+# Fixed release defects C71 (#65, #66) in Bench.test_validation_lifecycle_
+# error_paths_and_cleanup, by case label: (kind, the release's reproduced
+# value, what Rust must show). Kinds:
+#   refused   - the release answers 202 (or a 500 for a body), its row is
+#               left as given; Rust answers 400 {"error": text}, no row, no
+#               agent or upstream traffic.
+#   terminal  - both rows end `error` with the same text; the release's
+#               completed_at stays null, Rust's is set.
+#   aborted   - the release's task throws and leaves the row as given; Rust
+#               ends it `error` ("bench aborted: …") with completed_at.
+#   unusable  - #66: a 2xx spawn reply without an id leaves the release's
+#               row `spawning`; Rust ends it `error` with the text and
+#               stops the service listed on the bench's port by its id.
+BODY_OBJECT = {"error": "body must be a JSON object"}
+BENCH_C71 = {
+    "body []": ("refused", 500, BODY_OBJECT),
+    'body "s"': ("refused", 500, BODY_OBJECT),
+    "body 5": ("refused", 500, BODY_OBJECT),
+    "body prompt object": ("refused", 500, {"error": "prompt must be a string"}),
+    "n_predict string": ("refused", "queued", {"error": "n_predict must be an integer 1-131072"}),
+    "n_predict 3e9": ("refused", "queued", {"error": "n_predict must be an integer 1-131072"}),
+    "profile_name 5": ("refused", "error", {"error": "unknown profile: 5"}),
+    "target_node 5": ("terminal", None, "no agent for node: 5"),
+    "target_node ghost": ("terminal", None, "no agent for node: ghost"),
+    "target_node cpu": ("terminal", None, "bench: no GPU subset on cpu fits this profile"),
+    "target_node nomodels": ("terminal", None, "no model resolvable for profile b1 on node nomodels"),
+    "target_node rtz": ("aborted", "queued", None),
+    "target_node rts": ("aborted", "queued", None),
+    "target_node dead": ("terminal", None, "spawn failed: HTTP request failed or timed out"),
+    "profile zz": ("refused", "error", {"error": "unknown profile: zz"}),
+    "profile nodp": ("refused", "spawning", {"error": "profile nodp has no default_port (bench spawns on it)"}),
+    "profile noctx": ("refused", "queued", "profile noctx cannot be sized on node n1 (needs context and kv_type): "),
+    "profile nomodel": ("terminal", None, "no model resolvable for profile nomodel on node n1"),
+    "profile big": ("terminal", None, "bench: no GPU subset on n1 fits this profile"),
+    "repetitions 0": ("refused", "complete", {"error": "repetitions must be an integer 1-1000"}),
+    "repetitions -1": ("refused", "complete", {"error": "repetitions must be an integer 1-1000"}),
+    "spawn 500": ("terminal", None, "spawn HTTP 500: boom"),
+    "spawn 409": ("terminal", None, 'spawn HTTP 409: {"error": "busy"}'),
+    "spawn 200 notjson": ("unusable", "spawning", "reply is not JSON"),
+    "spawn 200 no id": ("unusable", "spawning", "reply has no id"),
+    "spawn 200 array": ("unusable", "spawning", "reply is a JSON array"),
+    "completion notjson": ("aborted", "running", None),
+    "completion array": ("aborted", "running", None),
+    "completion content 5": ("aborted", "running", None),
+    "completion timings string": ("aborted", "running", None),
+}
+# Row members that may differ under C71 (everything else must be equal).
+C71_ROW_KEYS = ("status", "error", "completed_at")
+
+
 class Bench(Differential):
     def test_validation_lifecycle_error_paths_and_cleanup(self):
+        """The bench API, lifecycle and error paths are the release's except
+        where Rust fixes C71 (issues #65, #66; rust-cp/PARITY.md "Fixed
+        release defects"): bad input is a 400 before any row exists, every
+        error ends its row `error` with completed_at, and a 2xx spawn reply
+        without an id is an error whose service is found by port and
+        stopped. Those steps (BENCH_C71) are asserted per engine: the
+        release keeps its reproduced value, Rust the fixed one."""
         def scenario(l, extra):
             steps, a, w, bearer = bench_fleet(l)
             extra["leak_stops"] = []
+            extra["cases"] = {}
+            extra["w_port"] = w.port
             mode = {"reply": b'{"content":"hello","tokens_predicted":10,"timings":{"prompt_ms":12.7,'
                              b'"predicted_ms":500.0}}'}
+            # GET /services lists the bench's service once a 2xx spawn
+            # reply without an id came back (the agent did spawn it), until
+            # the next run starts.
+            leaked = {"on": False}
+            a.answer("/services", lambda _t: (200, [{"id": "svc-leak", "profile": "b1", "port": w.port,
+                                                      "alive": True}] if leaked["on"] else []), method="GET")
 
             def act(_w, conn):
                 reply = mode["reply"]
@@ -5089,13 +5154,19 @@ class Bench(Differential):
                 else:
                     send(conn, 200, reply)
             w.act = act
-            for body in ["x", "", "[]", "null", "{}", '{"target_node":"n1","profile_name":"b1"}', '"s"', "5",
-                         '{"target_node":"n1","profile_name":"b1","prompt":{"a":1}}',
-                         '{"target_node":"n1","profile_name":"b1","prompt":null}']:
+            for body, label in [("x", None), ("", None), ("[]", "body []"), ("null", None), ("{}", None),
+                                ('{"target_node":"n1","profile_name":"b1"}', None), ('"s"', 'body "s"'),
+                                ("5", "body 5"),
+                                ('{"target_node":"n1","profile_name":"b1","prompt":{"a":1}}',
+                                 "body prompt object"),
+                                ('{"target_node":"n1","profile_name":"b1","prompt":null}', None)]:
                 steps.append(l.call("POST", "/api/bench", body, bearer))
+                if label:
+                    extra["cases"][len(steps) - 1] = label
             steps.append(l.call("POST", "/api/bench", {"target_node": "n1", "profile_name": "b1", "prompt": "p"}))
 
-            def run(body, *, leak=False):
+            def run(body, *, leak=False, label=None):
+                leaked["on"] = False
                 before = len(a.log())
                 upstream_before = len(w.seen())
                 r = l.call("POST", "/api/bench", body, bearer)
@@ -5103,6 +5174,10 @@ class Bench(Differential):
                 if isinstance(r["body"], dict) and isinstance(r["body"].get("bench_id"), str):
                     bench_id = r["body"]["bench_id"]
                     settle(l, bench_id)
+                    if label and BENCH_C71[label][0] == "unusable":
+                        # The cleanup stop comes after the row ends `error`.
+                        deadline(lambda: any(e["path"] == "/services/stop" for e in a.log()[before:])
+                                 or l.engine == "hemlock", limit=5)
                 log = a.log()[before:]
                 if leak:
                     extra["leak_stops"].append(sum(1 for e in log if e["path"] == "/services/stop"))
@@ -5116,6 +5191,8 @@ class Bench(Differential):
                 step.update(scrub_bench({"sent": body, "row": l.normalize(rows), "agent": l.normalize(log),
                                          "upstream": [l.normalize(x) for x in w.seen()[upstream_before:]]}))
                 steps.append(step)
+                if label:
+                    extra["cases"][len(steps) - 1] = label
 
             def b(**k):
                 return dict({"target_node": "n1", "profile_name": "b1", "prompt": "p", "repetitions": 1}, **k)
@@ -5129,38 +5206,49 @@ class Bench(Differential):
             run(b(prompt="hi", n_predict=7, repetitions=4))
             mode["reply"] = (b'{"content":"hello","tokens_predicted":10,"timings":{"prompt_ms":12.7,'
                              b'"predicted_ms":500.0}}')
-            for body in [b(n_predict="7"), b(n_predict=True), b(n_predict=2.9, repetitions=2.9),
-                         b(n_predict=3000000000), b(prompt=True), b(prompt=5), b(prompt="é\n\"q\""),
-                         b(profile_name=5), b(target_node=5), b(target_node="ghost"), b(target_node="cpu"),
-                         b(target_node="nomodels"), b(target_node="rtz"), b(target_node="rts"),
-                         b(target_node="dead"), b(profile_name="zz"), b(profile_name="nodp"),
-                         b(profile_name="noctx"), b(profile_name="nomodel"), b(profile_name="dm"),
-                         b(profile_name="big"), b(profile_name="split"), b(repetitions=0), b(repetitions=-1)]:
-                run(body)
+            for body, label in [
+                    (b(n_predict="7"), "n_predict string"), (b(n_predict=True), None),
+                    (b(n_predict=2.9, repetitions=2.9), None), (b(n_predict=3000000000), "n_predict 3e9"),
+                    (b(prompt=True), None), (b(prompt=5), None), (b(prompt="é\n\"q\""), None),
+                    (b(profile_name=5), "profile_name 5"), (b(target_node=5), "target_node 5"),
+                    (b(target_node="ghost"), "target_node ghost"), (b(target_node="cpu"), "target_node cpu"),
+                    (b(target_node="nomodels"), "target_node nomodels"), (b(target_node="rtz"), "target_node rtz"),
+                    (b(target_node="rts"), "target_node rts"), (b(target_node="dead"), "target_node dead"),
+                    (b(profile_name="zz"), "profile zz"), (b(profile_name="nodp"), "profile nodp"),
+                    (b(profile_name="noctx"), "profile noctx"), (b(profile_name="nomodel"), "profile nomodel"),
+                    (b(profile_name="dm"), None), (b(profile_name="big"), "profile big"),
+                    (b(profile_name="split"), None), (b(repetitions=0), "repetitions 0"),
+                    (b(repetitions=-1), "repetitions -1")]:
+                run(body, label=label)
             # Spawn replies.
-            for status, reply in [(500, "boom"), (409, {"error": "busy"}), (200, "notjson"), (200, {"x": 1}),
-                                  (200, [1]), (200, {"id": 42})]:
-                a.set("/services", status, reply, method="POST")
-                run(b())
+            for status, reply, label in [(500, "boom", "spawn 500"), (409, {"error": "busy"}, "spawn 409"),
+                                         (200, "notjson", "spawn 200 notjson"), (200, {"x": 1}, "spawn 200 no id"),
+                                         (200, [1], "spawn 200 array"), (200, {"id": 42}, None)]:
+                def spawned(_t, status=status, reply=reply):
+                    leaked["on"] = status == 200
+                    return status, reply
+                a.answer("/services", spawned, method="POST")
+                run(b(), label=label)
             a.set("/services", 201, {"id": "svc-b", "port": w.port}, method="POST")
             # Completion replies.
-            for reply, reps, leak in [
-                (lambda conn: send(conn, 500, b'{"e":1}'), 2, False),
-                (lambda conn: conn.close(), 2, False),
-                (b'{"tokens_predicted": 3, "timings": {"prompt_ms": null, "predicted_ms": -5}}', 4, False),
+            for reply, reps, leak, label in [
+                (lambda conn: send(conn, 500, b'{"e":1}'), 2, False, None),
+                (lambda conn: conn.close(), 2, False, None),
+                (b'{"tokens_predicted": 3, "timings": {"prompt_ms": null, "predicted_ms": -5}}', 4, False, None),
                 (b'{"content": "' + ("é" * 600).encode() + b'", "tokens_predicted": "3", '
-                 b'"timings": {"prompt_ms": "4", "predicted_ms": 0}}', 1, False),
-                (b'{"content":"a\\u0000b","tokens_predicted":2,"timings":{"predicted_ms":4}}', 1, False),
-                (b'{"content":"a"}\x00trailing', 1, False),
-                (b"notjson", 2, True),
-                (b"[1]", 1, True),
-                (b'{"content": 5, "tokens_predicted": 3}', 1, True),
-                (b'{"timings": "x"}', 1, True),
+                 b'"timings": {"prompt_ms": "4", "predicted_ms": 0}}', 1, False, None),
+                (b'{"content":"a\\u0000b","tokens_predicted":2,"timings":{"predicted_ms":4}}', 1, False, None),
+                (b'{"content":"a"}\x00trailing', 1, False, None),
+                (b"notjson", 2, True, "completion notjson"),
+                (b"[1]", 1, True, "completion array"),
+                (b'{"content": 5, "tokens_predicted": 3}', 1, True, "completion content 5"),
+                (b'{"timings": "x"}', 1, True, "completion timings string"),
             ]:
                 mode["reply"] = reply
-                run(b(repetitions=reps), leak=leak)
+                run(b(repetitions=reps), leak=leak, label=label)
             listing = l.call("GET", "/api/bench")
             listing["body"] = sorted((scrub_bench(x) for x in listing["body"]), key=lambda x: json.dumps(x, sort_keys=True))
+            extra["listing"] = len(steps)
             steps += [listing, scrub_bench(l.call("GET", "/api/bench/")), l.call("GET", "/api/bench/nope"),
                       l.call("GET", "/api/bench/nope?x=1"), l.call("PUT", "/api/bench"),
                       l.call("DELETE", "/api/bench/x")]
@@ -5180,8 +5268,97 @@ class Bench(Differential):
             steps += [l.call("GET", "/api/bench"), by_id(f"/api/bench/{some}")]
             return steps
 
-        _, extras = self.run_both(scenario)
-        # Safety deviation: when the release's task throws during the
+        transcripts, extras = {}, {}
+        for engine in ENGINES:
+            with lab(engine) as instance:
+                extra = {}
+                transcripts[engine] = scenario(instance, extra)
+                extras[engine] = extra
+        name = self.id().rsplit(".", 1)[-1]
+        hemlock, rust = transcripts["hemlock"], transcripts["rust"]
+        for index, step in enumerate(rust):
+            print(json.dumps({"scenario": name, "step": index, "rust": step,
+                              "hemlock": hemlock[index] if index < len(hemlock) else None},
+                             sort_keys=True, default=show), flush=True)
+        self.assertEqual(len(hemlock), len(rust))
+        cases = extras["rust"]["cases"]
+        self.assertEqual(cases, extras["hemlock"]["cases"])
+        self.assertEqual(sorted(cases.values()), sorted(BENCH_C71))
+        listing = extras["rust"]["listing"]
+        self.assertEqual(listing, extras["hemlock"]["listing"])
+        w_port = extras["rust"]["w_port"]
+
+        def without(value, keys=C71_ROW_KEYS):
+            if isinstance(value, Step):
+                out = value.remap(lambda v: v)
+                for key in keys:
+                    out.pop(key, None)
+                return out
+            return {k: v for k, v in value.items() if k not in keys}
+        for index, label in cases.items():
+            kind, release_value, fixed = BENCH_C71[label]
+            ours, theirs = rust[index], hemlock[index]
+            where = f"{label} (step {index})"
+            if kind == "refused":
+                # The release oracle keeps its defect: a 500 for the body,
+                # or a 202 and a row left as given.
+                if release_value == 500:
+                    self.assertEqual(theirs["status"], 500, where)
+                    self.assertIn(theirs["body"], ({"error": "internal"}, '{"error":"internal"}'), where)
+                else:
+                    self.assertEqual(theirs["status"], 202, where)
+                    self.assertEqual([r["status"] for r in theirs["row"]], [release_value], where)
+                # Rust: a 400, no row, nothing asked of the agent.
+                self.assertEqual(ours["status"], 400, where)
+                if isinstance(fixed, str):
+                    self.assertTrue(ours["body"]["error"].startswith(fixed), (where, ours["body"]))
+                else:
+                    self.assertEqual(ours["body"], fixed, where)
+                if release_value != 500:
+                    self.assertEqual((ours["row"], ours["agent"], ours["upstream"]), ([], [], []), where)
+                continue
+            # A row on both; the 202 itself is the release's.
+            self.assertEqual(ours["status"], 202, where)
+            assert_steps(self, [without(theirs, ("row", "agent"))], [without(ours, ("row", "agent"))], where)
+            [h_row], [r_row] = theirs["row"], ours["row"]
+            assert_steps(self, [without(h_row)], [without(r_row)], where)
+            self.assertEqual(r_row["status"], "error", where)
+            self.assertEqual(r_row["completed_at"], "<ts>", where)
+            self.assertIsNone(h_row["completed_at"], where)
+            if kind == "terminal":
+                self.assertEqual(h_row["status"], "error", where)
+                self.assertEqual(h_row["error"], fixed, where)
+                self.assertEqual(r_row["error"], fixed, where)
+                assert_steps(self, [theirs["agent"]], [ours["agent"]], where)
+            elif kind == "aborted":
+                self.assertEqual(h_row["status"], release_value, where)
+                self.assertTrue(str(r_row["error"]).startswith("bench aborted: "), (where, r_row))
+                assert_steps(self, [theirs["agent"]], [ours["agent"]], where)
+            else:  # unusable (#66)
+                self.assertEqual(h_row["status"], release_value, where)
+                self.assertEqual(r_row["error"], f"spawn reply has no service id ({fixed}); "
+                                                 f"stopped service svc-leak on port {w_port}", where)
+                n = len(theirs["agent"])
+                assert_steps(self, [theirs["agent"]], [ours["agent"][:n]], where)
+                self.assertEqual([(e["method"], e["path"], e["body"]) for e in ours["agent"][n:]],
+                                 [("GET", "/services", None),
+                                  ("POST", "/services/stop", {"id": "svc-leak", "_auth_token": SECRET})], where)
+        # Every other step is the release's, the listing aside.
+        rest = [i for i in range(len(rust)) if i not in cases and i != listing]
+        assert_steps(self, [hemlock[i] for i in rest], [rust[i] for i in rest], name)
+        # The listing: complete runs are equal; Rust lists no refused run,
+        # and every other one ended `error` with completed_at.
+        h_list, r_list = hemlock[listing]["body"], rust[listing]["body"]
+        refused = sum(1 for label in cases.values()
+                      if BENCH_C71[label][0] == "refused" and BENCH_C71[label][1] != 500)
+        self.assertEqual(len(r_list), len(h_list) - refused)
+        assert_steps(self, [{"complete": [x for x in h_list if x["status"] == "complete"
+                                          and x["repetitions"] not in (0, -1)]}],
+                     [{"complete": [x for x in r_list if x["status"] == "complete"]}], "listing")
+        for entry in r_list:
+            self.assertIn(entry["status"], ("complete", "error"), entry)
+            self.assertEqual(entry["completed_at"], "<ts>", entry)
+        # Safety deviation (C35): when the release's task throws during the
         # repetitions it never stops the service it spawned; Rust does.
         self.assertEqual(extras["hemlock"]["leak_stops"], [0, 0, 0, 0])
         self.assertEqual(extras["rust"]["leak_stops"], [1, 1, 1, 1])
@@ -5264,7 +5441,11 @@ class Bench(Differential):
                           if k not in ("id", "started_at", "completed_at")})
 
     def test_readiness_timeout_stops_the_service(self):
-        def scenario(l, _):
+        """The 120 s readiness budget, the stop and the error text are the
+        release's. Fixed release defect (C71, #65): the release leaves the
+        error row's completed_at null; Rust sets it. The rows are compared
+        without completed_at and it is asserted per engine."""
+        def scenario(l, extra):
             steps, a, w, bearer = bench_fleet(l)
             w.ready_in(None)
             r = l.call("POST", "/api/bench", {"target_node": "n1", "profile_name": "b1", "prompt": "p"}, bearer)
@@ -5277,10 +5458,15 @@ class Bench(Differential):
                     break
                 time.sleep(0.5)
             elapsed = time.monotonic() - started
+            rows = scrub_bench(tables(l, BENCH_ROWS))
+            extra["completed_at"] = [row.pop("completed_at") for row in rows["bench_runs"]]
             steps += [scrub_bench(r), {"elapsed_118_to_135": 118 < elapsed < 135, "probes": w.probes},
-                      scrub_bench(tables(l, BENCH_ROWS)), agent_logs(l, a), upstream_log(l, w)]
+                      rows, agent_logs(l, a), upstream_log(l, w)]
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_both(scenario)
+        # The release oracle keeps its defect; Rust's error row is finished.
+        self.assertEqual(extras["hemlock"]["completed_at"], [None])
+        self.assertEqual(extras["rust"]["completed_at"], ["<ts>"])
 
     def test_stale_running_rows_are_reaped_at_startup(self):
         def scenario(l, _):

@@ -14,16 +14,25 @@
 //! `llama::wait_for_service_ready`, `llama::buffered_exchange` with the
 //! libwebsockets request head).
 //!
-//! The task reproduces the release's typed-parameter conversions and its
-//! failure points: where v0.9.7 throws inside the task, the row is left in
-//! the status it had (`queued`, `spawning` or `running`).
+//! Fixed release defects (C71, #65, #66). v0.9.7 answers 202 before it
+//! checks anything and leaves a row `queued`/`spawning`/`running` whenever
+//! its task throws. Here the request is checked before any row exists: the
+//! typed parameters (the release's conversions, then `n_predict`
+//! [`N_PREDICT_MIN`]..=[`N_PREDICT_MAX`] and `repetitions`
+//! [`REPETITIONS_MIN`]..=[`REPETITIONS_MAX`]), the profile, its
+//! `default_port` and whether the estimate can size it on the target; bad
+//! input is a 400 `{"error": …}` and no row. Whatever still fails inside
+//! the task ends the row in the release's own terminal `error` status with
+//! completed_at set. A 2xx spawn reply without a usable `id` (not JSON, no
+//! `id`, not an object) is such an error; the service is then looked up by
+//! the port the bench picked in the agent's `GET /services` and stopped by
+//! its id, and the error text says whether it was found.
 //!
-//! Safety deviation: when the release throws during the repetitions (a 2xx
-//! completion that is not a JSON object, a `content` that is not a string,
-//! …), its task dies with the spawned service still running, and the
-//! agent's watchdog keeps that service alive indefinitely. The Rust task
-//! stops the service before giving up; the row is left `running` exactly as
-//! in the release.
+//! Safety deviation (C35): when the repetitions fail (a 2xx completion that
+//! is not a JSON object, a `content` that is not a string, …), the release's
+//! task dies with the spawned service still running, and the agent's
+//! watchdog keeps that service alive indefinitely. The Rust task stops the
+//! service before giving up.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -175,11 +184,103 @@ pub fn excerpt(content: &HValue) -> Result<String, String> {
 
 // ── handlers ──────────────────────────────────────────────────────────
 
+/// Bounds for the typed bench parameters (C71, #65). `n_predict` covers a
+/// one-token probe up to a full 128 Ki context; `repetitions` 1000 runs is
+/// well past any useful median (each repetition may take up to 120 s).
+pub const N_PREDICT_MIN: i64 = 1;
+pub const N_PREDICT_MAX: i64 = 131_072;
+pub const REPETITIONS_MIN: i64 = 1;
+pub const REPETITIONS_MAX: i64 = 1000;
+
+fn bad_request(message: String) -> Reply {
+    Reply::json(
+        400,
+        HValue::Obj(vec![("error".into(), HValue::Str(message))]).stringify(),
+    )
+}
+
+/// A typed integer parameter, read with the release's conversion
+/// ([`to_i32_param`]: integers, finite floats truncated, booleans as 0/1)
+/// and then bounded.
+fn bounded(value: &HValue, key: &str, min: i64, max: i64) -> Result<i64, String> {
+    to_i32_param(value)
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("{key} must be an integer {min}-{max}"))
+}
+
+/// What the request asks for, checked before any row exists (C71, #65).
+struct Checked {
+    node: String,
+    profile: String,
+    prompt: String,
+    n_predict: i64,
+    repetitions: i64,
+}
+
+/// Everything the task would otherwise only find out after the 202: the
+/// typed parameters, the profile, its `default_port` and whether the
+/// estimate can size it on the target. `Ok(Err(message))` is a 400.
+fn check(
+    app: &Arc<App>,
+    target_node: &HValue,
+    profile_name: &HValue,
+    prompt: &HValue,
+    n_predict: &HValue,
+    repetitions: &HValue,
+) -> HResult<Result<Checked, String>> {
+    let text = |value: &HValue, key: &str| {
+        to_string_param(value).map_err(|_| format!("{key} must be a string"))
+    };
+    let checked = (|| -> Result<Checked, String> {
+        Ok(Checked {
+            node: text(target_node, "target_node")?,
+            profile: text(profile_name, "profile_name")?,
+            prompt: text(prompt, "prompt")?,
+            n_predict: bounded(n_predict, "n_predict", N_PREDICT_MIN, N_PREDICT_MAX)?,
+            repetitions: bounded(repetitions, "repetitions", REPETITIONS_MIN, REPETITIONS_MAX)?,
+        })
+    })();
+    let checked = match checked {
+        Ok(checked) => checked,
+        Err(message) => return Ok(Err(message)),
+    };
+    let db = app.db();
+    let name = Value::String(checked.profile.clone());
+    let Some(profile) = fetch_profile_by_name(&db, &name)? else {
+        return Ok(Err(format!("unknown profile: {}", checked.profile)));
+    };
+    let profile = profile.to_serde();
+    let port = hval::opt(&profile, "default_port")?;
+    let Some(port) = port else {
+        return Ok(Err(format!(
+            "profile {} has no default_port (bench spawns on it)",
+            checked.profile
+        )));
+    };
+    if !to_i32_param(&HValue::from_serde(port)).is_ok_and(|p| (1..=65535).contains(&p)) {
+        return Ok(Err(format!(
+            "profile {} default_port must be an integer 1-65535",
+            checked.profile
+        )));
+    }
+    if let Err(Internal(why)) = estimate_or_fallback(&db, &profile, &checked.node) {
+        return Ok(Err(format!(
+            "profile {} cannot be sized on node {} (needs context and kv_type): {why}",
+            checked.profile, checked.node
+        )));
+    }
+    Ok(Ok(checked))
+}
+
 /// `POST /api/bench {target_node, profile_name, prompt, n_predict?, repetitions?}`.
 pub fn create(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let Ok(payload) = hjson::parse_str(&req.body) else {
         return Ok(Reply::json(400, r#"{"error":"bad json"}"#));
     };
+    if !matches!(payload, HValue::Obj(_) | HValue::Null) {
+        return Ok(bad_request("body must be a JSON object".into()));
+    }
     let get = |key: &str| hrt::opt(&payload, key).map(|v| v.cloned());
     let target_node = get("target_node").map_err(Internal)?;
     let profile_name = get("profile_name").map_err(Internal)?;
@@ -196,6 +297,17 @@ pub fn create(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             400,
             r#"{"error":"target_node, profile_name, prompt required"}"#,
         ));
+    };
+    let checked = match check(
+        app,
+        &target_node,
+        &profile_name,
+        &prompt,
+        &n_predict,
+        &repetitions,
+    )? {
+        Ok(checked) => checked,
+        Err(message) => return Ok(bad_request(message)),
     };
     let id = {
         let db = app.db();
@@ -217,37 +329,24 @@ pub fn create(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         )?;
         id
     };
-    let task_app = Arc::clone(app);
-    let task_id = id.clone();
-    let args = (
-        to_string_param(&target_node),
-        to_string_param(&profile_name),
-        to_string_param(&prompt),
-        to_i32_param(&n_predict),
-        to_i32_param(&repetitions),
-    );
+    let run = Run {
+        app: Arc::clone(app),
+        id: id.clone(),
+        node: checked.node,
+        profile: checked.profile,
+        prompt: checked.prompt,
+        n_predict: checked.n_predict,
+        repetitions: checked.repetitions,
+    };
     tokio::spawn(async move {
-        let outcome = match args {
-            (Ok(node), Ok(profile), Ok(prompt), Ok(n_predict), Ok(reps)) => {
-                let run = Run {
-                    app: task_app,
-                    id: task_id.clone(),
-                    node,
-                    profile,
-                    prompt,
-                    n_predict,
-                    repetitions: reps,
-                };
-                run.execute().await
-            }
-            (a, b, c, d, e) => Err([a.err(), b.err(), c.err(), d.err(), e.err()]
-                .into_iter()
-                .flatten()
-                .next()
-                .unwrap_or_default()),
-        };
+        let outcome = run.execute().await;
         if let Err(error) = outcome {
-            eprintln!("Uncaught exception in bench task {task_id}: {error}");
+            // Whatever ended the task, the row ends `error` with its
+            // completed_at (C71, #65): never `queued`/`spawning`/`running`.
+            eprintln!("[bench {}] aborted: {error}", run.id);
+            if let Err(db_error) = run.set_error(&format!("bench aborted: {error}")) {
+                eprintln!("[bench {}] could not record the error: {db_error}", run.id);
+            }
         }
     });
     let body = HValue::Obj(vec![
@@ -400,19 +499,63 @@ fn e(error: Internal) -> String {
 }
 
 impl Run {
+    /// End the row in v0.9.7's terminal `error` status, with its
+    /// completed_at (C71, #65; the release leaves completed_at null).
     fn set_error(&self, message: &str) -> Result<(), String> {
-        self.app
-            .db()
-            .execute(
-                "update bench_runs set status='error', error=? where id=?",
-                (message, &self.id),
-            )
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        let db = self.app.db();
+        let now = crate::db::iso_now(&db).map_err(|err| err.to_string())?;
+        db.execute(
+            "update bench_runs set status='error', error=?, completed_at=? where id=?",
+            (message, now, &self.id),
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    }
+
+    /// A 2xx spawn reply without a usable service id (C71, #66): the row
+    /// ends `error` at once; then the service the agent may well be running
+    /// on `port` is looked up in its `GET /services` and stopped by id, and
+    /// the outcome is appended to the error text.
+    async fn unusable_spawn_reply(
+        &self,
+        agent_url: &str,
+        port: &Value,
+        why: &str,
+    ) -> Result<(), String> {
+        let base = format!("spawn reply has no service id ({why})");
+        self.set_error(&base)?;
+        let port_text = hval::concat(port);
+        let cleanup = match rpc::get(&self.app, &format!("{agent_url}/services")).await {
+            Err(_) => format!("could not list services to stop: {TRANSPORT_FAILURE}"),
+            Ok(r) if !rpc::is_2xx(&r) => {
+                format!("could not list services to stop: HTTP {}", r.status)
+            }
+            Ok(r) => match serde_json::from_str::<Value>(&r.body) {
+                Ok(Value::Array(services)) => {
+                    let ids: Vec<Value> = services
+                        .iter()
+                        .filter(|s| s.get("port").is_some_and(|p| hval::concat(p) == port_text))
+                        .filter_map(|s| s.get("id").filter(|id| !id.is_null()).cloned())
+                        .collect();
+                    for id in &ids {
+                        self.stop(agent_url, &HValue::from_serde(id)).await;
+                    }
+                    if ids.is_empty() {
+                        format!("no service on port {port_text} found to stop")
+                    } else {
+                        let named: Vec<String> = ids.iter().map(hval::concat).collect();
+                        format!("stopped service {} on port {port_text}", named.join(", "))
+                    }
+                }
+                _ => "could not list services to stop: the agent's reply is not a JSON array"
+                    .to_owned(),
+            },
+        };
+        self.set_error(&format!("{base}; {cleanup}"))
     }
 
     /// The release's `bench_task`. `Err` is an exception that ends the task.
-    async fn execute(self) -> Result<(), String> {
+    async fn execute(&self) -> Result<(), String> {
         let name = Value::String(self.profile.clone());
         let stored = fetch_profile_by_name(&self.app.db(), &name).map_err(e)?;
         let Some(profile_h) = stored else {
@@ -468,13 +611,9 @@ impl Run {
             }
             Ok(r) => r,
         };
-        let svc = hjson::parse_str(&response.body)?;
-        let svc_id = match &svc {
-            HValue::Obj(_) => svc
-                .get("id")
-                .cloned()
-                .ok_or_else(|| "Object has no field 'id'".to_owned())?,
-            other => return Err(hrt::property_error("id", hrt::type_name(other))),
+        let svc_id = match spawned_id(&response.body) {
+            Ok(id) => id,
+            Err(why) => return self.unusable_spawn_reply(&agent_url, &port, &why).await,
         };
         let host = extract_host(&agent_url).to_owned();
         let iterations = self.app.tuning.bench_ready_timeout_s;
@@ -493,8 +632,9 @@ impl Run {
         let samples = match self.repetitions(&host, &port).await {
             Ok(samples) => samples,
             Err(error) => {
-                // Safety deviation: the release dies here with the service
-                // still running. Stop it; the row stays `running`.
+                // Safety deviation (C35): the release dies here with the
+                // service still running. Stop it; the caller ends the row
+                // `error` (C71).
                 self.stop(&agent_url, &svc_id).await;
                 return Err(error);
             }
@@ -566,6 +706,19 @@ impl Run {
             samples.record(&parsed, t_total)?;
         }
         Ok(samples)
+    }
+}
+
+/// The service id in a 2xx spawn reply, or why there is none (C71, #66).
+pub fn spawned_id(body: &str) -> Result<HValue, String> {
+    match hjson::parse_str(body) {
+        Err(_) => Err("reply is not JSON".to_owned()),
+        Ok(svc @ HValue::Obj(_)) => svc
+            .field("id")
+            .cloned()
+            .ok_or_else(|| "reply has no id".to_owned()),
+        Ok(HValue::Arr(_)) => Err("reply is a JSON array".to_owned()),
+        Ok(_) => Err("reply is not a JSON object".to_owned()),
     }
 }
 
@@ -717,6 +870,42 @@ mod tests {
         );
         assert_eq!(to_i32(&h("\"4\"")), Ok(4));
         assert_eq!(to_i32(&h("12.7")), Ok(12));
+    }
+
+    #[test]
+    fn typed_parameters_are_bounded_c71() {
+        let bound = |v: &str| bounded(&h(v), "repetitions", 1, 1000);
+        assert_eq!(bound("1"), Ok(1));
+        assert_eq!(bound("1000"), Ok(1000));
+        assert_eq!(bound("2.9"), Ok(2));
+        assert_eq!(bound("true"), Ok(1));
+        for bad in ["0", "-1", "1001", "3000000000", "\"3\"", "[3]", "{}"] {
+            assert_eq!(
+                bound(bad),
+                Err("repetitions must be an integer 1-1000".to_owned()),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_replies_without_a_usable_id_are_named_c71() {
+        assert_eq!(
+            spawned_id(r#"{"id":"svc-b"}"#),
+            Ok(HValue::Str("svc-b".into()))
+        );
+        assert_eq!(spawned_id(r#"{"id":42}"#), Ok(HValue::Int(42)));
+        assert_eq!(spawned_id("notjson"), Err("reply is not JSON".to_owned()));
+        assert_eq!(spawned_id("{}"), Err("reply has no id".to_owned()));
+        assert_eq!(
+            spawned_id(r#"{"id":null}"#),
+            Err("reply has no id".to_owned())
+        );
+        assert_eq!(spawned_id("[1]"), Err("reply is a JSON array".to_owned()));
+        assert_eq!(
+            spawned_id("5"),
+            Err("reply is not a JSON object".to_owned())
+        );
     }
 
     #[test]

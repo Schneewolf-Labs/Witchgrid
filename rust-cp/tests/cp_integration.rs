@@ -166,6 +166,8 @@ struct FakeState {
     /// "METHOD /path" → how long to wait before answering.
     delays: HashMap<String, Duration>,
     seen: Vec<(String, String, Option<String>, String)>,
+    /// "METHOD /path" → a route (as in `routes`) set when it is first hit.
+    on_hit: HashMap<String, (String, u16, String)>,
 }
 
 #[derive(Clone)]
@@ -196,6 +198,11 @@ impl Fake {
                         auth,
                         String::from_utf8_lossy(&body).into_owned(),
                     ));
+                    if let Some((route, status, body)) =
+                        state.on_hit.remove(&format!("{method} {path}"))
+                    {
+                        state.routes.insert(route, (status, body));
+                    }
                     state.delays.get(&format!("{method} {path}")).copied()
                 };
                 if let Some(delay) = delay {
@@ -228,6 +235,16 @@ impl Fake {
             .unwrap()
             .routes
             .insert(path.into(), (status, body.into()));
+    }
+
+    /// Once `trigger` ("METHOD /path") is requested, answer `route` with
+    /// `status`/`body` from then on (that request included).
+    fn on_hit(&self, trigger: &str, route: &str, status: u16, body: impl Into<String>) {
+        self.state
+            .lock()
+            .unwrap()
+            .on_hit
+            .insert(trigger.into(), (route.into(), status, body.into()));
     }
 
     fn delay(&self, route: &str, delay: Duration) {
@@ -3317,11 +3334,17 @@ async fn bench_fleet(secret: &str, ready_timeout_s: i64) -> BenchFleet {
                       "kv_type": "f16", "default_port": workload.port, "model_alias": "m7"});
     let mut nodp = base.clone();
     nodp.as_object_mut().unwrap().remove("default_port");
+    let mut noctx = base.clone();
+    noctx.as_object_mut().unwrap().remove("context");
+    let mut badport = base.clone();
+    badport["default_port"] = json!("18000");
     let mut big = base.clone();
     big["context"] = json!(100_000_000);
     for (name, profile) in [
         ("b1", base),
         ("nodp", nodp),
+        ("noctx", noctx),
+        ("badport", badport),
         ("big", big),
         (
             "nomodel",
@@ -3499,6 +3522,22 @@ async fn bench_readiness_is_wall_clock_bounded_against_a_hanging_upstream_c70() 
     hold.abort();
 }
 
+fn bench_rows(fleet: &BenchFleet) -> i64 {
+    fleet
+        .cp
+        .app
+        .db()
+        .query_row("select count(*) from bench_runs", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// The row an error ended: `error`, with completed_at (C71, #65).
+fn assert_terminal_error(row: &Value, message: &str) {
+    assert_eq!(row["status"], "error", "{row}");
+    assert_eq!(row["error"].as_str(), Some(message), "{row}");
+    assert!(row["completed_at"].is_string(), "completed_at unset: {row}");
+}
+
 #[tokio::test]
 async fn bench_validation_error_paths_and_cleanup() {
     let fleet = bench_fleet("", 2).await;
@@ -3515,29 +3554,22 @@ async fn bench_validation_error_paths_and_cleanup() {
             400,
             r#"{"error":"target_node, profile_name, prompt required"}"#,
         ),
-        ("[]", 500, r#"{"error":"internal"}"#),
-        ("5", 500, r#"{"error":"internal"}"#),
+        // v0.9.7: 500 internal for these (C71).
+        ("[]", 400, r#"{"error":"body must be a JSON object"}"#),
+        ("5", 400, r#"{"error":"body must be a JSON object"}"#),
         (
             r#"{"target_node":"n1","profile_name":"b1","prompt":{"a":1}}"#,
-            500,
-            r#"{"error":"internal"}"#,
+            400,
+            r#"{"error":"prompt must be a string"}"#,
         ),
     ] {
         let r = call(fleet.cp.port, "POST", "/api/bench", &[], body).await;
         assert_eq!((r.status, r.body.as_str()), (status, text), "{body}");
     }
-    let rows: i64 = fleet
-        .cp
-        .app
-        .db()
-        .query_row("select count(*) from bench_runs", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(rows, 0);
+    assert_eq!(bench_rows(&fleet), 0);
 
-    let error = |row: &Value| row["error"].as_str().unwrap_or("").to_owned();
+    // Errors the task finds: terminal `error` rows with completed_at.
     for (body, message) in [
-        (json!({"profile_name": "zz"}), "unknown profile: zz"),
-        (json!({"profile_name": 5}), "unknown profile: 5"),
         (json!({"target_node": "ghost"}), "no agent for node: ghost"),
         (
             json!({"profile_name": "nomodel"}),
@@ -3553,50 +3585,20 @@ async fn bench_validation_error_paths_and_cleanup() {
         ),
     ] {
         let row = fleet.run(bench(body), &["error"]).await;
-        assert_eq!(error(&row), message);
-        assert_eq!(row["completed_at"], Value::Null);
+        assert_terminal_error(&row, message);
         assert_eq!(row["build_hash"], Value::Null);
     }
     assert!(fleet.agent.seen("/services").is_empty());
 
-    // Typed-parameter conversion failures leave the row queued.
-    for body in [
-        json!({"n_predict": "7"}),
-        json!({"n_predict": 3_000_000_000_i64}),
-    ] {
-        let r = fleet.start(bench(body)).await;
-        assert_eq!(r.status, 202);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let row = get(
-            fleet.cp.port,
-            &format!("/api/bench/{}", r.json()["bench_id"].as_str().unwrap()),
-        )
-        .await
-        .json();
-        assert_eq!(row["status"], "queued");
-    }
-    // No default_port: the task dies after marking the row spawning.
-    let r = fleet.start(bench(json!({"profile_name": "nodp"}))).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let row = get(
-        fleet.cp.port,
-        &format!("/api/bench/{}", r.json()["bench_id"].as_str().unwrap()),
-    )
-    .await
-    .json();
-    assert_eq!(
-        (row["status"].as_str(), row["build_hash"].as_str()),
-        (Some("spawning"), Some("abc123"))
-    );
-
     // Spawn refused, then spawned but never ready (stopped on the way out).
     fleet.agent.set("POST /services", 500, "boom");
     let row = fleet.run(bench(json!({})), &["error"]).await;
-    assert_eq!(error(&row), "spawn HTTP 500: boom");
+    assert_terminal_error(&row, "spawn HTTP 500: boom");
+    assert_eq!(row["build_hash"], "abc123");
     fleet.agent.set("POST /services", 201, r#"{"id":"svc-b"}"#);
     fleet.workload.state.lock().unwrap().ready_at = None;
     let row = fleet.run(bench(json!({})), &["error"]).await;
-    assert_eq!(error(&row), "service didn't become ready in 2s");
+    assert_terminal_error(&row, "service didn't become ready in 2s");
     assert_eq!(fleet.workload.probes(), 2);
     assert_eq!(fleet.agent.seen("/services/stop").len(), 1);
 
@@ -3614,16 +3616,21 @@ async fn bench_validation_error_paths_and_cleanup() {
     assert_eq!(fleet.agent.seen("/services/stop").len(), 2);
 
     // A 2xx answer the release cannot parse: its task dies with the
-    // service running. Rust stops the service; the row stays `running`.
+    // service running and the row `running`. Rust stops the service (C35)
+    // and ends the row `error` (C71).
     *fleet.workload.act.lock().unwrap() = Act::Json(200, "text/plain", "not json".into());
-    let r = fleet.start(bench(json!({"repetitions": 2}))).await;
-    let id = r.json()["bench_id"].as_str().unwrap().to_owned();
-    wait_for("the safety stop", || {
-        fleet.agent.seen("/services/stop").len() == 3
-    })
-    .await;
-    let row = get(fleet.cp.port, &format!("/api/bench/{id}")).await.json();
-    assert_eq!(row["status"], "running");
+    let row = fleet
+        .run(bench(json!({"repetitions": 2})), &["error"])
+        .await;
+    assert!(row["completed_at"].is_string(), "{row}");
+    assert!(
+        row["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("bench aborted: "),
+        "{row}"
+    );
+    assert_eq!(fleet.agent.seen("/services/stop").len(), 3);
 
     // An unreachable agent records the release's transport text.
     let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3634,10 +3641,198 @@ async fn bench_validation_error_paths_and_cleanup() {
         &format!("update nodes set agent_url = '{dead_url}' where node_id = 'n1'"),
     );
     let row = fleet.run(bench(json!({})), &["error"]).await;
-    assert_eq!(
-        error(&row),
-        "spawn failed: HTTP request failed or timed out"
+    assert_terminal_error(&row, "spawn failed: HTTP request failed or timed out");
+    let rows: i64 = fleet
+        .cp
+        .app
+        .db()
+        .query_row(
+            "select count(*) from bench_runs where status != 'complete' \
+             and (status != 'error' or completed_at is null)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// C71 (#65): what v0.9.7 accepts with a 202 and then leaves `queued` or
+/// `spawning` forever is a 400 before any row exists; the bounds
+/// themselves are accepted.
+#[tokio::test]
+async fn bench_refuses_bad_input_before_writing_a_row_c71() {
+    let fleet = bench_fleet("", 2).await;
+    for (body, message) in [
+        (
+            json!({"n_predict": "7"}),
+            "n_predict must be an integer 1-131072",
+        ),
+        (
+            json!({"n_predict": 3_000_000_000_i64}),
+            "n_predict must be an integer 1-131072",
+        ),
+        (
+            json!({"n_predict": 0}),
+            "n_predict must be an integer 1-131072",
+        ),
+        (
+            json!({"n_predict": 131_073}),
+            "n_predict must be an integer 1-131072",
+        ),
+        (
+            json!({"n_predict": [7]}),
+            "n_predict must be an integer 1-131072",
+        ),
+        (
+            json!({"repetitions": 3e9}),
+            "repetitions must be an integer 1-1000",
+        ),
+        (
+            json!({"repetitions": 0}),
+            "repetitions must be an integer 1-1000",
+        ),
+        (
+            json!({"repetitions": -1}),
+            "repetitions must be an integer 1-1000",
+        ),
+        (
+            json!({"repetitions": 1001}),
+            "repetitions must be an integer 1-1000",
+        ),
+        (
+            json!({"repetitions": "3"}),
+            "repetitions must be an integer 1-1000",
+        ),
+        (json!({"target_node": [1]}), "target_node must be a string"),
+        (json!({"profile_name": {}}), "profile_name must be a string"),
+        (json!({"profile_name": "zz"}), "unknown profile: zz"),
+        (json!({"profile_name": 5}), "unknown profile: 5"),
+        (
+            json!({"profile_name": "nodp"}),
+            "profile nodp has no default_port (bench spawns on it)",
+        ),
+        (
+            json!({"profile_name": "badport"}),
+            "profile badport default_port must be an integer 1-65535",
+        ),
+    ] {
+        let r = fleet.start(bench(body.clone())).await;
+        assert_eq!(r.status, 400, "{body}: {}", r.body);
+        assert_eq!(r.json(), json!({"error": message}), "{body}");
+    }
+    // The estimate cannot size a profile without context on a node that
+    // holds its model.
+    let r = fleet.start(bench(json!({"profile_name": "noctx"}))).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let message = r.json()["error"].as_str().unwrap().to_owned();
+    assert!(
+        message
+            .starts_with("profile noctx cannot be sized on node n1 (needs context and kv_type): "),
+        "{message}"
     );
+    assert_eq!(bench_rows(&fleet), 0);
+    assert!(fleet.agent.state.lock().unwrap().seen.is_empty());
+
+    // The bounds, the release's conversions (float truncated, null as the
+    // default) and scalar text are still a 202.
+    for body in [
+        json!({"n_predict": 1, "repetitions": 1}),
+        json!({"n_predict": 131_072, "repetitions": 1}),
+        json!({"n_predict": 2.9, "repetitions": 1.5}),
+        json!({"n_predict": null, "repetitions": 1, "prompt": 5}),
+    ] {
+        let row = fleet.run(bench(body.clone()), &["complete"]).await;
+        assert_eq!(row["error"], Value::Null, "{body}");
+    }
+    let r = fleet.start(bench(json!({"repetitions": 1000}))).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(bench_rows(&fleet), 5);
+}
+
+/// C71 (#66): a 2xx spawn reply without a usable id ends the row `error`;
+/// the service the agent lists on the bench's port is stopped by its id.
+#[tokio::test]
+async fn bench_unusable_spawn_replies_are_errors_and_cleaned_up_c71() {
+    let fleet = bench_fleet("sek", 2).await;
+    let port = fleet.workload.port;
+    for (reply, why) in [
+        ("notjson", "reply is not JSON"),
+        ("{}", "reply has no id"),
+        ("[]", "reply is a JSON array"),
+    ] {
+        fleet.agent.set("POST /services", 200, reply);
+        fleet.agent.set("GET /services", 200, "[]");
+        let listed = json!([{"id": "other", "port": port + 1, "alive": true},
+                            {"id": "svc-leak", "profile": "b1", "port": port, "alive": true}]);
+        fleet
+            .agent
+            .on_hit("POST /services", "GET /services", 200, listed.to_string());
+        let stops = fleet.agent.seen("/services/stop").len();
+        let row = fleet.run(bench(json!({})), &["error"]).await;
+        // The error is written first, then completed by the cleanup.
+        let expected = format!(
+            "spawn reply has no service id ({why}); stopped service svc-leak on port {port}"
+        );
+        let row = if row["error"] == expected {
+            row
+        } else {
+            wait_for("the cleanup text", || {
+                fleet
+                    .cp
+                    .app
+                    .db()
+                    .query_row(
+                        "select error from bench_runs order by rowid desc limit 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap()
+                    == expected
+            })
+            .await;
+            get(
+                fleet.cp.port,
+                &format!("/api/bench/{}", row["id"].as_str().unwrap()),
+            )
+            .await
+            .json()
+        };
+        assert_terminal_error(&row, &expected);
+        let stop = fleet.agent.seen("/services/stop");
+        assert_eq!(stop.len(), stops + 1, "{reply}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stop[stops].1).unwrap(),
+            json!({"id": "svc-leak", "_auth_token": "sek"})
+        );
+        assert_eq!(stop[stops].0.as_deref(), Some("Bearer sek"));
+    }
+    assert!(fleet.workload.requests().is_empty());
+
+    // Nothing on that port: no stop, and the error text says so.
+    fleet.agent.set("POST /services", 200, "{}");
+    fleet.agent.set("GET /services", 200, "[]");
+    let stops = fleet.agent.seen("/services/stop").len();
+    let r = fleet.start(bench(json!({}))).await;
+    let id = r.json()["bench_id"].as_str().unwrap().to_owned();
+    let expected = format!(
+        "spawn reply has no service id (reply has no id); no service on port {port} found to stop"
+    );
+    wait_for("the not-found text", || {
+        fleet
+            .cp
+            .app
+            .db()
+            .query_row("select error from bench_runs where id = ?", [&id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+            .as_deref()
+            == Some(expected.as_str())
+    })
+    .await;
+    let row = get(fleet.cp.port, &format!("/api/bench/{id}")).await.json();
+    assert_terminal_error(&row, &expected);
+    assert_eq!(fleet.agent.seen("/services/stop").len(), stops);
 }
 
 #[tokio::test]
