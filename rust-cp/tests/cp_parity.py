@@ -1742,9 +1742,49 @@ class Preview(Differential):
         self.run_both(scenario)
 
 
+def c79_sent(method, path, body):
+    """One agent request as FakeServer.log records it (bearer always on)."""
+    return [{"auth": f"Bearer {SECRET}", "body": body, "method": method, "path": path}]
+
+
+C79_UNREACHABLE = {"status": 502, "headers": C79_JSON, "body": {"error": "agent unreachable: <transport error>"}}
+C79_JOB = {"status": 202, "headers": C79_JSON, "body": {"job": "j1"}}
+C79_LCPP_ACTION = {"PUT": "activate", "DELETE": "install", "POST": "install"}
+# C79 #29: (method, body, release answer, Rust answer, what the release
+# sends the agent, what Rust sends). The release posts everything, 502s
+# what it cannot parse and writes the secret into arrays; Rust keeps the
+# method, 400s non-JSON and forwards other JSON values as they are.
+C79_LCPP = [
+    ("PUT", '{"build":"b2"}', {"status": 409, "headers": C79_JSON, "body": "busy"},
+     {"status": 409, "headers": C79_JSON, "body": "busy"},
+     c79_sent("POST", "/llama_cpp/activate", {"_auth_token": SECRET, "build": "b2"}),
+     c79_sent("PUT", "/llama_cpp/activate", {"_auth_token": SECRET, "build": "b2"})),
+    ("DELETE", "null", C79_JOB, C79_JOB,
+     c79_sent("POST", "/llama_cpp/install", None), c79_sent("DELETE", "/llama_cpp/install", None)),
+    ("POST", "", C79_UNREACHABLE, C79_JOB, [], c79_sent("POST", "/llama_cpp/install", None)),
+    ("POST", "nope", C79_UNREACHABLE,
+     {"status": 400, "headers": C79_JSON, "body": {"error": "bad json: Unexpected character 'n' in JSON"}}, [], []),
+    ("POST", "[1]", C79_JOB, C79_JOB,
+     c79_sent("POST", "/llama_cpp/install", [SECRET]), c79_sent("POST", "/llama_cpp/install", [1])),
+    ("POST", "[]", C79_JOB, C79_JOB,
+     c79_sent("POST", "/llama_cpp/install", [SECRET]), c79_sent("POST", "/llama_cpp/install", [])),
+    ("POST", "[1,2]", C79_JOB, C79_JOB,
+     c79_sent("POST", "/llama_cpp/install", [SECRET, 2]), c79_sent("POST", "/llama_cpp/install", [1, 2])),
+    ("POST", '"s"', C79_UNREACHABLE, C79_JOB, [], c79_sent("POST", "/llama_cpp/install", "s")),
+]
+
+
 class Proxies(Differential):
     def test_node_llama_cpp_and_auto_restart(self):
-        def scenario(l, _):
+        """Fixed release defect C79 #29 (rust-agent/DEVIATIONS.md): the
+        release sends every non-GET llama_cpp request as a POST, answers a
+        body it cannot parse (empty, not JSON, a string) 502 "agent
+        unreachable", and writes the secret over an array body's first
+        element. Rust forwards the method, 400s a body that is not JSON,
+        and forwards other JSON values untouched. Those requests run after
+        the compared agent log; each answer and the agent request it causes
+        is pinned per engine (C79_LCPP)."""
+        def scenario(l, extra):
             l.start(WITCHGRID_SHARED_SECRET=SECRET)
             bearer = {"Authorization": f"Bearer {SECRET}"}
             agent = l.fake("agent")
@@ -1761,16 +1801,9 @@ class Proxies(Differential):
                 ("GET", "/api/nodes/n1/llama_cpp/installed", None),
                 ("GET", "/api/nodes/n1/llama_cpp/installed?all=1", None),
                 ("POST", "/api/nodes/n1/llama_cpp/install", '{"build":"b2","x":[1]}'),
-                ("PUT", "/api/nodes/n1/llama_cpp/activate", '{"build":"b2"}'),
-                ("DELETE", "/api/nodes/n1/llama_cpp/install", "null"),
-                ("POST", "/api/nodes/n1/llama_cpp/install", ""),
-                ("POST", "/api/nodes/n1/llama_cpp/install", "nope"),
-                ("POST", "/api/nodes/n1/llama_cpp/install", "[1]"),
-                ("POST", "/api/nodes/n1/llama_cpp/install", "[]"),
-                ("POST", "/api/nodes/n1/llama_cpp/install", "[1,2]"),
+                # (PUT, DELETE, "", "nope", arrays and '"s"': C79_LCPP.)
                 ("POST", "/api/nodes/n1/llama_cpp/install", "5"),
                 ("POST", "/api/nodes/n1/llama_cpp/install", "true"),
-                ("POST", "/api/nodes/n1/llama_cpp/install", '"s"'),
                 ("POST", "/api/nodes/n1/llama_cpp/", "{}"),
                 ("POST", "/api/nodes/n1/x/llama_cpp/install", "{}"),
                 ("GET", "/api/nodes/ghost/llama_cpp/installed", None),
@@ -1800,8 +1833,15 @@ class Proxies(Differential):
             steps.append(tables(l, ("auto", "select node_id, auto_restart from nodes order by node_id")))
             steps.append(l.call("GET", "/api/nodes/n1/llama_cpp/installed"))
             steps.append(agent_logs(l, agent))
+            for method, body, release, rust, release_sent, rust_sent in C79_LCPP:
+                seen = len(agent.log())
+                steps.append(l.call(method, f"/api/nodes/n1/llama_cpp/{C79_LCPP_ACTION[method]}", body, bearer))
+                mark_split(extra, steps, "C79 #29", release=release, rust=rust)
+                steps.append({"agent": l.normalize(agent.log()[seen:])})
+                mark_split(extra, steps, "C79 #29", release={"value": {"agent": release_sent}},
+                           rust={"value": {"agent": rust_sent}})
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
     def test_kill_log_scan_dirs_and_model_delete(self):
         def scenario(l, _):

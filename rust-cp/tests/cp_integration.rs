@@ -303,6 +303,11 @@ impl Fake {
         format!("http://127.0.0.1:{}", self.port)
     }
 
+    /// (method, path, Authorization, body) of every request so far.
+    fn requests(&self) -> Vec<(String, String, Option<String>, String)> {
+        self.state.lock().unwrap().seen.clone()
+    }
+
     /// "METHOD target" of every request so far, queries included.
     fn targets(&self) -> Vec<String> {
         self.state.lock().unwrap().targets.clone()
@@ -6704,5 +6709,107 @@ async fn query_strings_are_not_part_of_names_or_ids_c79() {
     assert!(
         targets.contains(&"GET /llama_cpp/installed?all=1".to_owned()),
         "{targets:?}"
+    );
+}
+
+/// C79 (#29): the llama_cpp proxy forwards the request's own method, never
+/// writes `_auth_token` into a body that is not a JSON object, and answers
+/// a body that is not JSON with a 400 without calling the agent. v0.9.7
+/// sends every non-GET as POST, 502s ("agent unreachable") a bad body and
+/// overwrites an array's first element with the secret.
+#[tokio::test]
+async fn llama_cpp_proxy_keeps_the_method_and_non_object_bodies_c79() {
+    let auth = AuthConfig {
+        shared_secret: "s3cret".into(),
+        ..AuthConfig::default()
+    };
+    let cp = start_cp(auth).await;
+    let agent = Fake::start().await;
+    agent.set("/llama_cpp/install", 202, r#"{"install_id":"i1"}"#);
+    agent.set("/llama_cpp/activate", 200, r#"{"current_path":"/b2"}"#);
+    agent.set("/llama_cpp/installed", 200, r#"{"installed":[]}"#);
+    let bearer = [("Authorization", "Bearer s3cret")];
+    let reg = json!({"node_id": "n1", "hostname": "h", "agent_url": agent.url()}).to_string();
+    assert_eq!(
+        call(cp.port, "POST", "/register", &bearer, &reg)
+            .await
+            .status,
+        200
+    );
+
+    let send = |method: &'static str, action: &'static str, body: &'static str| {
+        let port = cp.port;
+        async move {
+            call(
+                port,
+                method,
+                &format!("/api/nodes/n1/llama_cpp/{action}"),
+                &[("Authorization", "Bearer s3cret")],
+                body,
+            )
+            .await
+        }
+    };
+    // What the dashboard sends is unchanged.
+    let r = send("POST", "install", r#"{"tag":"b2","flavor":"cpu"}"#).await;
+    assert_eq!((r.status, r.json()), (202, json!({"install_id": "i1"})));
+    let r = send("GET", "installed", "").await;
+    assert_eq!((r.status, r.json()), (200, json!({"installed": []})));
+    // Other methods and bodies.
+    assert_eq!(send("PUT", "activate", r#"{"tag":"b2"}"#).await.status, 200);
+    assert_eq!(send("DELETE", "install", "null").await.status, 202);
+    assert_eq!(send("POST", "install", "[1]").await.status, 202);
+    assert_eq!(send("POST", "install", "[]").await.status, 202);
+    // (PATCH /api/nodes/... is the node-state route, as in v0.9.7.)
+    assert_eq!(send("DELETE", "install", "5").await.status, 202);
+    assert_eq!(send("POST", "install", "").await.status, 202);
+    let before = agent.requests().len();
+    for bad in ["nope", "{", "{} x"] {
+        let r = send("POST", "install", bad).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.body);
+        assert!(
+            r.json()["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("bad json: "),
+            "{}",
+            r.body
+        );
+    }
+    assert_eq!(
+        agent.requests().len(),
+        before,
+        "a bad body reached the agent"
+    );
+
+    let auth = Some("Bearer s3cret".to_owned());
+    let want = |method: &str, path: &str, body: &str| {
+        (
+            method.to_owned(),
+            path.to_owned(),
+            auth.clone(),
+            body.to_owned(),
+        )
+    };
+    assert_eq!(
+        agent.requests(),
+        vec![
+            want(
+                "POST",
+                "/llama_cpp/install",
+                r#"{"tag":"b2","flavor":"cpu","_auth_token":"s3cret"}"#
+            ),
+            want("GET", "/llama_cpp/installed", ""),
+            want(
+                "PUT",
+                "/llama_cpp/activate",
+                r#"{"tag":"b2","_auth_token":"s3cret"}"#
+            ),
+            want("DELETE", "/llama_cpp/install", "null"),
+            want("POST", "/llama_cpp/install", "[1]"),
+            want("POST", "/llama_cpp/install", "[]"),
+            want("DELETE", "/llama_cpp/install", "5"),
+            want("POST", "/llama_cpp/install", ""),
+        ]
     );
 }

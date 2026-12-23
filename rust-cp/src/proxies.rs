@@ -69,6 +69,19 @@ fn parse_node_lcpp_path(path: &str) -> Option<(String, String)> {
     Some((node_id.to_owned(), action.to_owned()))
 }
 
+/// `/api/nodes/{id}/llama_cpp/{action}`: the dashboard's node editor
+/// (`GET installed`, `GET flavor`, `POST install {tag, flavor}`, `POST
+/// activate {tag}`) through to the agent's `/llama_cpp/*` routes.
+///
+/// Fixed release defect C79 (#29). v0.9.7 forwards every non-GET method as
+/// a POST, answers an unparsable body `502 agent unreachable`, and with a
+/// secret set writes `_auth_token` over an array body's first element. Here
+/// the request's own method is forwarded (GET and HEAD without a body;
+/// PATCH never gets here: `PATCH /api/nodes/` is the node-state route); a
+/// non-empty body must be JSON, else `400 {"error":"bad json: …"}` without
+/// calling the agent; an object body gets `_auth_token` as before (agents
+/// older than the bearer header read it); any other JSON value and an empty
+/// body are forwarded untouched, authenticated by the bearer header alone.
 async fn node_llama_cpp(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let Some((node_id, action)) = parse_node_lcpp_path(req.route_path()) else {
         return Ok(Reply::json(
@@ -79,17 +92,42 @@ async fn node_llama_cpp(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let Some(agent_url) = agent_for(app, &Value::String(node_id.clone()))? else {
         return Ok(no_agent("node_id", &node_id));
     };
-    let target = format!("{agent_url}/llama_cpp/{action}{}", req.query());
-    if req.method == "GET" {
-        return Ok(passthrough(rpc::get(app, &target).await));
-    }
-    // Every other method becomes a POST of the parsed body; a parse
-    // failure happens inside the release's try and reads as a 502.
-    let body = match crate::hjson::parse_str(&req.body) {
+    let body = match llama_cpp_body(req) {
         Ok(body) => body,
-        Err(error) => return Ok(unreachable(&error)),
+        Err(reply) => return Ok(reply),
     };
-    Ok(passthrough(rpc::post_json(app, &target, &body).await))
+    let target = format!("{agent_url}/llama_cpp/{action}{}", req.query());
+    let method = req.method.as_str();
+    Ok(passthrough(match body {
+        LcppBody::Object(object) => rpc::send_json(app, method, &target, &object).await,
+        LcppBody::Raw(raw) => rpc::send_raw(app, method, &target, Some(raw)).await,
+        LcppBody::None => rpc::send_raw(app, method, &target, None).await,
+    }))
+}
+
+/// What the llama_cpp proxy sends on (C79, #29).
+#[derive(Debug, PartialEq)]
+enum LcppBody<'a> {
+    /// A JSON object: re-serialized with `_auth_token` (as v0.9.7).
+    Object(HValue),
+    /// Any other JSON value, byte for byte.
+    Raw(&'a str),
+    /// Nothing: a GET or HEAD, or an empty body.
+    None,
+}
+
+fn llama_cpp_body(req: &Req) -> Result<LcppBody<'_>, Reply> {
+    if matches!(req.method.as_str(), "GET" | "HEAD") || req.body.is_empty() {
+        return Ok(LcppBody::None);
+    }
+    match crate::hjson::parse_str(&req.body) {
+        Ok(object @ HValue::Obj(_)) => Ok(LcppBody::Object(object)),
+        Ok(_) => Ok(LcppBody::Raw(&req.body)),
+        Err(error) => Err(Reply::value(
+            400,
+            &json!({"error": format!("bad json: {error}")}),
+        )),
+    }
 }
 
 async fn node_auto_restart(app: &Arc<App>, req: &Req) -> HResult<Reply> {
@@ -218,5 +256,50 @@ mod tests {
         );
         assert_eq!(parse_node_lcpp_path("/api/nodes/n1/x/llama_cpp/a"), None);
         assert_eq!(parse_node_lcpp_path("/api/nodes/llama_cpp/"), None);
+    }
+
+    fn req(method: &str, body: &str) -> Req {
+        Req {
+            method: method.into(),
+            path: "/api/nodes/n1/llama_cpp/install".into(),
+            authorization: None,
+            body: body.into(),
+            raw: body.as_bytes().to_vec(),
+            headers: Default::default(),
+        }
+    }
+
+    /// C79 (#29): objects are re-serialized (and get the token), other JSON
+    /// passes untouched, GET/HEAD and empty bodies send nothing, and a body
+    /// that is not JSON is a 400 naming the parse error.
+    #[test]
+    fn llama_cpp_bodies_c79() {
+        let body = |method: &str, text: &str| {
+            let req = req(method, text);
+            llama_cpp_body(&req).map(|b| format!("{b:?}"))
+        };
+        assert_eq!(
+            body("POST", r#"{"tag":"b1"}"#).unwrap(),
+            format!(
+                "{:?}",
+                LcppBody::Object(HValue::Obj(vec![("tag".into(), HValue::Str("b1".into()))]))
+            )
+        );
+        for raw in ["[1]", "[]", "[1,2]", "5", "true", r#""s""#, "null"] {
+            assert_eq!(body("PUT", raw).unwrap(), format!("Raw({raw:?})"), "{raw}");
+        }
+        assert_eq!(body("POST", "").unwrap(), "None");
+        assert_eq!(body("DELETE", "").unwrap(), "None");
+        assert_eq!(body("GET", "nope").unwrap(), "None");
+        assert_eq!(body("HEAD", "[1]").unwrap(), "None");
+        for bad in ["nope", "{", " ", "{} x"] {
+            let reply = llama_cpp_body(&req("POST", bad)).unwrap_err();
+            assert_eq!(reply.status, 400, "{bad}");
+            assert!(
+                reply.body.starts_with(r#"{"error":"bad json: "#),
+                "{}",
+                reply.body
+            );
+        }
     }
 }
