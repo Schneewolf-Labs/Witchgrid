@@ -26,6 +26,10 @@ sha2 = "0.10.9"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 
+[dev-dependencies]
+# Paused-clock tests of the inference proxy's 600 s deadlines (C61).
+tokio = { version = "1.54.1", features = ["test-util"] }
+
 [lints.rust]
 # rust-cp has no unsafe code; keep it that way (review r31 #14).
 unsafe_code = "forbid"

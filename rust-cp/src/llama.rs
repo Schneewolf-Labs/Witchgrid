@@ -8,14 +8,21 @@
 //! profile ([`ColdStarts`]), where v0.9.7 places and spawns once per
 //! request (C47, PARITY.md "Fixed release defects").
 //!
-//! Upstream timing reproduces what the release binary does, which is not
-//! what its source comments say (measured against the pinned binary): both
+//! Upstream timing is the budget the release's source asks for, not what
+//! the release binary does (fixed release defect C61, PARITY.md "Fixed
+//! release defects"). Measured against the pinned v0.9.7 binary, both
 //! modes give up with a 502 when the workload has not sent response
-//! headers within 20 s, whatever the "600 s" budget passed in the source.
-//! After the headers, a buffered body may take its time (bounded here by
-//! the nominal 600 s), and an established stream ends after 60 s without a
-//! chunk (`read_binary(60000)`). See PARITY.md.
-
+//! headers within 20 s, whatever the 600 s budget passed in the source, and
+//! an established stream ends silently after 60 s without a chunk
+//! (`read_binary(60000)`). llama-server sends nothing on a non-streaming
+//! completion until it has finished, and long prompt processing can go
+//! more than 60 s between stream chunks, so here: response headers are
+//! waited for up to 600 s in both modes ([`UPSTREAM_HEADERS`]), a buffered
+//! request is bounded by 600 s as a whole ([`BUFFERED_TOTAL`]), and a
+//! stream ends after 600 s without a chunk ([`STREAM_IDLE`]). A refused
+//! connection is still an immediate 502 (a connect that hangs, after 20 s
+//! as before: [`UPSTREAM_CONNECT`]), and the wire format (statuses,
+//! content types, SSE framing, error bodies) is unchanged.
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -49,15 +56,26 @@ use crate::services::{
 pub const LLAMA_PREFIX: &str = "/v1/llama/";
 /// `AUTOSPAWN_READY_TIMEOUT_SECONDS`.
 pub const AUTOSPAWN_READY_TIMEOUT_SECONDS: i64 = 60;
-/// Measured release behavior: an upstream request (buffered or streamed)
-/// fails when its response headers have not arrived within 20 s.
-pub const UPSTREAM_HEADERS: Duration = Duration::from_secs(20);
-/// The release's nominal whole-request budget (`http_request_timeout`,
-/// 600 000 ms), kept as the outer bound for buffered requests.
+/// The whole-request budget the release's source passes for an inference
+/// request (`http_request_timeout`, 600 000 ms). A buffered request
+/// (connect, response headers and body) never takes longer than this.
 pub const BUFFERED_TOTAL: Duration = Duration::from_secs(600);
-/// `upstream.read_binary(60000)`: an established stream ends after 60 s
-/// without a chunk.
-pub const STREAM_IDLE: Duration = Duration::from_secs(60);
+/// How long an upstream (buffered or streamed) may take to send its
+/// response headers: the source's 600 s budget. Fixed release defect C61:
+/// the v0.9.7 binary gives up after 20 s, so a non-streaming generation
+/// longer than that (llama-server sends nothing until it has finished)
+/// could not be proxied.
+pub const UPSTREAM_HEADERS: Duration = BUFFERED_TOTAL;
+/// How long connecting to an upstream may take: the 20 s the release
+/// binary gives a request before it fails, which also bounds its connect.
+/// A workload that cannot be reached is given up on as soon as before;
+/// only a connected workload that is still working gets [`UPSTREAM_HEADERS`].
+pub const UPSTREAM_CONNECT: Duration = Duration::from_secs(20);
+/// How long an established stream may go without a chunk before it is
+/// ended. Fixed release defect C61: the v0.9.7 binary ends it after 60 s
+/// (`read_binary(60000)`), which long prompt processing between chunks
+/// can exceed. As in the release, a stream has no total cap.
+pub const STREAM_IDLE: Duration = Duration::from_secs(600);
 /// Upper bound on a buffered upstream body. The release has none.
 pub const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 /// Pause between readiness probes (`sleep(1.0)`).
@@ -141,47 +159,63 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             Err(reply) => return Ok(reply),
         },
     };
+    Ok(forward(&target, &suffix, &req.method, c_string(&req.raw)).await)
+}
+
+/// Send the request to the running workload at `target` and relay its
+/// answer: streamed when the body asks for `stream: true`, else buffered.
+pub(crate) async fn forward(target: &Target, suffix: &str, method: &str, body: &[u8]) -> Reply {
     let url = format!("http://{}:{}{}", target.host, concat(&target.port), suffix);
-    let body = c_string(&req.raw);
     if wants_stream(body) {
-        let head = upstream_head(&req.method, &suffix, &target.host, body.len(), true);
-        return Ok(
-            match client::open_upstream(&url, &head, body, &req.method, UPSTREAM_HEADERS).await {
-                Ok(upstream) => Reply::stream(upstream.status, SseBody::pump(upstream)),
-                Err(_) => unreachable_reply(&url, STREAM_FAILURE),
-            },
-        );
+        let head = upstream_head(method, suffix, &target.host, body.len(), true);
+        return match client::open_upstream(
+            &url,
+            &head,
+            body,
+            method,
+            UPSTREAM_CONNECT,
+            UPSTREAM_HEADERS,
+        )
+        .await
+        {
+            Ok(upstream) => Reply::stream(upstream.status, SseBody::pump(upstream)),
+            Err(_) => unreachable_reply(&url, STREAM_FAILURE),
+        };
     }
-    let head = upstream_head(&req.method, &suffix, &target.host, body.len(), false);
+    let head = upstream_head(method, suffix, &target.host, body.len(), false);
     let buffered = tokio::time::timeout(
         BUFFERED_TOTAL,
-        buffered_exchange(&url, &head, body, &req.method),
+        buffered_exchange(&url, &head, body, method, UPSTREAM_HEADERS),
     )
     .await;
-    Ok(match buffered {
+    match buffered {
         Ok(Some((status, bytes))) => Reply::bytes(status, c_string(&bytes).to_vec()),
         _ => unreachable_reply(&url, BUFFERED_FAILURE),
-    })
+    }
 }
 
 fn unreachable_reply(url: &str, failure: &str) -> Reply {
     error_reply(502, format!("llama-server unreachable at {url}: {failure}"))
 }
 
-/// The whole upstream answer, or `None` for the release's 502. A body cut
-/// short by the upstream is returned as received, as the release does.
+/// The whole upstream answer, or `None` for the release's 502. Response
+/// headers are waited for up to `headers`. A body cut short by the
+/// upstream is returned as received, as the release does. The caller
+/// bounds the whole exchange.
 pub(crate) async fn buffered_exchange(
     url: &str,
     head: &str,
     body: &[u8],
     method: &str,
+    headers: Duration,
 ) -> Option<(u16, Vec<u8>)> {
-    let mut upstream = client::open_upstream(url, head, body, method, UPSTREAM_HEADERS)
+    let mut upstream = client::open_upstream(url, head, body, method, UPSTREAM_CONNECT, headers)
         .await
         .ok()?;
     let mut out = Vec::new();
     loop {
-        // BUFFERED_TOTAL (the caller's outer bound) also bounds the body.
+        // The caller's outer bound (BUFFERED_TOTAL for the proxy) is what
+        // limits the body; this idle budget never fires before it.
         match upstream.next_chunk(BUFFERED_TOTAL).await {
             Ok(piece) => {
                 if out.len() + piece.len() > MAX_BUFFERED_BYTES {
@@ -808,6 +842,70 @@ async fn auto_spawn_local(
     Ok(Ok(Target { host, port }))
 }
 
+/// A scripted raw-socket workload for paused-clock deadline tests (C61),
+/// shared by the proxy and bench tests.
+#[cfg(test)]
+pub(crate) mod fake_workload {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use crate::services::Target;
+
+    /// What a scripted fake workload does after reading the request.
+    pub(crate) enum Act {
+        Wait(Duration),
+        Send(&'static [u8]),
+        /// Keep the connection open and say nothing more.
+        Hang,
+    }
+
+    /// A raw loopback workload that answers one request with `script`,
+    /// then closes the connection. Its waits run on the test's (paused)
+    /// clock, so a 70 s gap costs no wall time.
+    pub(crate) async fn scripted_workload(script: Vec<Act>) -> Target {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "the CP closed before sending its request");
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .map_or(0, |v| v.parse::<usize>().unwrap());
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            for act in script {
+                match act {
+                    Act::Wait(gap) => tokio::time::sleep(gap).await,
+                    // A write after the CP gave up may fail; that is the point.
+                    Act::Send(bytes) => {
+                        if socket.write_all(bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                    Act::Hang => std::future::pending::<()>().await,
+                }
+            }
+        });
+        Target {
+            host: "127.0.0.1".into(),
+            port: json!(port),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,6 +1062,157 @@ mod tests {
             ));
             assert_eq!(app.cold_starts.in_flight(), 0);
         }
+    }
+
+    // ── upstream deadlines (C61), on a paused clock ───────────────────
+
+    use super::fake_workload::{Act, scripted_workload};
+
+    /// Every frame of a streamed reply with its arrival time after `start`.
+    async fn frames(reply: Reply, start: tokio::time::Instant) -> Vec<(Duration, String)> {
+        let mut body = reply.stream.expect("a streamed reply");
+        let mut out = Vec::new();
+        while let Some(frame) =
+            std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx)).await
+        {
+            let data = frame.unwrap().into_data().unwrap();
+            out.push((start.elapsed(), String::from_utf8(data.to_vec()).unwrap()));
+        }
+        out
+    }
+
+    fn secs(d: Duration) -> u64 {
+        d.as_secs()
+    }
+
+    const OK_BODY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: 15\r\n\r\n{\"content\":\"x\"}";
+    const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+
+    #[tokio::test(start_paused = true)]
+    async fn buffered_headers_after_25_s_are_waited_for() {
+        // v0.9.7 answers 502 at 20 s here; llama-server sends nothing on a
+        // non-streaming completion until it has finished (C61).
+        let target =
+            scripted_workload(vec![Act::Wait(Duration::from_secs(25)), Act::Send(OK_BODY)]).await;
+        let start = tokio::time::Instant::now();
+        let reply = forward(&target, "/completion", "POST", br#"{"prompt":"p"}"#).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.raw.as_deref(), Some(&br#"{"content":"x"}"#[..]));
+        assert_eq!(secs(start.elapsed()), 25);
+        // Just inside the budget still succeeds.
+        let target = scripted_workload(vec![
+            Act::Wait(Duration::from_secs(599)),
+            Act::Send(OK_BODY),
+        ])
+        .await;
+        let reply = forward(&target, "/completion", "POST", b"{}").await;
+        assert_eq!(reply.status, 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn headers_that_never_come_end_in_the_502_at_600_s() {
+        for (body, failure) in [
+            (&b"{}"[..], BUFFERED_FAILURE),
+            (&br#"{"stream":true}"#[..], STREAM_FAILURE),
+        ] {
+            let target = scripted_workload(vec![Act::Hang]).await;
+            let start = tokio::time::Instant::now();
+            let reply = forward(&target, "/c", "POST", body).await;
+            assert_eq!(secs(start.elapsed()), 600, "{failure}");
+            assert_eq!(reply.status, 502);
+            assert!(reply.stream.is_none());
+            let url = format!("http://127.0.0.1:{}/c", concat(&target.port));
+            let expected =
+                json!({"error": format!("llama-server unreachable at {url}: {failure}")});
+            assert_eq!(
+                serde_json::from_str::<Value>(&reply.body).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_buffered_request_is_bounded_by_600_s_as_a_whole() {
+        // Headers after 300 s, then the body stalls: the whole exchange,
+        // not each phase, gets the 600 s.
+        let target = scripted_workload(vec![
+            Act::Wait(Duration::from_secs(300)),
+            Act::Send(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"),
+            Act::Hang,
+        ])
+        .await;
+        let start = tokio::time::Instant::now();
+        let reply = forward(&target, "/c", "POST", b"{}").await;
+        assert_eq!(secs(start.elapsed()), 600);
+        assert_eq!(reply.status, 502);
+        assert!(reply.body.ends_with(&format!("{BUFFERED_FAILURE}\"}}")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_connection_is_still_an_immediate_502() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: json!(port),
+        };
+        for body in [&b"{}"[..], &br#"{"stream":true}"#[..]] {
+            let start = tokio::time::Instant::now();
+            let reply = forward(&target, "/c", "POST", body).await;
+            assert_eq!(reply.status, 502);
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_keeps_going_across_gaps_over_60_s() {
+        // v0.9.7 waits 20 s for the headers and ends the stream 60 s after
+        // the last chunk; long prompt processing exceeds both (C61).
+        let target = scripted_workload(vec![
+            Act::Wait(Duration::from_secs(25)),
+            Act::Send(SSE_HEAD),
+            Act::Send(b"data: 0\n\n"),
+            Act::Wait(Duration::from_secs(70)),
+            Act::Send(b"data: 1\n\n"),
+            Act::Wait(Duration::from_secs(599)),
+            Act::Send(b"data: 2\n\n"),
+        ])
+        .await;
+        let start = tokio::time::Instant::now();
+        let reply = forward(&target, "/completion", "POST", br#"{"stream":true}"#).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(secs(start.elapsed()), 25);
+        let got = frames(reply, start).await;
+        let timed: Vec<(u64, &str)> = got.iter().map(|(t, d)| (secs(*t), d.as_str())).collect();
+        assert_eq!(
+            timed,
+            [
+                (25, "data: 0\n\n"),
+                (95, "data: 1\n\n"),
+                (694, "data: 2\n\n")
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_ends_after_600_s_without_a_chunk() {
+        let target = scripted_workload(vec![
+            Act::Send(SSE_HEAD),
+            Act::Send(b"data: 0\n\n"),
+            Act::Wait(Duration::from_secs(700)),
+            Act::Send(b"data: late\n\n"),
+        ])
+        .await;
+        let start = tokio::time::Instant::now();
+        let reply = forward(&target, "/completion", "POST", br#"{"stream":true}"#).await;
+        assert_eq!(reply.status, 200);
+        let got = frames(reply, start).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1, "data: 0\n\n");
+        // The body ended (frames() returned) at the idle deadline.
+        assert_eq!(secs(start.elapsed()), 600);
     }
 
     #[tokio::test]

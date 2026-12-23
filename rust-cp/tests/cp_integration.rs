@@ -1268,8 +1268,12 @@ async fn llama_proxy_forwards_buffered_requests_to_the_running_service() {
 
 #[tokio::test]
 async fn upstream_without_response_headers_fails_at_the_deadline() {
-    // The proxy uses a 20 s deadline (measured v0.9.7 behavior); the client
-    // primitive is exercised here with a short one.
+    // The proxy waits the release source's 600 s for response headers
+    // (fixed release defect C61; the v0.9.7 binary gives up after 20 s and
+    // ends a stream after 60 s without a chunk). The 600 s deadlines are
+    // exercised on a paused clock in `llama::tests`; the client primitive
+    // is exercised here with a short one.
+    use witchgrid_rust_cp::llama;
     let work = Workload::start(Act::Silent).await;
     let url = format!("http://127.0.0.1:{}/c", work.port);
     let started = Instant::now();
@@ -1278,6 +1282,7 @@ async fn upstream_without_response_headers_fails_at_the_deadline() {
         "POST /c HTTP/1.1\r\nHost: 127.0.0.1\r\n",
         b"",
         "POST",
+        Duration::from_secs(5),
         Duration::from_millis(300),
     )
     .await;
@@ -1287,14 +1292,11 @@ async fn upstream_without_response_headers_fails_at_the_deadline() {
         elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(3),
         "{elapsed:?}"
     );
-    assert_eq!(
-        witchgrid_rust_cp::llama::UPSTREAM_HEADERS,
-        Duration::from_secs(20)
-    );
-    assert_eq!(
-        witchgrid_rust_cp::llama::STREAM_IDLE,
-        Duration::from_secs(60)
-    );
+    assert_eq!(llama::UPSTREAM_HEADERS, Duration::from_secs(600));
+    assert_eq!(llama::BUFFERED_TOTAL, Duration::from_secs(600));
+    assert_eq!(llama::STREAM_IDLE, Duration::from_secs(600));
+    // Connecting keeps the release's 20 s bound.
+    assert_eq!(llama::UPSTREAM_CONNECT, Duration::from_secs(20));
 }
 
 #[tokio::test]

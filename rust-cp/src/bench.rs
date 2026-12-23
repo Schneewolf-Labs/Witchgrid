@@ -45,6 +45,14 @@ use crate::rpc;
 
 /// `BENCH_REQUEST_TIMEOUT_MS`.
 pub const BENCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a bench completion may take to send its response headers: the
+/// inference proxy's 600 s ([`llama::UPSTREAM_HEADERS`]). Fixed release
+/// defect C61: the v0.9.7 binary gives its libwebsockets requests 20 s for
+/// the headers whatever the budget passed, and llama-server sends nothing
+/// on a non-streaming completion until it has finished, so a repetition
+/// with a large `n_predict` failed there. Each repetition as a whole is
+/// still bounded by [`BENCH_REQUEST_TIMEOUT`] (the release source's 120 s).
+pub const BENCH_UPSTREAM_HEADERS: Duration = llama::UPSTREAM_HEADERS;
 /// `estimate_vram_from_ingredients_or_path` fallback: `1.5 * 8000.0`.
 pub const FALLBACK_ESTIMATE_MB: f64 = 1.5 * 8000.0;
 /// The libwebsockets transport failure text the release records.
@@ -539,12 +547,8 @@ impl Run {
         while r < self.repetitions {
             r += 1;
             let t0 = Instant::now();
-            let answer = tokio::time::timeout(
-                BENCH_REQUEST_TIMEOUT,
-                llama::buffered_exchange(&url, &head, body.as_bytes(), "POST"),
-            )
-            .await;
-            let Ok(Some((status, bytes))) = answer else {
+            let answer = completion(&url, &head, body.as_bytes()).await;
+            let Some((status, bytes)) = answer else {
                 eprintln!(
                     "[bench {}] rep {} failed: {TRANSPORT_FAILURE}",
                     self.id,
@@ -563,6 +567,20 @@ impl Run {
         }
         Ok(samples)
     }
+}
+
+/// One repetition's `POST /completion`: the whole answer, or `None` for the
+/// release's transport failure (the repetition is logged and skipped).
+/// Headers are waited for up to [`BENCH_UPSTREAM_HEADERS`], the whole
+/// exchange up to [`BENCH_REQUEST_TIMEOUT`].
+async fn completion(url: &str, head: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
+    tokio::time::timeout(
+        BENCH_REQUEST_TIMEOUT,
+        llama::buffered_exchange(url, head, body, "POST", BENCH_UPSTREAM_HEADERS),
+    )
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The model for the target: the profile's `model_alias` in that node's
@@ -802,5 +820,55 @@ mod tests {
                 tokens: 0
             }
         );
+    }
+
+    // ── completion deadlines (C61), on a paused clock ──────────────────
+
+    use crate::llama::fake_workload::{Act, scripted_workload};
+
+    const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"content\":\"ok\"}";
+
+    async fn timed_completion(target: &crate::services::Target) -> (Option<(u16, Vec<u8>)>, u64) {
+        let url = format!("http://127.0.0.1:{}/completion", hval::concat(&target.port));
+        let head = llama::upstream_head("POST", "/completion", "127.0.0.1", 2, false);
+        let start = tokio::time::Instant::now();
+        let answer = completion(&url, &head, b"{}").await;
+        (answer, start.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completion_headers_after_30_s_are_waited_for() {
+        // v0.9.7 fails the repetition at 20 s without headers (C61).
+        let target =
+            scripted_workload(vec![Act::Wait(Duration::from_secs(30)), Act::Send(ANSWER)]).await;
+        let (answer, waited) = timed_completion(&target).await;
+        assert_eq!(answer, Some((200, br#"{"content":"ok"}"#.to_vec())));
+        assert_eq!(waited, 30);
+        assert_eq!(BENCH_UPSTREAM_HEADERS, Duration::from_secs(600));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completion_past_the_deadline_is_the_transport_failure() {
+        // Headers that never come, or come after the repetition's budget,
+        // are the same `None` (logged as TRANSPORT_FAILURE and skipped) at
+        // BENCH_REQUEST_TIMEOUT.
+        for script in [
+            vec![Act::Hang],
+            vec![Act::Wait(Duration::from_secs(130)), Act::Send(ANSWER)],
+        ] {
+            let target = scripted_workload(script).await;
+            let (answer, waited) = timed_completion(&target).await;
+            assert_eq!(answer, None);
+            assert_eq!(waited, BENCH_REQUEST_TIMEOUT.as_secs());
+        }
+        // A refused connection is the same failure, at once.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let target = crate::services::Target {
+            host: "127.0.0.1".into(),
+            port: serde_json::json!(port),
+        };
+        assert_eq!(timed_completion(&target).await, (None, 0));
     }
 }

@@ -654,18 +654,23 @@ pub struct OpenError(pub String);
 
 /// Send `head` (request line and header lines, already in wire order,
 /// without the blank line) and `body`, then read the response headers.
-/// Connecting, sending and receiving the headers share one `deadline`.
+/// Connecting must finish within `connect_deadline`; connecting, sending
+/// and receiving the headers together share one `deadline`.
 pub async fn open_upstream(
     url: &str,
     head: &str,
     body: &[u8],
     method: &str,
+    connect_deadline: Duration,
     deadline: Duration,
 ) -> Result<Upstream, OpenError> {
     let target = parse_url(url).map_err(OpenError)?;
-    timeout(deadline, open_exchange(target, head, body, method))
-        .await
-        .map_err(|_| OpenError("timed out waiting for response headers".to_owned()))?
+    timeout(
+        deadline,
+        open_exchange(target, head, body, method, connect_deadline),
+    )
+    .await
+    .map_err(|_| OpenError("timed out waiting for response headers".to_owned()))?
 }
 
 async fn open_exchange(
@@ -673,9 +678,13 @@ async fn open_exchange(
     head: &str,
     body: &[u8],
     method: &str,
+    connect_deadline: Duration,
 ) -> Result<Upstream, OpenError> {
     // Workloads: no bearer is sent upstream.
-    let stream = connect(&target, Reach::Any).await.map_err(OpenError)?;
+    let stream = timeout(connect_deadline, connect(&target, Reach::Any))
+        .await
+        .map_err(|_| OpenError("connect timed out".to_owned()))?
+        .map_err(OpenError)?;
     open_on(stream, head, body, method).await
 }
 

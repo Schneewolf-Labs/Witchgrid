@@ -480,7 +480,8 @@ def mark_fixed(extra, steps, defect, *, release=500, contains=(), lacks=(), rele
                content_type="text/html; charset=utf-8"):
     """Mark the last step of `steps` as one where the Rust CP fixes the
     release defect `defect` (a rust-agent/DEVIATIONS.md id): see
-    Differential.run_fixed."""
+    Differential.run_fixed. `release` is the status the release must still
+    answer there (500 also requires its `{"error":"internal"}` body)."""
     extra.setdefault("fixed", {})[len(steps) - 1] = {
         "defect": defect, "release": release, "contains": list(contains), "lacks": list(lacks),
         "release_lacks": list(release_lacks), "content_type": content_type}
@@ -514,10 +515,11 @@ class Differential(unittest.TestCase):
         release defect (rust-cp/PARITY.md "Fixed release defects"; the C47
         pattern): `scenario` marks each such step with `mark_fixed`. At a
         marked step the release must still show its defect (a 500
-        `{"error":"internal"}`, or a 200 missing `release_lacks`) and Rust
-        must answer 200 with the listed content; every other step must be
-        equal between the engines (assert_steps). Returns (transcripts,
-        extras) by engine."""
+        `{"error":"internal"}`, or a 200 missing `release_lacks`; a mark
+        whose `release` is another status, e.g. C61's 502, requires exactly
+        that status) and Rust must answer 200 with the listed content; every
+        other step must be equal between the engines (assert_steps). Returns
+        (transcripts, extras) by engine."""
         transcripts, extras = {}, {}
         for engine in ENGINES:
             with lab(engine) as instance:
@@ -542,7 +544,7 @@ class Differential(unittest.TestCase):
                 self.assertEqual(release["status"], 500, label)
                 self.assertIn(release["body"], ({"error": "internal"}, '{"error":"internal"}'), label)
             else:
-                self.assertEqual(release["status"], 200, label)
+                self.assertEqual(release["status"], mark["release"], label)
             for text in mark["release_lacks"]:
                 self.assertNotIn(text, release["body"], label)
             # Rust: the view is served, with the expected content.
@@ -2163,6 +2165,90 @@ class LlamaProxy(Differential):
         # payload (same placement, port and profile as the release's first).
         assert_steps(self, hemlock[:2] + [{"spawns": hemlock[2]["spawns"][:1]}],
                      rust[:2] + [{"spawns": rust[2]["spawns"]}], "concurrent cold start")
+
+    def test_slow_headers_and_long_stream_gaps(self):
+        """Fixed release defect C61 (rust-cp/PARITY.md "Fixed release
+        defects"): v0.9.7 answers 502 when the workload has not sent response
+        headers within 20 s (its source asks for 600 s) and ends a stream
+        60 s after its last chunk. The Rust CP waits 600 s for both. The
+        release must still show each defect at the marked steps, Rust must
+        relay the workload's answer there, and the quick steps around them
+        must be equal."""
+        ok = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\n"
+              b"Connection: close\r\n\r\n{\"content\":\"ok\"}")
+        sse_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+        ev = [b'data: {"i":%d}\n\n' % i for i in range(3)]
+
+        def script_act(*parts):
+            # Bytes are sent, numbers are pauses (seconds). A send after the
+            # CP gave up on the upstream may fail; that ends the script.
+            def act(_w, conn):
+                with contextlib.suppress(OSError):
+                    for part in parts:
+                        if isinstance(part, bytes):
+                            conn.sendall(part)
+                        else:
+                            time.sleep(part)
+            return act
+
+        def scenario(l, extra):
+            l.start()
+            agent = l.fake("agent")
+            work = workload(l, "work")
+            agent.set("/services", 200, [{"profile": "chat", "alive": True, "port": work.port}])
+            steps = [l.call("POST", "/register", register_body("box", agent.url))]
+            timing = extra.setdefault("timing", {})
+
+            def exchange(case, act, body):
+                work.act = act
+                started = time.monotonic()
+                status, reason, pairs, _, pieces = raw_exchange_full(
+                    l.port, "POST", "/v1/llama/chat/completion", body, timeout=200)
+                timing[case] = {"ended": time.monotonic() - started, "pieces": [t for t, _ in pieces]}
+                step = make_step("POST /v1/llama/chat/completion", status, pairs,
+                                 b"".join(p for _, p in pieces), norm=l.normalize, reason=reason,
+                                 errors="backslashreplace")
+                step["case"] = case
+                steps.append(step)
+            # Compared: headers after 3 s, and a 3 s gap in a stream.
+            exchange("buffered headers at 3 s", script_act(3, ok), b"{}")
+            exchange("stream gap 3 s", script_act(sse_head, ev[0], 3, ev[1]), b'{"stream":true}')
+            # C61: headers after 25 s, buffered and streamed.
+            exchange("buffered headers at 25 s", script_act(25, ok), b"{}")
+            mark_fixed(extra, steps, "C61", release=502, content_type="application/json")
+            exchange("stream headers at 25 s", script_act(25, sse_head, ev[0]), b'{"stream":true}')
+            mark_fixed(extra, steps, "C61", release=502, content_type="text/event-stream",
+                       contains=[ev[0].decode()])
+            # C61: a 70 s gap between two chunks of an established stream.
+            exchange("stream gap 70 s", script_act(sse_head, ev[0], 70, ev[1], ev[2]), b'{"stream":true}')
+            mark_fixed(extra, steps, "C61", release=200, content_type="text/event-stream",
+                       contains=[e.decode() for e in ev], release_lacks=[ev[1].decode()])
+            steps.append(upstream_log(l, work))
+            return steps
+        transcripts, extras = self.run_fixed(scenario)
+        by_case = {engine: {step.get("case"): step for step in transcripts[engine]} for engine in ENGINES}
+        timing = {engine: extras[engine]["timing"] for engine in ENGINES}
+        print(json.dumps(timing, sort_keys=True), flush=True)
+        # The release oracle keeps its defect: the 502 at its 20 s, and the
+        # stream ended 60 s after its first chunk without the later ones.
+        for case, failure in (("buffered headers at 25 s", "HTTP request failed or timed out"),
+                              ("stream headers at 25 s", "Streaming HTTP connection failed or timed out")):
+            release = by_case["hemlock"][case]
+            self.assertEqual(release["status"], 502, release)
+            self.assertTrue(release["body"]["error"].startswith("llama-server unreachable at http://"), release)
+            self.assertTrue(release["body"]["error"].endswith(failure), release)
+            self.assertTrue(19 <= timing["hemlock"][case]["ended"] < 24, timing["hemlock"][case])
+        gap = by_case["hemlock"]["stream gap 70 s"]
+        self.assertEqual(gap["body"], ev[0].decode(), gap)
+        self.assertTrue(58 <= timing["hemlock"]["stream gap 70 s"]["ended"] < 66, timing["hemlock"])
+        # Rust relays what the workload sent, when it sent it.
+        self.assertEqual(by_case["rust"]["buffered headers at 25 s"]["body"], {"content": "ok"})
+        self.assertGreaterEqual(timing["rust"]["buffered headers at 25 s"]["ended"], 25)
+        self.assertEqual(by_case["rust"]["stream headers at 25 s"]["body"], ev[0].decode())
+        self.assertEqual(by_case["rust"]["stream gap 70 s"]["body"], b"".join(ev).decode())
+        pieces = timing["rust"]["stream gap 70 s"]["pieces"]
+        self.assertLess(pieces[0], 5, pieces)
+        self.assertGreaterEqual(pieces[-1], 70, pieces)
 
     def test_inference_auth_tier(self):
         def scenario(l, _):
@@ -4815,6 +4901,83 @@ class Bench(Differential):
         # repetitions it never stops the service it spawned; Rust does.
         self.assertEqual(extras["hemlock"]["leak_stops"], [0, 0, 0, 0])
         self.assertEqual(extras["rust"]["leak_stops"], [1, 1, 1, 1])
+
+    def test_slow_completion_headers(self):
+        """Fixed release defect C61 (rust-cp/PARITY.md "Fixed release
+        defects"): v0.9.7 fails a bench repetition whose `/completion` sends
+        no response headers within 20 s (llama-server sends nothing on a
+        non-streaming completion until it has finished), so a large
+        `n_predict` benches as nothing. The Rust CP waits for them within the
+        repetition's 120 s. The release must still show the failed
+        repetition at the marked step, Rust must record the answer there,
+        and a run whose headers come after 3 s must be equal."""
+        answer = (b'{"content":"slow","tokens_predicted":10,"timings":{"prompt_ms":12,'
+                  b'"predicted_ms":500}}')
+
+        def scenario(l, extra):
+            steps, a, w, bearer = bench_fleet(l)
+            timing = extra.setdefault("timing", {})
+
+            def run(case, delay):
+                def act(_w, conn):
+                    time.sleep(delay)
+                    with contextlib.suppress(OSError):
+                        send(conn, 200, answer)
+                w.act = act
+                r = l.call("POST", "/api/bench", {"target_node": "n1", "profile_name": "b1", "prompt": "p",
+                                                  "n_predict": 4, "repetitions": 1}, bearer)
+                steps.append(scrub_bench(r))
+                bench_id = r["body"]["bench_id"]
+                started = time.monotonic()
+                status = None
+                while time.monotonic() - started < 90:
+                    with l.db() as db:
+                        status = db.execute("select status from bench_runs where id = ?",
+                                            (bench_id,)).fetchone()[0]
+                    if status in ("complete", "error"):
+                        break
+                    time.sleep(0.1)
+                timing[case] = time.monotonic() - started
+                with l.db() as db:
+                    rows = [dict(x) for x in db.execute(BENCH_ROWS[1].replace(
+                        "order by rowid", "where id = ?"), (bench_id,))]
+                steps.append({"request": f"bench row ({case})", "status": 200, "headers": {},
+                              "body": scrub_bench(l.normalize(rows))})
+            run("headers at 3 s", 3)
+            run("headers at 25 s", 25)
+            mark_fixed(extra, steps, "C61", release=200, content_type=None)
+            steps.append(agent_logs(l, a))
+            steps.append(upstream_log(l, w))
+            return steps
+        transcripts, extras = self.run_fixed(scenario)
+        timing = {engine: extras[engine]["timing"] for engine in ENGINES}
+        print(json.dumps(timing, sort_keys=True), flush=True)
+        rows = {engine: {s["request"]: s["body"][0] for s in transcripts[engine]
+                         if isinstance(s, dict) and str(s.get("request", "")).startswith("bench row")}
+                for engine in ENGINES}
+        quick, slow = "bench row (headers at 3 s)", "bench row (headers at 25 s)"
+        for engine in ENGINES:
+            self.assertEqual(rows[engine][quick]["status"], "complete", rows[engine])
+            self.assertEqual(rows[engine][quick]["output_excerpt"], "slow", rows[engine])
+            self.assertEqual(rows[engine][quick]["tokens_predicted_median"], 10, rows[engine])
+        # The release oracle keeps its defect: the repetition failed at its
+        # 20 s and the run completed with nothing measured.
+        release = rows["hemlock"][slow]
+        self.assertEqual(release["status"], "complete", release)
+        self.assertEqual(release["tokens_predicted_median"], 0, release)
+        self.assertIn(release["output_excerpt"], ("", None), release)
+        self.assertTrue(19 <= timing["hemlock"]["headers at 25 s"] < 24, timing["hemlock"])
+        # Rust records the answer that came after 25 s.
+        ours = rows["rust"][slow]
+        self.assertEqual(ours["status"], "complete", ours)
+        self.assertEqual(ours["output_excerpt"], "slow", ours)
+        self.assertEqual(ours["tokens_predicted_median"], 10, ours)
+        self.assertEqual(ours["ttft_ms_median"], 12, ours)
+        self.assertGreaterEqual(timing["rust"]["headers at 25 s"], 25, timing["rust"])
+        # The quick run is the same in all but its wall-clock total.
+        self.assertEqual({k: v for k, v in ours.items() if k not in ("id", "started_at", "completed_at")},
+                         {k: v for k, v in rows["rust"][quick].items()
+                          if k not in ("id", "started_at", "completed_at")})
 
     def test_readiness_timeout_stops_the_service(self):
         def scenario(l, _):
