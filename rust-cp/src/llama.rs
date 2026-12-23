@@ -1243,12 +1243,26 @@ async fn auto_spawn_pinned(
         raw: Vec::new(),
         headers: Default::default(),
     };
-    let reply = placement::spawn(app, &request).await?;
+    let mut sent_port = None;
+    let reply = placement::spawn_reporting_port(app, &request, &mut sent_port).await?;
     if !(200..300).contains(&reply.status) {
         return Ok(Err(reply));
     }
     let svc = hjson::parse_str(&reply.body).map_err(Internal)?.to_serde();
     let node_id = field(&svc, "node_id")?.clone();
+    // C78 (#44): v0.9.7 reads `svc.port` and throws (500) when the reply
+    // has none, after the agent has started the service.
+    let Some(port) = pinned_spawn_port(&svc, sent_port, profile) else {
+        return Ok(Err(error_reply(
+            502,
+            format!(
+                "auto-spawn: the agent on node {} accepted the spawn of {profile_name} but its \
+                 reply names no port, and neither the request nor the profile sets one; the \
+                 service may be running: check GET /services",
+                concat(&node_id)
+            ),
+        )));
+    };
     let agent_url = lookup_agent(&app.db(), &bind(&node_id)?)?;
     let host = extract_host(agent_url.as_deref().unwrap_or("")).to_owned();
     let mut timeout = AUTOSPAWN_READY_TIMEOUT_SECONDS;
@@ -1268,7 +1282,6 @@ async fn auto_spawn_pinned(
         }
         health_path_for_profile(&db, Some(profile))?
     };
-    let port = field(&svc, "port")?.clone();
     println!(
         "[autospawn] {profile_name} (pinned) on {} port={}",
         concat(&node_id),
@@ -1281,6 +1294,20 @@ async fn auto_spawn_pinned(
         )));
     }
     Ok(Ok(Target { host, port }))
+}
+
+/// The port a pinned auto-spawn waits on (C78, #44): the agent reply's
+/// `port`; else the port the agent binds by its own rule (v0.9.7 and Rust
+/// agents alike): the one the CP sent, else the inlined profile's
+/// `default_port` (an unpinned auto-spawn always waits on the port it
+/// sent); else none.
+fn pinned_spawn_port(svc: &Value, sent_port: Option<Value>, profile: &Value) -> Option<Value> {
+    let usable = |p: &&Value| !p.is_null();
+    svc.get("port")
+        .filter(usable)
+        .cloned()
+        .or(sent_port)
+        .or_else(|| profile.get("default_port").filter(usable).cloned())
 }
 
 /// `auto_spawn_local`: declaration-driven placement, then wait on the
@@ -2168,5 +2195,34 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         assert_eq!(probes.load(Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    #[test]
+    fn pinned_spawn_port_recovers_the_port_the_agent_binds_c78() {
+        let profile = json!({"default_port": 18080});
+        // The reply's port wins.
+        assert_eq!(
+            pinned_spawn_port(
+                &json!({"id": "s", "port": 19000}),
+                Some(json!(19500)),
+                &profile
+            ),
+            Some(json!(19000))
+        );
+        // No (or a null) port in the reply: the port the CP sent.
+        for svc in [json!({"id": "s"}), json!({"id": "s", "port": null})] {
+            assert_eq!(
+                pinned_spawn_port(&svc, Some(json!(19500)), &profile),
+                Some(json!(19500))
+            );
+            // Nothing sent: the agent binds the profile's default_port.
+            assert_eq!(pinned_spawn_port(&svc, None, &profile), Some(json!(18080)));
+            // Nothing to go on: the caller answers 502, never 500.
+            assert_eq!(pinned_spawn_port(&svc, None, &json!({})), None);
+            assert_eq!(
+                pinned_spawn_port(&svc, None, &json!({"default_port": null})),
+                None
+            );
+        }
     }
 }

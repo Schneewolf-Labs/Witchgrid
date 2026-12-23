@@ -851,6 +851,16 @@ fn length(value: &Value) -> Result<usize, String> {
 }
 
 pub async fn spawn(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    spawn_reporting_port(app, req, &mut None).await
+}
+
+/// [`spawn`], also setting `sent_port` to the port the CP asked the agent
+/// for (`None` when it asked for none, or never asked).
+pub(crate) async fn spawn_reporting_port(
+    app: &Arc<App>,
+    req: &Req,
+    sent_port: &mut Option<Value>,
+) -> HResult<Reply> {
     let (_, payload) = parse_body(&req.body)?;
     let profile_name = opt(&payload, "profile")?.cloned();
     let mut model = opt(&payload, "model")?.cloned();
@@ -1050,6 +1060,7 @@ pub async fn spawn(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         ("tensor_split".into(), h(&tensor_split)),
     ]);
     let url = format!("{agent_url}/services");
+    *sent_port = port.clone().filter(|p| !p.is_null());
     let response = match rpc::post_json(app, &url, &agent_payload).await {
         Ok(response) => response,
         Err(error) => return Ok(unreachable(&error)),

@@ -6508,3 +6508,81 @@ async fn spawn_reports_non_object_agent_replies_as_502_c78() {
             .starts_with("agent unreachable: ")
     );
 }
+
+#[tokio::test]
+async fn pinned_auto_spawn_without_a_reply_port_waits_on_the_bound_port_c78() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let work = Workload::start(Act::Json(
+        200,
+        "application/json",
+        r#"{"answer":42}"#.into(),
+    ))
+    .await;
+    work.ready_in(Duration::ZERO);
+    let agent = Fake::start().await;
+    agent.set("GET /services", 200, "[]");
+    agent.set("/port_check", 200, r#"{"available":true}"#);
+    agent.set("POST /services", 201, r#"{"id":"svc"}"#);
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": "box", "hostname": "box", "agent_url": agent.url(),
+                "hardware": {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000}]},
+                "models": [{"alias": "m7", "path": "/models/m7.gguf", "size_mb": 5000}]}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let base = json!({"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99},
+                      "context": 8192, "kv_type": "f16", "model_alias": "m7"});
+    let mut pin_port = base.clone();
+    pin_port["pin"] = json!({"node_id": "box", "gpus": [0], "port": work.port});
+    create_profile(&cp, "pin-port", pin_port).await;
+    let mut default_port = base.clone();
+    default_port["pin"] = json!({"node_id": "box", "gpus": [0]});
+    default_port["default_port"] = json!(work.port);
+    create_profile(&cp, "pin-default", default_port).await;
+    let mut no_port = base;
+    no_port["pin"] = json!({"node_id": "box", "gpus": [0]});
+    create_profile(&cp, "pin-none", no_port).await;
+
+    // The pin's port (sent to the agent), then the profile's default_port
+    // (what the agent binds when sent none): served, not a 500.
+    for name in ["pin-port", "pin-default"] {
+        let r = call(cp.port, "POST", &format!("/v1/llama/{name}/x"), &[], "{}").await;
+        assert_eq!((r.status, r.json()), (200, json!({"answer": 42})), "{name}");
+    }
+    let sent: Vec<Value> = agent
+        .seen("/services")
+        .iter()
+        .filter(|(_, b)| !b.is_empty())
+        .map(|(_, b)| serde_json::from_str(b).unwrap())
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        (sent[0]["port"].clone(), sent[1]["port"].clone()),
+        (json!(work.port), Value::Null)
+    );
+
+    // No port anywhere: a 502 naming the problem.
+    let r = call(cp.port, "POST", "/v1/llama/pin-none/x", &[], "{}").await;
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        json!({"error": "auto-spawn: the agent on node box accepted the spawn of pin-none but its \
+                         reply names no port, and neither the request nor the profile sets one; \
+                         the service may be running: check GET /services"})
+    );
+    // A non-object reply to a pinned auto-spawn is #28's 502, not a 500.
+    agent.set("POST /services", 200, "[]");
+    let r = call(cp.port, "POST", "/v1/llama/pin-port/x", &[], "{}").await;
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(r.json()["port"], work.port);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("but its reply is not a JSON object (got a JSON array)"),
+        "{}",
+        r.body
+    );
+}

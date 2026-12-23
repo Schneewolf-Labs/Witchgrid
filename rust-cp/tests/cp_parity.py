@@ -2446,7 +2446,14 @@ class LlamaProxy(Differential):
         self.assertEqual(extras["rust"]["disconnect"], "upstream closed by the CP")
 
     def test_auto_spawn_branches_and_readiness(self):
-        def scenario(l, _):
+        """Auto-spawn against v0.9.7. Fixed release defect C78 #44
+        (rust-agent/DEVIATIONS.md; rust-cp/PARITY.md): a pinned auto-spawn
+        whose agent reply has no `port` is a 500 on the release after the
+        agent has started the service; Rust waits on the port the agent
+        binds (the pin's, else the profile's `default_port`) and proxies.
+        Those steps and the upstream requests they cause are pinned per
+        engine (mark_split); everything else is compared."""
+        def scenario(l, extra):
             agent, work = llama_fleet(l)
             steps = []
 
@@ -2480,11 +2487,29 @@ class LlamaProxy(Differential):
             steps.append(timed("/v1/llama/chat/x", ready_in=0, case="refused"))
             steps.append(timed("/v1/llama/pinned/x", ready_in=0, case="refused pinned"))
             agent.set("/services", 200, {"id": "svc"}, method="POST")
-            steps.append(timed("/v1/llama/pinned/x", ready_in=0, case="pinned reply without port"))
             steps.append(upstream_log(l, work))
+            l.call("POST", "/api/profiles", {"name": "pinned-noport", "profile": {
+                "binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99}, "context": 8192,
+                "kv_type": "f16", "default_port": work.port, "model_alias": "m7",
+                "pin": {"node_id": "gpu1", "gpus": [0]}}})
+            for path, case in (("/v1/llama/pinned/x", "pinned reply without port"),
+                               ("/v1/llama/pinned-noport/x", "pinned reply and pin without port")):
+                steps.append(timed(path, ready_in=0, case=case))
+                mark_split(extra, steps, "C78 #44",
+                           release={"status": 500, "headers": {"content-type": "application/json"},
+                                    "body": {"error": "internal"}},
+                           rust={"status": 200, "headers": {"content-type": "application/json"},
+                                 "body": {"answer": 42}})
+            steps.append(upstream_log(l, work))
+            mark_split(extra, steps, "C78 #44", release={"value": {"upstream": []}},
+                       rust={"value": {"upstream": ['POST /x HTTP/1.1\r\n\r\n{"q":1}'] * 2}})
             steps.append(agent_logs(l, agent))
             return steps
-        self.run_both(scenario)
+        transcripts, _ = self.run_split(scenario)
+        for engine, probes in (("hemlock", 0), ("rust", 1)):
+            for case in ("pinned reply without port", "pinned reply and pin without port"):
+                step = next(s for s in transcripts[engine] if isinstance(s, dict) and s.get("case") == case)
+                self.assertEqual(step["probes"], probes, (engine, case))
 
     def test_auto_spawn_never_ready_uses_the_60_second_budget(self):
         def scenario(l, _):
