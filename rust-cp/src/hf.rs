@@ -838,25 +838,19 @@ pub async fn discover(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 }
 
 /// The CP's answer to the target agent's `/models/pull` reply (C75, #55).
-/// A non-2xx reply keeps the agent's status, body and `Content-Type`
-/// (`application/octet-stream` when it sent a body without one). A 2xx
-/// reply is the agent accepting the pull, whatever its body: a JSON object
-/// is passed through with `tags` set on it, as v0.9.7 does; any other body
-/// (not JSON, a string, an array, a number, `null`, empty) is wrapped as
+/// A non-2xx reply keeps the agent's status and body, answered with the
+/// CP's own `application/json` content type as in v0.9.7: the agent's
+/// `Content-Type` is never copied, so an agent cannot get e.g. `text/html`
+/// served from the CP's (the dashboard's) origin. A 2xx reply is the agent
+/// accepting the pull, whatever its body: a JSON object is passed through
+/// with `tags` set on it, as v0.9.7 does; any other body (not JSON, a
+/// string, an array, a number, `null`, empty) is wrapped as
 /// `{<tags>, "agent_reply": <the JSON value, else the text>}` so nothing
 /// the agent said is overwritten. A 204 or 205, which cannot carry the
 /// wrapped body, is answered 200.
 pub fn tag_pull_reply(response: crate::client::Response, tags: Vec<(&str, HValue)>) -> Reply {
     if !rpc::is_2xx(&response) {
-        let content_type = response
-            .content_type
-            .clone()
-            .or_else(|| (!response.body.is_empty()).then(|| "application/octet-stream".to_owned()));
-        let reply = Reply::json(response.status, response.body);
-        return match content_type {
-            Some(value) => reply.header("content-type", value),
-            None => reply,
-        };
+        return Reply::json(response.status, response.body);
     }
     let parsed = hjson::parse_str(&response.body);
     if let Ok(HValue::Obj(fields)) = parsed {
@@ -995,12 +989,11 @@ mod tests {
 
     #[test]
     fn pull_replies_pass_objects_wrap_the_rest_and_keep_errors_c75() {
-        let reply = |status: u16, body: &str, content_type: Option<&str>| {
+        let reply = |status: u16, body: &str| {
             tag_pull_reply(
                 crate::client::Response {
                     status,
                     body: body.into(),
-                    content_type: content_type.map(str::to_owned),
                 },
                 vec![
                     ("target_node", HValue::Str("t".into())),
@@ -1008,21 +1001,24 @@ mod tests {
                 ],
             )
         };
+        // No reply sets its own content type: the server answers every
+        // non-empty one with the default application/json.
         let shown = |r: Reply| {
-            let content_type = r
-                .headers
-                .iter()
-                .find(|(k, _)| k == "content-type")
-                .map(|(_, v)| v.clone());
-            (r.status, r.body, content_type)
+            assert!(
+                !r.headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type")),
+                "{:?}",
+                r.headers
+            );
+            (r.status, r.body)
         };
         // A 2xx object: tagged in place, as in v0.9.7.
         assert_eq!(
-            shown(reply(202, r#"{"transfer_id":"t1","alias":"x"}"#, None)),
+            shown(reply(202, r#"{"transfer_id":"t1","alias":"x"}"#)),
             (
                 202,
-                r#"{"transfer_id":"t1","alias":"a","target_node":"t"}"#.into(),
-                None
+                r#"{"transfer_id":"t1","alias":"a","target_node":"t"}"#.into()
             )
         );
         // Any other 2xx body is the agent accepting: wrapped, nothing overwritten.
@@ -1037,37 +1033,24 @@ mod tests {
             (204, "", 200, r#""""#),
         ] {
             assert_eq!(
-                shown(reply(status, body, Some("application/json"))),
+                shown(reply(status, body)),
                 (
                     want_status,
-                    format!(r#"{{"target_node":"t","alias":"a","agent_reply":{agent_reply}}}"#),
-                    None
+                    format!(r#"{{"target_node":"t","alias":"a","agent_reply":{agent_reply}}}"#)
                 ),
                 "{status} {body}"
             );
         }
-        // Non-2xx: the agent's status, body and content type.
-        assert_eq!(
-            shown(reply(409, "busy", Some("text/plain; charset=utf-8"))),
-            (409, "busy".into(), Some("text/plain; charset=utf-8".into()))
-        );
-        assert_eq!(
-            shown(reply(
-                500,
-                r#"{"error":"disk full"}"#,
-                Some("application/json")
-            )),
-            (
-                500,
-                r#"{"error":"disk full"}"#.into(),
-                Some("application/json".into())
-            )
-        );
-        assert_eq!(
-            shown(reply(503, "down", None)),
-            (503, "down".into(), Some("application/octet-stream".into()))
-        );
-        assert_eq!(shown(reply(404, "", None)), (404, String::new(), None));
+        // Non-2xx: the agent's status and body, the CP's content type.
+        for (status, body) in [
+            (409, "busy"),
+            (409, "<script>x</script>"),
+            (500, r#"{"error":"disk full"}"#),
+            (503, "down"),
+            (404, ""),
+        ] {
+            assert_eq!(shown(reply(status, body)), (status, body.to_owned()));
+        }
     }
 
     #[test]

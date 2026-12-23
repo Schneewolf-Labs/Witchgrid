@@ -3424,16 +3424,25 @@ async fn pull_replies_report_acceptance_and_keep_agent_errors_c75() {
             (&json!("t9"), &json!("target"))
         );
         assert!(got.get("agent_reply").is_none());
-        target.set_typed("/models/pull", 409, "text/plain; charset=utf-8", "busy");
-        let r = post(cp.port, path, body).await;
-        assert_eq!(
-            (
-                r.status,
-                r.body.as_str(),
-                r.headers["content-type"].as_str()
-            ),
-            (409, "busy", "text/plain; charset=utf-8")
-        );
+        // Non-2xx: the agent's status and body, always with the CP's own
+        // JSON content type (C75 review: an agent must not get text/html
+        // served from the CP's origin).
+        for (content_type, reply) in [
+            ("text/plain; charset=utf-8", "busy"),
+            ("text/html", "<script>x</script>"),
+        ] {
+            target.set_typed("/models/pull", 409, content_type, reply);
+            let r = post(cp.port, path, body).await;
+            assert_eq!(
+                (
+                    r.status,
+                    r.body.as_str(),
+                    r.headers["content-type"].as_str()
+                ),
+                (409, reply, "application/json"),
+                "{path} {content_type}"
+            );
+        }
         target.set_typed(
             "/models/pull",
             500,

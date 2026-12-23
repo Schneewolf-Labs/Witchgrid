@@ -3670,6 +3670,7 @@ class Catalog(Differential):
 C75_PULL_REPLIES = (
     (409, "busy", "application/json"), (500, {"error": "disk full"}, "application/json"),
     (409, "busy", "text/plain; charset=utf-8"), (503, "<h1>down</h1>", "text/html"),
+    (409, "<script>x</script>", "text/html"),
     (204, "", "application/json"), (200, "not json", "application/json"), (200, [1, 2], "application/json"),
     (200, [], "application/json"), (201, {"a": 1, "target_node": "x", "alias": "y"}, "application/json"),
     (200, "5", "application/json"), (200, "null", "application/json"), (200, '"s"', "application/json"),
@@ -3718,9 +3719,11 @@ def assert_pull_targets_and_replies_c75(test, extras, tags, extra_pulls, disable
         name = f"reply {status} {reply!r} {content_type}"
         theirs, ours = release[name], rust[name]
         if status >= 300:
-            # Same status and body; the release relabels it application/json.
+            # Same status and body, and on both the CP's own JSON content
+            # type, never the agent's (C75 review: no text/html from an
+            # agent served on the CP's origin).
             test.assertEqual(theirs["headers"].get("content-type"), "application/json", name)
-            test.assertEqual(ours["headers"].get("content-type"), content_type, name)
+            test.assertEqual(ours["headers"].get("content-type"), "application/json", name)
             test.assertEqual((theirs["status"], theirs["body"]), (ours["status"], ours["body"]), name)
             test.assertEqual(ours["status"], status, name)
             continue
@@ -3755,14 +3758,16 @@ class Distribute(Differential):
         defects"): the steps it touches are kept out of the compared
         transcript (`extra["c75"]`) and asserted per engine by
         assert_pull_targets_and_replies_c75; every other step is compared.
-        v0.9.7 looks a non-string target_node up as text (5, true, [] are
-        404 `no agent for target_node`), forwards to a stale or disabled
+        v0.9.7 looks a non-string target_node up as text (5 and true are
+        404 `no agent for target_node`, [] is a 500), forwards to a stale or disabled
         target, answers 502 `target agent unreachable` to a 2xx reply that
         is not a JSON object (or overwrites an array's first element), and
-        relabels a non-2xx reply application/json. Rust: 400, 404 with the
+        loses the tags of a 2xx number or null. Rust: 400, 404 with the
         reason (a draining target is still accepted, on both), the 2xx
-        reply wrapped as {target_node, source, agent_reply}, the agent's
-        own Content-Type."""
+        reply wrapped as {target_node, source, agent_reply}. A non-2xx
+        reply keeps the agent's status and body with the CP's own
+        application/json on both: the agent's Content-Type is never
+        copied."""
         def scenario(l, extra):
             l.start(WITCHGRID_SHARED_SECRET=SECRET)
             bearer = {"Authorization": f"Bearer {SECRET}"}
