@@ -504,3 +504,147 @@ fn members_join_a_matching_shared_server() {
     assert_eq!(step["projected_mb"]["n:0"], json!(7500));
     assert_eq!(plan["downtime"][0]["kind"], json!("shared server reload"));
 }
+
+// ── C66 (issue #46): which running instance counts as current ──────────
+
+/// Two nodes, one 24 GB card each, plus node "n" from `input()`.
+fn two_nodes() -> PlanInput {
+    PlanInput {
+        capacity: mb(&[
+            ("a:0", 24000),
+            ("b:0", 24000),
+            ("n:0", 24000),
+            ("n:1", 24000),
+        ]),
+        fixed: mb(&[("a:0", 500), ("b:0", 500), ("n:0", 500), ("n:1", 500)]),
+        ..PlanInput::default()
+    }
+}
+
+fn running(id: &str, node: &str, gpus: &[i64], port: i64) -> CurrentUnit {
+    let mut m = member("chat", port, "v1");
+    m.id = json!(id);
+    let used: Vec<(String, i64)> = gpus.iter().map(|g| (g.to_string(), 8000)).collect();
+    let used: Vec<(&str, i64)> = used.iter().map(|(g, v)| (g.as_str(), *v)).collect();
+    service(id, node, gpus, &used, m)
+}
+
+/// Drive the planner the way `apply_run` does: replan before every step,
+/// execute only the first step, until the plan is a no-op. `current` stays
+/// in node_id order, as the snapshot lists it. Returns the executed steps
+/// as "op node:port service-id" and the services left running.
+fn apply_until_noop(mut inp: PlanInput) -> (Vec<String>, Vec<CurrentUnit>) {
+    let mut done = Vec::new();
+    let mut started = 0;
+    for _ in 0..10 {
+        let plan = plan_layout(&inp);
+        assert_eq!(plan["ok"], json!(true), "{plan}");
+        let Some(step) = plan["steps"].as_array().and_then(|s| s.first()).cloned() else {
+            assert_eq!(plan["noop"], json!(true), "{plan}");
+            return (done, inp.current);
+        };
+        let op = step["op"].as_str().unwrap();
+        let node = step["node_id"].as_str().unwrap();
+        let port = step["port"].as_i64().unwrap();
+        match op {
+            "start" => {
+                started += 1;
+                let id = format!("new-{started}");
+                let gpus: Vec<i64> = step["gpus"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|g| g.as_i64().unwrap())
+                    .collect();
+                done.push(format!("start {node}:{port} {id}"));
+                inp.current.push(running(&id, node, &gpus, port));
+                inp.current.sort_by(|x, y| x.node_id.cmp(&y.node_id));
+            }
+            "stop" => {
+                let id = step["service_id"].as_str().unwrap();
+                done.push(format!("stop {node}:{port} {id}"));
+                inp.current.retain(|cu| cu.members[0].id != json!(id));
+            }
+            other => panic!("unexpected step {other}: {step}"),
+        }
+    }
+    panic!("did not converge: {done:?}");
+}
+
+fn assert_only(left: &[CurrentUnit], node: &str, gpus: &[i64], port: i64) {
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].node_id, node);
+    assert_eq!(left[0].gpus, ints(gpus));
+    assert_eq!(left[0].members[0].port, json!(port));
+}
+
+#[test]
+fn the_instance_already_in_place_is_current_not_the_first_listed() {
+    // Mid-move: the old copy on "a" sorts first, the new one on "b" is
+    // where the layout wants chat. Only the old copy is an extra.
+    let mut inp = two_nodes();
+    inp.current = vec![
+        running("old", "a", &[0], 18080),
+        running("new", "b", &[0], 18081),
+    ];
+    inp.desired = vec![want("b", &[0], &[("0", 8000)], member("chat", 18081, "v1"))];
+    let plan = plan_layout(&inp);
+    assert_eq!(ops(&plan), ["stop chat"]);
+    assert_eq!(plan["steps"][0]["reason"], json!("extra instance"));
+    assert_eq!(plan["steps"][0]["service_id"], json!("old"));
+    assert_eq!(plan["steps"][0]["node_id"], json!("a"));
+    assert_eq!(plan["unchanged"], json!(["chat"]));
+    assert_eq!(plan["final_mb"]["a:0"], json!(500));
+    assert_eq!(plan["final_mb"]["b:0"], json!(8500));
+    // No instance in place: the first listed one is still current (moved).
+    inp.desired = vec![want("n", &[0], &[("0", 8000)], member("chat", 18082, "v1"))];
+    let plan = plan_layout(&inp);
+    assert_eq!(ops(&plan), ["stop chat", "start chat", "stop chat"]);
+    assert_eq!(plan["steps"][0]["service_id"], json!("new"));
+    assert_eq!(plan["steps"][0]["reason"], json!("extra instance"));
+    assert_eq!(plan["steps"][1]["node_id"], json!("n"));
+    assert_eq!(plan["steps"][2]["service_id"], json!("old"));
+    assert_eq!(
+        plan["steps"][2]["reason"],
+        json!("moved (new copy already serving)")
+    );
+}
+
+#[test]
+fn cross_node_move_to_a_later_node_converges() {
+    let mut inp = two_nodes();
+    inp.current = vec![running("old", "a", &[0], 18080)];
+    inp.desired = vec![want("b", &[0], &[("0", 8000)], member("chat", 18081, "v1"))];
+    let (done, left) = apply_until_noop(inp);
+    // Start the new copy, then stop the old one; the new copy is never stopped.
+    assert_eq!(done, ["start b:18081 new-1", "stop a:18080 old"]);
+    assert_only(&left, "b", &[0], 18081);
+}
+
+#[test]
+fn cross_node_move_to_an_earlier_node_converges() {
+    let mut inp = two_nodes();
+    inp.current = vec![running("old", "b", &[0], 18080)];
+    inp.desired = vec![want("a", &[0], &[("0", 8000)], member("chat", 18081, "v1"))];
+    let (done, left) = apply_until_noop(inp);
+    assert_eq!(done, ["start a:18081 new-1", "stop b:18080 old"]);
+    assert_only(&left, "a", &[0], 18081);
+}
+
+#[test]
+fn same_node_moves_converge() {
+    // Another card and another port: make-before-break.
+    let mut inp = two_nodes();
+    inp.current = vec![running("old", "n", &[0], 18080)];
+    inp.desired = vec![want("n", &[1], &[("1", 8000)], member("chat", 18081, "v1"))];
+    let (done, left) = apply_until_noop(inp);
+    assert_eq!(done, ["start n:18081 new-1", "stop n:18080 old"]);
+    assert_only(&left, "n", &[1], 18081);
+    // Same port: the old copy has to go first.
+    let mut inp = two_nodes();
+    inp.current = vec![running("old", "n", &[0], 18080)];
+    inp.desired = vec![want("n", &[1], &[("1", 8000)], member("chat", 18080, "v1"))];
+    let (done, left) = apply_until_noop(inp);
+    assert_eq!(done, ["stop n:18080 old", "start n:18080 new-1"]);
+    assert_only(&left, "n", &[1], 18080);
+}

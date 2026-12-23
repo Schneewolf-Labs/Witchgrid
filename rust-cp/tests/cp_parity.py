@@ -2952,13 +2952,19 @@ class Layout(Differential):
             return steps
         self.run_both(scenario)
 
-    def test_apply_cross_node_move_oscillates_until_it_gives_up(self):
-        """Reproduced release defect: the planner treats a profile's first
-        listed instance (nodes in node_id order) as current and later ones as
+    def test_apply_cross_node_move_converges_on_rust_c66(self):
+        """Fixed release defect (C66, issue #46; rust-cp/PARITY.md "Fixed
+        release defects"): the v0.9.7 planner treats a profile's first listed
+        instance (nodes in node_id order) as current and later ones as
         extras. After a make-before-break move to a node sorting after the
         old one, the next plan stops the new copy, the one after starts it
-        again, and so on until LAYOUT_MAX_ITERATIONS, then rolls back."""
-        def scenario(l, _):
+        again, and so on until LAYOUT_MAX_ITERATIONS, then the run rolls
+        back ("did not converge"). The Rust planner treats the instance
+        already where the layout wants it as current: start on b, health
+        check, stop the old copy on a, a no-op plan, done. Same scenario on
+        both engines, asserted per engine; the apply's 202 answer must still
+        be the release's."""
+        def scenario(l):
             a, b, work, sick, profiles = layout_fleet(l)
             body = {"desired": [entry("chat", "b", [0], work["chat2"].port)], "confirm": True,
                     "health_timeout_s": 2, "wait_s": 0}
@@ -2966,17 +2972,54 @@ class Layout(Differential):
             with l.db() as db:
                 run_id = db.execute("select id from layout_runs").fetchone()[0]
             wait_for_run(l, run_id, limit=400)
-            steps.append(tables(l, ("profiles", "select name, profile_json, version from profiles "
-                                                "where name = 'chat'")))
+            with l.db() as db:
+                profile = json.loads(db.execute("select profile_json from profiles where name = 'chat'")
+                                     .fetchone()[0])
             runs = run_rows(l)
             for run in runs:
-                run["ops"] = [(e.get("op"), e.get("node_id"), e.get("ok")) for e in run.pop("log_json")]
+                log = run.pop("log_json")
+                run["ops"] = [(e.get("op"), e.get("node_id"), e.get("ok")) for e in log]
+                run["last_error"] = log[-1].get("error") if log else None
                 result = run.pop("result_json")
                 run["result"] = {k: result.get(k) for k in ("ok", "error", "rollback")}
-            steps.append({"runs": runs})
-            steps.append(layout_call(l, "GET", "/api/layout"))
-            return steps
-        self.run_both(scenario)
+            chat = {name: [(e["port"], e["state"]) for e in agent.listing() if e["profile"] == "chat"]
+                    for name, agent in (("a", a), ("b", b))}
+            return {"apply": steps, "pin": profile.get("pin"), "runs": runs, "chat": chat,
+                    "chat2_port": work["chat2"].port}
+        transcripts = {}
+        for engine in ENGINES:
+            with lab(engine) as instance:
+                transcripts[engine] = scenario(instance)
+        print(json.dumps(transcripts, sort_keys=True, default=show), flush=True)
+        hemlock, rust = transcripts["hemlock"], transcripts["rust"]
+        # The apply's own answer (202 + run id) is the release's.
+        assert_steps(self, hemlock["apply"], rust["apply"], "cross-node move apply")
+        # The release oracle keeps its defect: the b copy is stopped and
+        # started again until the 60-step cap, then the run rolls back.
+        self.assertEqual(len(hemlock["runs"]), 1, hemlock["runs"])
+        h = hemlock["runs"][0]
+        self.assertEqual(h["status"], "rolled_back", h)
+        self.assertTrue(h["finished"], h)
+        self.assertEqual(h["result"]["ok"], False, h)
+        self.assertEqual(h["result"]["error"], "did not converge", h)
+        self.assertEqual(len(h["ops"]), 61, h["ops"])
+        self.assertIn("gave up after", h["last_error"] or "", h)
+        self.assertGreaterEqual(h["ops"].count(("start", "b", True)), 2, h["ops"])
+        self.assertGreaterEqual(h["ops"].count(("stop", "b", True)), 2, h["ops"])
+        # Rust converges: new copy started on b, old copy on a stopped, done.
+        self.assertEqual(len(rust["runs"]), 1, rust["runs"])
+        r = rust["runs"][0]
+        self.assertEqual(r["status"], "done", r)
+        self.assertTrue(r["finished"], r)
+        self.assertEqual(r["result"]["ok"], True, r)
+        self.assertIsNone(r["result"]["error"], r)
+        self.assertIsNone(r["last_error"], r)
+        moves = [op for op in r["ops"] if op[0] != "patch_profile"]
+        self.assertEqual(moves, [("start", "b", True), ("stop", "a", True)], r["ops"])
+        self.assertLessEqual(len(r["ops"]), 3, r["ops"])
+        self.assertTrue(all(ok for _, _, ok in r["ops"]), r["ops"])
+        self.assertEqual(rust["chat"], {"a": [], "b": [(rust["chat2_port"], "running")]}, rust["chat"])
+        self.assertEqual(rust["pin"], {"node_id": "b", "gpus": [0], "port": rust["chat2_port"]}, rust)
 
     def test_apply_in_background_and_busy_runs(self):
         def scenario(l, _):

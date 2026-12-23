@@ -25,8 +25,8 @@ Bar: feature parity with v0.9.7, better where v0.9.7 is defective. Intentional d
 | Routing through an agent outage | Ported | `AgentOutage.test_routing_while_the_agent_is_down_hung_stale_and_back` |
 | https agent URLs | Ported | `AgentTransport.test_https_agent_with_a_trusted_certificate` (loopback certs only: B9) |
 | Shared LoRA join placement (`find_shared_join`) | Ported | `LlamaProxy.test_auto_spawn_branches_and_readiness`, `Layout.test_document_shapes_shared_servers_and_stopping_processes` |
-| Layout planner | Ported | `layout::tests::*`, `Layout.test_document_and_plan_golden_cases` |
-| Layout apply, runs, rollback | Ported | `Layout.test_apply_happy_path_pins_and_runs`, `Layout.test_apply_rolls_back_when_health_never_comes`, `real_workload.py` `LayoutApply` |
+| Layout planner (C66: the instance already in place is current) | Ported | `layout::tests::*` (C66: `the_instance_already_in_place_is_current_not_the_first_listed`, `cross_node_move_to_a_later_node_converges`, `cross_node_move_to_an_earlier_node_converges`, `same_node_moves_converge`), `Layout.test_document_and_plan_golden_cases` |
+| Layout apply, runs, rollback | Ported | `Layout.test_apply_happy_path_pins_and_runs`, `Layout.test_apply_rolls_back_when_health_never_comes`, `Layout.test_apply_cross_node_move_converges_on_rust_c66` (C66), `real_workload.py` `LayoutApply` |
 | Measured `profile_vram` sizing | Ported | `ProfileVram.test_measurements_est_mb_refresh_and_sizing` |
 | Catalog, capabilities, transfers fan-out | Ported | `Catalog.test_catalog_capabilities_and_transfers` |
 | `/models/distribute` (peer pulls) | Ported | `Distribute.test_sources_validation_and_agent_replies`, `fleet_interop.py` `ModelDistribute` |
@@ -47,7 +47,7 @@ Bar: feature parity with v0.9.7, better where v0.9.7 is defective. Intentional d
 | Fleet interop (CP × agent, six cells) | Ported | `fleet_interop.py` `Matrix`, `AuthBoot` |
 | v0.9.2 peers | Partial | `fleet_interop.py` `V092PeerCp`, `V092PeerAgent` (synthetic; real binaries: B6) |
 | Real llama-server workload (CPU) | Ported | `real_workload.py` `RealWorkload`, `Adoption`, `MixedFleet` |
-| Fixing reproduced v0.9.7 defects | Partial | C47 and C55-C64 fixed (`LlamaProxy.test_concurrent_cold_start_spawns_once`, `UiFragments.test_fragment_edge_values_and_release_errors`, `UiFragments.test_stats_and_nodes_survive_bad_gpu_numbers_and_unparsable_hardware`); 47 still reproduced (issues #19-#70, list at 03e3352) |
+| Fixing reproduced v0.9.7 defects | Partial | C47, C55-C64 and C66 fixed (`LlamaProxy.test_concurrent_cold_start_spawns_once`, `UiFragments.test_fragment_edge_values_and_release_errors`, `UiFragments.test_stats_and_nodes_survive_bad_gpu_numbers_and_unparsable_hardware`, `Layout.test_apply_cross_node_move_converges_on_rust_c66`); 46 still reproduced (issues #19-#70, list at 03e3352) |
 | Reports its real version (C30 reversed, #72) | Ported | `/healthz`, `/api/config`, MCP `serverInfo`, `witchgrid_build_info` report the crate version: `cp_integration::health_unknown_routes_and_out_of_slice_routes` and the other pinned cp_integration tests, `metrics::tests::*`, `mcp::tests::initialize_negotiates_like_the_release`; each CP its own version in cp_parity (`Lab.reports_cp_version`) and dashboard_browser (`cp_version_mask`, 34/34 on 53e1514); `--version` and startup log: `tests/version.rs`. The `/ui/nodes` drift badge still compares with `0.9.7` (DEVIATIONS C30). |
 | Linux x86-64 package, reproducible build, glibc floor, unit | Ported | `scripts/check-reproducible.sh`, `scripts/check-glibc-floor.sh`, `scripts/verify-units.sh` |
 | CP install under a real systemd | Missing | none (runbook in `README.md` not run on hardware: B4) |

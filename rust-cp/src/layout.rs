@@ -751,6 +751,44 @@ fn obj_get<'a>(map: &'a Map<String, Value>, key: &str) -> &'a Value {
     map.get(key).unwrap_or(&Value::Null)
 }
 
+/// Which running instance of each desired profile counts as its current one
+/// (C66, issue #46): the first listed instance that already sits where the
+/// layout wants it (same node and GPU set, and same port when the desired
+/// member names one). Profiles with no such instance are absent, so the
+/// first listed instance stays current, as in the release. The release
+/// always took the first listed one, so after a make-before-break move to a
+/// node sorting after the old one it stopped the new copy as an "extra",
+/// restarted it on the next plan, and oscillated until the run gave up.
+///
+/// Returns profile → (index into `inp.current`, index into its `members`).
+fn preferred_instances(inp: &PlanInput) -> OMap<(usize, usize)> {
+    let mut out: OMap<(usize, usize)> = OMap::new();
+    for du in &inp.desired {
+        let want_gpus = ints(&du.gpus);
+        for dm in &du.members {
+            if out.has(&dm.profile) {
+                continue;
+            }
+            let found = inp.current.iter().enumerate().find_map(|(ci, cu)| {
+                if cu.node_id != du.node_id || !same_gpus(&cu.gpus, &want_gpus) {
+                    return None;
+                }
+                cu.members
+                    .iter()
+                    .position(|m| {
+                        m.profile == dm.profile
+                            && (dm.port.is_null() || ival(&m.port) == ival(&dm.port))
+                    })
+                    .map(|mi| (ci, mi))
+            });
+            if let Some(pick) = found {
+                out.set(&dm.profile, pick);
+            }
+        }
+    }
+    out
+}
+
 /// `plan_layout(inp)`.
 pub fn plan_layout(inp: &PlanInput) -> Value {
     let margin = inp.margin_mb.unwrap_or(DEFAULT_MARGIN_MB);
@@ -777,13 +815,18 @@ pub fn plan_layout(inp: &PlanInput) -> Value {
         m: &'a Member,
         cu: &'a CurrentUnit,
     }
+    let preferred = preferred_instances(inp);
     let mut cur_by_profile: OMap<Cur> = OMap::new();
     let mut extras: Vec<Cur> = Vec::new();
-    for cu in &inp.current {
+    for (ci, cu) in inp.current.iter().enumerate() {
         let mut u = Unit::new(format!("c:{}", cu.uid), &cu.kind, &cu.node_id, &cu.mb);
         u.config = cu.config.clone();
-        for m in &cu.members {
-            if cur_by_profile.has(&m.profile) {
+        for (mi, m) in cu.members.iter().enumerate() {
+            let is_extra = match preferred.get(&m.profile) {
+                Some(&pick) => pick != (ci, mi),
+                None => cur_by_profile.has(&m.profile),
+            };
+            if is_extra {
                 extras.push(Cur {
                     unit: u.uid.clone(),
                     m,

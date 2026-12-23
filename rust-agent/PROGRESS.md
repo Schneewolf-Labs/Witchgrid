@@ -23,6 +23,7 @@ Newest first, one line per item. Status by feature: [PARITY.md](PARITY.md), [rus
 
 ## 2026-12-23: hardening and fixed release defects (Lyra review, 12-22 direction)
 
+- Cross-node layout moves converge: the planner treats the instance already in place as current, so a move to a later-sorting node no longer oscillates until the 60-step cap and rolls back (C66, issue #46).
 - 03e3352: `/v1/llama` and bench wait the 600 s budget for headers and stream gaps (C61, issue #36).
 - 4faa345: `/ui/*` fragments and `/metrics` survive malformed agent data (C55-C60).
 - 3a187e4: CP bounded shutdown drain (C51), LAN-checked agent RPC addresses (C52), backup on its own connection (C53), `grace_s` read like the agent (C54).
