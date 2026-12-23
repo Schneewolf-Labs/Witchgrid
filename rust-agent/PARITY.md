@@ -1,13 +1,17 @@
 # Rust agent feature checklist (vs v0.9.7)
 
-Bar: feature parity with v0.9.7, better where v0.9.7 is defective. Intentional differences: [DEVIATIONS.md](DEVIATIONS.md). CP checklist: [rust-cp/PARITY.md](../rust-cp/PARITY.md). Changelog: [PROGRESS.md](PROGRESS.md). The earlier row-by-row prose, including section names that code comments still cite ("Observed mismatches", "Boot, reap and reconcile", …), is at [03e3352](https://github.com/Schneewolf-Labs/Witchgrid/blob/03e3352/rust-agent/PARITY.md). Oracle: v0.9.7 `witchgrid-agent-linux-x86_64`, pinned in `scripts/ci-oracle.sh`. Python classes are in `tests/hemlock_parity.py` unless a file is named; snake_case names are Rust `#[test]` functions.
+Bar: feature parity with v0.9.7, better where v0.9.7 is defective. Differences: [DEVIATIONS.md](DEVIATIONS.md). CP: [rust-cp/PARITY.md](../rust-cp/PARITY.md). Changelog: [PROGRESS.md](PROGRESS.md).
+
+Older prose, including section names code comments still cite ("Observed mismatches", "Boot, reap and reconcile", …): [03e3352](https://github.com/Schneewolf-Labs/Witchgrid/blob/03e3352/rust-agent/PARITY.md).
+
+Oracle: v0.9.7 `witchgrid-agent-linux-x86_64`, pinned in `scripts/ci-oracle.sh`. Python classes are in `tests/hemlock_parity.py` unless a file is named; snake_case names are Rust `#[test]` functions.
 
 | Feature | Status | Test(s) |
 | --- | --- | --- |
 | Startup config, env names and defaults, `/healthz` | Ported | `StartupConfigRelease`, `HealthzRelease` |
 | HTTP envelope (dispatch, 404/500 bodies, body limits) | Ported | `HttpEnvelopeRelease`, `UnmatchedDispatchRelease`, `a_stalled_request_body_gets_408_and_frees_its_slot` |
-| Inbound auth (bearer, `_auth_token`, blob `?token=`) | Ported | `InboundAuthRelease`, `ModelsPrefixDispatchRelease`; `401 Unauthorized` status line (C24): `HttpEnvelopeRelease.test_unauthorized_status_line_headers_and_body`, `unauthorized_uses_the_canonical_reason_phrase` |
-| Reports its real version (C30 reversed, #72) | Ported | `agent_version` `witchgrid-rust-agent/<crate version>`: `BootRegistrationRelease`, `HeartbeatRegistrationRelease`, `SettingsHandoffRelease`, `registration_reports_the_crate_version`; `--version` and startup log of both binaries: `tests/version.rs` |
+| Inbound auth (bearer, `_auth_token`, blob `?token=`) | Ported (`401 Unauthorized` line, C24) | `InboundAuthRelease`, `ModelsPrefixDispatchRelease`, `HttpEnvelopeRelease.test_unauthorized_status_line_headers_and_body`, `unauthorized_uses_the_canonical_reason_phrase` |
+| Reports its real version (C30 reversed, #72) | Ported | `BootRegistrationRelease`, `HeartbeatRegistrationRelease`, `SettingsHandoffRelease`, `registration_reports_the_crate_version`, `tests/version.rs` |
 | Register and heartbeat payload | Ported | `BootRegistrationRelease`, `HeartbeatRegistrationRelease`, `InventoryRegistrationRelease` |
 | Interop with v0.9.7 and Rust CPs (six fleet cells) | Ported | `../rust-cp/tests/fleet_interop.py` `Matrix`, `AuthBoot` |
 | v0.9.2 peers (synthetic requests) | Partial | `../rust-cp/tests/fleet_interop.py` `V092PeerCp`, `V092PeerAgent` (no real v0.9.2 binary: B6) |
