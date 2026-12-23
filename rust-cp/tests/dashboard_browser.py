@@ -107,7 +107,11 @@ semantic_http.py; see their docstrings for the full rules. In short:
   `METHOD path?query` (query parameters sorted); CP writes keep their order
   (the user's); agent requests are a multiset (concurrent fan-out); workload
   requests are parsed HTTP (method, target, headers without Date/
-  Content-Length/framing, JSON body), in order.
+  Content-Length/framing, JSON body), in order. Except the testPrompt
+  completion's headers (C77 #43, c77_split_workload_headers): pinned per
+  engine, v0.9.7's fixed head exactly, Rust's forwarded browser head by
+  name (values exact unless volatile) and without hop-by-hop or
+  credential fields.
 - HTTP statuses in records are compared by class (2xx/4xx/5xx: the pages
   branch on r.ok), exactly for 401 (read-auth); the per-engine pins
   (ERROR_STATUSES, PACKAGED_FRAGMENT_STATUS, ProtectedReads' [200]/[401])
@@ -3116,6 +3120,91 @@ def c75_drop_stale_model(case, records, rendered):
                     count.children[index] = f"{shown - 1} / {total - 1}"
 
 
+# Fixed release defect C77 (#43; rust-agent/DEVIATIONS.md, rust-cp/PARITY.md
+# "Fixed release defects", rust-cp/src/llama.rs proxy_request_head and
+# without_secret): /v1/llama forwards the client's end-to-end request headers
+# in order, minus hop-by-hop fields (HOP_BY_HOP, proxy-*, whatever Connection
+# lists), Content-Length (recomputed), Expect, Authorization, `_auth_token`
+# cookie pairs and any field carrying the shared secret; Host names the
+# workload; the CP adds no Origin/User-Agent/cache fields of its own. v0.9.7
+# sends a fixed head whatever the browser sent. The testPrompt completion
+# (utilities page) is the dashboard's one proxied request, so its workload
+# headers are pinned per engine and the rest of each request stays compared.
+C77_PROXIED = {"a_utilities_prompt", "e_prompt_upstream_500"}
+C77_PROXIED_REQUEST = "POST /completion"
+# The release's whole compared head (parse_request: lower-case, sorted,
+# without Date/Content-Length/framing), exactly as v0.9.7 sends it.
+C77_RELEASE_HEADERS = [["cache-control", "no-cache"], ["content-type", "application/json"],
+                       ["host", "127.0.0.1"], ["origin", "http://127.0.0.1"], ["pragma", "no-cache"]]
+# Rust: every field name, with its exact value where the value is
+# deterministic (masked ports included), None where it is the browser's
+# volatile build/version string (presence only).
+C77_RUST_HEADERS = {
+    # The release's semantic content: same body type, Host and Origin.
+    "content-type": "application/json",
+    "host": "127.0.0.1:<port:w-chat>",          # the workload's authority (v0.9.7 drops the port)
+    "origin": "http://127.0.0.1:<port:cp>",     # the browser's (v0.9.7 makes up its own)
+    # The browser's fetch, forwarded.
+    "accept": "*/*",
+    "accept-encoding": None,
+    "accept-language": None,
+    "referer": "http://127.0.0.1:<port:cp>/utilities",
+    "sec-ch-ua": None,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Linux"',
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-site": "same-origin",
+    "user-agent": None,
+}
+# Never forwarded (llama.rs HOP_BY_HOP + is_hop_by_hop, without_secret,
+# proxy_request_head), and the release's own cache fields, which the browser
+# did not send and the Rust CP does not add.
+C77_RUST_NEVER = ("connection", "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate",
+                  "te", "trailer", "transfer-encoding", "upgrade", "expect", "authorization", "cookie",
+                  "cache-control", "pragma")
+
+
+def c77_split_workload_headers(case, records):
+    """Assert C77 #43 per engine on the proxied testPrompt request(s), then
+    give the Rust request the release's headers so every other field (the
+    request line, body, the other requests) is compared as before. Returns
+    the number of requests split per engine."""
+    split = {}
+    for engine in cpp.ENGINES:
+        split[engine] = 0
+        for record in records[engine]:
+            if record.get("scenario") not in C77_PROXIED:
+                continue
+            for request in record.get("workloads", {}).get("chat", []):
+                if request["request"] != C77_PROXIED_REQUEST:
+                    continue
+                where = (engine, record["scenario"], request["request"])
+                headers = request["headers"]
+                split[engine] += 1
+                if engine == "hemlock":
+                    case.assertEqual(headers, C77_RELEASE_HEADERS, where)
+                    continue
+                names = [name for name, _ in headers]
+                case.assertEqual(len(names), len(set(names)), (where, "a field sent twice", headers))
+                got = dict(headers)
+                case.assertEqual(sorted(got), sorted(C77_RUST_HEADERS), (where, headers))
+                for name, value in C77_RUST_HEADERS.items():
+                    if value is None:
+                        case.assertTrue(got[name], (where, name, "empty"))
+                    else:
+                        case.assertEqual(got[name], value, (where, name))
+                # The browser's own User-Agent, not one of the CP's (v0.9.7: hemlock/1.0).
+                case.assertIn("HeadlessChrome/", got["user-agent"], where)
+                for name in C77_RUST_NEVER:
+                    case.assertNotIn(name, got, (where, "must not be forwarded"))
+                case.assertFalse([n for n in got if n.startswith("proxy-")], where)
+                case.assertFalse([h for h in headers if cpp.SECRET in h[1] or "_auth_token" in h[1]
+                                  or h[1].lower().startswith("bearer")], (where, "credential forwarded"))
+                request["headers"] = C77_RELEASE_HEADERS
+    return split
+
+
 def assert_same_on_both(case, records):
     view = {engine: [status_views(r) for r in records[engine]] for engine in cpp.ENGINES}
     sdom.assert_same(case, view, unordered_paths=AGENT_UNORDERED)
@@ -3215,6 +3304,7 @@ class DashboardBrowser(unittest.TestCase):
                     self.assertEqual(record["exceptions"], [], record["scenario"])
                     self.assertEqual([(w["method"], w["path"]) for w in record["writes"]],
                                      EXPECTED_WRITES[record["scenario"]], (engine, record["scenario"]))
+        self.assertEqual(c77_split_workload_headers(self, records), {engine: 1 for engine in cpp.ENGINES})
         assert_same_on_both(self, records)
 
     def test_thirty_second_polls_refresh_the_same_on_both_cps(self):
@@ -3401,6 +3491,7 @@ class ActionErrors(unittest.TestCase):
                                  ERROR_WRITES[record["scenario"]], where)
                 self.assertEqual(record["write_statuses"], ERROR_STATUSES[record["scenario"]], where)
                 self.assertEqual(record["exceptions"], [], where)
+        self.assertEqual(c77_split_workload_headers(self, records), {engine: 1 for engine in cpp.ENGINES})
         assert_same_on_both(self, records)
 
 
