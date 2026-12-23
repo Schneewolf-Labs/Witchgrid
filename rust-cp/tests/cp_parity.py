@@ -1320,6 +1320,16 @@ def agent_logs(l, *fakes):
     return {"agent_requests": {f.name: l.normalize(f.log()) for f in fakes}}
 
 
+def c85_error(status, error):
+    """A JSON error answer (C85 #32 pins)."""
+    return {"status": status, "headers": C79_JSON, "body": {"error": error}}
+
+
+# C85 #32: the release's 204 (empty body) where Rust now refuses.
+C85_NO_CONTENT = {"status": 204, "headers": {}, "body": None}
+C85_EMPTY_PROFILE = c85_error(400, "profile name must not be empty")
+
+
 class Profiles(Differential):
     PROFILE_ROWS = ("profiles", "select name, typeof(name) as t, profile_json, version, created_at, updated_at "
                                 "from profiles order by name")
@@ -1392,6 +1402,15 @@ class Profiles(Differential):
                          {"name": "busy", "profile": {"binary": "piper", "extra": {"b": 1, "a": 2}}},
                          {"name": "idle", "profile": {}}):
                 steps.append(l.call("POST", "/api/profiles", body))
+                if body == {"name": "", "profile": {}}:
+                    # C85 #32: the release stores a profile named ""; Rust
+                    # refuses the name. The release's row is then dropped
+                    # so the later listings and tables still compare.
+                    mark_split(extra, steps, "C85 #32",
+                               release={"status": 201, "headers": C79_JSON, "body": {"name": "", "version": 1}},
+                               rust=C85_EMPTY_PROFILE)
+                    if l.engine == "hemlock":
+                        l.execute("delete from profiles where name = ''")
             for path, body in (
                 ("/api/profiles/", "{}"), ("/api/profiles/zeta", "nope"), ("/api/profiles/zeta", ""),
                 ("/api/profiles/zeta", "null"), ("/api/profiles/zeta", "[1]"),
@@ -1487,32 +1506,161 @@ class Profiles(Differential):
                 steps.append(l.call("PUT", "/api/profile-aliases", body))
             steps.append(l.call("GET", "/api/profile-aliases"))
             steps.append(l.call("GET", "/resolve/lily"))
-            # A profile may take a name an alias already uses; the alias then
-            # still wins resolution (aliases are looked up first).
+            # C85 #32: the release lets a profile take a name an alias
+            # already uses (the alias then still wins resolution and can no
+            # longer be re-pointed: 422 "shadows"); Rust refuses the
+            # profile (409), so the alias stays re-pointable.
             steps.append(l.call("POST", "/api/profiles", {"name": "lily", "profile": {"binary": "piper"}}))
+            mark_split(extra, steps, "C85 #32",
+                       release={"status": 201, "headers": C79_JSON, "body": {"name": "lily", "version": 1}},
+                       rust=c85_error(409, "'lily' is already an alias; delete the alias or pick another "
+                                           "profile name"))
             steps.append(l.call("PUT", "/api/profile-aliases", {"alias_name": "lily",
                                                                 "target_profile": "chat-mahou"}))
-            # Deleting a target leaves a dangling alias.
+            mark_split(extra, steps, "C85 #32",
+                       release=c85_error(422, "alias 'lily' shadows an existing profile name"),
+                       rust={"status": 200, "headers": C79_JSON,
+                             "body": {"alias_name": "lily", "target_profile": "chat-mahou"}})
+            # C85 #32: the release deletes a target and leaves its aliases
+            # ("5", "zed") dangling; Rust refuses (409 naming them).
             steps.append(l.call("DELETE", "/api/profiles/embed-nomic"))
+            mark_split(extra, steps, "C85 #32", release=C85_NO_CONTENT,
+                       rust=c85_error(409, "profile 'embed-nomic' is the target of aliases: 5, zed. "
+                                           "Delete or re-point them first."))
+            lily = {"alias_name": "lily", "created_at": "<ts>", "target_profile": "image-niku", "updated_at": "<ts>"}
+            five = {"alias_name": "5", "created_at": "<ts>", "target_profile": "embed-nomic", "updated_at": "<ts>"}
+            zed = dict(five, alias_name="zed")
+            rust_lily = dict(lily, target_profile="chat-mahou")
             steps.append(l.call("GET", "/api/profile-aliases"))
+            # C85 #32: the same aliases on both (dangling on the release);
+            # Rust re-pointed lily at chat-mahou above.
+            mark_split(extra, steps, "C85 #32",
+                       release={"status": 200, "headers": C79_JSON, "body": [five, lily, zed]},
+                       rust={"status": 200, "headers": C79_JSON, "body": [five, rust_lily, zed]})
             for path in ("/api/profile-aliases/", "/api/profile-aliases/ghost", "/api/profile-aliases/zed",
                          "/api/profile-aliases/5?x"):
                 steps.append(l.call("DELETE", path))
+                if path.endswith("/ghost"):
+                    # C85 #32: the release answers 204 for a missing alias.
+                    mark_split(extra, steps, "C85 #32", release=C85_NO_CONTENT,
+                               rust=c85_error(404, "no such alias: ghost"))
             # C79 #21: both answer 204, but the release deletes the alias
-            # "5?x" (none) and keeps "5"; Rust deletes "5".
-            lily = {"alias_name": "lily", "created_at": "<ts>", "target_profile": "image-niku", "updated_at": "<ts>"}
-            five = {"alias_name": "5", "created_at": "<ts>", "target_profile": "embed-nomic", "updated_at": "<ts>"}
+            # "5?x" (none) and keeps "5"; Rust deletes "5". C85 #32: Rust
+            # re-pointed lily at chat-mahou above.
             steps.append(l.call("GET", "/api/profile-aliases"))
             mark_split(extra, steps, "C79 #21",
                        release={"status": 200, "headers": C79_JSON, "body": [five, lily]},
-                       rust={"status": 200, "headers": C79_JSON, "body": [lily]})
+                       rust={"status": 200, "headers": C79_JSON, "body": [rust_lily]})
             steps.append(tables(l, ("aliases", "select alias_name, typeof(alias_name) as t, target_profile, "
                                                "created_at, updated_at from profile_aliases order by alias_name")))
             mark_split(extra, steps, "C79 #21",
                        release={"value": {"aliases": [dict(five, t="text"), dict(lily, t="text")]}},
-                       rust={"value": {"aliases": [dict(lily, t="text")]}})
+                       rust={"value": {"aliases": [dict(rust_lily, t="text")]}})
             return steps
         self.run_split(scenario)
+
+
+# C85 #32: names a profile or alias write refuses, with the rule each breaks.
+C85_CHARS = "must not contain '/', '?', '#' or control characters"
+C85_INVALID = [
+    ("", "must not be empty"), (" lead", "must not start or end with whitespace"),
+    ("trail ", "must not start or end with whitespace"), ("tab\t", "must not start or end with whitespace"),
+    ("a/b", C85_CHARS), ("a?b", C85_CHARS), ("a#b", C85_CHARS), ("c\u0001c", C85_CHARS),
+    ("d\u007fd", C85_CHARS), ("x" * 129, "must be at most 128 characters"),
+    ("\u00e9" * 129, "must be at most 128 characters"),
+]
+
+
+class Names(Differential):
+    """Fixed release defect C85 #32 (rust-agent/DEVIATIONS.md;
+    rust-cp/PARITY.md): v0.9.7 stores any profile or alias name, answers
+    204 for a missing alias, deletes a profile out from under its aliases
+    and lets a profile take an alias's name. Each such step pins both
+    engines (the release's answer is recorded); rows already stored under
+    now-invalid names read, resolve and delete the same on both."""
+
+    def test_invalid_names_missing_alias_and_collisions(self):
+        def scenario(l, extra):
+            l.start()
+            steps = [l.call("POST", "/api/profiles", {"name": "chat", "profile": {"binary": "piper"}})]
+            # Through the path: the release finds no such profile.
+            for path in ("/api/profiles/a/b", "/api/profiles/a/b?x=1"):
+                steps.append(l.call("PUT", path, '{"binary":"piper"}'))
+                # (C79 #21: the release takes the query as part of the name.)
+                mark_split(extra, steps, "C85 #32", release=c85_error(404, f"no such profile: {path[14:]}"),
+                           rust=c85_error(400, f"profile name {C85_CHARS}"))
+            for name, why in C85_INVALID:
+                steps.append(l.call("PUT", "/api/profile-aliases", {"alias_name": name, "target_profile": "chat"}))
+                if name:  # "" keeps the release's "required" 400 on both
+                    mark_split(extra, steps, "C85 #32", release={
+                        "status": 200, "headers": C79_JSON, "body": {"alias_name": name, "target_profile": "chat"}},
+                        rust=c85_error(400, f"alias name {why}"))
+                steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": {"binary": "piper"}}))
+                mark_split(extra, steps, "C85 #32",
+                           release={"status": 201, "headers": C79_JSON, "body": {"name": name, "version": 1}},
+                           rust=c85_error(400, f"profile name {why}"))
+            # Boundaries both accept: 128 characters, inner spaces.
+            for name in ("\u00e9" * 128, "two words"):
+                steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": {"binary": "piper"}}))
+            steps.append(l.call("DELETE", "/api/profile-aliases/ghost"))
+            mark_split(extra, steps, "C85 #32", release=C85_NO_CONTENT, rust=c85_error(404, "no such alias: ghost"))
+            for alias in ("zed", "lily"):
+                steps.append(l.call("PUT", "/api/profile-aliases", {"alias_name": alias, "target_profile": "chat"}))
+            # An alias may not take a profile's name: 422 on both.
+            steps.append(l.call("PUT", "/api/profile-aliases", {"alias_name": "two words",
+                                                                "target_profile": "chat"}))
+            steps.append(l.call("POST", "/api/profiles", {"name": "lily", "profile": {"binary": "piper"}}))
+            mark_split(extra, steps, "C85 #32",
+                       release={"status": 201, "headers": C79_JSON, "body": {"name": "lily", "version": 1}},
+                       rust=c85_error(409, "'lily' is already an alias; delete the alias or pick another "
+                                           "profile name"))
+            steps.append(l.call("DELETE", "/api/profiles/chat"))
+            mark_split(extra, steps, "C85 #32", release=C85_NO_CONTENT,
+                       rust=c85_error(409, "profile 'chat' is the target of aliases: lily, zed. "
+                                           "Delete or re-point them first."))
+            with l.db() as db:
+                extra["profiles"] = [r[0] for r in db.execute("select name from profiles order by name")]
+                extra["aliases"] = [tuple(r) for r in db.execute(
+                    "select alias_name, target_profile from profile_aliases order by alias_name")]
+            return steps
+        _, extras = self.run_split(scenario)
+        invalid = sorted(name for name, _ in C85_INVALID)
+        # The release stored every invalid name (and lily) and dropped chat.
+        release, rust = extras["hemlock"], extras["rust"]
+        self.assertTrue(set(invalid) <= set(release["profiles"]), release["profiles"])
+        self.assertIn("lily", release["profiles"])
+        self.assertNotIn("chat", release["profiles"])
+        self.assertEqual(sorted(a for a, _ in release["aliases"]),
+                         sorted([n for n in invalid if n] + ["lily", "zed"]))
+        # Rust stored none of them and kept chat with its aliases.
+        self.assertFalse(set(invalid) & set(rust["profiles"]))
+        self.assertTrue({"chat", "\u00e9" * 128, "two words"} <= set(rust["profiles"]))
+        self.assertNotIn("lily", rust["profiles"])
+        self.assertEqual(rust["aliases"], [("lily", "chat"), ("zed", "chat")])
+
+    def test_legacy_invalid_rows_stay_readable_and_deletable(self):
+        """Rows stored under now-invalid names (as a v0.9.7 CP may have):
+        compared in full, both engines list, get, resolve and delete them."""
+        def scenario(l, _):
+            l.start()
+            for name in ("leg/acy", "legacy ", "", "x#y"):
+                l.execute("insert into profiles (name, profile_json, version, created_at, updated_at) "
+                          "values (?, '{\"binary\":\"piper\"}', 1, 'x', 'x')", (name,))
+            l.execute("insert into profile_aliases values ('old/alias', 'leg/acy', 'x', 'x')")
+            l.execute("insert into profile_aliases values (' spaced', 'legacy ', 'x', 'x')")
+            l.execute("insert into profile_aliases values ('fine', 'legacy ', 'x', 'x')")
+            steps = [l.call("GET", "/api/profiles"), l.call("GET", "/api/profile-aliases"),
+                     l.call("GET", "/api/profiles/leg/acy"),
+                     l.call("GET", "/resolve/fine"),
+                     l.call("DELETE", "/api/profile-aliases/old/alias"),
+                     l.call("DELETE", "/api/profiles/leg/acy"),
+                     l.call("GET", "/api/profiles/leg/acy"),
+                     tables(l, ("profiles", "select name, version from profiles where name in "
+                                            "('leg/acy', 'legacy ', '', 'x#y') order by name"),
+                            ("aliases", "select alias_name, target_profile from profile_aliases "
+                                        "order by alias_name"))]
+            return steps
+        self.run_both(scenario)
 
 
 PORT_TAKEN = {18081, 18201, 18094}
@@ -6058,6 +6206,9 @@ class RcDifferences(Differential):
                 return view
             extra["HEAD /healthz"] = raw(b"HEAD", b"/healthz")
             extra["DELETE profile"] = raw(b"DELETE", b"/api/profiles/zz")
+            # C85 #32: Rust 404s a missing alias, so the alias exists here
+            # and both engines answer the 204 whose framing this checks.
+            l.call("PUT", "/api/profile-aliases", {"alias_name": "zz", "target_profile": "chat-mahou"})
             extra["DELETE alias"] = raw(b"DELETE", b"/api/profile-aliases/zz")
             extra["HEAD /v1/llama"] = raw(b"HEAD", b"/v1/llama/chat/x")
             for status in (0, 99, 100, 101, 204, 304, 600, 999, 1000):
