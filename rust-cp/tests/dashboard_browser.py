@@ -22,7 +22,8 @@ cross-checked against the npm registry tarball) are listed in
 rust-agent/PROGRESS.md under "vendored htmx/Alpine browser run".
 `test_pages_without_the_cdn_libraries_match` always runs: the stand-in
 answers 404, and the DOM after each page's own scripts and dashboard.js is
-compared (no htmx, no polling). `test_action_inventory_matches_the_pages`
+compared (no htmx, no polling). `SemanticDomSelfTest` (semantic_dom.py, the
+comparator on hand-written documents, no browser) always runs too. `test_action_inventory_matches_the_pages`
 always runs too (static).
 
 Chrome (/usr/bin/google-chrome, `--headless=new`, private
@@ -30,8 +31,8 @@ Chrome (/usr/bin/google-chrome, `--headless=new`, private
 standard library only. The tests:
 
 - Page loads (`test_pages_render_and_poll_the_same_on_both_cps`): for every
-  page, navigate, let HTMX load and poll (the 3 s and 5 s fragments fire at
-  least twice), then record the normalized DOM, the CP paths requested (set,
+  page, navigate, wait until HTMX has loaded and polled (the 3 s and 5 s
+  fragments fire at least twice), then record the normalized DOM, the CP paths requested (set,
   plus whether each fast-polled fragment was requested more than once),
   every request that left loopback (must be none) and JavaScript
   exceptions.
@@ -82,18 +83,52 @@ standard library only. The tests:
   (/usr/bin/firefox) over WebDriver BiDi, through a loopback-only proxy
   (see the Firefox section below); fails, not skips, without Firefox.
 
-Normalized, and nothing else: CP, fake and workload ports (to their names),
-the lab root, `YYYY-MM-DD HH:MM:SS` timestamps, `<n>s ago` ages, displayed
-clock times and htmx's transient classes (all tests); in action records
-also bench run ids (random), the bench wall-clock total and testPrompt's
-measured `ms wall`; in ActionErrors dialogs the transport detail after
-`agent unreachable: ` (rust-cp/PARITY.md difference 6, as cp_parity.py
-normalizes it). Not compared, because they repeat on timers whatever
-the CP does: GET /events, each page's 3 s/5 s polls and the catalog
-browser's 15 s reload (CP reads), GET /services and GET /models/transfers
-(agent reads by the /events producer and those polls); agent requests are
-compared as a multiset (concurrent fan-out has no order). The two CPs must
-produce identical records.
+The comparison is SEMANTIC (feature parity with v0.9.7, Nina 2026-12-22),
+done by rust-cp/tests/semantic_dom.py on top of rust-agent/tests/
+semantic_http.py; see their docstrings for the full rules. In short:
+
+- DOMs (every page capture, action/poll/push DOM, packaged /ui/* fragment)
+  are parsed into trees: tags, structure and sibling order, every attribute
+  by name and value (order ignored, class as a token set: ids, classes,
+  hx-*, x-*, @-handlers, onclick, href, action, method, name, value,
+  disabled, ...), the live form state (DOM_SNAPSHOT: data-wg-value /
+  data-wg-checked) and visible text with whitespace collapsed.
+  Whitespace-only text, comments and htmx's transient classes are dropped.
+- Masked, by named narrow patterns, in DOM text/attributes and other
+  strings: the lab root, CP/fake/workload ports (to their names), SQLite
+  `YYYY-MM-DD HH:MM:SS` timestamps, `<n>s ago` ages, displayed clock times
+  (all tests); in action DOMs also bench run ids (random), the bench table's
+  `<code>N ms</code>` cells and testPrompt's measured `ms wall`; in
+  ActionErrors dialogs the transport detail after `agent unreachable: `
+  (rust-cp/PARITY.md difference 6, as cp_parity.py normalizes it). PIDs are
+  not masked: every PID a page shows comes from a fake, deterministically.
+- Everything else in a record is compared as JSON (same keys, same types,
+  equal values; error text compared). CP requests a page made are a set of
+  `METHOD path?query` (query parameters sorted); CP writes keep their order
+  (the user's); agent requests are a multiset (concurrent fan-out); workload
+  requests are parsed HTTP (method, target, headers without Date/
+  Content-Length/framing, JSON body), in order.
+- HTTP statuses in records are compared by class (2xx/4xx/5xx: the pages
+  branch on r.ok), exactly for 401 (read-auth); the per-engine pins
+  (ERROR_STATUSES, PACKAGED_FRAGMENT_STATUS, ProtectedReads' [200]/[401])
+  stay exact on each engine. A code a page prints is compared as its text.
+- Content-integrity checks stay exact: PackagedBinary's served pages and
+  assets (SHA-256, equal to the repo files and to v0.9.7) and the vendored
+  libraries' pinned SHA-256s (scripts/ci-oracle.sh).
+- Not compared, because they repeat on timers whatever the CP does: GET
+  /events, each page's 3 s/5 s polls and the catalog browser's 15 s reload
+  (CP reads), GET /services and GET /models/transfers (agent reads by the
+  /events producer and those polls).
+
+A difference fails with one line per differing field: the path into the
+record (and into the DOM tree, e.g. `0.dom > html > body > main >
+section[3] > ... > button.row-action[1]`) and both values.
+
+Waits are conditions where one exists (PageReady + NetworkQuiet: load
+event, first /events frame or its non-200 answer, the fast polls seen
+twice, then no CP request in flight); the remaining sleeps time behavior
+(the 30 s poll window, "> two 2 s /events ticks" after an action or a
+change, the CP's down time in EventsReconnect, UI step pauses).
 
 Run (both oracles as for cp_parity.py; Linux only, loopback only):
   env -i HOME="$(mktemp -d)" PATH=/usr/bin:/bin LANG=C \\
@@ -132,6 +167,10 @@ def _load(name, path):
 
 
 cpp = _load("cp_parity", HERE / "cp_parity.py")
+# The DOM normalizer / record comparator (and its browser-free self-tests,
+# imported below so every run of this suite runs them too).
+sdom = _load("semantic_dom", HERE / "semantic_dom.py")
+SemanticDomSelfTest = sdom.SemanticDomSelfTest
 
 VENDOR_ENV = "WITCHGRID_DASHBOARD_VENDOR_DIR"
 CHROME = Path("/usr/bin/google-chrome")
@@ -149,7 +188,10 @@ VENDOR = {
 }
 PICO_HREF = "https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css"
 PAGES = ("/", "/catalog", "/transfers", "/profiles", "/bench", "/utilities", "/deploy", "/settings")
-SETTLE_S = 11  # every page: two 5 s polls (and three 3 s polls) after load
+# A page visit waits for conditions, not a fixed time (PageReady): the load
+# event, the first /events `state` frame (or its non-200 answer), and with
+# the CDN libraries each 3 s/5 s fragment requested twice; then NetworkQuiet.
+PAGE_READY_LIMIT_S = 45
 # A DOM is captured only once no CP request the page sent is in flight (the
 # /events EventSource excepted: it never ends) and none has started or ended
 # for QUIET_S (NetworkQuiet, used by Tab.dom() and both browsers' visit()).
@@ -210,9 +252,83 @@ class NetworkQuiet:
             if now > expires:
                 raise AssertionError(f"CP requests still in flight {limit} s on: {sorted(self.inflight.values())}")
             time.sleep(0.05)
+
+
+class PageReady:
+    """Whether a freshly navigated page is ready to be recorded, from its
+    CDP events: the load event fired; dashboard.js's /events EventSource
+    got its first `state` frame, a non-200 answer (read-auth: 401) or
+    failed; and each fragment in `polled` was requested at least twice.
+    Replaces the fixed settles (11 s, 3-6 s) the byte comparison used;
+    NetworkQuiet then waits for whatever the page still has in flight.
+    `loader` (Page.navigate's loaderId) leaves the previous document's
+    late requests out."""
+
+    def __init__(self, port, polled=(), loader=None):
+        self.port, self.loader = port, loader
+        self.counts = {path: 0 for path in polled}
+        self.loaded, self.source, self.streamed = False, None, False
+
+    def feed_cdp(self, events):
+        for event in events:
+            method, params = event.get("method"), event.get("params", {})
+            if method == "Page.loadEventFired":
+                self.loaded = True
+            elif method == "Network.requestWillBeSent":
+                if self.loader is not None and params.get("loaderId") not in (None, self.loader):
+                    continue
+                parts = urlsplit(params["request"]["url"])
+                if parts.hostname != "127.0.0.1" or parts.port != self.port:
+                    continue
+                if parts.path == "/events" and params.get("type") == "EventSource":
+                    self.source = params["requestId"]
+                elif parts.path in self.counts:
+                    self.counts[parts.path] += 1
+            elif self.source is not None and params.get("requestId") == self.source:
+                if method == "Network.eventSourceMessageReceived" and params.get("eventName") == "state":
+                    self.streamed = True
+                elif method == "Network.responseReceived" and params["response"]["status"] != 200:
+                    self.streamed = True
+                elif method == "Network.loadingFailed":
+                    self.streamed = True
+
+    def ready(self):
+        return self.loaded and self.streamed and all(n >= 2 for n in self.counts.values())
+
+    def missing(self):
+        return {"load": self.loaded, "events": self.streamed, "polls": dict(self.counts)}
+
+    def wait(self, pull, limit=PAGE_READY_LIMIT_S):
+        expires = time.monotonic() + limit
+        while True:
+            pull()
+            if self.ready():
+                return
+            if time.monotonic() > expires:
+                raise AssertionError(f"page not ready after {limit} s: {self.missing()}")
+            time.sleep(0.05)
+
+
 POLLED_FAST = re.compile(r'hx-get="([^"]+)"[^>]*hx-trigger="load, every [35]s"')
-HTMX_TRANSIENT = re.compile(r"\s*\bhtmx-(?:settling|swapping|added|request|indicator)\b")
-DISPLAYED_TIME = re.compile(r"\b\d{1,2}:\d\d:\d\d(?:\s?[AP]M)?\b")
+# The DOM as recorded: outerHTML of a deep clone carrying the live form
+# state outerHTML leaves out (an Alpine x-model sets .value / .checked, not
+# the attribute): data-wg-value on inputs (not file inputs), selects and
+# textareas, data-wg-checked on checkboxes and radios. The copy lives in an
+# inert document (createHTMLDocument: no browsing context), so its <img>,
+# <link> and <script> fetch nothing; a clone inside the live document
+# would reload /assets/logo.svg and show up as a page request.
+DOM_SNAPSHOT = r"""(() => {
+  const src = document.documentElement;
+  const dst = document.implementation.createHTMLDocument('').importNode(src, true);
+  const live = src.querySelectorAll('input, select, textarea'), copy = dst.querySelectorAll('input, select, textarea');
+  live.forEach((el, i) => {
+    const c = copy[i];
+    if (!c) return;
+    if (el.type === 'checkbox' || el.type === 'radio') c.setAttribute('data-wg-checked', String(el.checked));
+    else if (el.type !== 'file') c.setAttribute('data-wg-value', el.value);
+  });
+  return dst.outerHTML;
+})()"""
 
 
 def vendor_dir():
@@ -388,23 +504,26 @@ class Chrome:
             self.events = [e for e in self.events if e.get("sessionId") != session]
         return mine
 
-    def visit(self, url, settle_s):
-        """Open `url` in a fresh tab, wait `settle_s`, return (DOM, events)."""
+    def visit(self, url, polled=()):
+        """Open `url` in a fresh tab, wait until it is ready (PageReady with
+        `polled`, then NetworkQuiet), return (DOM, events)."""
         target = self.send("Target.createTarget", {"url": "about:blank"})["targetId"]
         session = self.send("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
         try:
             for domain in ("Network", "Page", "Runtime"):
                 self.send(f"{domain}.enable", session=session)
-            self.send("Page.navigate", {"url": url}, session)
-            time.sleep(settle_s)
             events, net = [], NetworkQuiet(urlsplit(url).port)
 
             def pull():
                 new = self.drain(session)
                 net.feed_cdp(new)
+                ready.feed_cdp(new)
                 events.extend(new)
+            loader = self.send("Page.navigate", {"url": url}, session).get("loaderId")
+            ready = PageReady(urlsplit(url).port, polled, loader)
+            ready.wait(pull)
             net.wait(pull)
-            dom = self.send("Runtime.evaluate", {"expression": "document.documentElement.outerHTML",
+            dom = self.send("Runtime.evaluate", {"expression": DOM_SNAPSHOT,
                                                  "returnByValue": True}, session)["result"]["value"]
             return dom, events + self.drain(session)
         finally:
@@ -433,47 +552,62 @@ class Chrome:
 
 # ── the comparison ────────────────────────────────────────────────────────
 
-def normalize_dom(l, dom):
-    text = dom.replace(str(l.root), "<root>")
-    for port, name in sorted(l.names.items(), key=lambda kv: -len(str(kv[0]))):
-        text = re.sub(rf"(?<!\d){port}(?!\d)", f"<port:{name}>", text)
-    text = cpp.HTML_TIMESTAMP.sub("<ts>", text)
-    text = cpp.AGE.sub("<age>", text)
-    text = DISPLAYED_TIME.sub("<clock>", text)
-    return HTMX_TRANSIENT.sub("", text)
+# Run-specific values masked in every capture (each a named, narrow
+# pattern; semantic_dom.py): the lab root, the run's ports by name, SQLite
+# timestamps, "<n>s ago" ages and displayed clock times. Nothing else.
+def masks(l):
+    return sdom.lab_masks(l.root, l.names) + list(sdom.TIME_MASKS)
+
+
+def mask_text(l, text):
+    """A string outside the DOM (exception text, dialog message, raw
+    workload request) with the same masks."""
+    return sdom.mask_text(text, masks(l))
+
+
+def dom_tree(l, dom, extra=()):
+    """The captured DOM as a semantic_dom tree (see its docstring)."""
+    return sdom.parse_dom(dom, masks(l) + list(extra))
+
+
+def polled_fast(page):
+    return sorted(set(POLLED_FAST.findall((cpp.CRATE.parent / cpp.ASSET_FILES[page]).read_text())))
 
 
 def page_record(l, page, dom, events):
     requests = []
     for event in events:
         if event.get("method") == "Network.requestWillBeSent":
-            requests.append(event["params"]["request"]["url"])
-    cp_paths, outside = [], []
-    for url in requests:
+            requests.append((event["params"]["request"].get("method", "GET"), event["params"]["request"]["url"]))
+    cp_paths, cp_requests, outside = [], set(), []
+    for method, url in requests:
         parts = urlsplit(url)
         if parts.scheme in ("data", "about", "blob"):
             continue
         if parts.hostname == "127.0.0.1" and parts.port == l.port:
-            cp_paths.append(parts.path + (f"?{parts.query}" if parts.query else ""))
+            cp_paths.append(parts.path)
+            cp_requests.add(f"{method} {sdom.request_target(parts.path, parts.query)}")
         elif parts.hostname in ("unpkg.com", "cdn.jsdelivr.net"):
             continue  # mapped to the loopback stand-in
         else:
             outside.append(url)
-    polled = sorted(set(POLLED_FAST.findall((cpp.CRATE.parent / cpp.ASSET_FILES[page]).read_text())))
-    exceptions = [normalize_dom(l, json.dumps(e["params"]["exceptionDetails"].get("exception", {})
-                                              .get("description", e["params"]["exceptionDetails"].get("text"))))
+    exceptions = [mask_text(l, str(e["params"]["exceptionDetails"].get("exception", {})
+                                   .get("description", e["params"]["exceptionDetails"].get("text"))))
                   for e in events if e.get("method") == "Runtime.exceptionThrown"]
     return {
         "page": page,
-        "dom": normalize_dom(l, dom),
-        "cp_paths": sorted(set(cp_paths)),
-        "fast_polls_repeated": {p: cp_paths.count(p) >= 2 for p in polled},
+        "dom": dom_tree(l, dom),
+        # The CP requests the page made, as a set of "METHOD path?query":
+        # how often and in which order the polls and fetches interleave is
+        # timing; whether each poll repeats is fast_polls_repeated.
+        "cp_paths": sorted(cp_requests),
+        "fast_polls_repeated": {p: cp_paths.count(p) >= 2 for p in polled_fast(page)},
         "left_loopback": outside,
         "exceptions": exceptions,
     }
 
 
-def browse(engine, vendor, settle_s=SETTLE_S, *, packaged=None):
+def browse(engine, vendor, *, packaged=None):
     with cpp.lab(engine) as l:
         cdn = Cdn(l.root, vendor)
         chrome = None
@@ -490,7 +624,10 @@ def browse(engine, vendor, settle_s=SETTLE_S, *, packaged=None):
             chrome = Chrome(l.root, cdn.port)
             records = list(preface)
             for page in PAGES:
-                dom, events = chrome.visit(f"http://127.0.0.1:{l.port}{page}", settle_s)
+                # Without the CDN libraries nothing polls: wait for load and
+                # the first /events frame only.
+                dom, events = chrome.visit(f"http://127.0.0.1:{l.port}{page}",
+                                           polled_fast(page) if vendor is not None else ())
                 records.append(page_record(l, page, dom, events))
             with cdn.server.lock:
                 records.append({"cdn_requests": sorted(set(cdn.server.seen))})
@@ -550,8 +687,10 @@ PACKAGED_FRAGMENT_STATUS = {"/ui/services": 500}
 
 
 def served_dashboard(l):
-    """Every page and asset (status, headers, length, SHA-256) and every
-    `/ui/*` fragment (exact normalized HTML) the running CP serves."""
+    """Every page and asset (status, headers, length, SHA-256: a content-
+    integrity check, the served bytes must be the repo files) and every
+    `/ui/*` fragment (its HTML as a semantic_dom tree) the running CP
+    serves."""
     out = []
     for path in cpp.PAGES:
         step = cpp.page_step(l, "GET", path)
@@ -559,7 +698,9 @@ def served_dashboard(l):
         step["matches_repo_file"] = step["sha256"] == hashlib.sha256(file.read_bytes()).hexdigest()
         out.append(step)
     for path in cpp.FRAGMENTS:
-        out.append(cpp.html_step(l, path))
+        step = cpp.html_step(l, path)
+        step["body"] = dom_tree(l, step["body"])
+        out.append(step)
     return out
 
 
@@ -1059,10 +1200,12 @@ FIND = r"""
   return {ok: true};
 }
 """
-LOAD_SETTLE_S = 3.0     # page load: htmx fragments, Alpine init, first /events snapshot and its refresh
 STEP_PAUSE_S = 0.6      # after every UI step
-ACTION_SETTLE_S = 4.5   # after the last step: > two 2 s /events ticks, so pushes the action caused land
+# After the last step: > two 2 s /events ticks, so the pushes the action
+# caused land. Kept as a time: no event says "no further push is coming".
+ACTION_SETTLE_S = 4.5
 MAX_ACTION_S = 27       # every action ends before the pages' 30 s polls fire
+ADOPT_LOAD_S = 3.0      # "adopt as profile" navigates to /profiles, which opens its prefilled editor
 
 
 class Tab:
@@ -1073,6 +1216,9 @@ class Tab:
         for domain in ("Network", "Page", "Runtime", "DOM"):
             self.send(f"{domain}.enable")
         self.send("Page.addScriptToEvaluateOnNewDocument", {"source": INSTRUMENT})
+        # goto() reads the page's /events EventSource through this watch
+        # (installs once per document; ProtectedReads adds it again, a no-op).
+        self.send("Page.addScriptToEvaluateOnNewDocument", {"source": EVENTSOURCE_WATCH})
         # CDP events pulled for in-flight tracking, kept until drain() hands
         # them out, so waiting for quiet never takes events from a caller.
         self.backlog, self.net = [], NetworkQuiet(l.port)
@@ -1082,11 +1228,37 @@ class Tab:
     def send(self, method, params=None):
         return self.chrome.send(method, params, self.session)
 
-    def goto(self, path, settle=LOAD_SETTLE_S):
-        """Navigate, wait `settle`; returns Page.navigate's result (its
-        loaderId identifies the new document's requests)."""
+    def goto(self, path, settle=None):
+        """Navigate; returns Page.navigate's result (its loaderId identifies
+        the new document's requests). With settle=None (the default) wait
+        until the page is ready (PageReady: load event, first /events frame
+        or its non-200 answer; then NetworkQuiet), else sleep `settle` s
+        (the 30 s polling test times its own window from the navigation)."""
+        self.pull()
+        mark = len(self.backlog)   # what follows belongs to the new document
         result = self.send("Page.navigate", {"url": f"http://127.0.0.1:{self.l.port}{path}"})
-        time.sleep(settle)
+        if settle is not None:
+            time.sleep(settle)
+            return result
+        loaded = []
+
+        def ready():
+            # The load event (CDP), then dashboard.js's EventSource as the
+            # page sees it: a `state` frame arrived, or it is CLOSED (an
+            # EventSource answered 401 under read-auth closes for good).
+            before = len(self.backlog)
+            self.pull()
+            loaded.extend(e for e in self.backlog[max(before, mark):] if e.get("method") == "Page.loadEventFired")
+            if not loaded:
+                return False
+            sources = json.loads(self.js(EVENTSOURCES) or "null") or []
+            return bool(sources) and (sources[0]["states"] >= 1 or sources[0]["readyState"] == 2)
+        try:
+            cpp.deadline(ready, limit=PAGE_READY_LIMIT_S)
+        except AssertionError:
+            raise AssertionError(f"{path}: not ready after {PAGE_READY_LIMIT_S} s (load {bool(loaded)}, "
+                                 f"EventSources {self.js(EVENTSOURCES)})") from None
+        self.quiet()
         return result
 
     def js(self, expression, *, attempts=20):
@@ -1141,7 +1313,7 @@ class Tab:
     def dom(self):
         """The DOM once the tab's CP traffic is quiet (see NetworkQuiet)."""
         self.quiet()
-        return self.js("document.documentElement.outerHTML")
+        return self.js(DOM_SNAPSHOT)
 
     def pull(self):
         """Move this session's queued CDP events into the backlog, tracking
@@ -1180,16 +1352,31 @@ def exercised_key(record):
 
 # ── normalization (each documented) ───────────────────────────────────────
 
-BENCH_ID_TEXT = re.compile(r"\b[0-9A-F]{16}\b")          # bench run ids (random)
-WALL_MS = re.compile(r">\d+</span>ms wall")               # testPrompt's measured round trip
-BENCH_TOTAL = re.compile(r"<code>\d+ ms</code>")          # bench total_ms_median (wall clock)
+ACTION_MASKS = (
+    # Bench run ids (random hex, in text and attributes).
+    sdom.Mask("bench-run-id", re.compile(r"\b[0-9A-F]{16}\b"), "<bench-id>"),
+    # testPrompt's measured round trip: <span x-text="elapsedMs">N</span>ms wall.
+    sdom.Mask("prompt-wall-ms", re.compile(r"^\d+$"), "<n>", lambda tag, attrs: attrs.get("x-text") == "elapsedMs"),
+    # The bench table's "<code>N ms</code>" cells (total_ms_median is wall
+    # clock; ttft shares the shape and is compared exactly in the bench rows).
+    sdom.Mask("bench-ms-cell", re.compile(r"^\d+ ms$"), "<n> ms", lambda tag, attrs: tag == "code"),
+)
 
 
-def normalize_action_dom(l, dom):
-    text = normalize_dom(l, dom)
-    text = BENCH_ID_TEXT.sub("<bench-id>", text)
-    text = WALL_MS.sub("><n></span>ms wall", text)
-    return BENCH_TOTAL.sub("<code><n> ms</code>", text)
+def action_dom(l, dom):
+    return dom_tree(l, dom, ACTION_MASKS)
+
+
+def toast_shown(dom, toast):
+    """Whether a #wg-toasts toast reads `toast` (its visible text)."""
+    def find(node):
+        if isinstance(node, str):
+            return None
+        if node.attrs.get("id") == "wg-toasts":
+            return node
+        return next((hit for hit in map(find, node.children) if hit is not None), None)
+    host = find(dom)
+    return host is not None and any(toast in c.text() for c in host.children if not isinstance(c, str))
 
 
 def request_body(request):
@@ -1220,7 +1407,7 @@ def split_requests(l, events, page_background):
             if parts.hostname != "127.0.0.1" or parts.port != l.port:
                 outside.append(request["url"])
                 continue
-            path = parts.path + (f"?{parts.query}" if parts.query else "")
+            path = sdom.request_target(parts.path, parts.query)
             if request["method"] == "GET":
                 if path != "/events" and path not in page_background:
                     reads.add(path)
@@ -1229,8 +1416,8 @@ def split_requests(l, events, page_background):
                                "body": cpp.scrub_bench(l.normalize(request_body(request)))})
         elif method == "Runtime.exceptionThrown":
             details = params["exceptionDetails"]
-            exceptions.append(normalize_dom(l, str(details.get("exception", {}).get("description")
-                                                   or details.get("text"))))
+            exceptions.append(mask_text(l, str(details.get("exception", {}).get("description")
+                                               or details.get("text"))))
         elif method == "Network.eventSourceMessageReceived" and params.get("eventName") == "state":
             sse.append(l.normalize(json.loads(params["data"])))
     return {"writes": writes, "reads": sorted(reads), "left_loopback": outside, "exceptions": exceptions}, sse
@@ -1352,7 +1539,7 @@ def a_index_node_card_stop(t, f):
 def a_index_adopt(t, f):
     t.click("summary.proc-summary", within="details.proc-unmanaged", within_has="llama-server")
     t.click("button.row-action", within="details.proc-unmanaged", within_has="llama-server", text="adopt as profile")
-    time.sleep(LOAD_SETTLE_S)
+    time.sleep(ADOPT_LOAD_S)
     t.click("button", within=".modal-backdrop", text="save")
 
 
@@ -1616,33 +1803,39 @@ EXPECTED_WRITES = {
 def run_scenario(t, f, page, scenario, downloads, *, statuses=False):
     l = f.l
     fakes = [f.gpu.fake, f.cpu.fake]
+    loading = time.monotonic()
     t.goto(page)
     seen_paths = cp_paths(l, t.drain())
     t.exercised()
     t.dialogs()
     marks = [len(x.log()) for x in fakes]
     work_marks = {name: len(w.seen()) for name, w in f.work.items()}
-    started = time.monotonic()
     scenario(t, f)
     time.sleep(ACTION_SETTLE_S)
-    elapsed = time.monotonic() - started + LOAD_SETTLE_S
+    elapsed = time.monotonic() - loading
     events = t.drain()
     seen_paths |= cp_paths(l, events)
     requests, _ = split_requests(l, events, page_background(page))
     agents = {}
     for fake, mark in zip(fakes, marks):
         seen = [r for r in fake.log()[mark:] if (r["method"], r["path"]) not in AGENT_BACKGROUND]
-        agents[fake.name] = sorted((json.dumps(cpp.scrub_bench(l.normalize(r)), sort_keys=True) for r in seen))
-    workloads = {name: [normalize_dom(l, r) for r in w.seen()[work_marks[name]:]] for name, w in f.work.items()}
+        # Compared as a multiset (AGENT_UNORDERED): concurrent fan-out.
+        agents[fake.name] = [cpp.scrub_bench(l.normalize(r)) for r in seen]
+    # Each workload's requests as parsed HTTP (method, target, headers
+    # without Date/Content-Length/framing, JSON body), in arrival order: a
+    # workload is driven by one sequential flow (health waits, then the
+    # completions).
+    workloads = {name: [sdom.parse_request(mask_text(l, r)) for r in w.seen()[work_marks[name]:]]
+                 for name, w in f.work.items()}
     files = {}
     for file in sorted(downloads.glob("*")):
         files[file.name] = l.normalize(json.loads(file.read_text()))
         file.unlink()
     exercised = sorted({exercised_key(r) for r in t.exercised()})
-    record = {"scenario": scenario.__name__, "page": page, "dialogs": [normalize_dom(l, json.dumps(d))
-                                                                       for d in t.dialogs()],
+    record = {"scenario": scenario.__name__, "page": page,
+              "dialogs": [{"type": d["type"], "message": mask_text(l, d["message"])} for d in t.dialogs()],
               **requests, "agents": agents, "workloads": {k: v for k, v in workloads.items() if v},
-              "downloads": files, "state": cp_state(l), "dom": normalize_action_dom(l, t.dom()),
+              "downloads": files, "state": cp_state(l), "dom": action_dom(l, t.dom()),
               "exercised": [list(k) for k in exercised]}
     if statuses:
         record["write_statuses"] = write_statuses(l, events)
@@ -1825,7 +2018,7 @@ ERROR_STATUSES = {
 # rust-cp/PARITY.md difference 6: the transport error text differs (v0.9.7
 # "HTTP request failed or timed out", Rust the connect error); cp_parity.py
 # normalizes `agent unreachable: …` the same way.
-TRANSPORT_ERROR = re.compile(r'(agent unreachable: )[^"\\]*')
+TRANSPORT_ERROR = re.compile(r'(agent unreachable: )[^"\\\n]*')
 
 
 def write_statuses(l, events):
@@ -1859,7 +2052,8 @@ def error_interactions(engine, vendor):
             for page, scenario in ERROR_SCENARIOS:
                 record, _, _ = run_scenario(tab, fleet, page, scenario, downloads, statuses=True)
                 record.pop("exercised")
-                record["dialogs"] = [TRANSPORT_ERROR.sub(r"\1<transport error>", d) for d in record["dialogs"]]
+                record["dialogs"] = [dict(d, message=TRANSPORT_ERROR.sub(r"\1<transport error>", d["message"]))
+                                     for d in record["dialogs"]]
                 records.append(record)
             records.append({"cdn_requests": sorted(set(cdn.server.seen))})
             return records
@@ -1916,7 +2110,7 @@ def polling(engine, vendor):
                 loaded = time.monotonic()
                 time.sleep(POLL_MARK_S)
                 tab.drain()
-                before = normalize_action_dom(l, tab.dom())
+                before = action_dom(l, tab.dom())
                 time.sleep(max(0.0, loaded + POLL_CHANGE_S - time.monotonic()))
                 poll_change(fleet, page)
                 time.sleep(max(0.0, loaded + POLL_STAY_S - time.monotonic()))
@@ -1928,9 +2122,10 @@ def polling(engine, vendor):
                         if parts.hostname == "127.0.0.1" and parts.port == l.port:
                             counts[parts.path] = counts.get(parts.path, 0) + 1
                 _, sse = split_requests(l, events, set())
-                after = normalize_action_dom(l, tab.dom())
+                after = action_dom(l, tab.dom())
                 records.append({"page": page, "requests_after_load": dict(sorted(counts.items())),
-                                "state_events": len(sse), "dom_changed": after != before, "dom": after})
+                                "state_events": len(sse),
+                                "dom_changed": bool(sdom.dom_differences(before, after)), "dom": after})
             return records
         finally:
             if chrome is not None:
@@ -1961,7 +2156,7 @@ def sse_pushes(engine, vendor):
             tab = Tab(chrome, l, l.root / "downloads")
             records = []
             for index, page in enumerate(PAGES):
-                tab.goto(page, settle=4)
+                tab.goto(page)
                 phases = (
                     ("node registered", f"Node online: late-{index}",
                      lambda: fleet.check(l.call("POST", "/register", cpp.register_body(f"late-{index}", None)))),
@@ -1983,11 +2178,11 @@ def sse_pushes(engine, vendor):
                     change()
                     time.sleep(SSE_WAIT_S)
                     requests, sse = split_requests(l, tab.drain(), page_background(page))
-                    dom = normalize_action_dom(l, tab.dom())
+                    dom = action_dom(l, tab.dom())
                     records.append({"page": page, "phase": name, "state_events": len(sse),
                                     "pushed": sse[-1] if sse else None,
                                     "refreshed": sorted(set(requests["reads"]) & set(LIVE_PANELS)),
-                                    "toast": toast in dom, "dom": dom})
+                                    "toast": toast_shown(dom, toast), "dom": dom})
             return records
         finally:
             if chrome is not None:
@@ -2055,6 +2250,7 @@ def cp_statuses(l, events):
 
 
 HX_GET_TAG = re.compile(r'<[a-zA-Z][^>]*\bhx-get="[^"]+"[^>]*>')
+PROTECTED_SETTLE_S = 6  # before page_events' wait (see protected_reads)
 PAGE_LOAD_WAIT_S = 30   # past the settle, a loaded machine gets this long to show a page's load reads
 
 
@@ -2108,7 +2304,11 @@ def protected_reads(engine, vendor):
                 if mode == "bearer":
                     tab.send("Network.setExtraHTTPHeaders", {"headers": BEARER})
                 for page in PAGES:
-                    loader = tab.goto(page, settle=6)["loaderId"]
+                    # The original settle, then page_events' own condition wait (every
+                    # load read, /events included, has a response). Waiting on the
+                    # EventSource here instead left anonymous /deploy on v0.9.7
+                    # CONNECTING past 45 s; this pairing is the known-good one.
+                    loader = tab.goto(page, settle=PROTECTED_SETTLE_S)["loaderId"]
                     events = page_events(tab, page, loader)
                     requests, _ = split_requests(l, events, set())
                     sources = json.loads(tab.js(EVENTSOURCES))
@@ -2118,7 +2318,7 @@ def protected_reads(engine, vendor):
                                     | {"errors": int(bool(source.get("errors"))),
                                        "states": int(bool(source.get("states")))},
                                     "left_loopback": requests["left_loopback"], "exceptions": requests["exceptions"],
-                                    "dom": normalize_action_dom(l, tab.dom())})
+                                    "dom": action_dom(l, tab.dom())})
                 tab.exercised()
                 for page, scenario in PROTECTED_SCENARIOS[mode]:
                     record, _, _ = run_scenario(tab, fleet, page, scenario, downloads)
@@ -2158,6 +2358,13 @@ EVENTSOURCE_WATCH = r"""
 })();
 """
 EVENTSOURCES = "JSON.stringify(window.__wgEventSources ? window.__wgEventSources() : null)"
+# The toasts on screen, in order, as dashboard.js's wgToast() made them.
+TOASTS = ("JSON.stringify([...document.querySelectorAll('#wg-toasts > .wg-toast')]"
+          ".map(t => ({class: t.className, text: t.textContent})))")
+TOASTS_GONE = "!document.querySelector('#wg-toasts > .wg-toast')"
+# wgToast() dismisses ok/info toasts after 5 s and errors after 8 s, then
+# removes them 300 ms later; this is that plus margin for a loaded machine.
+TOAST_DISMISS_LIMIT_S = 12
 RESTART_DOWN_S = 4.0      # the CP stays down past one EventSource retry (Chrome's default retry is 3 s)
 RECONNECT_LIMIT_S = 20    # the restarted CP must be streaming to the page again within this
 CP_ENV = {"WITCHGRID_STALE_NODE_SECONDS": "900"}
@@ -2182,7 +2389,7 @@ def events_restart(engine, vendor):
             tab.send("Page.addScriptToEvaluateOnNewDocument", {"source": EVENTSOURCE_WATCH})
             records = []
             for index, page in enumerate(PAGES):
-                tab.goto(page, settle=4)
+                tab.goto(page)
                 tab.js("document.getElementById('wg-toasts')?.remove()")
                 seen = tab.drain()
                 _, sse = split_requests(l, seen, set())
@@ -2208,8 +2415,8 @@ def events_restart(engine, vendor):
                 requests, first = split_requests(l, events, set())
                 polled = sorted(set(POLLED_FAST.findall((cpp.CRATE.parent / cpp.ASSET_FILES[page]).read_text())))
                 after_restart = {"state_events": len(first), "pushed": first[-1] if first else None,
-                                 "toast": "✗ Service failed (crash-loop): chat-mahou on gpu"
-                                          in normalize_action_dom(l, tab.dom()),
+                                 "toast": toast_shown(action_dom(l, tab.dom()),
+                                                      "✗ Service failed (crash-loop): chat-mahou on gpu"),
                                  "fast_polls_resumed": {p: p in requests["reads"] for p in polled},
                                  "left_loopback": requests["left_loopback"]}
                 phases = []
@@ -2226,9 +2433,12 @@ def events_restart(engine, vendor):
                     phase_events = tab.drain()
                     seen += phase_events
                     phase_requests, sse_after = split_requests(l, phase_events, page_background(page))
-                    dom = normalize_action_dom(l, tab.dom())
+                    dom = action_dom(l, tab.dom())
+                    # Every toast the change raised, compared on both CPs here,
+                    # within the 5 s dwell (the change was SSE_WAIT_S ago).
                     phases.append({"phase": name, "state_events": len(sse_after),
-                                   "pushed": sse_after[-1] if sse_after else None, "toast": toast in dom,
+                                   "pushed": sse_after[-1] if sse_after else None, "toast": toast_shown(dom, toast),
+                                   "toasts": json.loads(tab.js(TOASTS)),
                                    "left_loopback": phase_requests["left_loopback"]})
                 if page == "/catalog":
                     # catalogBrowser reads /nodes only in init() and on its own
@@ -2247,7 +2457,14 @@ def events_restart(engine, vendor):
                     if reloaded is not True:
                         raise AssertionError(f"catalogBrowser reload did not complete: {reloaded!r}")
                     seen += tab.drain()
-                exceptions = [normalize_dom(l, str(e["params"]["exceptionDetails"].get("text")))
+                # The page's last DOM is taken once wgToast() has dismissed the
+                # phases' toasts (compared above, in `toasts`). Taken right away
+                # it landed either side of the 5 s auto-dismiss: on /catalog the
+                # load() above runs first, and the v0.9.7 page's "Service
+                # recovered" toast had gone while the Rust page's had not.
+                cpp.deadline(lambda: tab.js(TOASTS_GONE) is True, limit=TOAST_DISMISS_LIMIT_S)
+                seen += tab.drain()
+                exceptions = [mask_text(l, str(e["params"]["exceptionDetails"].get("text")))
                               for e in seen if e.get("method") == "Runtime.exceptionThrown"]
                 sources = json.loads(tab.js(EVENTSOURCES))
                 records.append({
@@ -2259,7 +2476,7 @@ def events_restart(engine, vendor):
                     "after": [{k: s[k] for k in ("url", "opens", "readyState")} for s in sources],
                     "reconnected_in_time": reconnect_s < RECONNECT_LIMIT_S,
                     "after_restart": after_restart, "phases": phases, "exceptions": exceptions,
-                    "dom": normalize_action_dom(l, tab.dom())})
+                    "dom": action_dom(l, tab.dom())})
             return records
         finally:
             if chrome is not None:
@@ -2536,7 +2753,10 @@ class Firefox:
         self.reader.start()
         self.send("session.new", {"capabilities": {"alwaysMatch": {"acceptInsecureCerts": True}}})
         self.send("session.subscribe", {"events": ["network.beforeRequestSent", "network.responseCompleted",
-                                                   "network.fetchError", "log.entryAdded"]})
+                                                   "network.fetchError", "log.entryAdded", "browsingContext.load"]})
+        # BiDi has no EventSource message event: count the page's /events
+        # frames with the same watch the Chrome tests install (PageReady).
+        self.send("script.addPreloadScript", {"functionDeclaration": "() => {" + EVENTSOURCE_WATCH + "}"})
 
     def read(self):
         while True:
@@ -2596,19 +2816,42 @@ class Firefox:
                     "text": params.get("text")}}})
         return out
 
-    def visit(self, url, settle_s):
+    def evaluate(self, context, expression):
+        reply = self.send("script.evaluate", {"expression": expression, "target": {"context": context},
+                                              "awaitPromise": False})
+        if reply.get("type") != "success":
+            raise AssertionError(f"Firefox evaluate failed: {reply}")
+        return reply["result"].get("value")
+
+    def visit(self, url, polled=()):
+        """Open `url` in a fresh tab; once it is ready (the PageReady
+        conditions: load event, first /events `state` frame, each of
+        `polled` requested twice) and quiet, return (DOM, events)."""
         context = self.send("browsingContext.create", {"type": "tab"})["context"]
         try:
-            self.send("browsingContext.navigate", {"context": context, "url": url, "wait": "none"})
-            time.sleep(settle_s)
-            events, net = [], NetworkQuiet(urlsplit(url).port)
+            port = urlsplit(url).port
+            events, net = [], NetworkQuiet(port)
 
             def pull():
                 new = self.drain(context)
                 net.feed_bidi(new)
                 events.extend(new)
+
+            def ready():
+                pull()
+                if not any(e["method"] == "browsingContext.load" and e["params"].get("url") == url for e in events):
+                    return False
+                paths = [urlsplit(e["params"]["request"]["url"]) for e in events
+                         if e["method"] == "network.beforeRequestSent"]
+                if any(sum(1 for u in paths if u.hostname == "127.0.0.1" and u.port == port and u.path == p) < 2
+                       for p in polled):
+                    return False
+                sources = json.loads(self.evaluate(context, EVENTSOURCES) or "null") or []
+                return bool(sources) and (sources[0]["states"] >= 1 or sources[0]["readyState"] == 2)
+            self.send("browsingContext.navigate", {"context": context, "url": url, "wait": "none"})
+            cpp.deadline(ready, limit=PAGE_READY_LIMIT_S)
             net.wait(pull)
-            reply = self.send("script.evaluate", {"expression": "document.documentElement.outerHTML",
+            reply = self.send("script.evaluate", {"expression": DOM_SNAPSHOT,
                                                   "target": {"context": context}, "awaitPromise": False})
             if reply.get("type") != "success":
                 raise AssertionError(f"Firefox evaluate failed: {reply}")
@@ -2633,7 +2876,7 @@ class Firefox:
         self.log.close()
 
 
-def firefox_browse(engine, vendor, settle_s=SETTLE_S):
+def firefox_browse(engine, vendor):
     with cpp.lab(engine) as l:
         cdn = Cdn(l.root, vendor)
         proxy = LoopbackProxy(cdn.port)
@@ -2645,7 +2888,7 @@ def firefox_browse(engine, vendor, settle_s=SETTLE_S):
             firefox = Firefox(l.root, proxy.port)
             records = []
             for page in PAGES:
-                dom, events = firefox.visit(f"http://127.0.0.1:{l.port}{page}", settle_s)
+                dom, events = firefox.visit(f"http://127.0.0.1:{l.port}{page}", polled_fast(page))
                 records.append(page_record(l, page, dom, events))
             with cdn.server.lock:
                 records.append({"cdn_requests": sorted(set(cdn.server.seen))})
@@ -2679,15 +2922,21 @@ def pico_pages(engine, vendor):
                 target = chrome.send("Target.createTarget", {"url": "about:blank"})["targetId"]
                 session = chrome.send("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
                 try:
-                    chrome.send("Network.enable", session=session)
-                    chrome.send("Runtime.enable", session=session)
+                    for domain in ("Network", "Runtime", "Page"):
+                        chrome.send(f"{domain}.enable", session=session)
                     chrome.send("Page.navigate", {"url": f"http://127.0.0.1:{l.port}{page}"}, session)
-                    time.sleep(2.5)
+                    # The load event waits for the stylesheets (Pico included).
+                    seen = []
+
+                    def loaded():
+                        seen.extend(chrome.drain(session))
+                        return any(e.get("method") == "Page.loadEventFired" for e in seen)
+                    cpp.deadline(loaded, limit=PAGE_READY_LIMIT_S)
                     value = chrome.send("Runtime.evaluate", {"expression": probe, "returnByValue": True},
                                         session)["result"]["value"]
                     statuses = sorted({(e["params"]["response"]["url"], e["params"]["response"]["status"],
                                         e["params"]["response"]["mimeType"])
-                                       for e in chrome.drain(session)
+                                       for e in seen + chrome.drain(session)
                                        if e.get("method") == "Network.responseReceived"
                                        and "pico" in e["params"]["response"]["url"]})
                     computed = json.loads(value)
@@ -2735,24 +2984,59 @@ def require_browser_run(case):
     return vendor
 
 
-def show_differences(records):
-    for index, (rust, hemlock) in enumerate(zip(records["rust"], records["hemlock"])):
-        if rust != hemlock:
-            print(json.dumps({"step": index, "rust": rust, "hemlock": hemlock}, sort_keys=True), flush=True)
+# ── v0.9.7 vs Rust: the semantic comparison ───────────────────────────────
+#
+# Each test builds one record list per engine and compares them with
+# semantic_dom.record_differences (v0.9.7 = expected): DOMs as normalized
+# trees, everything else as JSON values under semantic_http's rules
+# (same keys, same JSON types, equal values; nothing volatile, because the
+# builders mask run-specific values at receipt; error text compared).
+# Lists keep their order except AGENT_UNORDERED. A failure lists every
+# difference as a path plus both values.
+
+# The requests each fake agent received during an action: the CP fans out
+# to agents concurrently, so arrival order is not behavior (multiset).
+# Everything else is ordered: writes in the order the user made them; CP
+# reads, cdn and agent path lists are sorted sets by construction; dialogs,
+# exceptions and workload requests follow the one sequential flow that
+# caused them; CP state lists come from the CP in its own (v0.9.7-defined)
+# order, which cp_parity.py compares ordered too.
+AGENT_UNORDERED = ("*.agents.*",)
+
+
+def status_views(record):
+    """A record with its HTTP status fields (top-level keys only, so a JSON
+    "status" inside CP state stays exact) as semantic_dom.status_view:
+    class, exact for 401."""
+    if not isinstance(record, dict):
+        return record
+    out = dict(record)
+    if type(out.get("status")) is int:
+        out["status"] = sdom.status_view(out["status"])
+    if "write_statuses" in out:
+        out["write_statuses"] = [[m, p, sdom.status_view(c)] for m, p, c in out["write_statuses"]]
+    if "statuses" in out:
+        out["statuses"] = {path: sorted({sdom.status_view(c) for c in codes}, key=str)
+                           for path, codes in out["statuses"].items()}
+    if "pico_responses" in out:
+        out["pico_responses"] = [[href, sdom.status_view(c), mime] for href, c, mime in out["pico_responses"]]
+    return out
+
+
+def assert_same_on_both(case, records):
+    view = {engine: [status_views(r) for r in records[engine]] for engine in cpp.ENGINES}
+    sdom.assert_same(case, view, unordered_paths=AGENT_UNORDERED)
 
 
 class DashboardBrowser(unittest.TestCase):
     maxDiff = None
 
     def compare(self, records):
-        for index, (rust, hemlock) in enumerate(zip(records["rust"], records["hemlock"])):
-            if rust != hemlock:
-                print(json.dumps({"step": index, "rust": rust, "hemlock": hemlock}, sort_keys=True), flush=True)
         for record in records["hemlock"] + records["rust"]:
             if "page" in record:
                 self.assertEqual(record["left_loopback"], [], record["page"])
-                self.assertIn("/assets/dashboard.js", record["cp_paths"], record["page"])
-        self.assertEqual(records["rust"], records["hemlock"])
+                self.assertIn("GET /assets/dashboard.js", record["cp_paths"], record["page"])
+        assert_same_on_both(self, records)
 
     def test_pages_without_the_cdn_libraries_match(self):
         """Runs without WITCHGRID_DASHBOARD_VENDOR_DIR: the loopback CDN
@@ -2761,11 +3045,12 @@ class DashboardBrowser(unittest.TestCase):
         Evidence for the harness and the static pages, not for HTMX."""
         if not CHROME.is_file():
             self.skipTest(f"{CHROME} not installed")
-        records = {engine: browse(engine, None, settle_s=4) for engine in cpp.ENGINES}
+        records = {engine: browse(engine, None) for engine in cpp.ENGINES}
         self.compare(records)
         for record in records["hemlock"]:
             if "page" in record:
-                self.assertNotIn("/ui/nodes", record["cp_paths"], "nothing polls without htmx")
+                self.assertNotIn("GET /ui/nodes", record["cp_paths"], "nothing polls without htmx")
+                self.assertFalse([p for p in record["cp_paths"] if " /ui/" in p], "nothing polls without htmx")
         self.assertEqual(records["hemlock"][-2], {"cdn_requests": [
             "cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css", "unpkg.com/alpinejs@3.14.3/dist/cdn.min.js",
             "unpkg.com/htmx.org@2.0.4"]})
@@ -2819,7 +3104,6 @@ class DashboardBrowser(unittest.TestCase):
         vendor = require_browser_run(self)
         results = on_both(interactions, vendor)
         records = {engine: results[engine][0] for engine in cpp.ENGINES}
-        show_differences(records)
         for engine in cpp.ENGINES:
             _, timings, paths = results[engine]
             print(json.dumps({"engine": engine, "action_seconds": {k: round(v, 1) for k, v in timings.items()}}),
@@ -2837,7 +3121,7 @@ class DashboardBrowser(unittest.TestCase):
                     self.assertEqual(record["exceptions"], [], record["scenario"])
                     self.assertEqual([(w["method"], w["path"]) for w in record["writes"]],
                                      EXPECTED_WRITES[record["scenario"]], (engine, record["scenario"]))
-        self.assertEqual(records["rust"], records["hemlock"])
+        assert_same_on_both(self, records)
 
     def test_thirty_second_polls_refresh_the_same_on_both_cps(self):
         """Stays 34 s on /, /profiles, /deploy and /settings. At 9 s the
@@ -2850,7 +3134,6 @@ class DashboardBrowser(unittest.TestCase):
         nothing and its DOM stays as loaded. Both CPs must agree."""
         vendor = require_browser_run(self)
         records = on_both(polling, vendor)
-        show_differences(records)
         for engine in cpp.ENGINES:
             self.assertEqual([r["page"] for r in records[engine]], list(POLL_PAGES))
             for record in records[engine]:
@@ -2858,7 +3141,7 @@ class DashboardBrowser(unittest.TestCase):
                 self.assertEqual(record["requests_after_load"], expected, (engine, record["page"]))
                 self.assertEqual(record["state_events"], 0, (engine, record["page"]))
                 self.assertEqual(record["dom_changed"], bool(expected), (engine, record["page"]))
-        self.assertEqual(records["rust"], records["hemlock"])
+        assert_same_on_both(self, records)
 
     def test_events_pushes_refresh_the_same_on_both_cps(self):
         """On every page (each runs dashboard.js, which subscribes to
@@ -2871,7 +3154,6 @@ class DashboardBrowser(unittest.TestCase):
         afterwards must be equal on both CPs."""
         vendor = require_browser_run(self)
         records = on_both(sse_pushes, vendor)
-        show_differences(records)
         for engine in cpp.ENGINES:
             self.assertEqual(len(records[engine]), 5 * len(PAGES))
             for record in records[engine]:
@@ -2879,7 +3161,7 @@ class DashboardBrowser(unittest.TestCase):
                 self.assertEqual(record["state_events"], 1, where)
                 self.assertEqual(record["refreshed"], LIVE_REFRESH_AFTER_PUSH, where)
                 self.assertTrue(record["toast"], where)
-        self.assertEqual(records["rust"], records["hemlock"])
+        assert_same_on_both(self, records)
 
     def test_real_pico_stylesheet_applies_on_both_cps(self):
         """Every page links Pico from cdn.jsdelivr.net (mapped to the vendored
@@ -2888,7 +3170,6 @@ class DashboardBrowser(unittest.TestCase):
         not these) are in effect on both CPs."""
         vendor = require_browser_run(self)
         records = on_both(pico_pages, vendor)
-        show_differences(records)
         for engine in cpp.ENGINES:
             for record in records[engine]:
                 self.assertIn(PICO_HREF, record["computed"]["link"], record["page"])
@@ -2896,7 +3177,7 @@ class DashboardBrowser(unittest.TestCase):
                 self.assertEqual(record["computed"]["radius"], "0.25rem", (engine, record["page"]))
                 self.assertEqual(record["computed"]["sans"], "system-ui", (engine, record["page"]))
                 self.assertEqual(record["pico_responses"], [[PICO_HREF, 200, "text/css"]], (engine, record["page"]))
-        self.assertEqual(records["rust"], records["hemlock"])
+        assert_same_on_both(self, records)
 
 
 class ProtectedReads(unittest.TestCase):
@@ -2915,7 +3196,6 @@ class ProtectedReads(unittest.TestCase):
         pages are 200 and every read and write is 401 and changes nothing."""
         vendor = require_browser_run(self)
         records = on_both(protected_reads, vendor)
-        show_differences(records)
         for engine in cpp.ENGINES:
             by_mode = {}
             for record in records[engine][1:]:
@@ -2952,7 +3232,7 @@ class ProtectedReads(unittest.TestCase):
             bearer = {r["scenario"]: r for r in by_mode["bearer"] if "scenario" in r}
             self.assertIn("hand-made-p", json.dumps(bearer["p_profile_create"]["state"]["/api/profiles"]))
             self.assertNotIn("hand-made-p", json.dumps(records[engine][0]["state_before"]["/api/profiles"]))
-        self.assertEqual(records["rust"], records["hemlock"])
+        assert_same_on_both(self, records)
 
 
 class EventsReconnect(unittest.TestCase):
@@ -2972,7 +3252,6 @@ class EventsReconnect(unittest.TestCase):
         Equal on both CPs."""
         vendor = require_browser_run(self)
         records = on_both(events_restart, vendor)
-        show_differences(records)
         for engine in cpp.ENGINES:
             self.assertEqual([r["page"] for r in records[engine]], list(PAGES))
             for record in records[engine]:
@@ -2994,7 +3273,7 @@ class EventsReconnect(unittest.TestCase):
                     self.assertEqual(phase["state_events"], 1, (where, phase["phase"]))
                     self.assertTrue(phase["toast"], (where, phase["phase"]))
                     self.assertEqual(phase["left_loopback"], [], (where, phase["phase"]))
-        self.assertEqual(records["rust"], records["hemlock"])
+        assert_same_on_both(self, records)
 
 
 class ActionErrors(unittest.TestCase):
@@ -3012,7 +3291,6 @@ class ActionErrors(unittest.TestCase):
         and the normalized DOM. Equal on both CPs; loopback only."""
         vendor = require_browser_run(self)
         records = on_both(error_interactions, vendor)
-        show_differences(records)
         for record in records["hemlock"]:
             if "scenario" in record:
                 print(json.dumps({"scenario": record["scenario"], "write_statuses": record["write_statuses"],
@@ -3029,7 +3307,7 @@ class ActionErrors(unittest.TestCase):
                                  ERROR_WRITES[record["scenario"]], where)
                 self.assertEqual(record["write_statuses"], ERROR_STATUSES[record["scenario"]], where)
                 self.assertEqual(record["exceptions"], [], where)
-        self.assertEqual(records["rust"], records["hemlock"])
+        assert_same_on_both(self, records)
 
 
 class FirefoxPages(unittest.TestCase):
@@ -3045,7 +3323,6 @@ class FirefoxPages(unittest.TestCase):
         if not FIREFOX.is_file():
             self.fail(f"{FIREFOX} not installed")
         records = on_both(firefox_browse, vendor)
-        show_differences(records)
         for engine in cpp.ENGINES:
             pages = [r for r in records[engine] if "page" in r]
             self.assertEqual([r["page"] for r in pages], list(PAGES), engine)
@@ -3073,8 +3350,7 @@ class PackagedBinary(unittest.TestCase):
         release = release_binary()
         if release is None:
             self.skipTest(f"{RELEASE_BIN_ENV} is not set (scripts/ci-oracle.sh dashboard_browser builds and sets it)")
-        records = on_both(browse, vendor, SETTLE_S, packaged=install_alone(release))
-        show_differences(records)
+        records = on_both(browse, vendor, packaged=install_alone(release))
         for engine in cpp.ENGINES:
             self.assertEqual(records[engine][0], {"packaged": {
                 "binary_dir": [PACKAGED_NAME], "cwd_entries": [], "outside_repo": True,

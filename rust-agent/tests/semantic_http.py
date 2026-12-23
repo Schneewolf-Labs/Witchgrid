@@ -51,6 +51,11 @@ NOT COMPARED:
   like "services.*.uptime_s" matches that path, "*" = any key or index).
 - Temp roots in strings: each of `roots` is replaced by "<root>" first.
 
+`value_differences` applies the same JSON rules to any two JSON-like values
+(dicts, lists, scalars) outside an HTTP response, e.g. records a browser
+suite builds; its `custom` hook lets a caller compare its own leaf types
+(rust-cp/tests/semantic_dom.py: parsed DOM trees) with their own diff.
+
 `HttpResponse` deliberately has no `==`: comparing two of them with plain
 equality would silently fall back to identity, so use `assert_parity`,
 which walks dicts/lists/tuples and sends every HttpResponse leaf through
@@ -271,7 +276,8 @@ def _path_matches(pattern, path):
 
 
 class _Rules:
-    def __init__(self, ignore_fields, unordered_paths, volatile, compare_error_text, roots):
+    def __init__(self, ignore_fields, unordered_paths, volatile, compare_error_text, roots, custom=None):
+        self.custom = custom
         self.ignore_keys = {f for f in ignore_fields if "." not in f}
         self.ignore_paths = [f for f in ignore_fields if "." in f]
         self.unordered = list(unordered_paths)
@@ -302,6 +308,11 @@ def _json_kind(value):
 def _compare(expected, actual, path, rules, out, *, in_error=False):
     if rules.ignored(path):
         return
+    if rules.custom is not None:
+        found = rules.custom(expected, actual, path)
+        if found is not None:
+            out.extend(found)
+            return
     key = path[-1] if path else None
     if isinstance(expected, str) and isinstance(actual, str):
         expected, actual = rules.string(expected), rules.string(actual)
@@ -365,6 +376,21 @@ def _compare_multiset(expected, actual, path, rules, out, in_error):
     if unmatched or left:
         out.append(f"{_path_text(path)} (unordered): expected-only {unmatched!r}, "
                    f"actual-only {[actual[j] for j in left]!r}")
+
+
+def value_differences(expected, actual, *, path=(), ignore_fields=(), unordered_paths=(), volatile=None,
+                      compare_error_text=False, roots=(), custom=None):
+    """The differences between two JSON-like values under the JSON-body
+    rules above (same keys, same JSON types, equal values, lists ordered
+    unless in `unordered_paths`, `volatile`, error text, `roots`), as
+    "path: ..." lines. `path` prefixes every reported path. `custom`, when
+    given, is called as custom(expected, actual, path) before the built-in
+    rules at every node; a list it returns (possibly empty) is that node's
+    result, None falls through to the built-in rules."""
+    rules = _Rules(ignore_fields, unordered_paths, volatile, compare_error_text, roots, custom)
+    out = []
+    _compare(expected, actual, tuple(path), rules, out)
+    return out
 
 
 def semantic_differences(expected, actual, *, ignore_fields=(), unordered_paths=(), volatile=None,
