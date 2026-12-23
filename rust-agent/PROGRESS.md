@@ -23,6 +23,7 @@ Newest first, one line per item. Status by feature: [PARITY.md](PARITY.md), [rus
 
 ## 2026-12-23: hardening and fixed release defects (Lyra review, 12-22 direction)
 
+- Layout apply checks `wait_s` and `health_timeout_s` (1-3600 s) before creating a run (400, no row), and runs left `running` by a CP restart are finished as `failed` at startup instead of blocking applies for 2 h (C67-C69, issues #47-#49).
 - Cross-node layout moves converge: the planner treats the instance already in place as current, so a move to a later-sorting node no longer oscillates until the 60-step cap and rolls back (C66, issue #46).
 - 03e3352: `/v1/llama` and bench wait the 600 s budget for headers and stream gaps (C61, issue #36).
 - 4faa345: `/ui/*` fragments and `/metrics` survive malformed agent data (C55-C60).

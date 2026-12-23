@@ -25,6 +25,7 @@ HTML fragments and other text bodies compare as normalized text.
 """
 
 import contextlib
+import copy
 import hashlib
 import http.client
 import importlib.util
@@ -3022,7 +3023,14 @@ class Layout(Differential):
         self.assertEqual(rust["pin"], {"node_id": "b", "gpus": [0], "port": rust["chat2_port"]}, rust)
 
     def test_apply_in_background_and_busy_runs(self):
-        def scenario(l, _):
+        """Background runs, the busy guard and the run reads are the
+        release's. Fixed release defect (C67, issue #47; rust-cp/PARITY.md
+        "Fixed release defects"): v0.9.7 reads `wait_s` with i32() only
+        after it has created and started the run, so `"soon"` answers 500
+        while the run goes ahead. Rust refuses it with a 400 before any run
+        row exists: no second run, no agent traffic. Same scenario on both
+        engines, the refused apply asserted per engine."""
+        def scenario(l):
             a, b, work, sick, profiles = layout_fleet(l)
             body = {"desired": [entry("sick", "a", [1])], "confirm": True, "health_timeout_s": 3,
                     "wait_s": 0, "pin": False}
@@ -3033,17 +3041,92 @@ class Layout(Differential):
             wait_for_run(l, run_id)
             steps.append(layout_call(l, "GET", f"/api/layout/runs/{run_id}"))
             steps.append(layout_call(l, "GET", f"/api/layout/runs/{run_id}?x=1"))
-            # wait_s that i32() refuses: the run starts, then the handler fails.
-            steps.append(layout_call(l, "POST", "/api/layout/apply",
-                                     {"desired": [entry("chat", "a", [0])], "confirm": True, "pin": False,
-                                      "wait_s": "soon"}))
-            with l.db() as db:
-                latest = db.execute("select id from layout_runs order by rowid desc").fetchone()[0]
-            wait_for_run(l, latest)
             steps.append({"runs": run_rows(l)})
             steps.append(agent_logs(l, a.fake, b.fake))
-            return steps
-        self.run_both(scenario)
+            marks = [len(a.fake.log()), len(b.fake.log())]
+            soon = layout_call(l, "POST", "/api/layout/apply",
+                               {"desired": [entry("chat", "a", [0])], "confirm": True, "pin": False,
+                                "wait_s": "soon"})
+            with l.db() as db:
+                ids = [r[0] for r in db.execute("select id from layout_runs order by rowid")]
+            if len(ids) > 1:
+                wait_for_run(l, ids[-1])
+            # Settle: a run the release started in the background gets to
+            # its agent calls.
+            time.sleep(1)
+            traffic = agent_traffic(l, [a.fake, b.fake], marks)
+            return {"steps": steps, "soon": soon, "runs": run_rows(l), "traffic": traffic}
+        transcripts = {}
+        for engine in ENGINES:
+            with lab(engine) as instance:
+                transcripts[engine] = scenario(instance)
+        print(json.dumps(transcripts, sort_keys=True, default=show), flush=True)
+        hemlock, rust = transcripts["hemlock"], transcripts["rust"]
+        # Everything up to the refused apply is the release's.
+        assert_steps(self, hemlock["steps"], rust["steps"], "background runs and busy guard")
+        first_run = hemlock["steps"][-2]["runs"]
+        self.assertEqual(len(first_run), 1, first_run)
+        # The release oracle keeps its defect: a 500, and the run it had
+        # already started finishes on its own.
+        self.assertEqual(hemlock["soon"]["status"], 500, hemlock["soon"])
+        self.assertEqual(len(hemlock["runs"]), 2, hemlock["runs"])
+        self.assertEqual(hemlock["runs"][1]["request_json"]["wait_s"], "soon", hemlock["runs"])
+        self.assertNotEqual(hemlock["runs"][1]["status"], "running", hemlock["runs"])
+        self.assertTrue(hemlock["runs"][1]["finished"], hemlock["runs"])
+        # Rust (C67): a 400 in the CP's error shape, no run row, no agent call.
+        self.assertEqual(rust["soon"]["status"], 400, rust["soon"])
+        self.assertEqual(rust["soon"]["body"], {"error": "wait_s must be an integer (seconds)"}, rust["soon"])
+        self.assertEqual(len(rust["runs"]), 1, rust["runs"])
+        assert_steps(self, [{"runs": hemlock["runs"][:1]}], [{"runs": rust["runs"]}], "runs after the refusal")
+        self.assertEqual(rust["traffic"], {"a": [], "b": []}, rust["traffic"])
+
+    def test_apply_refuses_out_of_range_health_timeout_on_rust_c69(self):
+        """Fixed release defect (C69, issue #49; rust-cp/PARITY.md "Fixed
+        release defects"): v0.9.7 takes any `health_timeout_s`, so a huge
+        one holds the run (and the busy guard) for as long as it says, and
+        a negative one fails every start. Rust answers 400 before a run
+        exists for anything outside 1-3600 s; the bound itself is accepted.
+        The release is only asserted to start a run (it is not waited for:
+        a run with health_timeout_s 10**9 never finishes)."""
+        bound = {"error": "health_timeout_s must be an integer 1-3600 (seconds)"}
+        def scenario(l):
+            a, b, work, sick, profiles = layout_fleet(l)
+            # First, while the fleet is as layout_fleet left it: the bound
+            # itself is accepted and the run goes to its end.
+            ok = layout_call(l, "POST", "/api/layout/apply",
+                             {"desired": [entry("chat", "a", [0])], "confirm": True, "pin": False,
+                              "wait_s": 60, "health_timeout_s": 3600})
+            out = []
+            for value in (10 ** 9, 3601, -1):
+                # A release run still waiting out its timeout would hold the
+                # busy guard: finish it by hand.
+                l.execute("update layout_runs set status = 'failed' where status = 'running'")
+                body = {"desired": [entry("sick", "a", [1])], "confirm": True, "pin": False, "wait_s": 0,
+                        "health_timeout_s": value}
+                step = layout_call(l, "POST", "/api/layout/apply", body)
+                with l.db() as db:
+                    count = db.execute("select count(*) from layout_runs").fetchone()[0]
+                out.append((value, step, count))
+            return {"refused": out, "bound": ok}
+        transcripts = {}
+        for engine in ENGINES:
+            with lab(engine) as instance:
+                transcripts[engine] = scenario(instance)
+        print(json.dumps(transcripts, sort_keys=True, default=show), flush=True)
+        hemlock, rust = transcripts["hemlock"], transcripts["rust"]
+        # At the bound both engines run the apply to the same end.
+        assert_steps(self, [hemlock["bound"]], [rust["bound"]], "health_timeout_s 3600")
+        self.assertEqual(rust["bound"]["status"], 200, rust["bound"])
+        for index, (value, step, count) in enumerate(hemlock["refused"]):
+            # The release oracle keeps its defect: it creates and starts a
+            # run whatever the value.
+            self.assertNotEqual(step["status"], 400, (value, step))
+            self.assertEqual(count, index + 2, value)
+        for value, step, count in rust["refused"]:
+            # Rust (C69): a 400 in the CP's error shape, before any run row.
+            self.assertEqual(step["status"], 400, (value, step))
+            self.assertEqual(step["body"], bound, value)
+            self.assertEqual(count, 1, value)
 
 
 class ProfileVram(Differential):
@@ -4131,13 +4214,31 @@ class RcDifferences(Differential):
                 step["case"] = [tool, arguments]
                 steps.append(step)
             steps.append(agent_logs(l, a, b, c))
-            # A background apply re-snapshots the fleet: last, after the logs.
+            # Asserted per engine below (C67): the release starts a
+            # background apply that re-snapshots the fleet, so last, after
+            # the logs, and outside the compared transcript.
             step = tool_call(l, 99, "apply_layout", {"confirm": True, "desired": [], "wait_s": "soon"})
             step["case"] = "apply wait_s soon"
-            steps.append(step)
+            with l.db() as db:
+                runs = db.execute("select count(*) from layout_runs").fetchone()[0]
+            extra["apply_soon"] = (step, runs)
             return steps
         # The thrown texts are this test's subject: error text kept.
-        transcripts, _ = self.run_both(scenario, compare_error_text=True)
+        transcripts, extras = self.run_both(scenario, compare_error_text=True)
+        # Fixed release defect (C67, issue #47; rust-cp/PARITY.md "Fixed
+        # release defects"): the release throws on wait_s "soon" (a tool
+        # error naming the throw) after it has created and started the run;
+        # Rust refuses it with the route's 400 before any run row exists.
+        for engine in ENGINES:
+            step, runs = extras[engine]["apply_soon"]
+            self.assertEqual(step["status"], 200, (engine, step))
+            self.assertIs(step["body"]["result"]["isError"], True, (engine, step))
+        hemlock_step, hemlock_runs = extras["hemlock"]["apply_soon"]
+        self.assertEqual(hemlock_runs, 1, hemlock_step)
+        self.assertIn("tool 'apply_layout' failed: ", json.dumps(tool_block(hemlock_step)["text"]), hemlock_step)
+        rust_step, rust_runs = extras["rust"]["apply_soon"]
+        self.assertEqual(rust_runs, 0, rust_step)
+        self.assertEqual(tool_block(rust_step)["text"], {"error": "wait_s must be an integer (seconds)"}, rust_step)
         texts = [tool_block(s)["text"] for s in transcripts["hemlock"] if isinstance(s, Step) and tool_block(s)]
         self.assertIn({"error": "tool 'spawn_service' failed: Cannot convert string to i32 via type annotation. "
                                 'Use i32("...") instead.'}, texts)
@@ -6451,8 +6552,9 @@ def persist_reads(l, ctx, *, writes=False):
     # A card younger than 14 days comes from the cache, without curl.
     steps.append(l.call("POST", "/api/hf/card", {"repo": "o/n"}))
     steps.append({"curl_calls": len(ctx["curl"].argv()) - argv_before})
-    # The apply left running at shutdown still holds the layout lock.
-    steps.append(l.call("POST", "/api/layout/apply", {"desired": [], "confirm": True, "wait_s": 0}))
+    # Whether the apply left running at shutdown still holds the layout
+    # lock is busy_probe's (C68), on a copy: a run it starts would change
+    # this database.
     # Inference reaches the running workload through the new CP.
     steps.append(l.call("GET", "/v1/llama/chat/health"))
     steps.append(l.call("GET", "/v1/llama/lily/health"))
@@ -6475,16 +6577,106 @@ def persist_reads(l, ctx, *, writes=False):
     return steps, traffic
 
 
+def busy_probe(c, l, ctx):
+    """Boot a throwaway copy of `l`'s database and try an apply: 409 while
+    a run is still `running` there (v0.9.7 never finishes one orphaned by a
+    restart), else a new run, waited for. Returns the apply's Step."""
+    probe = c.lab(f"{l.root.name}-busy-probe", l.engine, l)
+    boot_quietly(probe, ctx["fakes"], PATH=ctx["curl"].path, **PERSIST_ENV)
+    step = probe.call("POST", "/api/layout/apply", {"desired": [], "confirm": True, "wait_s": 0})
+    if step["status"] in (200, 202):
+        wait_for_run(probe, step["body"]["run_id"])
+    probe.stop()
+    return step
+
+
+# C68: what the Rust CP writes, at startup, into a layout run left running.
+INTERRUPTED = {"ok": False, "error": "interrupted by a CP restart"}
+
+
+def running_run_ids(dump):
+    """Ids of the `layout_runs` rows still `running` in a dump."""
+    names = [c[1] for c in dump["columns"]["layout_runs"]]
+    return [dict(zip(names, r))["id"] for r in dump["rows"]["layout_runs"]
+            if dict(zip(names, r))["status"] == "running"]
+
+
+def unsweep(test, label, ids, steps=(), dumps=()):
+    """Fixed release defect C68 (issue #48; rust-cp/PARITY.md "Fixed
+    release defects"): the Rust CP finishes, at startup, every layout run
+    left `running` (`failed`, finished, result INTERRUPTED, log and plan
+    kept); v0.9.7 leaves them `running`. For transcripts and dumps that
+    went through such a startup (a Rust boot, or a release boot on a
+    database Rust swept), assert every place run `ids` shows up holds
+    exactly the swept values, then put the release's unswept values back,
+    in place, so everything else is compared with the release as before.
+    Each id must show up in each dump and in each transcript's run list."""
+    ids = set(ids)
+    test.assertTrue(ids, label)
+    seen = {}
+
+    def mark(where, run_id):
+        seen.setdefault(where, set()).add(run_id)
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        request = step.get("request")
+        if request == "GET /api/layout/runs/":
+            for entry in step["body"]:
+                if entry["run_id"] in ids:
+                    test.assertEqual(entry["status"], "failed", (label, entry))
+                    test.assertIsNotNone(entry["finished_at"], (label, entry))
+                    entry["status"], entry["finished_at"] = "running", None
+                    mark("list", entry["run_id"])
+        elif isinstance(request, str) and request.startswith("GET /api/layout/runs/") \
+                and request[len("GET /api/layout/runs/"):] in ids:
+            body = step["body"]
+            test.assertEqual(step["status"], 200, (label, step))
+            test.assertEqual(body["status"], "failed", (label, body))
+            test.assertIsNotNone(body["finished_at"], (label, body))
+            test.assertEqual(body.pop("result"), INTERRUPTED, (label, body))
+            body["status"], body["finished_at"] = "running", None
+            mark("get", body["run_id"])
+        elif "runs" in step and request is None:
+            # run_rows scrubs ids: the swept rows are the ones holding the
+            # result only the sweep writes, one per id.
+            swept = [row for row in step["runs"] if row["result_json"] == INTERRUPTED]
+            test.assertEqual(len(swept), len(ids), (label, step["runs"]))
+            for row in swept:
+                test.assertEqual(row["status"], "failed", (label, row))
+                test.assertTrue(row["finished"], (label, row))
+                row["status"], row["finished"], row["result_json"] = "running", False, None
+    for where, got in seen.items():
+        test.assertEqual(got, ids, (label, where))
+    if steps:
+        test.assertIn("list", seen, label)
+    for dump in dumps:
+        names = [c[1] for c in dump["columns"]["layout_runs"]]
+        at = {name: names.index(name) for name in ("id", "status", "result_json", "finished_at")}
+        found = set()
+        for row in dump["rows"]["layout_runs"]:
+            if row[at["id"]] in ids:
+                test.assertEqual(row[at["status"]], "failed", (label, row))
+                test.assertEqual(json.loads(row[at["result_json"]]), INTERRUPTED, (label, row))
+                test.assertIsNotNone(row[at["finished_at"]], (label, row))
+                row[at["status"]], row[at["result_json"]], row[at["finished_at"]] = "running", None, None
+                found.add(row[at["id"]])
+        test.assertEqual(found, ids, label)
+
+
 class Handoff(Comparing):
     """CP persistence and rollback: a database populated by one engine,
-    with work in flight at shutdown, opened by the other."""
+    with work in flight at shutdown, opened by the other. The layout run in
+    flight is the one difference: Rust finishes it at startup (C68, see
+    `unsweep`), the release leaves it `running`."""
 
     def boot_both(self, c, source, ctx, engines, **options):
         out = {}
         for engine in engines:
             l = c.lab(f"{source.root.name}-{engine}", engine, source)
             steps, traffic = persist_reads(l, ctx, **options)
-            out[engine] = (l, steps, traffic, c.dump(l))
+            dump = c.dump(l)
+            out[engine] = (l, steps, traffic, dump, busy_probe(c, l, ctx))
         return out
 
     def check_pair(self, label, source_dump, other, same):
@@ -6506,8 +6698,9 @@ class Handoff(Comparing):
                                      f"{label}: {result[0].engine} changed {table}")
             self.assertEqual(result[3]["journal_mode"], "wal", label)
 
-    def check_pending(self, label, result):
-        """What every engine does with the work in flight at shutdown."""
+    def check_pending(self, label, result, swept):
+        """What every engine does with the work in flight at shutdown.
+        `swept`: the layout run in flight was finished at startup (C68)."""
         bench =next(s for s in result[1] if isinstance(s, dict) and "bench_runs" in s)["bench_runs"]
         by_name = {r["profile_name"]: (r["status"], r["error"]) for r in bench}
         self.assertEqual(by_name, {
@@ -6519,8 +6712,19 @@ class Handoff(Comparing):
             # spawning is never reaped, however old.
             "bnever": ("spawning", None),
         }, label)
-        busy = next(s for s in result[1] if isinstance(s, dict) and s.get("request") == "POST /api/layout/apply")
-        self.assertEqual(busy["status"], 409, label)
+        busy = result[4]
+        if swept:
+            # C68: nothing is running any more, so the next apply goes ahead.
+            self.assertIn(busy["status"], (200, 202), (label, busy))
+            self.assertIsInstance(busy["body"]["run_id"], str, (label, busy))
+        else:
+            # v0.9.7: the run left running at shutdown holds the layout
+            # lock (for two hours).
+            self.assertEqual(busy["status"], 409, (label, busy))
+            self.assertEqual(busy["body"]["error"], "a layout apply is already running", (label, busy))
+
+    def unsweep_result(self, label, ids, result):
+        unsweep(self, label, ids, result[1], [result[3]])
 
     def handoff(self, first, second):
         with chain() as c:
@@ -6529,9 +6733,14 @@ class Handoff(Comparing):
             source_dump = c.dump(source)
             result = self.boot_both(c, source, ctx, (second, first))
         label = f"{first}->{second} vs {first}->{first}"
-        self.check_pair(label, source_dump, result[second], result[first])
+        # The run in flight at shutdown, in the source: left running there
+        # by both engines (the sweep is at startup).
+        in_flight = running_run_ids(source_dump)
+        self.assertEqual(len(in_flight), 1, in_flight)
         for engine in (second, first):
-            self.check_pending(f"{label} ({engine})", result[engine])
+            self.check_pending(f"{label} ({engine})", result[engine], swept=engine == "rust")
+        self.unsweep_result(f"{label} (rust)", in_flight, result["rust"])
+        self.check_pair(label, source_dump, result[second], result[first])
 
     def test_hemlock_db_opens_in_rust(self):
         self.handoff("hemlock", "rust")
@@ -6546,14 +6755,26 @@ class Handoff(Comparing):
         with chain() as c:
             source = c.lab("populate", "hemlock")
             ctx = persist_populate(source)
+            in_flight = running_run_ids(c.dump(source))
+            self.assertEqual(len(in_flight), 1, in_flight)
             middle = self.boot_both(c, source, ctx, ("rust", "hemlock"), writes=True)
-            self.same("hemlock->rust vs hemlock->hemlock (with writes)", middle["rust"][1], middle["hemlock"][1])
-            self.same_dump("middle dump", middle["rust"][0], middle["rust"][3], middle["hemlock"][3])
+            self.check_pending("hemlock->rust (with writes)", middle["rust"], swept=True)
+            self.check_pending("hemlock->hemlock (with writes)", middle["hemlock"], swept=False)
+            # Compared on copies: the middle dumps are compared again below.
+            rust_middle = (middle["rust"][0], middle["rust"][1], None, copy.deepcopy(middle["rust"][3]))
+            self.unsweep_result("hemlock->rust (with writes)", in_flight, rust_middle)
+            self.same("hemlock->rust vs hemlock->hemlock (with writes)", rust_middle[1], middle["hemlock"][1])
+            self.same_dump("middle dump", middle["rust"][0], rust_middle[3], middle["hemlock"][3])
             final = {}
             for engine in ("rust", "hemlock"):
                 back = c.lab(f"back-from-{engine}", "hemlock", middle[engine][0])
                 steps, traffic = persist_reads(back, ctx)
-                final[engine] = (back, steps, traffic, c.dump(back))
+                final[engine] = (back, steps, traffic, c.dump(back), busy_probe(c, back, ctx))
+        # Rollback after Rust swept the run (C68): the release reads the
+        # finished row as Rust left it, and is not blocked by it.
+        self.check_pending("hemlock->rust->hemlock", final["rust"], swept=True)
+        self.check_pending("hemlock->hemlock->hemlock", final["hemlock"], swept=False)
+        self.unsweep_result("hemlock->rust->hemlock", in_flight, final["rust"])
         self.check_pair("hemlock->rust->hemlock vs hemlock->hemlock->hemlock", None, final["rust"],
                         final["hemlock"])
         # What was written under Rust is there after the rollback.
@@ -6824,6 +7045,14 @@ class LegacySchema(Comparing):
         rust, hemlock = results["rust"], results["hemlock"]
         print(json.dumps({"legacy": tag, "tables_before": sorted(before["rows"]),
                           "rows_after": {t: len(r) for t, r in rust[3]["rows"].items()}}), flush=True)
+        # C68: the legacy run left `running` is finished by Rust's first
+        # boot (and stays so: the second boot has nothing to finish); the
+        # release leaves it running. Asserted, then compared as the release's.
+        if "layout_runs" in before["rows"]:
+            self.assertEqual(rust[4]["rows"]["layout_runs"], rust[3]["rows"]["layout_runs"],
+                             f"{tag}: the second Rust boot changed layout_runs")
+            unsweep(self, f"{tag} (rust)", running_run_ids(before), rust[1], [rust[3], rust[4]])
+            self.assertEqual(running_run_ids(hemlock[3]), running_run_ids(before), tag)
         self.same(f"{tag} reads", rust[1], hemlock[1])
         self.same_dump(f"{tag} migrated dump", rust[0], rust[3], hemlock[3])
         for engine, result in results.items():

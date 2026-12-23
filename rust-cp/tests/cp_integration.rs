@@ -65,7 +65,17 @@ async fn start_cp_with(auth: AuthConfig, curl_search_path: Option<String>) -> Cp
 }
 
 async fn start_cp_tuned(auth: AuthConfig, curl_search_path: Option<String>, tuning: Tuning) -> Cp {
-    let scratch = Scratch::new();
+    start_cp_in(Scratch::new(), auth, curl_search_path, tuning).await
+}
+
+/// A CP whose data dir is `scratch`: a `witchgrid.db` already there is
+/// opened as at a restart.
+async fn start_cp_in(
+    scratch: Scratch,
+    auth: AuthConfig,
+    curl_search_path: Option<String>,
+    tuning: Tuning,
+) -> Cp {
     let config = Config {
         host: "127.0.0.1".into(),
         port: 0,
@@ -2223,6 +2233,113 @@ async fn layout_apply_background_runs_and_busy_guard() {
     }
     let r = get(cp.port, "/api/layout/runs/").await;
     assert_eq!(r.status, 200, "{}", r.body);
+}
+
+fn layout_run_count(cp: &Cp) -> i64 {
+    cp.app
+        .db()
+        .query_row("select count(*) from layout_runs", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// C67 (#47), C69 (#49): apply inputs are checked before a run exists.
+#[tokio::test]
+async fn layout_apply_refuses_bad_wait_s_and_health_timeout_before_starting() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let (fleet, _healthy, _sick) = layout_fleet(&cp).await;
+    let desired = json!([{"profile": "chat", "node_id": "a", "gpus": [1]}]);
+    let bound = "health_timeout_s must be an integer 1-3600 (seconds)";
+    for (extra, message) in [
+        (
+            json!({"wait_s": "soon"}),
+            "wait_s must be an integer (seconds)",
+        ),
+        (
+            json!({"wait_s": [5]}),
+            "wait_s must be an integer (seconds)",
+        ),
+        (json!({"health_timeout_s": 3601}), bound),
+        (json!({"health_timeout_s": 1_000_000_000}), bound),
+        (json!({"health_timeout_s": -1}), bound),
+        (json!({"health_timeout_s": 0}), bound),
+        (json!({"health_timeout_s": "later"}), bound),
+    ] {
+        let mut body = json!({"desired": desired, "confirm": true, "wait_s": 0});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let r = post(cp.port, "/api/layout/apply", &body).await;
+        assert_eq!(r.status, 400, "{extra}: {}", r.body);
+        assert_eq!(r.json(), json!({"error": message}), "{extra}");
+        assert_eq!(layout_run_count(&cp), 0, "{extra}: a run row was created");
+    }
+    // The same refusals through the MCP tool: a tool error, no run.
+    let (is_error, text) = tool(
+        cp.port,
+        &[],
+        "apply_layout",
+        json!({"desired": desired, "confirm": true, "wait_s": "soon"}),
+    )
+    .await;
+    assert_eq!(is_error, json!(true), "{text}");
+    assert_eq!(text, r#"{"error":"wait_s must be an integer (seconds)"}"#);
+    assert_eq!(layout_run_count(&cp), 0);
+    assert!(fleet.state.lock().unwrap().spawns.is_empty());
+    // The bound itself is accepted, and the run goes ahead.
+    let body = json!({"desired": desired, "confirm": true, "wait_s": 60,
+                      "health_timeout_s": 3600});
+    let r = post(cp.port, "/api/layout/apply", &body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["status"], "done", "{}", r.body);
+    assert_eq!(layout_run_count(&cp), 1);
+}
+
+/// C68 (#48): a run left `running` by an earlier CP process is finished
+/// at startup (`failed`, v0.9.7's own status) and does not block applies.
+#[tokio::test]
+async fn layout_runs_interrupted_by_a_restart_are_finished_at_startup() {
+    let scratch = Scratch::new();
+    {
+        let db = db::open(&scratch.0.join("witchgrid.db")).unwrap();
+        db.execute_batch(
+            "insert into layout_runs (id, status, request_json, log_json, started_at) \
+             values ('00000000000000aa', 'running', '{\"desired\":[]}', '[{\"op\":\"start\"}]', \
+                     datetime('now', '-5 minutes'));
+             insert into layout_runs (id, status, request_json, started_at) \
+             values ('00000000000000bb', 'running', '{}', datetime('now', '-3 hours'));",
+        )
+        .unwrap();
+    }
+    let cp = start_cp_in(scratch, AuthConfig::default(), None, Tuning::default()).await;
+    let r = get(cp.port, "/api/layout/runs/00000000000000aa").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let run = r.json();
+    assert_eq!(run["status"], "failed", "{}", r.body);
+    assert!(run["finished_at"].is_string(), "{}", r.body);
+    assert_eq!(
+        run["result"],
+        json!({"ok": false, "error": "interrupted by a CP restart"})
+    );
+    assert_eq!(run["log"], json!([{"op": "start"}]));
+    let r = get(cp.port, "/api/layout/runs/00000000000000bb").await;
+    assert_eq!(r.json()["status"], "failed", "{}", r.body);
+    let running: i64 = cp
+        .app
+        .db()
+        .query_row(
+            "select count(*) from layout_runs where status = 'running'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(running, 0);
+    // The next apply is not refused as busy.
+    let (_fleet, _healthy, _sick) = layout_fleet(&cp).await;
+    let body = json!({"desired": [{"profile": "chat", "node_id": "a", "gpus": [0]}],
+                      "confirm": true, "wait_s": 60});
+    let r = post(cp.port, "/api/layout/apply", &body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["status"], "done", "{}", r.body);
 }
 
 // ── settings, catalog, transfers and HuggingFace ─────────────────────

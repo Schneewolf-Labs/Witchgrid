@@ -13,7 +13,11 @@
 //! `layout_runs` row, starts the run in the background, and polls the row
 //! once a second for up to `wait_s` (900) seconds. A finished run answers
 //! 200 (`done`/`noop`) or 409 (`failed`/`rolled_back`); one still going
-//! answers 202 with a note to poll `GET /api/layout/runs/{id}`.
+//! answers 202 with a note to poll `GET /api/layout/runs/{id}`. Unlike the
+//! release, every input (`wait_s`, `health_timeout_s` included) is checked
+//! before the row exists (C67, C69), and rows a previous process left
+//! `running` are finished at startup (`db::finish_interrupted_layout_runs`,
+//! C68).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,6 +53,11 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// Replans tolerated per apply before giving up (each step replans once).
 const MAX_ITERATIONS: usize = 60;
 const DEFAULT_WAIT_S: i64 = 900;
+/// Bounds of a request's `health_timeout_s` (C69): above any real cold
+/// start (a WAN cold start is ~270 s), and one step can never hold a run
+/// (and the busy guard) for more than an hour.
+const HEALTH_TIMEOUT_MIN_S: i64 = 1;
+const HEALTH_TIMEOUT_MAX_S: i64 = 3600;
 /// Measured usage this far above the projection is reported as drift.
 const DRIFT_MB: i64 = 512;
 const RUNS_PREFIX: &str = "/api/layout/runs/";
@@ -1158,10 +1167,13 @@ async fn stop_verified(app: &Arc<App>, node_id: &str, service_id: &Value) -> HRe
     })
 }
 
-/// `health_timeout_for(profile, node_id, body)`.
+/// `health_timeout_for(profile, node_id, body)`. The request's own
+/// `health_timeout_s` was range-checked before the run started
+/// ([`validate_apply_inputs`]); the clamp only keeps that bound if a stored
+/// request somehow skipped the handler.
 fn health_timeout(db: &Connection, profile: &Value, node_id: &str, body: &Value) -> HResult<i64> {
     if let Some(t) = opt(body, "health_timeout_s")? {
-        return hval::to_i64(t);
+        return Ok(hval::to_i64(t)?.clamp(HEALTH_TIMEOUT_MIN_S, HEALTH_TIMEOUT_MAX_S));
     }
     if opt(profile, "binary")?.and_then(Value::as_str) == Some("local")
         && let Some(decl) = local_decl_on_node(db, &json!(node_id), opt(profile, "local_service")?)?
@@ -1681,6 +1693,32 @@ fn run_row(db: &Connection, id: &str) -> HResult<Option<Value>> {
     .next())
 }
 
+/// The apply-only inputs, checked before a run row exists (C67, C69):
+/// `wait_s` must read as an integer (as v0.9.7's `i32()` would; any value,
+/// a negative one answers at once) and `health_timeout_s` as an integer
+/// within [`HEALTH_TIMEOUT_MIN_S`]..=[`HEALTH_TIMEOUT_MAX_S`]. Call after
+/// `validate_layout_request`, which guarantees an object.
+fn validate_apply_inputs(body: &Value) -> Option<String> {
+    if let Some(wait) = body.get("wait_s").filter(|v| !v.is_null())
+        && hval::to_i64(wait).is_err()
+    {
+        return Some("wait_s must be an integer (seconds)".into());
+    }
+    if let Some(t) = body.get("health_timeout_s").filter(|v| !v.is_null())
+        && !hval::to_i64(t)
+            .is_ok_and(|t| (HEALTH_TIMEOUT_MIN_S..=HEALTH_TIMEOUT_MAX_S).contains(&t))
+    {
+        return Some(format!(
+            "health_timeout_s must be an integer {HEALTH_TIMEOUT_MIN_S}-{HEALTH_TIMEOUT_MAX_S} (seconds)"
+        ));
+    }
+    None
+}
+
+/// What a run left `running` by an earlier CP process is finished as at
+/// startup (C68): v0.9.7's own `failed` status, with this as its result.
+pub const INTERRUPTED_RESULT: &str = r#"{"ok":false,"error":"interrupted by a CP restart"}"#;
+
 pub async fn apply(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let Ok((body, view)) = parse_body(&req.body) else {
         return Ok(bad_json());
@@ -1693,11 +1731,14 @@ pub async fn apply(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             ),
         ));
     }
-    if let Some(message) = validate_layout_request(&view) {
+    if let Some(message) = validate_layout_request(&view).or_else(|| validate_apply_inputs(&view)) {
         return Ok(Reply::value(400, &error(message)));
     }
+    let wait_s = opt(&view, "wait_s")?.map_or(Ok(DEFAULT_WAIT_S), hval::to_i64)?;
     let id = {
         let db = app.db();
+        // Every `running` row belongs to this process: the startup sweep
+        // (`db::finish_interrupted_layout_runs`, C68) finished the rest.
         let busy = rows(
             &db,
             "select id from layout_runs where status = 'running' \
@@ -1720,7 +1761,6 @@ pub async fn apply(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         id
     };
     tokio::spawn(apply_task(Arc::clone(app), id.clone()));
-    let wait_s = opt(&view, "wait_s")?.map_or(Ok(DEFAULT_WAIT_S), hval::to_i64)?;
     let mut waited = 0;
     loop {
         let row = run_row(&app.db(), &id)?;
@@ -1808,6 +1848,39 @@ mod tests {
             json!({"run_id": "r", "status": "done", "started_at": "t", "finished_at": null,
                    "log": [1], "plan": {"ok": true}})
         );
+    }
+
+    #[test]
+    fn apply_inputs_are_checked_before_a_run_starts_c67_c69() {
+        let bound = "health_timeout_s must be an integer 1-3600 (seconds)";
+        for (body, want) in [
+            (json!({}), None),
+            (json!({"wait_s": null, "health_timeout_s": null}), None),
+            (json!({"wait_s": 0, "health_timeout_s": 1}), None),
+            (json!({"wait_s": -5, "health_timeout_s": 3600}), None),
+            (json!({"wait_s": "30", "health_timeout_s": "270"}), None),
+            (json!({"wait_s": 1.5, "health_timeout_s": 3600.9}), None),
+            (
+                json!({"wait_s": "soon"}),
+                Some("wait_s must be an integer (seconds)"),
+            ),
+            (
+                json!({"wait_s": [1]}),
+                Some("wait_s must be an integer (seconds)"),
+            ),
+            (
+                json!({"wait_s": {}}),
+                Some("wait_s must be an integer (seconds)"),
+            ),
+            (json!({"health_timeout_s": 3601}), Some(bound)),
+            (json!({"health_timeout_s": 1e12}), Some(bound)),
+            (json!({"health_timeout_s": 0}), Some(bound)),
+            (json!({"health_timeout_s": -1}), Some(bound)),
+            (json!({"health_timeout_s": "x"}), Some(bound)),
+            (json!({"health_timeout_s": "99999"}), Some(bound)),
+        ] {
+            assert_eq!(validate_apply_inputs(&body).as_deref(), want, "{body}");
+        }
     }
 
     #[test]

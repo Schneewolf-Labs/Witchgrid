@@ -3,8 +3,9 @@
 //! The DDL below is copied verbatim from `cp/cp.hml::init_db` for the tables
 //! the ported routes read or write, so either implementation can open a file
 //! the other created, including `bench_runs`, which is reaped at startup as
-//! in the release (`reap_stale_bench_runs`). It uses `create table if not
-//! exists` throughout.
+//! in the release (`reap_stale_bench_runs`), and `layout_runs`, whose rows
+//! left `running` by an earlier process are finished at startup (C68, a
+//! fixed release defect). It uses `create table if not exists` throughout.
 
 use std::path::Path;
 use std::time::Duration;
@@ -175,7 +176,26 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
     }
     seed_default_profiles(db)?;
     seed_default_settings(db)?;
-    reap_stale_bench_runs(db)
+    reap_stale_bench_runs(db)?;
+    finish_interrupted_layout_runs(db)
+}
+
+/// Finish every layout run still `running` (C68). Runs live in the process
+/// that started them, so at startup none can be: v0.9.7 leaves such a row
+/// `running` and its busy guard refuses every apply for two hours. They
+/// become `failed`, a status v0.9.7 writes and reads itself, with result
+/// [`crate::layout_api::INTERRUPTED_RESULT`]; the log and plan are kept.
+/// Whatever the run had already changed is not rolled back.
+pub fn finish_interrupted_layout_runs(db: &Connection) -> rusqlite::Result<()> {
+    let finished = db.execute(
+        "update layout_runs set status = 'failed', result_json = ?, \
+         finished_at = datetime('now') where status = 'running'",
+        [crate::layout_api::INTERRUPTED_RESULT],
+    )?;
+    if finished > 0 {
+        println!("[cp] finished {finished} layout run(s) interrupted by a CP restart");
+    }
+    Ok(())
 }
 
 /// `reap_stale_bench_runs`: a run still `running` ten minutes after it
@@ -264,6 +284,95 @@ pub fn checkpoint(db: &Connection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (id, status, result_json, log_json, plan_json, finished).
+    type RunRow = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+    );
+
+    #[test]
+    fn layout_runs_left_running_are_failed_at_startup_c68() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        db.execute_batch(
+            "insert into layout_runs (id, status, request_json, plan_json, log_json, started_at) \
+             values ('live', 'running', '{}', '{\"ok\":true}', '[{\"op\":\"start\"}]', \
+                     datetime('now', '-5 minutes'));
+             insert into layout_runs (id, status, request_json, started_at) \
+             values ('legacy', 'running', '{}', datetime('now', '-3 hours'));
+             insert into layout_runs (id, status, request_json, result_json, started_at, finished_at) \
+             values ('old', 'done', '{}', '{\"ok\":true}', '2026-01-01 00:00:00', \
+                     '2026-01-01 00:01:00');",
+        )
+        .unwrap();
+        init(&db).unwrap();
+        let rows: Vec<RunRow> = db
+            .prepare(
+                "select id, status, result_json, log_json, plan_json, finished_at is not null \
+                 from layout_runs order by id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let interrupted = Some(crate::layout_api::INTERRUPTED_RESULT.to_owned());
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "legacy".into(),
+                    "failed".into(),
+                    interrupted.clone(),
+                    None,
+                    None,
+                    true
+                ),
+                (
+                    "live".into(),
+                    "failed".into(),
+                    interrupted,
+                    Some(r#"[{"op":"start"}]"#.into()),
+                    Some(r#"{"ok":true}"#.into()),
+                    true
+                ),
+                (
+                    "old".into(),
+                    "done".into(),
+                    Some(r#"{"ok":true}"#.into()),
+                    None,
+                    None,
+                    true
+                ),
+            ]
+        );
+        let finished: String = db
+            .query_row(
+                "select finished_at from layout_runs where id = 'old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(finished, "2026-01-01 00:01:00");
+        assert_eq!(
+            serde_json::from_str::<Value>(crate::layout_api::INTERRUPTED_RESULT).unwrap(),
+            serde_json::json!({"ok": false, "error": "interrupted by a CP restart"})
+        );
+    }
 
     #[test]
     fn schema_is_idempotent_and_seeds_once() {
