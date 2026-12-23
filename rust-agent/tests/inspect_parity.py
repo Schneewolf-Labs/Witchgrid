@@ -61,7 +61,7 @@ DECIDED_DEVIATIONS = {
         ("", f"Uncaught exception: gguf: string length over the inspect limit of {LIMIT} bytes ({LIMIT + 1})\n", 1),
     ),
     "string_1mib_name": (
-        "Same quadratic build: a 1 MiB general.name takes the release over 20 s "
+        "Same quadratic build: a 1 MiB general.name can take the release over 20 s "
         "(hours at its 64 MiB cap).",
         "timeout",
         ("", f"Uncaught exception: gguf: string length over the inspect limit of {LIMIT} bytes ({1 << 20})\n", 1),
@@ -515,7 +515,11 @@ class DeviationCases(Harness):
         self.assertEqual(text(run(RUST, [str(path)], self.tmp), path), rust_expected, reason)
         oracle = run(self.oracle, [str(path)], self.tmp)
         if oracle_expected == "timeout":
-            self.assertEqual(oracle[0], "timeout", reason)
+            # How slow the release's quadratic string build is depends on the
+            # runner: a fast one can finish inside TIMEOUT. That's the
+            # release's speed, not a Rust behavior, so either outcome is
+            # accepted here; Rust's exact refusal above is the contract.
+            self.assertTrue(oracle[0] == "timeout" or oracle[2] == 0, reason)
         else:
             self.assertEqual(oracle[2], 0, reason)
             self.assertIn(b"N" * (LIMIT + 1), oracle[0])
