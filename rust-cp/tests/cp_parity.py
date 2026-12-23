@@ -9175,6 +9175,37 @@ def uncached_card(test, label, rust_dump, release_dump, repo="o/f"):
     return out
 
 
+# Each CP's answer to persist_reads' `POST /api/placement_preview`
+# {"profile_name": "chat"} (alias m7, est 7048 MB). C89 (#70, rust-cp/
+# PARITY.md): unpinned catalog placement takes the first node that fits,
+# Rust by first registration then node_id, v0.9.7 by node_models rowid.
+# The fixture registers `a`, then `b`, then re-registers `a` (its catalog
+# row re-inserted after b's); `bn` comes last in both orders. So Rust picks
+# `a`, on GPU 1 (23600 MiB free vs GPU 0's 16500), and v0.9.7 picks `b`,
+# whose one GPU (11700 MiB free) fits 7048 MB.
+PREVIEW_BY_ENGINE = {
+    "rust": {"cpu_only": False, "est_mb": 7048, "free_mb_on_picked_gpus": 23600, "gpu_indices": [1],
+             "model_path": "/models/m7.gguf", "node_id": "a", "ok": True},
+    "hemlock": {"cpu_only": False, "est_mb": 7048, "free_mb_on_picked_gpus": 11700, "gpu_indices": [0],
+                "model_path": "/srv/m7.gguf", "node_id": "b", "ok": True},
+}
+
+
+def own_placement(test, label, engine, steps):
+    """C89: assert the one `POST /api/placement_preview` step in a
+    persist_reads transcript `steps` read by `engine` is exactly that
+    engine's pick (PREVIEW_BY_ENGINE), then put the release's pick in its
+    place, in place, so the rest of the step and the transcript are still
+    compared with the release byte for byte. For transcripts compared
+    across engines only; same-engine pairs are compared as they are."""
+    previews = [s for s in steps if isinstance(s, dict) and s.get("request") == "POST /api/placement_preview"]
+    test.assertEqual(len(previews), 1, (label, engine, previews))
+    step = previews[0]
+    test.assertEqual(step["status"], 200, (label, engine, step))
+    test.assertEqual(step["body"], PREVIEW_BY_ENGINE[engine], (label, engine, step))
+    step["body"] = copy.deepcopy(PREVIEW_BY_ENGINE["hemlock"])
+
+
 def unsweep(test, label, ids, steps=(), dumps=()):
     """Fixed release defect C68 (issue #48; rust-cp/PARITY.md "Fixed
     release defects"): the Rust CP finishes, at startup, every layout run
@@ -9262,6 +9293,10 @@ class Handoff(Comparing):
         print(json.dumps({"pair": label, "reads": [(s.get("request"), s.get("status")) if "request" in s
                                                    else sorted(s)[0] for s in other[1]],
                           "rows": {t: len(r) for t, r in other[3]["rows"].items()}}), flush=True)
+        if other[0].engine != same[0].engine:
+            # C89: each reader's placement preview follows its own rule.
+            for result in (other, same):
+                own_placement(self, label, result[0].engine, result[1])
         self.same(f"{label} reads", other[1], same[1])
         self.same_dump(f"{label} dump", l, other[3], same[3])
         for result in (other, same):
@@ -9352,7 +9387,12 @@ class Handoff(Comparing):
             # Compared on copies: the middle dumps are compared again below.
             rust_middle = (middle["rust"][0], middle["rust"][1], None, copy.deepcopy(middle["rust"][3]))
             self.unsweep_result("hemlock->rust (with writes)", in_flight, rust_middle, ctx)
-            self.same("hemlock->rust vs hemlock->hemlock (with writes)", rust_middle[1], middle["hemlock"][1])
+            # C89: each reader's placement preview follows its own rule (on
+            # copies, like the sweep).
+            hemlock_middle_steps = copy.deepcopy(middle["hemlock"][1])
+            own_placement(self, "hemlock->rust (with writes)", "rust", rust_middle[1])
+            own_placement(self, "hemlock->hemlock (with writes)", "hemlock", hemlock_middle_steps)
+            self.same("hemlock->rust vs hemlock->hemlock (with writes)", rust_middle[1], hemlock_middle_steps)
             # C74: the o/f card written through Rust (a failed fetch) has no row.
             self.same_dump("middle dump", middle["rust"][0], rust_middle[3],
                            uncached_card(self, "middle dump", rust_middle[3], middle["hemlock"][3]))
