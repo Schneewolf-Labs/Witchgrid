@@ -1025,7 +1025,7 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
     let mut pick = None;
     let mut resolved_model = None;
     if lora_share::is_sharing_profile(&profile)? {
-        pick = find_shared_join(app, &name, &profile, None).await?;
+        pick = find_shared_join(app, &name, &profile, None, None).await?;
         if let Some(p) = &pick {
             resolved_model = Some(p.model_path.clone());
         }
@@ -1033,13 +1033,13 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
     if pick.is_none()
         && let Some(alias) = opt(&profile, "model_alias")?
     {
-        pick = pick_placement_via_alias(app, alias, &profile)?;
+        pick = pick_placement_via_alias(app, alias, &profile, None)?;
         if let Some(p) = &pick {
             resolved_model = Some(p.model_path.clone());
         }
         if pick.is_none()
             && opt(&profile, "default_model")?.is_none()
-            && let Some(reason) = placement::unsized_alias_reason(app, alias, &profile)?
+            && let Some(reason) = placement::unsized_alias_reason(app, alias, &profile, None)?
         {
             return Ok(Err(error_reply(
                 503,
@@ -1052,7 +1052,7 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
             return Ok(Err(no_model_reply(app, profile_name, &profile)?));
         };
         resolved_model = Some(default_model.clone());
-        match pick_placement(app, &default_model, &profile)? {
+        match pick_placement(app, &default_model, &profile, None)? {
             Err((status, message)) => return Ok(Err(error_reply(status, message))),
             Ok(found) => pick = found,
         }
@@ -1328,7 +1328,7 @@ async fn auto_spawn_local(
     profile_h: HValue,
     profile: &Value,
 ) -> HResult<Spawned> {
-    let lp = match pick_placement_local(app, profile)? {
+    let lp = match pick_placement_local(app, profile, None)? {
         Ok(lp) => lp,
         Err((status, message)) => return Ok(Err(error_reply(status, message))),
     };

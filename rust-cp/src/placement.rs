@@ -231,14 +231,23 @@ pub fn nodes_with_alias(db: &Connection, alias: &Value) -> HResult<Vec<Value>> {
     )
 }
 
-/// `pick_placement_via_alias(alias, profile)`.
+/// C83 (#26): whether `node_id` passes the `only` node filter (`None`
+/// passes every node).
+fn on_node(only: Option<&Value>, node_id: &Value) -> bool {
+    only.is_none_or(|o| same(o, node_id))
+}
+
+/// `pick_placement_via_alias(alias, profile)`; C83 (#26): `only` keeps
+/// the search to that node.
 pub fn pick_placement_via_alias(
     app: &App,
     alias: &Value,
     profile: &Value,
+    only: Option<&Value>,
 ) -> HResult<Option<Pick>> {
     let db = app.db();
-    let candidates = nodes_with_alias(&db, alias)?;
+    let mut candidates = nodes_with_alias(&db, alias)?;
+    candidates.retain(|c| c.get("node_id").is_some_and(|n| on_node(only, n)));
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -288,11 +297,17 @@ pub fn pick_placement_via_alias(
 /// C78 (#24): for a GPU profile whose alias is in some catalog but whose
 /// every row lacks a usable `size_mb` (so `pick_placement_via_alias` could
 /// size none of them), the 503 reason; `None` otherwise.
-pub fn unsized_alias_reason(app: &App, alias: &Value, profile: &Value) -> HResult<Option<String>> {
+pub fn unsized_alias_reason(
+    app: &App,
+    alias: &Value,
+    profile: &Value,
+    only: Option<&Value>,
+) -> HResult<Option<String>> {
     if is_zero(gpu_layers(profile)?.as_ref()) {
         return Ok(None);
     }
-    let candidates = nodes_with_alias(&app.db(), alias)?;
+    let mut candidates = nodes_with_alias(&app.db(), alias)?;
+    candidates.retain(|c| c.get("node_id").is_some_and(|n| on_node(only, n)));
     let cannot_size = |row: &Value| {
         matches!(
             gguf::estimate_catalog_row(row, 0, &json!("f16")),
@@ -310,11 +325,13 @@ pub fn unsized_alias_reason(app: &App, alias: &Value, profile: &Value) -> HResul
 }
 
 /// `pick_placement(model_path, profile)`: `Err((status, message))` for the
-/// release's structured error, `Ok(None)` when nothing fits.
+/// release's structured error, `Ok(None)` when nothing fits. C83 (#26):
+/// `only` keeps the search to that node.
 pub fn pick_placement(
     app: &App,
     model_path: &Value,
     profile: &Value,
+    only: Option<&Value>,
 ) -> HResult<Result<Option<Pick>, (u16, String)>> {
     let path_text = concat(model_path);
     if !model_path.is_string() || !Path::new(&path_text).exists() {
@@ -343,6 +360,9 @@ pub fn pick_placement(
     )?;
     for row in nodes {
         let node_id = field(&row, "node_id")?.clone();
+        if !on_node(only, &node_id) {
+            continue;
+        }
         let agent_url = concat(field(&row, "agent_url")?);
         if cpu_only {
             return Ok(Ok(Some(Pick {
@@ -465,6 +485,7 @@ pub(crate) async fn find_shared_join(
     profile_name: &Value,
     profile: &Value,
     explicit_model: Option<&Value>,
+    only: Option<&Value>,
 ) -> HResult<Option<Pick>> {
     if !lora_share::is_sharing_profile(profile)? {
         return Ok(None);
@@ -473,6 +494,9 @@ pub(crate) async fn find_shared_join(
     let pin = opt(profile, "pin")?;
     let agents = list_all_agents(&app.db(), app.config.stale_node_seconds)?;
     for (node_id, agent_url) in agents {
+        if !on_node(only, &node_id) {
+            continue;
+        }
         if let Some(pin) = pin
             && !same(&node_id, field(pin, "node_id")?)
         {
@@ -604,10 +628,12 @@ pub fn local_decl_on_node(
     Ok(None)
 }
 
-/// `pick_placement_local(profile)`.
+/// `pick_placement_local(profile)`; C83 (#26): `only` keeps the search
+/// to that node.
 pub(crate) fn pick_placement_local(
     app: &App,
     profile: &Value,
+    only: Option<&Value>,
 ) -> HResult<Result<Pick, (u16, String)>> {
     let name = opt(profile, "local_service")?;
     let label = concat_or_null(name);
@@ -623,6 +649,9 @@ pub(crate) fn pick_placement_local(
     let mut need = json!(0);
     for row in nodes {
         let node_id = field(&row, "node_id")?.clone();
+        if !on_node(only, &node_id) {
+            continue;
+        }
         let Some(decl) = local_decl_on_node(&db, &node_id, name)? else {
             continue;
         };
@@ -859,15 +888,17 @@ pub(crate) fn stored_device_error(
 /// C82 (#23): whether the alias is in the catalog of a node placement can
 /// use (agent URL, `active`, heartbeat within the window): the rows
 /// `pick_placement_via_alias` walks.
-fn alias_on_live_node(app: &App, alias: &Value) -> HResult<bool> {
+fn alias_on_live_node(app: &App, alias: &Value, only: Option<&Value>) -> HResult<bool> {
     let found = rows(
         &app.db(),
-        "select 1 as one from node_models m join nodes n on n.node_id = m.node_id \
+        "select m.node_id from node_models m join nodes n on n.node_id = m.node_id \
          where m.alias = ? and n.agent_url is not null and n.state = 'active' \
-         and n.last_seen_at > datetime('now', ?) limit 1",
+         and n.last_seen_at > datetime('now', ?)",
         vec![bind(alias)?, stale_window(app)],
     )?;
-    Ok(!found.is_empty())
+    Ok(found
+        .iter()
+        .any(|r| r.get("node_id").is_some_and(|n| on_node(only, n))))
 }
 
 fn invalid_device(device: &Value) -> Reply {
@@ -882,15 +913,70 @@ fn error_reply(status: u16, message: String) -> Reply {
 }
 
 /// The 503 for a spawn whose model resolved but that no GPU can hold.
-fn no_vram_reply(profile_name: &Value, profile: &Value) -> HResult<Reply> {
+fn no_vram_reply(profile_name: &Value, profile: &Value, only: Option<&Value>) -> HResult<Reply> {
+    let on = only.map_or(String::new(), |n| format!(" on node {}", concat(n)));
     Ok(error_reply(
         503,
         format!(
-            "no GPU has enough free VRAM for {} + this model at context {}",
+            "no GPU{on} has enough free VRAM for {} + this model at context {}",
             concat(profile_name),
             concat(field(profile, "context")?)
         ),
     ))
+}
+
+/// C83 (#26): the refusal for a requested `node_id` placement cannot use:
+/// unknown or URL-less is v0.9.7's `404 no agent for node_id`; a node that
+/// is stale or not `active` (draining, disabled) is a 503 naming why.
+fn requested_node_error(app: &App, node: &Value) -> HResult<Option<Reply>> {
+    let found = rows(
+        &app.db(),
+        "select agent_url, state, last_seen_at > datetime('now', ?) as fresh \
+         from nodes where node_id = ?",
+        vec![stale_window(app), bind(node)?],
+    )?;
+    let Some(row) = found
+        .first()
+        .filter(|r| r.get("agent_url").is_some_and(|u| !u.is_null()))
+    else {
+        return Ok(Some(error_reply(
+            404,
+            format!("no agent for node_id: {}", concat(node)),
+        )));
+    };
+    let state = row.get("state").map(concat).unwrap_or_default();
+    if state != "active" {
+        return Ok(Some(error_reply(
+            503,
+            format!(
+                "node {} is {state}, not active: placement skips it (set it active, or omit \
+                 node_id to place elsewhere)",
+                concat(node)
+            ),
+        )));
+    }
+    if !row.get("fresh").is_some_and(|f| same(f, &json!(1))) {
+        return Ok(Some(error_reply(
+            503,
+            format!(
+                "node {} is stale (no heartbeat within {} s): placement skips it (omit node_id \
+                 to place elsewhere)",
+                concat(node),
+                app.config.stale_node_seconds
+            ),
+        )));
+    }
+    Ok(None)
+}
+
+/// C83 (#26): the port for an explicit spawn on `node`: `pick_port` from
+/// `default`, as placement picks one.
+async fn explicit_port(app: &Arc<App>, node: &Value, default: &Value) -> HResult<Value> {
+    let agent_url = lookup_agent(&app.db(), &bind(node)?)?;
+    match agent_url {
+        Some(agent_url) => pick_port(app, &agent_url, default).await,
+        None => Ok(default.clone()),
+    }
 }
 
 // ── POST /services ────────────────────────────────────────────────────
@@ -912,8 +998,9 @@ pub(crate) async fn spawn_reporting_port(
     let Some(profile_name) = profile_name else {
         return Ok(Reply::json(400, r#"{"error":"profile required"}"#));
     };
-    let mut node_id = opt(&payload, "node_id")?.cloned();
-    let mut gpus = opt(&payload, "gpus")?.cloned();
+    // C83 (#26): an explicit `null` node_id/gpus is "not given".
+    let mut node_id = opt(&payload, "node_id")?.cloned().filter(|v| !v.is_null());
+    let mut gpus = opt(&payload, "gpus")?.cloned().filter(|v| !v.is_null());
     let mut port = opt(&payload, "port")?.cloned();
     let mut tensor_split = opt(&payload, "tensor_split")?.cloned();
 
@@ -941,7 +1028,33 @@ pub(crate) async fn spawn_reporting_port(
     apply_device(&mut profile_h, &device)?;
     let profile = profile_h.to_serde();
 
+    // C83 (#26): `gpus` names GPUs of a node, so it needs `node_id`;
+    // v0.9.7 ignores a lone `gpus` and places as if neither were given.
+    if gpus.is_some() && node_id.is_none() {
+        return Ok(error_reply(
+            400,
+            "gpus requires node_id: pass node_id with gpus to place explicitly, node_id alone \
+             to place on that node, or neither"
+                .into(),
+        ));
+    }
+    // C83 (#26): a requested node must be placeable: known with an agent
+    // (else the 404 v0.9.7 answers at send time), heartbeating and active.
+    if let Some(node) = &node_id
+        && let Some(reply) = requested_node_error(app, node)?
+    {
+        return Ok(reply);
+    }
+    // C83 (#26): `node_id` alone places on that node only.
+    let only = if gpus.is_none() {
+        node_id.clone()
+    } else {
+        None
+    };
+    let explicit = node_id.is_some() && gpus.is_some();
+
     let mut pinned_by_profile = false;
+    let mut joined = false;
     if node_id.is_none()
         && gpus.is_none()
         && let Some(pin) = opt(&profile, "pin")?
@@ -965,13 +1078,30 @@ pub(crate) async fn spawn_reporting_port(
                 ),
             ));
         }
+        // C83 (#27): a pinned sharing profile first joins a shared server on
+        // its pinned node and GPUs (find_shared_join keeps to the pin), and
+        // spawns its own only if none is joinable; v0.9.7 never looks.
+        if lora_share::is_sharing_profile(&profile)?
+            && let Some(pick) =
+                find_shared_join(app, &profile_name, &profile, model.as_ref(), None).await?
+        {
+            joined = true;
+            node_id = Some(pick.node_id.clone());
+            gpus = Some(pick.gpu_indices.clone());
+            tensor_split = None;
+            model = Some(pick.model_path.clone());
+            if port.is_none() {
+                let default = field(&profile, "default_port")?.clone();
+                port = Some(pick_port(app, &pick.agent_url, &default).await?);
+            }
+        }
     }
 
     let binary = opt(&profile, "binary")?.and_then(Value::as_str);
     if binary == Some("local") {
         let name = opt(&profile, "local_service")?.cloned();
         if node_id.is_none() || gpus.is_none() {
-            let lp = match pick_placement_local(app, &profile)? {
+            let lp = match pick_placement_local(app, &profile, only.as_ref())? {
                 Ok(lp) => lp,
                 Err((status, message)) => return Ok(error_reply(status, message)),
             };
@@ -984,29 +1114,58 @@ pub(crate) async fn spawn_reporting_port(
                 };
                 port = Some(pick_port(app, &lp.agent_url, &default).await?);
             }
-        } else if port.is_none() {
-            port = match opt(&profile, "default_port")? {
-                Some(p) => Some(p.clone()),
-                None => {
-                    let node = node_id.clone().unwrap_or(Value::Null);
-                    let decl = local_decl_on_node(&app.db(), &node, name.as_ref())?;
-                    match decl {
-                        Some(decl) => opt(&decl, "port")?.cloned(),
+        } else {
+            let node = node_id.clone().unwrap_or(Value::Null);
+            let decl = local_decl_on_node(&app.db(), &node, name.as_ref())?;
+            // C83 (#26): an explicit node must declare the service; v0.9.7
+            // sends it to an agent that cannot run it.
+            if explicit && decl.is_none() {
+                return Ok(error_reply(
+                    400,
+                    format!(
+                        "node {} does not declare local service '{}' (add {}.json to its \
+                         WITCHGRID_LOCAL_SERVICES dir, or omit node_id/gpus to place it)",
+                        concat(&node),
+                        concat_or_null(name.as_ref()),
+                        concat_or_null(name.as_ref())
+                    ),
+                ));
+            }
+            if port.is_none() {
+                let default = match opt(&profile, "default_port")? {
+                    Some(p) => Some(p.clone()),
+                    None => match &decl {
+                        Some(decl) => opt(decl, "port")?.cloned(),
                         None => None,
-                    }
-                }
-            };
+                    },
+                };
+                // C83 (#26): an explicit spawn picks a free port as
+                // placement does; v0.9.7 forwards the default unprobed.
+                port = match (explicit, default) {
+                    (true, Some(default)) => Some(explicit_port(app, &node, &default).await?),
+                    (_, default) => default,
+                };
+            }
         }
         tensor_split = None;
         model = Some(Value::String(format!(
             "local:{}",
             concat_or_null(name.as_ref())
         )));
+    } else if joined {
+        // C83 (#27): placed by the shared join above.
     } else if node_id.is_none() || gpus.is_none() {
         let mut pick = None;
         let mut resolved_model = model.clone();
         if lora_share::is_sharing_profile(&profile)? {
-            pick = find_shared_join(app, &profile_name, &profile, resolved_model.as_ref()).await?;
+            pick = find_shared_join(
+                app,
+                &profile_name,
+                &profile,
+                resolved_model.as_ref(),
+                only.as_ref(),
+            )
+            .await?;
             if let Some(p) = &pick {
                 resolved_model = Some(p.model_path.clone());
             }
@@ -1015,13 +1174,13 @@ pub(crate) async fn spawn_reporting_port(
             && resolved_model.is_none()
             && let Some(alias) = opt(&profile, "model_alias")?
         {
-            pick = pick_placement_via_alias(app, alias, &profile)?;
+            pick = pick_placement_via_alias(app, alias, &profile, only.as_ref())?;
             if let Some(p) = &pick {
                 resolved_model = Some(p.model_path.clone());
             }
             if pick.is_none()
                 && opt(&profile, "default_model")?.is_none()
-                && let Some(reason) = unsized_alias_reason(app, alias, &profile)?
+                && let Some(reason) = unsized_alias_reason(app, alias, &profile, only.as_ref())?
             {
                 return Ok(error_reply(503, reason));
             }
@@ -1029,9 +1188,9 @@ pub(crate) async fn spawn_reporting_port(
             // fits; v0.9.7 calls that `400 no model resolved`.
             if pick.is_none()
                 && opt(&profile, "default_model")?.is_none()
-                && alias_on_live_node(app, alias)?
+                && alias_on_live_node(app, alias, only.as_ref())?
             {
-                return no_vram_reply(&profile_name, &profile);
+                return no_vram_reply(&profile_name, &profile, only.as_ref());
             }
         }
         if pick.is_none() {
@@ -1048,13 +1207,13 @@ pub(crate) async fn spawn_reporting_port(
                     ),
                 ));
             };
-            match pick_placement(app, path, &profile)? {
+            match pick_placement(app, path, &profile, only.as_ref())? {
                 Err((status, message)) => return Ok(error_reply(status, message)),
                 Ok(found) => pick = found,
             }
         }
         let Some(pick) = pick else {
-            return no_vram_reply(&profile_name, &profile);
+            return no_vram_reply(&profile_name, &profile, only.as_ref());
         };
         node_id = Some(pick.node_id.clone());
         gpus = Some(pick.gpu_indices.clone());
@@ -1091,6 +1250,15 @@ pub(crate) async fn spawn_reporting_port(
                     concat(&node)
                 ),
             ));
+        }
+        // C83 (#26): an explicit spawn without a port gets one picked as
+        // placement does; v0.9.7 forwards `port: null`. (A pin's own port,
+        // or its absence, is kept: the pin is the record of where it runs.)
+        if explicit
+            && port.is_none()
+            && let Some(default) = opt(&profile, "default_port")?
+        {
+            port = Some(explicit_port(app, &node, &default.clone()).await?);
         }
     }
 
@@ -1243,7 +1411,7 @@ pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let failed = |reason: String| Reply::value(200, &json!({"ok": false, "reason": reason}));
 
     if opt(&profile, "binary")?.and_then(Value::as_str) == Some("local") {
-        return Ok(match pick_placement_local(app, &profile)? {
+        return Ok(match pick_placement_local(app, &profile, None)? {
             Err((_, reason)) => failed(reason),
             Ok(lp) => Reply::value(
                 200,
@@ -1265,7 +1433,7 @@ pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
                 .into(),
         ));
     };
-    let Some(pick) = pick_placement_via_alias(app, &alias, &profile)? else {
+    let Some(pick) = pick_placement_via_alias(app, &alias, &profile, None)? else {
         let candidates = nodes_with_alias(&app.db(), &alias)?;
         let Some(first) = candidates.first() else {
             return Ok(failed(format!(
@@ -1300,7 +1468,7 @@ pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
                 f64_value(est.total_mb),
             ),
             gguf::RowEstimate::Unsized => (
-                unsized_alias_reason(app, &alias, &profile)?.unwrap_or_else(|| {
+                unsized_alias_reason(app, &alias, &profile, None)?.unwrap_or_else(|| {
                     format!(
                         "the catalog entry for alias '{}' has no usable size_mb, so the CP cannot \
                          size it for a GPU",

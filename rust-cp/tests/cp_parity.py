@@ -1653,9 +1653,13 @@ class Spawn(Differential):
 
         def scenario(l, extra):
             steps, fakes, headers = build_fleet(l, secret=SECRET)
-            # C82 #23 (`huge`), #25 (explicit CPU node): pinned per engine.
-            self.spawn_all_split(l, extra, steps, bodies, headers, C82_VALIDATION)
-            steps.append(agent_logs(l, *fakes))
+            # C82 #23 (`huge`), #25 (explicit CPU node), C83 #26 (node_id or
+            # gpus alone, unknown explicit node): pinned per engine. The agent
+            # requests of C83_VALIDATION_CAPTURED are checked by
+            # assert_explicit_spawns_reach_the_agent_c83.
+            self.spawn_all_split(l, extra, steps, bodies, headers, C82_VALIDATION + C83_VALIDATION,
+                                 fakes=fakes, captured=C83_VALIDATION_CAPTURED)
+            steps.append(agent_logs_without(l, fakes, extra.get("c82 cuts", [])))
             # C78 #24: `bare` (a catalog row with only alias/path/size_mb).
             seen = {f.name: len(f.log()) for f in fakes}
             for body, rust_body in C78_BARE_SPAWNS:
@@ -1666,6 +1670,7 @@ class Spawn(Differential):
             return steps
         _, extras = self.run_split(scenario)
         assert_bare_spawns_reach_the_agent_c78(self, extras)
+        assert_explicit_spawns_reach_the_agent_c83(self, extras, C83_VALIDATION_SENT)
 
     def test_pins_and_devices(self):
         bodies = [
@@ -1687,8 +1692,10 @@ class Spawn(Differential):
             # C82 #25 (C82_PINS): replies pinned per engine; the agent
             # requests of `devweird` and forced-CPU `pinned` are captured and
             # checked by assert_pins_and_devices_reach_the_agent_c82.
-            self.spawn_all_split(l, extra, steps, bodies[:-1], headers, C82_PINS, fakes=fakes,
-                                 captured=C82_PINS_CAPTURED)
+            # C83 #26: a lone `gpus` is a 400; an explicit spawn without a
+            # port gets a picked one (C83_PINS, C83_PINS_SENT).
+            self.spawn_all_split(l, extra, steps, bodies[:-1], headers, C82_PINS + C83_PINS, fakes=fakes,
+                                 captured=C82_PINS_CAPTURED + list(C83_PINS_SENT_BODIES))
             # A pinned node that is live but whose agent is down: 502.
             l.execute("update nodes set last_seen_at = datetime('now') where node_id = 'dead'")
             steps += self.spawn_all(l, bodies[-1:], headers)
@@ -1698,6 +1705,7 @@ class Spawn(Differential):
             return steps
         _, extras = self.run_split(scenario)
         assert_pins_and_devices_reach_the_agent_c82(self, extras)
+        assert_explicit_spawns_reach_the_agent_c83(self, extras, C83_PINS_SENT)
 
     def test_path_local_and_shared_placement(self):
         bodies = [
@@ -1721,10 +1729,15 @@ class Spawn(Differential):
             steps += self.spawn_all(l, [dict(b, model=str(l.root / "models/tiny.gguf"))
                                         for b in ({"profile": "chat"}, {"profile": "noalias"})], headers)
             # C82 #25: shared-* profiles have no gpu_layers (C82_SHARED).
-            self.spawn_all_split(l, extra, steps, bodies, headers, C82_SHARED)
-            steps.append(agent_logs(l, *fakes))
+            # C83 #26: explicit local placement checks the node's
+            # declarations and picks a port; #27: a pinned sharing profile
+            # looks for a join on its pin (C83_LOCAL, C83_LOCAL_SENT).
+            self.spawn_all_split(l, extra, steps, bodies, headers, C82_SHARED + C83_LOCAL, fakes=fakes,
+                                 captured=list(C83_LOCAL_SENT_BODIES))
+            steps.append(agent_logs_without(l, fakes, extra.get("c82 cuts", [])))
             return steps
-        self.run_split(scenario)
+        _, extras = self.run_split(scenario)
+        assert_explicit_spawns_reach_the_agent_c83(self, extras, C83_LOCAL_SENT)
 
     def test_agent_replies_are_tagged_or_passed_through(self):
         """Object replies are tagged and non-2xx replies passed through, as
@@ -1737,7 +1750,9 @@ class Spawn(Differential):
         release and keeps its type on Rust (pinned per engine)."""
         def scenario(l, extra):
             steps, (a, b, c), headers = build_fleet(l, secret=SECRET)
-            body = {"profile": "chat", "node_id": "gpu2", "gpus": [0]}
+            # C83 #26: with a port, so both engines send the same request
+            # (without one Rust picks a free port; v0.9.7 sends null).
+            body = {"profile": "chat", "node_id": "gpu2", "gpus": [0], "port": 18080}
             for status, reply in ((200, {"b": 1, "node_id": "spoof", "a": [2]}), (201, {"id": "x"}),
                                   (409, {"error": "port busy"}), (500, "plain text")):
                 b.set("/services", status, reply, method="POST")
@@ -1833,6 +1848,79 @@ C82_SHARED = [
         ({"profile": "shared-big"}, [0], "cp"), ({"profile": "shared-other"}, [0], "cp"),
         ({"profile": "shared-pinned"}, [1], "pin"), ({"profile": "shared-a", "model": "/models/m7.gguf"}, [0], "cp"))
 ]
+
+
+# C83 (#26, #27): spawns where Rust fixes the release: (body, defect,
+# release step, Rust step). A lone `gpus` is a 400 (the release ignores it);
+# `node_id` alone places on that node (the release ignores it); an explicit
+# spawn on an unknown node is the 404 `no agent` (the release's 400 first);
+# an explicit local spawn on a node that does not declare the service is a
+# 400 (the release sends it).
+C83_GPUS_ALONE = ("gpus requires node_id: pass node_id with gpus to place explicitly, node_id alone to place "
+                  "on that node, or neither")
+C83_VALIDATION = [
+    ({"profile": "chat", "node_id": "gpu2"}, "C83 #26", c82_spawned("gpu1", [0], "gpu"),
+     c82_spawned("gpu2", [0], "gpu")),
+    ({"profile": "chat", "gpus": [1]}, "C83 #26", c82_spawned("gpu1", [0], "gpu"), c82_error(400, C83_GPUS_ALONE)),
+    ({"profile": "chat", "node_id": "ghost", "gpus": [0]}, "C83 #26",
+     c82_error(400, "no model resolved for chat on node ghost (request had no model, profile's model_alias isn't "
+                    "in that node's catalog, and no default_model)"),
+     c82_error(404, "no agent for node_id: ghost")),
+]
+C83_PINS = [
+    ({"profile": "pinned", "gpus": [1]}, "C83 #26", c82_spawned("gpu1", [0], "gpu"), c82_error(400, C83_GPUS_ALONE)),
+]
+C83_LOCAL = [
+    ({"profile": "local-missing", "node_id": "gpu1", "gpus": [0]}, "C83 #26", c82_spawned("gpu1", [0], "gpu"),
+     c82_error(400, "node gpu1 does not declare local service 'nothere' (add nothere.json to its "
+                    "WITCHGRID_LOCAL_SERVICES dir, or omit node_id/gpus to place it)")),
+]
+# The POST /services each captured body makes, per engine: (fake, gpus,
+# port) — the release forwards `port: null` for explicit spawns, Rust a
+# probed port; the release places a lone node_id/gpus anywhere.
+C83_VALIDATION_SENT = {
+    json.dumps(body, sort_keys=True): sent for body, sent in (
+        ({"profile": "chat", "node_id": "gpu2"}, ([("a", [0], 18082)], [("b", [0], 18080)])),
+        ({"profile": "chat", "gpus": [1]}, ([("a", [0], 18082)], [])),
+        ({"profile": "chat", "node_id": "gpu2", "gpus": [0]}, ([("b", [0], None)], [("b", [0], 18080)])),
+        ({"profile": "chat", "node_id": "cpu", "gpus": []}, ([("c", [], None)], [("c", [], 18080)])),
+    )}
+C83_VALIDATION_CAPTURED = [json.loads(k) for k in C83_VALIDATION_SENT]
+C83_PINS_SENT = {
+    json.dumps(body, sort_keys=True): sent for body, sent in (
+        ({"profile": "pinned", "node_id": "gpu1", "gpus": [1]}, ([("a", [1], None)], [("a", [1], 18082)])),
+        ({"profile": "pinned", "gpus": [1]}, ([("a", [0], 18082)], [])),
+    )}
+C83_PINS_SENT_BODIES = [json.loads(k) for k in C83_PINS_SENT]
+C83_LOCAL_SENT = {
+    json.dumps(body, sort_keys=True): sent for body, sent in (
+        ({"profile": "local-voice", "node_id": "gpu2", "gpus": [0]}, ([("b", [0], 18093)], [("b", [0], 18093)])),
+        ({"profile": "local-voice", "node_id": "gpu1", "gpus": []}, ([("a", [], 18093)], [("a", [], 18093)])),
+        ({"profile": "local-cpu", "node_id": "gpu1", "gpus": []}, ([("a", [], 18201)], [("a", [], 18202)])),
+        ({"profile": "local-missing", "node_id": "gpu1", "gpus": [0]}, ([("a", [0], None)], [])),
+        # #27: both spawn shared-pinned new on its pin (gpu1's shared
+        # server is on GPU 0); only Rust looks for a join there first.
+        ({"profile": "shared-pinned"}, ([("a", [1], None)], [("a", [1], None)])),
+    )}
+C83_LOCAL_SENT_BODIES = [json.loads(k) for k in C83_LOCAL_SENT]
+
+
+def assert_explicit_spawns_reach_the_agent_c83(test, extras, expected):
+    """C83 (#26, #27): the POST /services each captured body sent, per
+    engine, as `expected` ({body JSON: (release, Rust)}, each a list of
+    (fake, gpus, port)). A Rust explicit spawn probes the port it sends
+    (POST /port_check on that agent first)."""
+    for engine, side in (("hemlock", 0), ("rust", 1)):
+        got = extras[engine]["c82 agent"]
+        for key, want in expected.items():
+            sent = [(name, r["body"]["gpus"], r["body"]["port"]) for name, log in sorted(got[key].items())
+                    for r in log if (r["method"], r["path"]) == ("POST", "/services")]
+            test.assertEqual(sent, want[side], f"{engine} {key}")
+            if engine == "rust":
+                for name, _, port in sent:
+                    if port is not None:
+                        test.assertIn(("POST", "/port_check"),
+                                      [(r["method"], r["path"]) for r in got[key][name]], key)
 
 
 def agent_logs_without(l, fakes, cuts):

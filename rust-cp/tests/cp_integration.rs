@@ -7442,3 +7442,248 @@ async fn pass_through_replies_relay_the_agent_content_type_c80() {
         (404, Some("application/json"))
     );
 }
+
+#[tokio::test]
+async fn explicit_and_node_only_placement_and_pinned_shared_join_c83() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let shared = json!([{"id": "shr", "alive": true, "port": 18500, "model_path": "/models/m7.gguf",
+                         "gpus": [1], "shared": {"role": "server", "group": "grp", "key": "k1",
+                         "adapters": ["/l/a.gguf"], "slots": 4, "ctx_per_slot": 8192,
+                         "slots_in_use": 1, "ctx_per_slot_in_use": 8192, "context": 32768}}]);
+    let mut fakes = Vec::new();
+    for (node, models, locals) in [
+        (
+            "box",
+            json!([{"alias": "m7", "path": "/models/m7.gguf", "size_mb": 5000},
+                   {"alias": "boxonly", "path": "/models/b.gguf", "size_mb": 5000},
+                   {"alias": "big", "path": "/models/big.gguf", "size_mb": 90000}]),
+            json!([{"name": "voice", "port": 18093, "vram_mb": 2048}]),
+        ),
+        (
+            "other",
+            json!([{"alias": "m7", "path": "/srv/m7.gguf", "size_mb": 5000}]),
+            json!([]),
+        ),
+    ] {
+        let fake = Fake::start().await;
+        fake.set(
+            "GET /services",
+            200,
+            if node == "box" {
+                shared.to_string()
+            } else {
+                "[]".into()
+            },
+        );
+        fake.set("/port_check", 200, r#"{"available":true}"#);
+        fake.set("POST /services", 201, r#"{"id":"svc-new"}"#);
+        let r = post(
+            cp.port,
+            "/register",
+            &json!({"node_id": node, "hostname": node, "agent_url": fake.url(),
+                    "hardware": {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000},
+                                          {"index": 1, "total_mb": 24000, "free_mb": 20000}]},
+                    "models": models, "local_services": locals}),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        fakes.push(fake);
+    }
+    let (boxa, other) = (&fakes[0], &fakes[1]);
+    let llama = |alias: &str| {
+        json!({"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99},
+               "context": 8192, "kv_type": "f16", "default_port": 18080, "model_alias": alias})
+    };
+    let sharing = |gpus: Value| {
+        json!({"binary": "llama-server", "share_group": "grp", "lora": "/l/a.gguf",
+               "intent": {"context": 8192, "parallel_slots": 1, "gpu_layers": 99},
+               "context": 8192, "kv_type": "f16", "default_port": 18400, "model_alias": "m7",
+               "pin": {"node_id": "box", "gpus": gpus}})
+    };
+    for (name, profile) in [
+        ("chat", llama("m7")),
+        ("boxonly", llama("boxonly")),
+        ("huge", llama("big")),
+        (
+            "voice",
+            json!({"binary": "local", "local_service": "voice", "intent": {"gpu_layers": 99}}),
+        ),
+        ("shared-pinned", sharing(json!([1]))),
+        ("shared-lonely", sharing(json!([0]))),
+    ] {
+        create_profile(&cp, name, profile).await;
+    }
+    let spawn = |body: Value| async move { post(cp.port, "/services", &body).await };
+    let last_sent = |fake: &Fake| -> Value {
+        serde_json::from_str(&fake.seen("/services").last().unwrap().1).unwrap()
+    };
+    let error = |r: &Reply| r.json()["error"].as_str().unwrap_or_default().to_string();
+    let posts = |fakes: &[Fake]| {
+        fakes
+            .iter()
+            .map(|f| f.count("POST", "/services"))
+            .sum::<usize>()
+    };
+
+    // gpus without node_id: a 400, nothing sent (v0.9.7 ignores gpus).
+    let before = posts(&fakes);
+    let r = spawn(json!({"profile": "chat", "gpus": [1]})).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(error(&r).starts_with("gpus requires node_id"), "{}", r.body);
+    // Unknown node: the release's 404, for node_id alone too.
+    for body in [
+        json!({"profile": "chat", "node_id": "ghost"}),
+        json!({"profile": "chat", "node_id": "ghost", "gpus": [0]}),
+    ] {
+        let r = spawn(body).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (404, json!({"error": "no agent for node_id: ghost"}))
+        );
+    }
+    assert_eq!(posts(&fakes), before);
+
+    // node_id alone: placed on that node, GPUs by the normal fit.
+    for (node, fake, path) in [
+        ("box", boxa, "/models/m7.gguf"),
+        ("other", other, "/srv/m7.gguf"),
+    ] {
+        let r = spawn(json!({"profile": "chat", "node_id": node})).await;
+        assert_eq!(r.status, 201, "{}", r.body);
+        assert_eq!(
+            (r.json()["node_id"].clone(), r.json()["placed_by"].clone()),
+            (json!(node), json!("cp"))
+        );
+        let sent = last_sent(fake);
+        assert_eq!(
+            (sent["model"].clone(), sent["port"].clone()),
+            (json!(path), json!(18080))
+        );
+        assert_eq!(sent["gpus"].as_array().unwrap().len(), 1, "{sent}");
+    }
+    // ... a 503 when nothing on it fits, a 400 when it lacks the model.
+    let before = posts(&fakes);
+    let r = spawn(json!({"profile": "huge", "node_id": "box"})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            503,
+            json!({"error": "no GPU on node box has enough free VRAM for huge + this model at context 8192"})
+        )
+    );
+    let r = spawn(json!({"profile": "boxonly", "node_id": "other"})).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        error(&r).starts_with("no model resolved for boxonly"),
+        "{}",
+        r.body
+    );
+    // A local service on a node that does not declare it: 503 (node only),
+    // 400 (explicit).
+    let r = spawn(json!({"profile": "voice", "node_id": "other"})).await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    let r = spawn(json!({"profile": "voice", "node_id": "other", "gpus": [0]})).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            400,
+            json!({"error": "node other does not declare local service 'voice' (add voice.json to \
+                             its WITCHGRID_LOCAL_SERVICES dir, or omit node_id/gpus to place it)"})
+        )
+    );
+    // Explicit with a catalog alias the node lacks: still the 400.
+    let r = spawn(json!({"profile": "boxonly", "node_id": "other", "gpus": [0]})).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        error(&r).starts_with("no model resolved for boxonly on node other"),
+        "{}",
+        r.body
+    );
+    assert_eq!(posts(&fakes), before);
+
+    // Explicit placement with no port: one is picked, not `null`.
+    let r = spawn(json!({"profile": "chat", "node_id": "box", "gpus": [1]})).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let sent = last_sent(boxa);
+    assert_eq!(
+        (
+            sent["gpus"].clone(),
+            sent["port"].clone(),
+            sent["model"].clone()
+        ),
+        (json!([1]), json!(18080), json!("/models/m7.gguf"))
+    );
+    let r = spawn(json!({"profile": "voice", "node_id": "box", "gpus": [0]})).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(last_sent(boxa)["port"], json!(18093));
+    // A port given is sent as is.
+    let r = spawn(json!({"profile": "chat", "node_id": "box", "gpus": [0], "port": 19999})).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(last_sent(boxa)["port"], json!(19999));
+
+    // Operator state and liveness: draining, disabled or stale is a 503.
+    let before = posts(&fakes);
+    for (sql, word) in [
+        (
+            "update nodes set state = 'draining' where node_id = 'other'",
+            "is draining",
+        ),
+        (
+            "update nodes set state = 'disabled' where node_id = 'other'",
+            "is disabled",
+        ),
+        (
+            "update nodes set state = 'active', last_seen_at = datetime('now', '-1 hour') \
+             where node_id = 'other'",
+            "is stale",
+        ),
+    ] {
+        exec(&cp, sql);
+        for body in [
+            json!({"profile": "chat", "node_id": "other", "gpus": [0]}),
+            json!({"profile": "chat", "node_id": "other"}),
+        ] {
+            let r = spawn(body).await;
+            assert_eq!(r.status, 503, "{}", r.body);
+            assert!(
+                error(&r).starts_with(&format!("node other {word}")),
+                "{}",
+                r.body
+            );
+        }
+    }
+    assert_eq!(posts(&fakes), before);
+
+    // #27: a pinned sharing profile joins the shared server on its pinned
+    // GPUs (the port picked as for any join) ...
+    let probes = boxa.count("GET", "/services");
+    let r = spawn(json!({"profile": "shared-pinned"})).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        (
+            r.json()["node_id"].clone(),
+            r.json()["placed_by"].clone(),
+            r.json()["gpus"].clone()
+        ),
+        (json!("box"), json!("pin"), json!([1]))
+    );
+    assert!(boxa.count("GET", "/services") > probes);
+    let sent = last_sent(boxa);
+    assert_eq!(
+        (
+            sent["gpus"].clone(),
+            sent["model"].clone(),
+            sent["port"].clone()
+        ),
+        (json!([1]), json!("/models/m7.gguf"), json!(18400))
+    );
+    // ... and spawns its own (the pin's port, here none) when none is
+    // joinable on its pin.
+    let r = spawn(json!({"profile": "shared-lonely"})).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let sent = last_sent(boxa);
+    assert_eq!(
+        (sent["gpus"].clone(), sent["port"].clone()),
+        (json!([0]), Value::Null)
+    );
+}
