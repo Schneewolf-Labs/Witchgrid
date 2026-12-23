@@ -7944,3 +7944,345 @@ async fn preview_resolves_aliases_and_default_model_profiles_c84() {
                                        and no default_model)"})
     );
 }
+
+/// C85 (#32): names are validated when a profile or alias is written; v0.9.7
+/// stores any name.
+#[tokio::test]
+async fn profile_and_alias_names_are_validated_on_write() {
+    let cp = start_cp(AuthConfig::default()).await;
+    create_profile(&cp, "chat", json!({"binary": "llama-server"})).await;
+    let long_ok = "é".repeat(128);
+    let too_long = "é".repeat(129);
+    let invalid = [
+        ("", "must not be empty"),
+        (" chat", "must not start or end with whitespace"),
+        ("chat ", "must not start or end with whitespace"),
+        ("chat\t", "must not start or end with whitespace"),
+        (
+            "a/b",
+            "must not contain '/', '?', '#' or control characters",
+        ),
+        (
+            "a?b",
+            "must not contain '/', '?', '#' or control characters",
+        ),
+        (
+            "a#b",
+            "must not contain '/', '?', '#' or control characters",
+        ),
+        (
+            "a\u{1}b",
+            "must not contain '/', '?', '#' or control characters",
+        ),
+        (
+            "a\u{7f}b",
+            "must not contain '/', '?', '#' or control characters",
+        ),
+        (
+            "a\u{85}b",
+            "must not contain '/', '?', '#' or control characters",
+        ),
+        (too_long.as_str(), "must be at most 128 characters"),
+    ];
+    for (name, why) in invalid {
+        let r = post(
+            cp.port,
+            "/api/profiles",
+            &json!({"name": name, "profile": {"binary": "piper"}}),
+        )
+        .await;
+        if name.is_empty() {
+            assert_eq!(
+                (r.status, r.json()),
+                (400, json!({"error": "profile name must not be empty"})),
+                "{name:?}"
+            );
+        } else {
+            assert_eq!(
+                (r.status, r.json()),
+                (400, json!({"error": format!("profile name {why}")})),
+                "{name:?}"
+            );
+        }
+        if !name.is_empty() {
+            let r = call(
+                cp.port,
+                "PUT",
+                "/api/profile-aliases",
+                &[],
+                &json!({"alias_name": name, "target_profile": "chat"}).to_string(),
+            )
+            .await;
+            assert_eq!(
+                (r.status, r.json()),
+                (400, json!({"error": format!("alias name {why}")})),
+                "{name:?}"
+            );
+        }
+    }
+    // An empty alias name keeps the release's "required" 400.
+    let r = call(
+        cp.port,
+        "PUT",
+        "/api/profile-aliases",
+        &[],
+        r#"{"alias_name":"","target_profile":"chat"}"#,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            400,
+            json!({"error": "alias_name + target_profile required"})
+        )
+    );
+    // Updating through a path that names an invalid profile (a `#...`
+    // fragment never reaches a name: the request target drops it).
+    for path in ["/api/profiles/a/b", "/api/profiles/a/b?x=1"] {
+        let r = call(cp.port, "PUT", path, &[], r#"{"binary":"piper"}"#).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (
+                400,
+                json!({"error": "profile name must not contain '/', '?', '#' or control characters"})
+            ),
+            "{path}"
+        );
+    }
+    // Nothing invalid was stored.
+    let count = |sql: &str| -> i64 { cp.app.db().query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        count("select count(*) from profiles where name not glob '[a-z]*' or name like '% '"),
+        0
+    );
+    assert_eq!(count("select count(*) from profile_aliases"), 0);
+
+    // Boundaries: 128 characters (256 bytes) and inner spaces are fine.
+    for name in [long_ok.as_str(), "two words", "x"] {
+        create_profile(&cp, name, json!({"binary": "piper"})).await;
+        let r = call(
+            cp.port,
+            "PUT",
+            "/api/profile-aliases",
+            &[],
+            &json!({"alias_name": format!("{name}-a"), "target_profile": name}).to_string(),
+        )
+        .await;
+        // `long_ok-a` is 130 characters.
+        if name == long_ok {
+            assert_eq!(r.status, 400, "{}", r.body);
+        } else {
+            assert_eq!(r.status, 200, "{}", r.body);
+        }
+    }
+    let r = call(
+        cp.port,
+        "PUT",
+        "/api/profiles/x",
+        &[],
+        r#"{"binary":"piper"}"#,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (200, json!({"name": "x", "version": 2}))
+    );
+}
+
+/// C85 (#32): rows a release CP stored under names that are now invalid
+/// stay listable, gettable, usable and deletable.
+#[tokio::test]
+async fn legacy_invalid_names_stay_readable_and_deletable() {
+    let cp = start_cp(AuthConfig::default()).await;
+    exec(
+        &cp,
+        r#"insert into profiles (name, profile_json, version, created_at, updated_at) values
+           ('a/b', '{"binary":"piper"}', 1, 'x', 'x'),
+           ('x#y', '{"binary":"piper"}', 1, 'x', 'x'),
+           ('legacy ', '{"binary":"piper"}', 3, 'x', 'x'),
+           ('', '{"binary":"piper"}', 1, 'x', 'x');
+           insert into profile_aliases values ('old/alias', 'a/b', 'x', 'x');
+           insert into profile_aliases values (' spaced', 'legacy ', 'x', 'x');"#,
+    );
+    let r = get(cp.port, "/api/profiles").await;
+    assert_eq!(r.status, 200);
+    let listed = r.json();
+    for name in ["a/b", "x#y", "legacy ", ""] {
+        assert_eq!(listed[name]["__name"], json!(name), "{}", r.body);
+    }
+    let r = get(cp.port, "/api/profile-aliases").await;
+    let aliases: Vec<Value> = r
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["alias_name"].clone())
+        .collect();
+    assert_eq!(aliases, [json!(" spaced"), json!("old/alias")]);
+    let r = get(cp.port, "/api/profiles/a/b").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            200,
+            json!({"binary": "piper", "__name": "a/b", "__version": 1})
+        )
+    );
+    // Use: placement reads the legacy profile, and a valid alias may
+    // point at it.
+    let r = post(
+        cp.port,
+        "/api/placement_preview",
+        &json!({"profile_name": "legacy "}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(!r.body.contains("no such profile"), "{}", r.body);
+    let r = call(
+        cp.port,
+        "PUT",
+        "/api/profile-aliases",
+        &[],
+        r#"{"alias_name":"fresh","target_profile":"legacy "}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // Writing under a legacy name is refused like any other invalid name.
+    let r = call(
+        cp.port,
+        "PUT",
+        "/api/profiles/a/b",
+        &[],
+        r#"{"binary":"piper"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    // Delete: the alias pointing at the legacy profile blocks it (409), then
+    // both go.
+    let r = call(cp.port, "DELETE", "/api/profiles/a/b", &[], "").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            409,
+            json!({"error": "profile 'a/b' is the target of aliases: old/alias. \
+                             Delete or re-point them first."})
+        )
+    );
+    let r = call(cp.port, "DELETE", "/api/profile-aliases/old/alias", &[], "").await;
+    assert_eq!((r.status, r.body.as_str()), (204, ""));
+    let r = call(cp.port, "DELETE", "/api/profiles/a/b", &[], "").await;
+    assert_eq!((r.status, r.body.as_str()), (204, ""));
+    let r = get(cp.port, "/api/profiles/a/b").await;
+    assert_eq!(r.status, 404);
+    let left: Vec<String> = {
+        let db = cp.app.db();
+        let mut s = db
+            .prepare("select name from profiles where name in ('a/b', 'legacy ', '') order by name")
+            .unwrap();
+        s.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(left, ["", "legacy "]);
+}
+
+/// C85 (#32): deleting a missing alias is a 404, a profile still targeted
+/// by aliases is not deleted (409 naming them), and a profile may not take
+/// an alias's name (409). An alias may still not take a profile's name
+/// (422, as in v0.9.7).
+#[tokio::test]
+async fn alias_delete_404_and_profile_alias_collisions_409() {
+    let cp = start_cp(AuthConfig::default()).await;
+    create_profile(&cp, "chat", json!({"binary": "llama-server"})).await;
+    for alias in ["zed", "lily"] {
+        let r = call(
+            cp.port,
+            "PUT",
+            "/api/profile-aliases",
+            &[],
+            &json!({"alias_name": alias, "target_profile": "chat"}).to_string(),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let r = call(cp.port, "DELETE", "/api/profile-aliases/ghost", &[], "").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (404, json!({"error": "no such alias: ghost"}))
+    );
+    let r = call(cp.port, "DELETE", "/api/profile-aliases/ghost?x=1", &[], "").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (404, json!({"error": "no such alias: ghost"}))
+    );
+
+    let r = post(
+        cp.port,
+        "/api/profiles",
+        &json!({"name": "lily", "profile": {"binary": "piper"}}),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            409,
+            json!({"error": "'lily' is already an alias; delete the alias or pick another profile name"})
+        )
+    );
+    let r = call(
+        cp.port,
+        "PUT",
+        "/api/profile-aliases",
+        &[],
+        r#"{"alias_name":"chat2","target_profile":"chat"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    create_profile(&cp, "other", json!({"binary": "piper"})).await;
+    let r = call(
+        cp.port,
+        "PUT",
+        "/api/profile-aliases",
+        &[],
+        r#"{"alias_name":"other","target_profile":"chat"}"#,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            422,
+            json!({"error": "alias 'other' shadows an existing profile name"})
+        )
+    );
+
+    let r = call(cp.port, "DELETE", "/api/profiles/chat", &[], "").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            409,
+            json!({"error": "profile 'chat' is the target of aliases: chat2, lily, zed. \
+                             Delete or re-point them first."})
+        )
+    );
+    assert_eq!(get(cp.port, "/api/profiles/chat").await.status, 200);
+    // Re-pointing two and deleting one frees it.
+    for alias in ["zed", "lily"] {
+        let r = call(
+            cp.port,
+            "PUT",
+            "/api/profile-aliases",
+            &[],
+            &json!({"alias_name": alias, "target_profile": "other"}).to_string(),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let r = call(cp.port, "DELETE", "/api/profile-aliases/chat2", &[], "").await;
+    assert_eq!(r.status, 204);
+    let r = call(cp.port, "DELETE", "/api/profiles/chat", &[], "").await;
+    assert_eq!((r.status, r.body.as_str()), (204, ""));
+    // Once the alias is gone its name is free for a profile.
+    let r = call(cp.port, "DELETE", "/api/profile-aliases/lily", &[], "").await;
+    assert_eq!(r.status, 204);
+    create_profile(&cp, "lily", json!({"binary": "piper"})).await;
+}

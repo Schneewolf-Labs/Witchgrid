@@ -239,6 +239,58 @@ pub fn validate_profile(profile: &Value, is_put: bool) -> HResult<Option<String>
     Ok(None)
 }
 
+/// Longest profile or alias name a write accepts, in characters (C85, #32).
+pub const MAX_NAME_CHARS: usize = 128;
+
+/// Why `name` may not be written as a new or edited profile or alias name
+/// (`kind` is "profile" or "alias"), or `None` when it may (C85, #32:
+/// v0.9.7 stores any name). Reads never check this, so a stored row whose
+/// name breaks a rule stays listable, gettable, usable and deletable.
+/// Only string names are checked: v0.9.7 stores a number as its text.
+pub fn name_error(kind: &str, name: &Value) -> Option<String> {
+    let Value::String(name) = name else {
+        return None;
+    };
+    if name.is_empty() {
+        return Some(format!("{kind} name must not be empty"));
+    }
+    if name.starts_with(char::is_whitespace) || name.ends_with(char::is_whitespace) {
+        return Some(format!("{kind} name must not start or end with whitespace"));
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '/' | '?' | '#') || c.is_control())
+    {
+        return Some(format!(
+            "{kind} name must not contain '/', '?', '#' or control characters"
+        ));
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Some(format!(
+            "{kind} name must be at most {MAX_NAME_CHARS} characters"
+        ));
+    }
+    None
+}
+
+fn name_rejected(kind: &str, name: &Value) -> Option<Reply> {
+    name_error(kind, name).map(|error| Reply::value(400, &json!({ "error": error })))
+}
+
+/// Names of the aliases that point at profile `name`, in name order.
+fn aliases_of(db: &Connection, name: &str) -> HResult<Vec<String>> {
+    let mut statement = db.prepare(
+        "select alias_name from profile_aliases where target_profile = ? order by alias_name",
+    )?;
+    let rows: Vec<Sql> = statement
+        .query_map([name], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|v| sql_to_h(v).concat_text())
+        .collect())
+}
+
 fn exists(db: &Connection, sql: &str, key: Sql) -> HResult<bool> {
     Ok(db.prepare(sql)?.exists([key])?)
 }
@@ -252,6 +304,9 @@ pub fn create_profile(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let (Some(name), Some(profile)) = (name, profile) else {
         return Ok(Reply::json(400, r#"{"error":"name + profile required"}"#));
     };
+    if let Some(rejected) = name_rejected("profile", name) {
+        return Ok(rejected);
+    }
     if let Some(invalid) = validate_profile(profile, false)? {
         return Ok(Reply::value(400, &json!({"error": invalid})));
     }
@@ -260,6 +315,21 @@ pub fn create_profile(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         return Ok(Reply::value(
             409,
             &json!({"error": format!("profile '{}' already exists; PUT to update", concat(name))}),
+        ));
+    }
+    // C85 (#32): v0.9.7 lets a profile take an alias's name; the alias
+    // then shadows it on resolution and can no longer be re-pointed.
+    if exists(
+        &db,
+        "select 1 from profile_aliases where alias_name = ?",
+        bind(name)?,
+    )? {
+        return Ok(Reply::value(
+            409,
+            &json!({"error": format!(
+                "'{}' is already an alias; delete the alias or pick another profile name",
+                concat(name)
+            )}),
         ));
     }
     let stored = tree
@@ -283,6 +353,9 @@ pub fn update_profile(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let name = name_from(req.route_path(), "/api/profiles/");
     if name.is_empty() {
         return Ok(Reply::json(400, r#"{"error":"profile name required"}"#));
+    }
+    if let Some(rejected) = name_rejected("profile", &Value::String(name.clone())) {
+        return Ok(rejected);
     }
     let Ok((tree, profile)) = parse_body(&req.body) else {
         return Ok(Reply::json(400, r#"{"error":"bad json"}"#));
@@ -377,6 +450,17 @@ pub async fn delete_profile(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             &json!({"error": format!("no such profile: {name}")}),
         ));
     }
+    // C85 (#32): v0.9.7 deletes the target and leaves its aliases dangling.
+    let aliases = aliases_of(&app.db(), &name)?;
+    if !aliases.is_empty() {
+        return Ok(Reply::value(
+            409,
+            &json!({"error": format!(
+                "profile '{name}' is the target of aliases: {}. Delete or re-point them first.",
+                aliases.join(", ")
+            )}),
+        ));
+    }
     let in_use = nodes_running(app, &name).await?;
     if !in_use.is_empty() {
         return Ok(Reply::value(
@@ -427,6 +511,9 @@ pub fn upsert_alias(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             &json!({"error": "alias_name + target_profile required"}),
         ));
     };
+    if let Some(rejected) = name_rejected("alias", alias) {
+        return Ok(rejected);
+    }
     let db = app.db();
     if !exists(&db, "select 1 from profiles where name = ?", bind(target)?)? {
         return Ok(Reply::value(
@@ -472,14 +559,61 @@ pub fn delete_alias(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     if alias.is_empty() {
         return Ok(Reply::json(400, r#"{"error":"alias name required"}"#));
     }
-    app.db()
+    // C85 (#32): v0.9.7 answers 204 whether or not the alias exists.
+    let deleted = app
+        .db()
         .execute("delete from profile_aliases where alias_name = ?", [&alias])?;
+    if deleted == 0 {
+        return Ok(Reply::value(
+            404,
+            &json!({"error": format!("no such alias: {alias}")}),
+        ));
+    }
     Ok(Reply::json(204, ""))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_rules_c85() {
+        let err = |name: &str| name_error("alias", &json!(name));
+        for ok in [
+            "chat",
+            "a b",
+            "x.y_z-1",
+            "é",
+            "%2F",
+            &"é".repeat(MAX_NAME_CHARS),
+        ] {
+            assert_eq!(err(ok), None, "{ok:?}");
+        }
+        assert_eq!(err("").unwrap(), "alias name must not be empty");
+        for spaced in [" a", "a ", "\ta", "a\n", "a\u{a0}", "\u{3000}a"] {
+            assert_eq!(
+                err(spaced).unwrap(),
+                "alias name must not start or end with whitespace",
+                "{spaced:?}"
+            );
+        }
+        for bad in [
+            "a/b", "a?b", "a#b", "a\u{0}b", "a\u{1b}b", "a\u{7f}b", "a\u{9f}b",
+        ] {
+            assert_eq!(
+                err(bad).unwrap(),
+                "alias name must not contain '/', '?', '#' or control characters",
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            err(&"a".repeat(MAX_NAME_CHARS + 1)).unwrap(),
+            "alias name must be at most 128 characters"
+        );
+        // Characters, not bytes; and non-strings keep v0.9.7's handling.
+        assert_eq!(err(&"\u{1f600}".repeat(MAX_NAME_CHARS)), None);
+        assert_eq!(name_error("profile", &json!(5)), None);
+    }
 
     #[test]
     fn validation_messages_follow_release_order() {
