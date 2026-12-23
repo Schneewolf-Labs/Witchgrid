@@ -114,8 +114,9 @@ LIVE_BAR = re.compile(r'(<div class="bar-)\w+" style="width: [\d.]+%;"></div></d
 # full, so `chat` (65536 context, about 8.8 GB estimated) fits only on
 # node-a. v0.9.7 places an unpinned profile on the first fitting node in
 # node_models rowid order, and every heartbeat rewrites its node's rows, so
-# between two nodes that both fit the choice follows heartbeat phase (both
-# CPs; rust-cp/PARITY.md "Fleet interop").
+# between two nodes that both fit the choice follows heartbeat phase. The
+# Rust CP ranks nodes by registered_at, then node_id (C89, #70); the small
+# `chatm` profile of Run.cross_node_move fits on both nodes and checks that.
 NODE_GPUS = {
     "node-a": agp.INVENTORY_GPUS,
     "node-b": ("0, Fake GPU, 24576, 3000, GPU-fake-0, 100.5, 350.0, 45\n"
@@ -904,10 +905,10 @@ class Run:
         self.record("8.services", self.view(self.services()))
         self.record("8.chat-via-cp", c.call("POST", "/v1/llama/chat/v1/chat/completions",
                                             {"messages": [{"role": "user", "content": "moved"}]}))
-        # Two live instances of one profile: the planner keys the profile's
-        # current placement to one of them and plans another start at the
-        # target even though a copy already serves there. Recorded, not
-        # applied (an apply re-plans this forever, then rolls back).
+        # Two live instances of one profile on one node, one of them already
+        # at the target: both CPs plan to stop the other (agents list the
+        # newest instance first). Recorded and compared; the cross-node case
+        # follows in cross_node_move (C89).
         moved = self.ports["chat-moved"]
         dup = c.json("POST", "/services", {"profile": "chat", "node_id": home, "gpus": [0], "port": moved,
                                            "ignore_pin": True})
@@ -923,6 +924,131 @@ class Run:
         stop = c.call("POST", "/services/stop", {"id": dup[1]["id"], "node_id": home})
         must(stop["status"] in (200, 204), f"stop duplicate: {stop}")
         wait(lambda: port_open(moved) is None, "duplicate chat gone")
+        self.refresh_vram()
+        self.cross_node_move(home, other)
+
+    def cross_node_move(self, home, other):
+        """C89 (#70), with a small profile (chatm) that fits on either node.
+
+        Unpinned catalog placement: v0.9.7 takes the first fitting node in
+        node_models rowid order, which every heartbeat rewrites, so with two
+        fitting nodes its choice follows heartbeat phase. The Rust CP ranks
+        nodes by registered_at (never touched by a heartbeat; boot pins
+        node-b as the first registered), then node_id: the preview names the
+        same node across heartbeats and the spawn lands where it said. Asserted on Rust; on v0.9.7 the
+        choices are only printed.
+
+        Cross-node move with two live instances: two chatm copies on `home`,
+        layout wants one on `other`. The Rust apply stops the extra copy,
+        starts the new one on `other` before stopping the last old one
+        (make before break) and ends `done`, after which the plan is a
+        no-op. v0.9.7 keys the profile to its first listed instance, so once
+        the new copy serves it plans to stop that copy as an extra and start
+        it again (its apply loops until the 60-step cap, then rolls back):
+        that plan is recorded in the mid-move state instead of applied.
+
+        Every chatm instance is stopped before the step ends, so later steps
+        see the same fleet on both CPs."""
+        c = self.c
+        ports = {n: c.port(f"wl-{n}") for n in ("chatm-a0", "chatm-a1", "chatm-b")}
+        profile = {"binary": "llama-server", "intent": {"context": 2048}, "model_alias": "tiny",
+                   "default_port": ports["chatm-a0"], "context": 2048, "kv_type": "f16"}
+        created = c.call("POST", "/api/profiles", {"name": "chatm", "profile": profile})
+        must(created["status"] == 201, f"create chatm: {created!r}")
+        c.fps[cpp.fingerprint(profile)] = "<fp:chatm>"
+        self.record("8c.create-chatm", created)
+
+        # (a) Both nodes fit: preview across heartbeats, then spawn.
+        def rowid_order():
+            with c.cp.db() as db:
+                return [r["node_id"] for r in db.execute(
+                    "select node_id from node_models where alias = 'tiny' order by rowid")]
+        previews, orders = [], []
+        for _ in range(4):
+            status, body = c.json("POST", "/api/placement_preview", {"profile_name": "chatm"})
+            must(status == 200 and body.get("ok") is True, f"chatm preview: {status} {body}")
+            previews.append(body["node_id"])
+            orders.append(rowid_order())
+            time.sleep(HEARTBEAT_S * 1.5)
+        status, spawned = c.json("POST", "/services", {"profile": "chatm"})
+        must(status == 201, f"unpinned chatm spawn: {status} {spawned}")
+        wait(lambda: port_open(ports["chatm-a0"]) == 200, "unpinned chatm serves")
+        print(json.dumps({"cell_cp": c.cp_engine, "c89_previews": previews, "c89_spawned_on": spawned["node_id"],
+                          "c89_node_models_rowid_orders": orders}), flush=True)
+        if c.cp_engine == "rust":
+            with c.cp.db() as db:
+                oldest = db.execute("select node_id from nodes order by registered_at, node_id").fetchone()[0]
+            must(oldest == "node-b", f"boot pins node-b as registered first: {oldest}")
+            must(previews == [oldest] * len(previews), f"Rust preview follows heartbeats: {previews} {orders}")
+            must(spawned["node_id"] == previews[-1], f"Rust spawn {spawned['node_id']} != preview {previews}")
+        self.record("8c.unpinned-both-fit-as-expected-per-cp-c89", True)
+        self.stop_all("chatm")
+
+        # (b) Two live instances on `home`, moved to `other`.
+        sids = {}
+        for gpu, key in ((0, "chatm-a0"), (1, "chatm-a1")):
+            status, reply = c.json("POST", "/services", {"profile": "chatm", "node_id": home, "gpus": [gpu],
+                                                         "port": ports[key], "ignore_pin": True})
+            must(status == 201, f"chatm on {home} GPU {gpu}: {status} {reply}")
+            sids[key] = reply["id"]
+            wait(lambda: port_open(ports[key]) == 200, f"chatm {key} serves")
+        self.services()
+        target = [{"profile": "chatm", "node_id": other, "gpus": [0], "port": ports["chatm-b"]}]
+
+        def plan_steps():
+            plan = c.json("POST", "/api/layout/plan", {"desired": target, "pin": False})
+            must(plan[0] == 200 and plan[1].get("ok"), f"chatm plan: {plan}")
+            return plan[1]
+        if c.cp_engine == "rust":
+            first = plan_steps()
+            moves = [(s["op"], s["node_id"], s.get("service_id"), s.get("reason")) for s in first["steps"]]
+            status, apply = c.json("POST", "/api/layout/apply", {"desired": target, "pin": False, "confirm": True,
+                                                                 "wait_s": 1, "health_timeout_s": 30}, timeout=150)
+            must(status in (200, 202) and apply.get("run_id"), f"chatm apply: {status} {apply}")
+            last = []
+
+            def finished():
+                status, body = c.json("GET", f"/api/layout/runs/{apply['run_id']}")
+                last[:] = [status, body]
+                return status == 200 and body.get("status") != "running" and body
+            run = wait(finished, f"chatm layout run finishes (last {last})", limit=150)
+            log = [(e.get("op"), e.get("node_id"), e.get("ok")) for e in run.get("log", [])]
+            must(run.get("status") == "done" and (run.get("result") or {}).get("ok", True) is not False,
+                 f"Rust cross-node move did not converge: {json.dumps(run)}")
+            must(log == [("stop", home, True), ("start", other, True), ("stop", home, True)],
+                 f"Rust cross-node move steps: {log} (first plan {moves})")
+            must(not any("error" in e for e in run.get("log", [])), f"Rust run errors: {run.get('log')}")
+            starts = [s for s in run.get("plan", {}).get("steps", []) if s.get("op") == "start"]
+            must(len(starts) == 1 and starts[0].get("make_before_break") is True,
+                 f"Rust move is make-before-break: {run.get('plan')}")
+            left = self.running("chatm")
+            must([(e["node_id"], e["gpus"], e["port"]) for e in left] == [(other, [0], ports["chatm-b"])],
+                 f"Rust leaves one chatm on {other}: {left}")
+            after = plan_steps()
+            must(after.get("noop") is True and after.get("steps") == [] and after.get("unchanged") == ["chatm"],
+                 f"Rust plan after the move: {after}")
+        else:
+            # The mid-move state: the new copy serves on `other`.
+            status, reply = c.json("POST", "/services", {"profile": "chatm", "node_id": other, "gpus": [0],
+                                                         "port": ports["chatm-b"], "ignore_pin": True})
+            must(status == 201, f"chatm on {other}: {status} {reply}")
+            wait(lambda: port_open(ports["chatm-b"]) == 200, "chatm on the target serves")
+            self.services()
+            plan = plan_steps()
+            steps = [{k: s.get(k) for k in ("op", "node_id", "gpus", "port", "service_id", "reason")}
+                     for s in plan.get("steps", [])]
+            print(json.dumps({"cell_cp": c.cp_engine, "c89_mid_move_plan": c.norm(steps)}), flush=True)
+        self.record("8c.cross-node-move-as-expected-per-cp-c89", True)
+        self.stop_all("chatm")
+
+    def stop_all(self, profile):
+        """Stop every running instance of `profile` and wait for its ports."""
+        c = self.c
+        for entry in self.running(profile):
+            reply = c.call("POST", "/services/stop", {"id": entry["id"], "node_id": entry["node_id"]})
+            must(reply["status"] in (200, 204), f"stop {profile}: {reply!r}")
+            wait(lambda: port_open(entry["port"]) is None, f"{profile} on {entry['port']} gone")
+        wait(lambda: not self.running(profile), f"no {profile} listed")
         self.refresh_vram()
 
     def image_autospawn(self):

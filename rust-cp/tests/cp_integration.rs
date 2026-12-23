@@ -8551,3 +8551,131 @@ async fn alias_delete_404_and_profile_alias_collisions_409() {
     assert_eq!(r.status, 204);
     create_profile(&cp, "lily", json!({"binary": "piper"})).await;
 }
+
+#[tokio::test]
+async fn unpinned_catalog_placement_ignores_heartbeat_order_and_matches_the_preview_c89() {
+    // Two nodes that both fit an unpinned catalog profile. v0.9.7 takes the
+    // first fitting node in node_models rowid order, which every heartbeat
+    // rewrites; the Rust CP ranks nodes by registered_at then node_id, the same for spawn and
+    // the preview (C89, #70).
+    let cp = start_cp(AuthConfig::default()).await;
+    let mut fakes = std::collections::BTreeMap::new();
+    for node in ["b", "a"] {
+        let fake = Fake::start().await;
+        fake.set("GET /services", 200, "[]");
+        fake.set("/port_check", 200, r#"{"available":true}"#);
+        fake.set("POST /services", 201, r#"{"id":"svc-new"}"#);
+        fakes.insert(node, fake);
+    }
+    let (cp, fakes) = (&cp, &fakes);
+    let heartbeat = |node: &'static str, free_mb: i64| {
+        let url = fakes[node].url();
+        async move {
+            let r = post(
+                cp.port,
+                "/register",
+                &json!({"node_id": node, "hostname": node, "agent_url": url,
+                        "hardware": {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": free_mb}]},
+                        "models": [{"alias": "m7", "path": format!("/{node}/m7.gguf"),
+                                    "size_mb": 5000}]}),
+            )
+            .await;
+            assert_eq!(r.status, 200, "{}", r.body);
+        }
+    };
+    let rowid_order = || -> Vec<String> {
+        cp.app
+            .db()
+            .prepare("select node_id from node_models where alias = 'm7' order by rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    create_profile(
+        cp,
+        "chat",
+        json!({"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": 99},
+               "context": 8192, "kv_type": "f16", "default_port": 18080, "model_alias": "m7"}),
+    )
+    .await;
+    // Spawn and preview pick the same node; the spawn reaches that agent.
+    let check = |want: &'static str| async move {
+        let posts = |node: &str| fakes[node].count("POST", "/services");
+        let preview = post(
+            cp.port,
+            "/api/placement_preview",
+            &json!({"profile_name": "chat"}),
+        )
+        .await;
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        assert_eq!(preview.json()["ok"], json!(true), "{}", preview.body);
+        assert_eq!(preview.json()["node_id"], json!(want), "{}", preview.body);
+        let before = (posts("a"), posts("b"));
+        let r = post(cp.port, "/services", &json!({"profile": "chat"})).await;
+        assert_eq!(r.status, 201, "{}", r.body);
+        assert_eq!(r.json()["node_id"], json!(want), "{}", r.body);
+        assert_eq!(r.json()["node_id"], preview.json()["node_id"]);
+        let after = (posts("a"), posts("b"));
+        let expected = if want == "a" {
+            (before.0 + 1, before.1)
+        } else {
+            (before.0, before.1 + 1)
+        };
+        assert_eq!(after, expected);
+        let sent: Value =
+            serde_json::from_str(&fakes[want].seen("/services").last().unwrap().1).unwrap();
+        assert_eq!(sent["model"], json!(format!("/{want}/m7.gguf")), "{sent}");
+    };
+    // b's rows are written first (rowid order b, a), but a registered
+    // first (registered_at, 1 s resolution, pinned here). Both fit; a is
+    // chosen, where v0.9.7 would take b.
+    heartbeat("b", 20000).await;
+    heartbeat("a", 20000).await;
+    exec(
+        cp,
+        "update nodes set registered_at = '2026-01-01 00:00:00' where node_id = 'a'; \
+         update nodes set registered_at = '2026-01-02 00:00:00' where node_id = 'b';",
+    );
+    assert_eq!(rowid_order(), ["b", "a"]);
+    check("a").await;
+    // Heartbeats in the other phase flip the rowid order, not the choice.
+    heartbeat("b", 20000).await;
+    assert_eq!(rowid_order(), ["a", "b"]);
+    check("a").await;
+    heartbeat("a", 20000).await;
+    assert_eq!(rowid_order(), ["b", "a"]);
+    check("a").await;
+    // Only b fits: both pick b, in either rowid order.
+    heartbeat("a", 1000).await;
+    assert_eq!(rowid_order(), ["b", "a"]);
+    check("b").await;
+    heartbeat("b", 20000).await;
+    assert_eq!(rowid_order(), ["a", "b"]);
+    check("b").await;
+    // Heartbeats never move registered_at.
+    heartbeat("a", 20000).await;
+    heartbeat("b", 20000).await;
+    let registered: Vec<String> = cp
+        .app
+        .db()
+        .prepare("select registered_at from nodes order by node_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(registered, ["2026-01-01 00:00:00", "2026-01-02 00:00:00"]);
+    check("a").await;
+    // b registered first: b, in either rowid order.
+    exec(
+        cp,
+        "update nodes set registered_at = '2025-12-31 00:00:00' where node_id = 'b';",
+    );
+    assert_eq!(rowid_order(), ["a", "b"]);
+    check("b").await;
+    heartbeat("a", 20000).await;
+    assert_eq!(rowid_order(), ["b", "a"]);
+    check("b").await;
+}

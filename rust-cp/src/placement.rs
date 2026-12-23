@@ -221,13 +221,27 @@ fn subset_pick(
 
 // ── catalog and path placement ────────────────────────────────────────
 
-/// `nodes_with_alias`.
+/// `nodes_with_alias`, in placement rank order (C89, #70): the node that
+/// registered first (`nodes.registered_at`, written once by the first
+/// `/register` and never by a heartbeat), then `node_id`; rows of a node
+/// with no `nodes` row last. This is the order unpinned catalog placement
+/// tries nodes in, for spawn, auto-spawn and the placement preview alike:
+/// the first node in it that fits wins. v0.9.7 leaves the order to SQLite
+/// (`node_models` rowid order in practice), and every heartbeat deletes and
+/// re-inserts its node's rows, so between two nodes that both fit its
+/// choice follows heartbeat phase. Rowids start out in registration order,
+/// so on a fleet whose heartbeats have not yet reshuffled them both CPs
+/// pick the same node. `(node_id, alias)` is the table's primary key, so
+/// the order is total.
 pub fn nodes_with_alias(db: &Connection, alias: &Value) -> HResult<Vec<Value>> {
     rows(
         db,
-        "select node_id, path, size_mb, architecture, n_layers, n_heads, \
-         n_kv_heads, embedding_length, claimed_context, source_url \
-         from node_models where alias = ?",
+        "select m.node_id as node_id, m.path as path, m.size_mb as size_mb, \
+         m.architecture as architecture, m.n_layers as n_layers, m.n_heads as n_heads, \
+         m.n_kv_heads as n_kv_heads, m.embedding_length as embedding_length, \
+         m.claimed_context as claimed_context, m.source_url as source_url \
+         from node_models m left join nodes n on n.node_id = m.node_id where m.alias = ? \
+         order by n.registered_at is null, n.registered_at asc, m.node_id asc",
         vec![bind(alias)?],
     )
 }
@@ -239,7 +253,10 @@ fn on_node(only: Option<&Value>, node_id: &Value) -> bool {
 }
 
 /// `pick_placement_via_alias(alias, profile)`; C83 (#26): `only` keeps
-/// the search to that node.
+/// the search to that node. C89 (#70): nodes are tried in
+/// [`nodes_with_alias`] order, so `POST /services`, `/v1/llama` auto-spawn
+/// and `POST /api/placement_preview` all pick the same node, whatever order
+/// the heartbeats wrote the catalog rows in.
 pub fn pick_placement_via_alias(
     app: &App,
     alias: &Value,
@@ -1587,6 +1604,98 @@ mod tests {
         assert!(pick_gpu_subset(&gpus(&[100]), 1000.0).unwrap().is_none());
         assert!(pick_gpu_subset(&json!([]), 1.0).unwrap().is_none());
         assert!(pick_gpu_subset(&json!([{"index": 0}]), 1.0).is_err());
+    }
+
+    #[test]
+    fn catalog_placement_ignores_node_models_insertion_order_c89() {
+        // Two live nodes that both fit: the pick is the same whichever node's
+        // rows were written last (a heartbeat rewrites its node's rows). Rank:
+        // earliest registered_at, then node_id; a catalog row of a node with
+        // no nodes row sorts last.
+        let pick_for =
+            |order: &[&str], registered: [&str; 2], free_a: i64| -> (Vec<Value>, Option<Value>) {
+                let db = Connection::open_in_memory().unwrap();
+                crate::db::init(&db).unwrap();
+                for (node, registered_at) in ["a", "b"].into_iter().zip(registered) {
+                    let free = if node == "a" { free_a } else { 20000 };
+                    let hw = json!({"gpus": [{"index": 0, "total_mb": 24000, "free_mb": free}]});
+                    db.execute(
+                        "insert into nodes (node_id, hostname, role, hardware_json, agent_url, \
+                     registered_at, last_seen_at, state) values (?1, ?1, 'gpu', ?2, \
+                     'http://127.0.0.1:1', ?3, datetime('now'), 'active')",
+                        (node, hw.to_string(), registered_at),
+                    )
+                    .unwrap();
+                }
+                for node in order {
+                    db.execute(
+                        "insert into node_models (node_id, alias, path, size_mb) \
+                     values (?1, 'm', '/' || ?1, 5000)",
+                        [node],
+                    )
+                    .unwrap();
+                }
+                let config = crate::config::Config {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    data_dir: None,
+                    stale_node_seconds: 90,
+                    measure_min_uptime_s: 45,
+                    auth: crate::config::AuthConfig::default(),
+                    curl_search_path: None,
+                };
+                let app = crate::App::new(config, db);
+                let profile =
+                    json!({"intent": {"gpu_layers": 99}, "context": 4096, "kv_type": "f16"});
+                let ranked = nodes_with_alias(&app.db(), &json!("m"))
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r["node_id"].clone())
+                    .collect();
+                let pick = pick_placement_via_alias(&app, &json!("m"), &profile, None)
+                    .unwrap()
+                    .map(|p| p.node_id);
+                (ranked, pick)
+            };
+        let (old, new) = ("2026-01-01 00:00:00", "2026-01-02 00:00:00");
+        for order in [
+            &["a", "b"][..],
+            &["b", "a"],
+            &["ghost", "b", "a"],
+            &["b", "ghost", "a"],
+        ] {
+            let ghost = order.contains(&"ghost");
+            let with_ghost = |mut v: Vec<Value>| {
+                if ghost {
+                    v.push(json!("ghost"));
+                }
+                v
+            };
+            // a registered first: a, whatever the rowid order.
+            assert_eq!(
+                pick_for(order, [old, new], 20000),
+                (with_ghost(vec![json!("a"), json!("b")]), Some(json!("a"))),
+                "{order:?}"
+            );
+            // b registered first: b.
+            assert_eq!(
+                pick_for(order, [new, old], 20000),
+                (with_ghost(vec![json!("b"), json!("a")]), Some(json!("b"))),
+                "{order:?}"
+            );
+            // Same second: node_id breaks the tie.
+            assert_eq!(
+                pick_for(order, [old, old], 20000),
+                (with_ghost(vec![json!("a"), json!("b")]), Some(json!("a"))),
+                "{order:?}"
+            );
+            // Only b fits: b, though a ranks first.
+            assert_eq!(
+                pick_for(order, [old, new], 1000).1,
+                Some(json!("b")),
+                "{order:?}"
+            );
+        }
     }
 
     #[test]

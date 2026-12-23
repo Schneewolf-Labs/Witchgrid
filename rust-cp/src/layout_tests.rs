@@ -648,3 +648,74 @@ fn same_node_moves_converge() {
     assert_eq!(done, ["stop n:18080 old", "start n:18080 new-1"]);
     assert_only(&left, "n", &[1], 18080);
 }
+
+// ── C89 (issue #70): a cross-node move with two live instances ─────────
+
+#[test]
+fn two_instance_cross_node_move_converges_c89() {
+    // Two copies of chat on "n" (either listing order), the layout wants one
+    // on "b" or "a" (a node sorting after or before "n"). The extra copy is
+    // stopped, the new copy starts before the last old one stops (make
+    // before break), and the next plan is a no-op: no step ever stops the
+    // copy at the target, so an apply cannot oscillate into its 60-step cap.
+    for (first, second) in [("x1", "x2"), ("x2", "x1")] {
+        for target in ["b", "a"] {
+            let mut inp = two_nodes();
+            let gpu = |id: &str| if id == "x1" { 0 } else { 1 };
+            let port = |id: &str| if id == "x1" { 18080 } else { 18081 };
+            inp.current = vec![
+                running(first, "n", &[gpu(first)], port(first)),
+                running(second, "n", &[gpu(second)], port(second)),
+            ];
+            inp.desired = vec![want(
+                target,
+                &[0],
+                &[("0", 8000)],
+                member("chat", 18082, "v1"),
+            )];
+            let plan = plan_layout(&inp);
+            assert_eq!(
+                ops(&plan),
+                ["stop chat", "start chat", "stop chat"],
+                "{plan}"
+            );
+            assert_eq!(plan["steps"][0]["reason"], json!("extra instance"));
+            assert_eq!(plan["steps"][0]["service_id"], json!(second));
+            assert_eq!(plan["steps"][1]["make_before_break"], json!(true));
+            assert_eq!(plan["steps"][1]["node_id"], json!(target));
+            assert_eq!(plan["steps"][2]["service_id"], json!(first));
+            assert_eq!(
+                plan["steps"][2]["reason"],
+                json!("moved (new copy already serving)")
+            );
+            let (done, left) = apply_until_noop(inp.clone());
+            assert_eq!(
+                done,
+                [
+                    format!("stop n:{} {second}", port(second)),
+                    format!("start {target}:18082 new-1"),
+                    format!("stop n:{} {first}", port(first)),
+                ]
+            );
+            assert_only(&left, target, &[0], 18082);
+
+            // Mid-move: the new copy already serves at the target while both
+            // old copies still run. Both old copies are extras; the new one
+            // is current and is never stopped.
+            inp.current.push(running("new", target, &[0], 18082));
+            inp.current.sort_by(|x, y| x.node_id.cmp(&y.node_id));
+            let plan = plan_layout(&inp);
+            assert_eq!(ops(&plan), ["stop chat", "stop chat"], "{plan}");
+            for step in plan["steps"].as_array().unwrap() {
+                assert_eq!(step["reason"], json!("extra instance"), "{plan}");
+                assert_eq!(step["node_id"], json!("n"), "{plan}");
+                assert_ne!(step["service_id"], json!("new"), "{plan}");
+            }
+            assert_eq!(plan["unchanged"], json!(["chat"]));
+            let (done, left) = apply_until_noop(inp);
+            assert_eq!(done.len(), 2, "{done:?}");
+            assert!(done.iter().all(|d| d.starts_with("stop n:")), "{done:?}");
+            assert_only(&left, target, &[0], 18082);
+        }
+    }
+}
