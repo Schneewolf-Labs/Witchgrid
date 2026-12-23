@@ -3,7 +3,10 @@
 //! `unmanaged_by_node`, `services_by_node`, `compute_stats`,
 //! `missing_models`, `handle_ui_*`), rendered by [`crate::dashboard`].
 //! Every fragment is `200 text/html; charset=utf-8`; a throw anywhere is
-//! the dispatcher's `500 {"error":"internal"}`, as in the release.
+//! the dispatcher's `500 {"error":"internal"}`, as in the release, except
+//! where one malformed agent or profile value made the release fail a
+//! fleet-wide view (fixed release defects C55-C59, rust-agent/DEVIATIONS.md):
+//! those entries are skipped or drawn with placeholders.
 //!
 //! Reused, not forked: the `/services` collection with its stale cache
 //! (`services::collect_services`), `profiles::all_profiles_map`,
@@ -179,19 +182,28 @@ fn fetch_samples(
     ))
 }
 
-fn gpu_list(hardware: &HValue) -> R<Vec<Item>> {
+/// The items of `hardware[key]`, or none when the report is not an object
+/// or the member cannot be iterated.
+fn hw_list(hardware: &HValue, key: &str) -> Vec<Item> {
     let empty = HValue::Arr(Vec::new());
-    hrt::for_in(d::opt(hardware, "gpus")?.unwrap_or(&empty))
+    d::opt(hardware, key)
+        .map(|v| v.unwrap_or(&empty))
+        .and_then(hrt::for_in)
+        .unwrap_or_default()
 }
 
-/// `samples_for_dashboard(nodes)`.
+/// `samples_for_dashboard(nodes)`. A GPU without `index` or a disk without
+/// `path` has no series and is skipped (C56): the release throws on it
+/// and fails the whole fleet view. Database errors still fail it.
 fn samples_for_dashboard(db: &Connection, nodes: &[DashNode]) -> HResult<Vec<Samples>> {
     let mut out = Vec::with_capacity(nodes.len());
     for n in nodes {
         let mut bundle = Samples::default();
-        for g in gpu_list(&n.hardware).map_err(e)? {
-            let g = d::value(&g).map_err(e)?;
-            let key = HValue::Str(d::get(g, "index").map_err(e)?.concat_text());
+        for g in hw_list(&n.hardware, "gpus") {
+            let Some(index) = d::value(&g).ok().and_then(|g| g.get("index")) else {
+                continue;
+            };
+            let key = HValue::Str(index.concat_text());
             let k = key.concat_text();
             bundle.gpu.push((
                 k.clone(),
@@ -207,11 +219,11 @@ fn samples_for_dashboard(db: &Connection, nodes: &[DashNode]) -> HResult<Vec<Sam
         }
         bundle.ram = fetch_samples(db, &n.node_id, "ram_free_mb", None)?;
         bundle.cpu_temp = fetch_samples(db, &n.node_id, "cpu_temp_c", None)?;
-        let empty = HValue::Arr(Vec::new());
-        let disks = d::opt(&n.hardware, "disks").map_err(e)?.unwrap_or(&empty);
-        for disk in hrt::for_in(disks).map_err(e)? {
-            let disk = d::value(&disk).map_err(e)?;
-            let path = d::get(disk, "path").map_err(e)?;
+        for disk in hw_list(&n.hardware, "disks") {
+            let path = d::value(&disk).ok().and_then(|d| d.get("path"));
+            let Some(path) = path.filter(|p| !matches!(p, HValue::Arr(_) | HValue::Obj(_))) else {
+                continue;
+            };
             let series = fetch_samples(db, &n.node_id, "disk_free_mb", Some(path))?;
             bundle.disk.push((path.concat_text(), series));
         }
@@ -306,22 +318,29 @@ async fn listings(app: &Arc<App>) -> HResult<Vec<(serde_json::Value, String, Opt
         .collect())
 }
 
-/// One agent's enriched listing, or the throw that drops the node.
+/// One agent's enriched listing, or the error that drops the node (a body
+/// that is not JSON or cannot be iterated).
+///
+/// Entries that are not objects are skipped, and an entry whose `profile`
+/// is missing or null is kept with the default binary (C58): the release
+/// throws on it (`fetch_profile(profile_name: string)`) and so drops every
+/// service of that node from its card.
 fn enrich(db: &Connection, body: &str, host: &str) -> R<Vec<HValue>> {
     let entries = hjson::parse_str(body)?;
     let mut list = Vec::new();
     for item in hrt::for_in(&entries)? {
-        let Item::Value(mut entry) = item else {
-            return Err("cannot assign into a rune".into());
+        let Item::Value(mut entry @ HValue::Obj(_)) = item else {
+            continue;
         };
         entry.set("agent_host", HValue::Str(host.to_owned()))?;
-        // fetch_profile(profile_name: string): null cannot convert.
-        let name = match hrt::opt(&entry, "profile")? {
-            None => return Err("Cannot convert type to target type".into()),
-            Some(name) => name.concat_text(),
+        let profile = match hrt::opt(&entry, "profile")? {
+            None => None,
+            Some(name) => crate::profiles::fetch_profile_by_name(
+                db,
+                &serde_json::Value::String(name.concat_text()),
+            )
+            .map_err(|Internal(e)| e)?,
         };
-        let profile = crate::profiles::fetch_profile_by_name(db, &serde_json::Value::String(name))
-            .map_err(|Internal(e)| e)?;
         let binary = match &profile {
             Some(p) => hrt::opt(p, "binary")?.cloned(),
             None => None,
@@ -737,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn listings_are_enriched_or_dropped_whole() {
+    fn listings_keep_entries_without_a_profile() {
         let db = crate::db::open(std::path::Path::new(":memory:")).unwrap();
         let list = enrich(
             &db,
@@ -754,8 +773,25 @@ mod tests {
             list[1].get("binary"),
             Some(&HValue::Str("llama-server".into()))
         );
-        assert!(enrich(&db, r#"[{"id":"s"}]"#, "h").is_err());
-        assert!(enrich(&db, r#"["x"]"#, "h").is_err());
+        // C58: a missing or null profile keeps the entry (and the node's
+        // other entries); entries that are not objects are skipped.
+        let list = enrich(
+            &db,
+            r#"[{"id":"s"},{"id":"t","profile":null},5,"x",{"id":"u","profile":"chat-mahou"}]"#,
+            "h",
+        )
+        .unwrap();
+        let ids: Vec<String> = list
+            .iter()
+            .map(|e| e.get("id").unwrap().concat_text())
+            .collect();
+        assert_eq!(ids, ["s", "t", "u"]);
+        assert_eq!(
+            list[0].get("binary"),
+            Some(&HValue::Str("llama-server".into()))
+        );
+        assert!(enrich(&db, r#"["x"]"#, "h").unwrap().is_empty());
         assert!(enrich(&db, "nope", "h").is_err());
+        assert!(enrich(&db, "5", "h").is_err());
     }
 }

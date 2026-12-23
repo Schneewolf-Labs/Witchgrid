@@ -680,10 +680,11 @@ def install_alone(release):
     return hook
 
 
-# dashboard_fleet's gpu listing carries an entry the release's
-# render_services throws on (PARITY.md "/ui/* fragments", the release's
-# 500s); both CPs answer 500 {"error":"internal"} for it, compared whole.
-PACKAGED_FRAGMENT_STATUS = {"/ui/services": 500}
+# Fragments a CP answers with something other than 200 for dashboard_fleet.
+# None: its listings are well formed (the stale node's, fetched here under the
+# 900 s window, carries a model_path; an entry without one is a release 500,
+# fixed in Rust, C57, covered by cp_parity.py UiFragments).
+PACKAGED_FRAGMENT_STATUS = {}
 
 
 def served_dashboard(l):

@@ -14,6 +14,13 @@
 //! or newline in a node id). Label values are escaped here as the
 //! Prometheus text format requires (`\\`, `\"`, `\n`); ids without those
 //! characters render byte-for-byte as in the release.
+//!
+//! Fixed release defect (rust-agent/DEVIATIONS.md C60): the release throws,
+//! and so answers 500 for the whole fleet, when one GPU entry lacks
+//! `index`, `free_mb` or `total_mb` (or `free_mb`/`total_mb` cannot be
+//! subtracted), when `gpus` cannot be iterated, or when the stored report
+//! is not an object. Here such a GPU entry, that node's `gpus` member or
+//! its hardware series are skipped; every other series is emitted.
 
 use std::sync::Arc;
 
@@ -119,6 +126,15 @@ fn required<'a>(item: &'a Item, key: &str) -> Result<&'a HValue, String> {
     }
 }
 
+/// A GPU entry's `(index, free_mb, total_mb, total_mb - free_mb)`, or the
+/// release's throw for an entry the exposition skips.
+fn gpu_memory(g: &Item) -> Result<(&HValue, &HValue, &HValue, HValue), String> {
+    let index = required(g, "index")?;
+    let free = required(g, "free_mb")?;
+    let total = required(g, "total_mb")?;
+    Ok((index, free, total, subtract(total, free)?))
+}
+
 /// `"" + n.age_seconds < STALE_NODE_SECONDS`.
 fn is_up(age: &HValue, stale_seconds: i64) -> Result<bool, String> {
     match age {
@@ -162,9 +178,11 @@ pub fn render(nodes: &[NodeRow], stale_seconds: i64) -> Result<String, String> {
                 if ar { "1" } else { "0" }
             ));
         }
+        // A report that is not an object has no hardware series (C60; the
+        // release throws on it).
         let hw = match &n.hardware {
-            HValue::Null => HValue::Obj(Vec::new()),
-            other => other.clone(),
+            hw @ HValue::Obj(_) => hw.clone(),
+            _ => HValue::Obj(Vec::new()),
         };
         let field = |key: &str| hrt::opt(&hw, key);
         for (key, out, name) in [
@@ -186,11 +204,12 @@ pub fn render(nodes: &[NodeRow], stale_seconds: i64) -> Result<String, String> {
             }
         }
         let gpus = field("gpus")?.cloned().unwrap_or(HValue::Arr(Vec::new()));
-        for g in hrt::for_in(&gpus)? {
-            let index = label_value(&required(&g, "index")?.concat_text());
+        for g in hrt::for_in(&gpus).unwrap_or_default() {
+            let Ok((index, free, total, used)) = gpu_memory(&g) else {
+                continue;
+            };
+            let index = label_value(&index.concat_text());
             let gl = format!("{{node=\"{node}\",gpu=\"{index}\"}}");
-            let free = required(&g, "free_mb")?;
-            let total = required(&g, "total_mb")?;
             gpu_free.push_str(&format!(
                 "witchgrid_gpu_free_mb{gl} {}\n",
                 free.concat_text()
@@ -201,7 +220,7 @@ pub fn render(nodes: &[NodeRow], stale_seconds: i64) -> Result<String, String> {
             ));
             gpu_used.push_str(&format!(
                 "witchgrid_gpu_used_mb{gl} {}\n",
-                subtract(total, free)?.concat_text()
+                used.concat_text()
             ));
             if let Some(p) = g.opt("power_draw_w")? {
                 gpu_power.push_str(&format!(
@@ -380,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_skip_or_fail_like_the_release() {
+    fn missing_fields_and_malformed_gpus_are_skipped() {
         let objects = node(
             "n",
             r#"{"gpus":null,"ram_free_mb":null,"cpu_cores":[1,2],"ram_total_mb":{"x":1}}"#,
@@ -402,19 +421,79 @@ mod tests {
                 .unwrap()
                 .contains("witchgrid_gpu_used_mb{node=\"n\",gpu=\"0\"} 2\n")
         );
+        // C60: each of these failed the whole scrape in the release; the
+        // malformed entries (or member, or report) are skipped and every
+        // other series is still emitted.
+        let good = node(
+            "good",
+            r#"{"ram_free_mb":7,"gpus":[{"index":0,"free_mb":1,"total_mb":3}]}"#,
+            Some(true),
+            0,
+        );
         for bad in [
             r#"{"gpus":[{"index":0,"free_mb":"5","total_mb":10}]}"#,
             r#"{"gpus":[{"index":0,"free_mb":null,"total_mb":10}]}"#,
             r#"{"gpus":[{"index":0,"total_mb":10}]}"#,
-            r#"{"gpus":[{"free_mb":1,"total_mb":10}]}"#,
-            r#"{"gpus":[{"index":0,"free_mb":true,"total_mb":3}]}"#,
+            r#"{"gpus":[{"index":0,"free_mb":1}]}"#,
+            r#"{"gpus":[{"free_mb":1,"total_mb":10,"temp_c":50}]}"#,
+            r#"{"gpus":[{"index":0,"free_mb":true,"total_mb":3,"power_draw_w":5}]}"#,
             r#"{"gpus":"ab"}"#,
             r#"{"gpus":5}"#,
             r#"{"gpus":[5]}"#,
             r#"[1,2]"#,
             r#""str""#,
         ] {
-            assert!(render(&[node("n", bad, None, 0)], 90).is_err(), "{bad}");
+            let text = render(&[good.clone(), node("n", bad, None, 0)], 90).unwrap();
+            let lines = series(&text);
+            for expected in [
+                "witchgrid_nodes_total 2",
+                "witchgrid_node_up{node=\"n\"} 1",
+                "witchgrid_node_last_seen_seconds{node=\"n\"} 0",
+                "witchgrid_node_ram_free_mb{node=\"good\"} 7",
+                "witchgrid_gpu_free_mb{node=\"good\",gpu=\"0\"} 1",
+                "witchgrid_gpu_total_mb{node=\"good\",gpu=\"0\"} 3",
+                "witchgrid_gpu_used_mb{node=\"good\",gpu=\"0\"} 2",
+            ] {
+                assert!(
+                    lines.contains(&expected),
+                    "{bad}: {expected} missing from\n{text}"
+                );
+            }
+            assert!(!text.contains("gpu{node=\"n\""), "{bad}");
+            assert!(!text.contains("{node=\"n\",gpu="), "{bad}: {text}");
+            assert_exposition(&text);
+        }
+        // A bad entry next to good ones on the same node: only it is skipped.
+        let mixed = node(
+            "m",
+            r#"{"gpus":[{"index":0,"free_mb":1,"total_mb":3,"temp_c":40},{"index":1,"total_mb":4,"temp_c":41},
+                        {"index":2,"free_mb":2,"total_mb":5}]}"#,
+            None,
+            0,
+        );
+        let text = render(&[mixed], 90).unwrap();
+        assert!(text.contains("witchgrid_gpu_used_mb{node=\"m\",gpu=\"0\"} 2\n"));
+        assert!(text.contains("witchgrid_gpu_used_mb{node=\"m\",gpu=\"2\"} 3\n"));
+        assert!(text.contains("witchgrid_gpu_temp_celsius{node=\"m\",gpu=\"0\"} 40\n"));
+        assert!(!text.contains("gpu=\"1\""), "{text}");
+        assert_exposition(&text);
+    }
+
+    /// Every line is a `# HELP`/`# TYPE` comment or `name{labels} value`,
+    /// and every series follows its own TYPE line.
+    fn assert_exposition(text: &str) {
+        assert!(text.ends_with('\n'));
+        let mut current = "";
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                current = rest.split(' ').next().unwrap();
+                assert!(rest.ends_with(" gauge"), "{line}");
+            } else if !line.starts_with("# HELP ") {
+                let name = line.split(['{', ' ']).next().unwrap();
+                assert_eq!(name, current, "{line}");
+                let value = line.rsplit_once(' ').map(|(_, v)| v);
+                assert!(value.is_some_and(|v| !v.is_empty()), "{line}");
+            }
         }
     }
 

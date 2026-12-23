@@ -26,6 +26,12 @@
 //!   and line breaks are JavaScript-escaped first ([`js`], [`js_num`]);
 //! - a catalog `source_url` becomes a link only for `http(s)://` URLs
 //!   (the release links any scheme, `javascript:` included).
+//!
+//! Fixed release defects (rust-agent/DEVIATIONS.md C55-C59): where the
+//! release throws on one malformed agent or profile value and so fails the
+//! whole fleet view, these renderers draw a placeholder ([`EMPTY_DASH`])
+//! for a missing value and a minimal card for a node whose report still
+//! cannot be drawn. Present, well-formed values render as in the release.
 
 use crate::config::WITCHGRID_VERSION;
 use crate::hjson::{HValue, concat_float};
@@ -422,12 +428,31 @@ fn basename(mp: &HValue) -> R<String> {
     }
 }
 
-/// `x.substr(0, 8)` on a string, else the runtime's throw.
-fn prefix8(v: &HValue) -> R<String> {
-    Ok(hrt::substr(string(v, "substr")?, 0, 8))
+const EMPTY_DASH: &str = "<span class=\"empty\">—</span>";
+
+/// A value that is present and not null.
+fn present(v: Option<&HValue>) -> Option<&HValue> {
+    v.filter(|v| **v != HValue::Null)
 }
 
-const EMPTY_DASH: &str = "<span class=\"empty\">—</span>";
+/// `{prefix8(id)}…`, or a placeholder for an id the release could not
+/// shorten (missing, null or not a string; C56/C57).
+fn short_id(id: Option<&HValue>) -> String {
+    match present(id) {
+        Some(HValue::Str(s)) => format!("{}…", esc_str(&hrt::substr(s, 0, 8))),
+        Some(other) => format!("{}…", esc_str(&hrt::substr(&cat(other), 0, 8))),
+        None => EMPTY_DASH.to_owned(),
+    }
+}
+
+/// The model basename cell: a placeholder when `model_path` is missing or
+/// not a path the release could split (C56/C57).
+fn model_name(mp: Option<&HValue>) -> String {
+    match present(mp).map(basename) {
+        Some(Ok(name)) => format!("<code>{}</code>", esc_str(&name)),
+        _ => EMPTY_DASH.to_owned(),
+    }
+}
 
 // ── /ui/stats ────────────────────────────────────────────────────────
 
@@ -685,7 +710,8 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
         html.push_str(&format!(
             "<div class=\"hw-row\"><span class=\"hw-name\">GPU {} <span class=\"meta\">{}</span></span><div class=\"gpu-bar\"><div class=\"bar-{kind}\" style=\"width: {}%;\"></div></div><span class=\"gpu-mem\">{} / {}</span></div>",
             raw(get(g, "index")?),
-            esc(Some(get(g, "name")?)),
+            // A GPU without `name` draws an empty name (C56).
+            esc(g.get("name")),
             fcat(pct),
             fmt_mb(free)?,
             fmt_mb(total)?
@@ -736,7 +762,8 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
     let disk_items = hrt::for_in(disks)?;
     for item in &disk_items {
         let d = value(item)?;
-        let role_badge = if is(Some(get(d, "role")?), "canonical") {
+        // A disk without `role` is drawn as a scan dir (C56).
+        let role_badge = if is(d.get("role"), "canonical") {
             " <span class=\"badge badge-canonical\">canonical</span>"
         } else {
             " <span class=\"badge badge-scan\">scan</span>"
@@ -780,7 +807,7 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
         if !node_svcs.is_empty() {
             html.push_str("<div class=\"proc-head\">services</div>");
             for s in node_svcs {
-                html.push_str(&node_service(s, &n.node_id)?);
+                html.push_str(&node_service(s, &n.node_id));
             }
         }
         if !um_flat.is_empty() {
@@ -798,47 +825,55 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
     Ok(html)
 }
 
-fn node_service(s: &HValue, node_id: &HValue) -> R<String> {
+/// One listed service in a node card. Never fails (C56/C57): a missing
+/// `id`, `profile`, `port` or `model_path`, or a value of the wrong type
+/// there, is drawn as a placeholder; present, well-formed values render as
+/// in the release.
+fn node_service(s: &HValue, node_id: &HValue) -> String {
+    let field = |k: &str| opt(s, k).ok().flatten();
     let (mut alive_cls, mut alive_txt) = ("alive-no", "dead");
-    if truthy(opt(s, "alive")?) {
+    if truthy(field("alive")) {
         (alive_cls, alive_txt) = ("alive-yes", "live");
-    } else if is(opt(s, "state")?, "failed") {
+    } else if is(field("state"), "failed") {
         alive_txt = "failed";
     }
     let empty_text = HValue::Str(String::new());
-    let dev = opt(s, "device")?.unwrap_or(&empty_text);
+    let dev = field("device").unwrap_or(&empty_text);
     let dev_badge = if is(Some(dev), "gpu") {
         let none = HValue::Arr(Vec::new());
-        let gused = opt(s, "gpus")?.unwrap_or(&none);
+        let gused = field("gpus").unwrap_or(&none);
         format!(
             "<span class=\"badge badge-state-active\">{}</span>",
-            gpu_label(gused)?
+            gpu_label(gused).unwrap_or_else(|_| "GPU".to_owned())
         )
     } else if is(Some(dev), "cpu") {
         "<span class=\"badge\">CPU</span>".to_owned()
     } else {
         String::new()
     };
-    let mp = opt(s, "model_path")?.unwrap_or(&empty_text);
-    let model = basename(mp)?;
-    let id = get(s, "id")?;
-    let profile = get(s, "profile")?;
-    let sid = js(Some(id));
-    let prof = js(Some(profile));
+    let mp = field("model_path").unwrap_or(&empty_text);
+    let model = match basename(mp) {
+        Ok(model) => esc_str(&model),
+        Err(_) => EMPTY_DASH.to_owned(),
+    };
+    let id = s.get("id");
+    let profile = present(s.get("profile"));
+    let sid = js(id);
+    let prof = js(profile);
     let nid = js(Some(node_id));
-    let port = get(s, "port")?;
-    let host = opt(s, "agent_host")?.cloned().unwrap_or(empty_text.clone());
-    let binary = opt(s, "binary")?
+    let port = s.get("port");
+    let host = field("agent_host").cloned().unwrap_or(empty_text.clone());
+    let binary = field("binary")
         .cloned()
         .unwrap_or(HValue::Str("llama-server".into()));
     let connect_js = format!(
         "event.preventDefault();event.stopPropagation();showConnect('{sid}','{prof}','{nid}','{}',{},'{}')",
         js(Some(&host)),
-        js_num(port),
+        js_num(port.unwrap_or(&HValue::Null)),
         js(Some(&binary))
     );
-    let pid = opt(s, "pid")?.cloned().unwrap_or(HValue::Int(0));
-    let started = opt(s, "started_at")?
+    let pid = field("pid").cloned().unwrap_or(HValue::Int(0));
+    let started = field("started_at")
         .cloned()
         .unwrap_or(HValue::Str("—".into()));
     let device_cell = if dev_badge.is_empty() {
@@ -846,17 +881,18 @@ fn node_service(s: &HValue, node_id: &HValue) -> R<String> {
     } else {
         dev_badge.clone()
     };
-    Ok(format!(
-        "<details class=\"proc-item\"><summary class=\"proc-summary\"><span class=\"proc-dot {alive_cls}\">●</span><strong class=\"proc-name\">{}</strong>{dev_badge}<code class=\"proc-port\">:{}</code><code class=\"proc-model\">{}</code><button class=\"row-action proc-connect\" onclick=\"{connect_js}\">connect</button><span class=\"proc-chevron\">›</span></summary><div class=\"detail-grid\"><div><span class=\"dk\">id</span><code>{}…</code></div><div><span class=\"dk\">pid</span><code>{}</code></div><div><span class=\"dk\">device</span>{device_cell}</div><div><span class=\"dk\">port</span><code>:{}</code></div><div><span class=\"dk\">state</span><span class=\"{alive_cls}\">{alive_txt}</span></div><div><span class=\"dk\">started</span><span class=\"meta\">{}</span></div><div class=\"detail-wide\"><span class=\"dk\">model</span><code>{}</code></div><div class=\"detail-wide svc-actions\"><button class=\"row-action\" onclick=\"showServiceLog('{sid}','{prof}','{nid}')\">logs</button><button class=\"row-action row-action-danger\" onclick=\"stopService('{sid}','{prof}','{nid}')\">stop</button></div></div></details>",
-        esc(Some(profile)),
-        raw(port),
-        esc_str(&model),
-        esc_str(&prefix8(id)?),
+    let name = profile.map_or_else(|| EMPTY_DASH.to_owned(), |p| esc(Some(p)));
+    let port_text = port.map_or_else(|| "—".to_owned(), |p| format!(":{}", raw(p)));
+    let id_text = short_id(id);
+    let mp_text = match mp {
+        HValue::Str(_) => esc(Some(mp)),
+        _ => EMPTY_DASH.to_owned(),
+    };
+    format!(
+        "<details class=\"proc-item\"><summary class=\"proc-summary\"><span class=\"proc-dot {alive_cls}\">●</span><strong class=\"proc-name\">{name}</strong>{dev_badge}<code class=\"proc-port\">{port_text}</code><code class=\"proc-model\">{model}</code><button class=\"row-action proc-connect\" onclick=\"{connect_js}\">connect</button><span class=\"proc-chevron\">›</span></summary><div class=\"detail-grid\"><div><span class=\"dk\">id</span><code>{id_text}</code></div><div><span class=\"dk\">pid</span><code>{}</code></div><div><span class=\"dk\">device</span>{device_cell}</div><div><span class=\"dk\">port</span><code>{port_text}</code></div><div><span class=\"dk\">state</span><span class=\"{alive_cls}\">{alive_txt}</span></div><div><span class=\"dk\">started</span><span class=\"meta\">{}</span></div><div class=\"detail-wide\"><span class=\"dk\">model</span><code>{mp_text}</code></div><div class=\"detail-wide svc-actions\"><button class=\"row-action\" onclick=\"showServiceLog('{sid}','{prof}','{nid}')\">logs</button><button class=\"row-action row-action-danger\" onclick=\"stopService('{sid}','{prof}','{nid}')\">stop</button></div></div></details>",
         raw(&pid),
-        raw(port),
         esc(Some(&started)),
-        esc(Some(mp)),
-    ))
+    )
 }
 
 fn unmanaged_proc(gidx: i64, u: &Unmanaged, node_id: &HValue) -> R<String> {
@@ -939,10 +975,26 @@ pub fn render_nodes(views: &[NodeView<'_>], stale_seconds: i64) -> R<String> {
     }
     let mut html = "<div class=\"node-cards\">\n".to_owned();
     for v in views {
-        html.push_str(&node_card(v, stale_seconds)?);
+        // One node's unreadable report never fails the fleet view (C56).
+        let card = node_card(v, stale_seconds).unwrap_or_else(|_| unreadable_card(v.node));
+        html.push_str(&card);
     }
     html.push_str("</div>");
     Ok(html)
+}
+
+/// The card of a node whose report `node_card` cannot draw (for example a
+/// GPU without `free_mb`): its identity, a notice and the options button.
+fn unreadable_card(n: &DashNode) -> String {
+    let id_js = js(Some(&n.node_id));
+    format!(
+        "<details class=\"node-card\" open data-detail-key=\"node-{}\"><summary class=\"node-card-head\"><span class=\"node-card-chevron\">›</span><div class=\"node-card-id\"><strong>{}</strong><span class=\"id\">{} · {}</span></div><div class=\"node-card-status\"><span class=\"badge badge-state-draining\">unreadable report</span></div></summary><div class=\"node-card-hw\"><span class=\"empty\">— this node's hardware or service report could not be drawn</span></div><div class=\"node-card-actions\"><button class=\"row-action\" onclick=\"editNode('{id_js}','{}')\">options</button></div></details>\n",
+        esc(Some(&n.node_id)),
+        esc(Some(&n.node_id)),
+        esc(Some(&n.hostname)),
+        esc(Some(&n.role)),
+        js(Some(&n.state)),
+    )
 }
 
 // ── /ui/catalog ──────────────────────────────────────────────────────
@@ -1021,72 +1073,102 @@ pub fn render_catalog(catalog: &HValue, all_nodes: &[HValue]) -> R<String> {
 
 // ── /ui/transfers ────────────────────────────────────────────────────
 
+/// The bytes cell of a transfer: `done / total (pct%)`, `done`, or a
+/// placeholder when neither size is a positive number.
+fn transfer_bytes(t: &HValue) -> R<String> {
+    let total = t.get("bytes_total");
+    let done = t.get("bytes_downloaded");
+    if let Some(total) = total
+        && num(total)? > 0.0
+    {
+        let done = done.ok_or("Object has no field 'bytes_downloaded'")?;
+        let pct = (to_f64(done)? / to_f64(total)?) * 100.0;
+        return Ok(format!(
+            "{} / {} <span class=\"meta\">({}%)</span>",
+            fmt_mb_f(num(done)? / 1_048_576.0),
+            fmt_mb_f(num(total)? / 1_048_576.0),
+            pct.trunc() as i64
+        ));
+    }
+    if let Some(done) = done
+        && num(done)? > 0.0
+    {
+        return Ok(fmt_mb_f(num(done)? / 1_048_576.0));
+    }
+    Ok(EMPTY_DASH.to_owned())
+}
+
+/// One `render_transfers` row, or `None` for an entry that is not an
+/// object (a character of a string listing).
+///
+/// Never fails (C59): the release throws on a transfer without
+/// `source_kind`, `status`, `bytes_total` or `bytes_downloaded`; here a
+/// missing kind is the unknown-source `?`, a missing status a placeholder,
+/// and sizes that are missing or not numbers the empty bytes cell.
+fn transfer_row(t: &HValue) -> Option<String> {
+    if !matches!(t, HValue::Obj(_)) {
+        return None;
+    }
+    let empty = HValue::Str(String::new());
+    let text = |k: &str| opt(t, k).ok().flatten().unwrap_or(&empty);
+    let kind = t.get("source_kind");
+    let mut source_label = "?".to_owned();
+    if is(kind, "peer") {
+        source_label = format!(
+            "<span class=\"badge badge-scan\">peer</span> <code class=\"meta\">{}</code>",
+            esc(Some(text("source_url")))
+        );
+    } else if is(kind, "huggingface") {
+        source_label = format!(
+            "<span class=\"badge badge-canonical\">HF</span> <code>{}</code> <span class=\"meta\">/</span> <code>{}</code>",
+            esc(Some(text("hf_repo"))),
+            esc(Some(text("hf_file")))
+        );
+    }
+    let status = t.get("status");
+    let status_class = if is(status, "error") {
+        "alive-no"
+    } else if is(status, "downloading") || is(status, "queued") {
+        ""
+    } else {
+        "alive-yes"
+    };
+    let mut status_html = match status {
+        Some(status) => format!(
+            "<span class=\"{status_class}\">{}</span>",
+            esc(Some(status))
+        ),
+        None => EMPTY_DASH.to_owned(),
+    };
+    if is(status, "error")
+        && let Some(HValue::Str(error)) = opt(t, "error").ok().flatten()
+    {
+        status_html.push_str(&format!(
+            "<br><span class=\"meta\">{}</span>",
+            esc_str(&hrt::substr(error, 0, 200))
+        ));
+    }
+    let bytes_html = transfer_bytes(t).unwrap_or_else(|_| EMPTY_DASH.to_owned());
+    Some(format!(
+        "<tr><td><code>{}</code></td><td><strong>{}</strong></td><td>{source_label}</td><td>{status_html}</td><td>{bytes_html}</td><td><span class=\"meta\">{}</span></td></tr>\n",
+        esc(t.get("alias")),
+        esc(t.get("node_id")),
+        esc(t.get("started_at")),
+    ))
+}
+
 /// `render_transfers(transfers_data)`.
 pub fn render_transfers(items: &[Item]) -> R<String> {
     if items.is_empty() {
         return Ok("<p class=\"empty\">No transfers yet. Use the <em>distribute</em> button on a catalog row to start one.</p>".into());
     }
     let mut html = "<table>\n<thead><tr><th>alias</th><th>node</th><th>source</th><th>status</th><th>bytes</th><th>started</th></tr></thead>\n<tbody>\n".to_owned();
-    let empty = HValue::Str(String::new());
     for item in items {
-        let t = value(item)?;
-        let kind = get(t, "source_kind")?;
-        let mut source_label = "?".to_owned();
-        if is(Some(kind), "peer") {
-            source_label = format!(
-                "<span class=\"badge badge-scan\">peer</span> <code class=\"meta\">{}</code>",
-                esc(Some(opt(t, "source_url")?.unwrap_or(&empty)))
-            );
-        } else if is(Some(kind), "huggingface") {
-            source_label = format!(
-                "<span class=\"badge badge-canonical\">HF</span> <code>{}</code> <span class=\"meta\">/</span> <code>{}</code>",
-                esc(Some(opt(t, "hf_repo")?.unwrap_or(&empty))),
-                esc(Some(opt(t, "hf_file")?.unwrap_or(&empty)))
-            );
-        }
-        let status = get(t, "status")?;
-        let status_class = if is(Some(status), "error") {
-            "alive-no"
-        } else if is(Some(status), "downloading") || is(Some(status), "queued") {
-            ""
-        } else {
-            "alive-yes"
-        };
-        let mut status_html = format!(
-            "<span class=\"{status_class}\">{}</span>",
-            esc(Some(status))
-        );
-        if is(Some(status), "error")
-            && let Some(error) = opt(t, "error")?
+        if let Item::Value(t) = item
+            && let Some(row) = transfer_row(t)
         {
-            status_html.push_str(&format!(
-                "<br><span class=\"meta\">{}</span>",
-                esc_str(&hrt::substr(string(error, "substr")?, 0, 200))
-            ));
+            html.push_str(&row);
         }
-        let total = get(t, "bytes_total")?;
-        let mut bytes_html = EMPTY_DASH.to_owned();
-        if num(total)? > 0.0 {
-            let done = get(t, "bytes_downloaded")?;
-            let pct = (to_f64(done)? / to_f64(total)?) * 100.0;
-            bytes_html = format!(
-                "{} / {} <span class=\"meta\">({}%)</span>",
-                fmt_mb_f(num(done)? / 1_048_576.0),
-                fmt_mb_f(num(total)? / 1_048_576.0),
-                pct.trunc() as i64
-            );
-        } else {
-            let done = get(t, "bytes_downloaded")?;
-            if num(done)? > 0.0 {
-                bytes_html = fmt_mb_f(num(done)? / 1_048_576.0);
-            }
-        }
-        html.push_str(&format!(
-            "<tr><td><code>{}</code></td><td><strong>{}</strong></td><td>{source_label}</td><td>{status_html}</td><td>{bytes_html}</td><td><span class=\"meta\">{}</span></td></tr>\n",
-            esc(Some(get(t, "alias")?)),
-            esc(Some(get(t, "node_id")?)),
-            esc(Some(get(t, "started_at")?)),
-        ));
     }
     html.push_str("</tbody></table>");
     Ok(html)
@@ -1214,6 +1296,71 @@ fn share_badge(s: &HValue) -> R<String> {
     Ok(String::new())
 }
 
+/// The `profile edited since spawn` badge, or nothing.
+fn stale_badge(s: &HValue, live: &HValue) -> R<String> {
+    let live_profile = match s.get("profile") {
+        Some(HValue::Str(name)) => live.get(name).filter(|p| **p != HValue::Null),
+        _ => None,
+    };
+    if let (Some(lp), Some(pv)) = (live_profile, opt(s, "profile_version")?) {
+        let lv = get(lp, "__version")?;
+        if num(lv)? > num(pv)? {
+            return Ok(format!(
+                " <span class=\"badge badge-state-draining\" title=\"profile edited since spawn (live v{} > running v{}); restart for new args\">stale v{} → v{}</span>",
+                raw(lv),
+                raw(pv),
+                raw(pv),
+                raw(lv)
+            ));
+        }
+    }
+    Ok(String::new())
+}
+
+/// One `render_services` row. Never fails (C57): a missing `alive`,
+/// `profile`, `port`, `model_path` or `id`, or a value of the wrong type
+/// there, is drawn as a placeholder (or no badge); present, well-formed
+/// values render as in the release.
+fn service_row(s: &HValue, live: &HValue) -> String {
+    let (mut alive_class, mut alive_text) = ("alive-no", "✗ dead");
+    if truthy(s.get("alive")) {
+        (alive_class, alive_text) = ("alive-yes", "● live");
+    } else if is(opt(s, "state").ok().flatten(), "failed") {
+        alive_text = "✗ failed";
+    }
+    let profile = s.get("profile");
+    let stale_badge = stale_badge(s, live).unwrap_or_default();
+    let id = s.get("id");
+    let node_id = s.get("node_id");
+    let args = format!("'{}','{}','{}'", js(id), js(profile), js(node_id));
+    let empty = HValue::Str(String::new());
+    let dev = opt(s, "device").ok().flatten().unwrap_or(&empty);
+    let dev_badge = if is(Some(dev), "gpu") {
+        let none = HValue::Arr(Vec::new());
+        let gpus = opt(s, "gpus").ok().flatten().unwrap_or(&none);
+        format!(
+            "<span class=\"badge badge-state-active\">{}</span>",
+            gpu_label(gpus).unwrap_or_else(|_| "GPU".to_owned())
+        )
+    } else if is(Some(dev), "cpu") {
+        "<span class=\"badge\">CPU</span>".to_owned()
+    } else {
+        "<span class=\"meta\">—</span>".to_owned()
+    };
+    let share = share_badge(s).unwrap_or_default();
+    let name = profile.map_or_else(|| EMPTY_DASH.to_owned(), |p| esc(Some(p)));
+    let port = s.get("port").map_or_else(
+        || EMPTY_DASH.to_owned(),
+        |p| format!("<code>{}</code>", raw(p)),
+    );
+    format!(
+        "<tr><td><strong>{name}</strong>{stale_badge}{share}</td><td>{}</td><td>{dev_badge}</td><td>{port}</td><td class=\"{alive_class}\">{alive_text}</td><td>{}</td><td class=\"id\">{}</td><td class=\"row-actions\"><button class=\"row-action\" onclick=\"showServiceLog({args})\">logs</button> <button class=\"row-action row-action-danger\" onclick=\"stopService({args})\">stop</button></td></tr>\n",
+        esc(node_id),
+        model_name(s.get("model_path")),
+        short_id(id),
+    )
+}
+
 /// `render_services(services_data, live_profiles, unreachable)`.
 pub fn render_services(services: &[HValue], live: &HValue, unreachable: &[String]) -> R<String> {
     let mut warn = String::new();
@@ -1234,61 +1381,7 @@ pub fn render_services(services: &[HValue], live: &HValue, unreachable: &[String
         "{warn}<table>\n<thead><tr><th>profile</th><th>node</th><th>device</th><th>port</th><th>alive</th><th>model</th><th>id</th><th></th></tr></thead>\n<tbody>\n"
     );
     for s in services {
-        let (mut alive_class, mut alive_text) = ("alive-no", "✗ dead");
-        if truthy(Some(get(s, "alive")?)) {
-            (alive_class, alive_text) = ("alive-yes", "● live");
-        } else if is(opt(s, "state")?, "failed") {
-            alive_text = "✗ failed";
-        }
-        let profile = get(s, "profile")?;
-        let mut stale_badge = String::new();
-        let live_profile = match profile {
-            HValue::Str(name) => live.get(name).filter(|p| **p != HValue::Null),
-            _ => None,
-        };
-        if let (Some(lp), Some(pv)) = (live_profile, opt(s, "profile_version")?) {
-            let lv = get(lp, "__version")?;
-            if num(lv)? > num(pv)? {
-                stale_badge = format!(
-                    " <span class=\"badge badge-state-draining\" title=\"profile edited since spawn (live v{} > running v{}); restart for new args\">stale v{} → v{}</span>",
-                    raw(lv),
-                    raw(pv),
-                    raw(pv),
-                    raw(lv)
-                );
-            }
-        }
-        let model = basename(get(s, "model_path")?)?;
-        let id = get(s, "id")?;
-        let node_id = get(s, "node_id")?;
-        let args = format!(
-            "'{}','{}','{}'",
-            js(Some(id)),
-            js(Some(profile)),
-            js(Some(node_id))
-        );
-        let empty = HValue::Str(String::new());
-        let dev = opt(s, "device")?.unwrap_or(&empty);
-        let dev_badge = if is(Some(dev), "gpu") {
-            let none = HValue::Arr(Vec::new());
-            format!(
-                "<span class=\"badge badge-state-active\">{}</span>",
-                gpu_label(opt(s, "gpus")?.unwrap_or(&none))?
-            )
-        } else if is(Some(dev), "cpu") {
-            "<span class=\"badge\">CPU</span>".to_owned()
-        } else {
-            "<span class=\"meta\">—</span>".to_owned()
-        };
-        let share = share_badge(s)?;
-        html.push_str(&format!(
-            "<tr><td><strong>{}</strong>{stale_badge}{share}</td><td>{}</td><td>{dev_badge}</td><td><code>{}</code></td><td class=\"{alive_class}\">{alive_text}</td><td><code>{}</code></td><td class=\"id\">{}…</td><td class=\"row-actions\"><button class=\"row-action\" onclick=\"showServiceLog({args})\">logs</button> <button class=\"row-action row-action-danger\" onclick=\"stopService({args})\">stop</button></td></tr>\n",
-            esc(Some(profile)),
-            esc(Some(node_id)),
-            raw(get(s, "port")?),
-            esc_str(&model),
-            esc_str(&prefix8(id)?),
-        ));
+        html.push_str(&service_row(s, live));
     }
     html.push_str("</tbody></table>");
     Ok(html)
@@ -1407,7 +1500,31 @@ pub fn render_capabilities(caps: &HValue) -> R<String> {
 
 // ── /ui/profiles ─────────────────────────────────────────────────────
 
-/// `render_profiles(profiles_data)`.
+/// A legacy top-level profile key, else the same setting in `intent`.
+fn setting<'a>(p: &'a HValue, legacy: &str, intent: &[&str]) -> Option<&'a HValue> {
+    if let Some(v) = p.get(legacy) {
+        return Some(v);
+    }
+    let settings = present(opt(p, "intent").ok().flatten())?;
+    intent
+        .iter()
+        .find_map(|k| present(opt(settings, k).ok().flatten()))
+}
+
+/// `<code>{text}</code>`, or a placeholder.
+fn code_or_dash(v: Option<&HValue>, text: impl Fn(&HValue) -> String) -> String {
+    v.map_or_else(
+        || EMPTY_DASH.to_owned(),
+        |v| format!("<code>{}</code>", text(v)),
+    )
+}
+
+/// `render_profiles(profiles_data)`. Every profile is drawn (C55): the
+/// release reads the pre-v0.7 top-level `context`, `kv_type` and
+/// `default_port` and throws when one is missing, which every intent-only
+/// profile is; here `context` and the KV type fall back to `intent`
+/// (`context`, `kv_cache_k`/`kv_cache_v`) and a setting found nowhere is a
+/// placeholder. Present legacy keys render as in the release.
 pub fn render_profiles(profiles: &HValue) -> R<String> {
     let names = keys(profiles)?;
     if names.is_empty() {
@@ -1416,35 +1533,36 @@ pub fn render_profiles(profiles: &HValue) -> R<String> {
     let mut html = "<table>\n<thead><tr><th>profile</th><th>context</th><th>kv</th><th>default port</th><th>model</th><th></th></tr></thead>\n<tbody>\n".to_owned();
     for name in &names {
         let p = field(profiles, name);
+        let key = |k: &str| opt(p, k).ok().flatten();
         let mut model_cell = EMPTY_DASH.to_owned();
-        if let Some(alias) = opt(p, "model_alias")? {
+        if let Some(alias) = key("model_alias") {
             model_cell = format!(
                 "<span class=\"alive-yes\">✓</span> <code>{}</code> <span class=\"meta\">(catalog)</span>",
                 esc(Some(alias))
             );
-            if let Some(fallback) = opt(p, "default_model")? {
+            if let Some(fallback) = key("default_model") {
                 model_cell.push_str(&format!(
                     "<br><span class=\"meta\">fallback: <code>{}</code></span>",
                     esc(Some(fallback))
                 ));
             }
-        } else if let Some(model) = opt(p, "default_model")? {
+        } else if let Some(model) = key("default_model") {
             model_cell = format!(
                 "<span class=\"alive-yes\">✓</span> <code>{}</code>",
                 esc(Some(model))
             );
         }
-        let version_badge = match opt(p, "__version")? {
+        let version_badge = match key("__version") {
             Some(v) => format!(" <span class=\"meta\">v{}</span>", raw(v)),
             None => String::new(),
         };
         let name_js = js_str(name);
         html.push_str(&format!(
-            "<tr><td><strong>{}</strong>{version_badge}</td><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td>{model_cell}</td><td class=\"row-actions\"><button class=\"row-action\" onclick=\"editProfile('{name_js}')\">edit</button> <button class=\"row-action row-action-danger\" onclick=\"deleteProfile('{name_js}')\">delete</button></td></tr>\n",
+            "<tr><td><strong>{}</strong>{version_badge}</td><td>{}</td><td>{}</td><td>{}</td><td>{model_cell}</td><td class=\"row-actions\"><button class=\"row-action\" onclick=\"editProfile('{name_js}')\">edit</button> <button class=\"row-action row-action-danger\" onclick=\"deleteProfile('{name_js}')\">delete</button></td></tr>\n",
             esc_str(name),
-            raw(get(p, "context")?),
-            esc(Some(get(p, "kv_type")?)),
-            raw(get(p, "default_port")?),
+            code_or_dash(setting(p, "context", &["context"]), raw),
+            code_or_dash(setting(p, "kv_type", &["kv_cache_k", "kv_cache_v"]), |v| esc(Some(v))),
+            code_or_dash(p.get("default_port"), raw),
         ));
     }
     html.push_str("</tbody></table>");
@@ -1793,8 +1911,6 @@ mod tests {
         assert!(html.contains("<strong>x&#39;&lt;y</strong> <span class=\"meta\">v2</span>"));
         assert!(html.contains("<code>&lt;i&gt;</code>"));
         assert!(html.contains("editProfile('x\\&#39;&lt;y')"));
-        // A profile without `context` throws, as in the release.
-        assert!(render_profiles(&h(r#"{"a":{"kv_type":"f16","default_port":1}}"#)).is_err());
 
         let svc = h(
             r#"[{"id":"abcdefghij","profile":"chat","node_id":"n'1","port":"1<2","alive":true,
@@ -1808,9 +1924,192 @@ mod tests {
         assert!(html.contains("stale v1 → v3"));
         assert!(html.contains("<td class=\"id\">abcdefgh…</td>"));
         assert!(html.contains("stopService('abcdefghij','chat','n\\&#39;1')"));
-        // A service without model_path throws, as in the release.
-        let bad = h(r#"{"id":"a","profile":"p","node_id":"n","port":1,"alive":true}"#);
-        assert!(render_services(&[bad], &h("{}"), &[]).is_err());
+    }
+
+    #[test]
+    fn profiles_without_legacy_keys_read_intent_or_show_placeholders() {
+        // C55: the release throws on a profile without top-level context.
+        let profiles = h(
+            r#"{"legacy":{"context":4096,"kv_type":"q8_0","default_port":18080,"intent":{"context":1}},
+                "intent-only":{"binary":"llama-server","intent":{"context":131072,"kv_cache_k":"q4_0"},
+                               "default_port":18300,"__version":3},
+                "v-only":{"intent":{"kv_cache_v":"<q>"}},
+                "bare":{"binary":"sd-server"},
+                "odd":{"intent":5},
+                "null-ctx":{"context":null,"intent":{"context":2}}}"#,
+        );
+        let html = render_profiles(&profiles).unwrap();
+        let row = |name: &str| {
+            let start = html.find(&format!("<strong>{name}</strong>")).unwrap();
+            html[start..start + html[start..].find("</tr>").unwrap()].to_owned()
+        };
+        // Legacy keys win and render as before.
+        assert!(row("legacy").contains(
+            "<td><code>4096</code></td><td><code>q8_0</code></td><td><code>18080</code></td>"
+        ));
+        assert!(row("intent-only").contains(
+            "<td><code>131072</code></td><td><code>q4_0</code></td><td><code>18300</code></td>"
+        ));
+        assert!(row("v-only").contains(&format!(
+            "<td>{EMPTY_DASH}</td><td><code>&lt;q&gt;</code></td><td>{EMPTY_DASH}</td>"
+        )));
+        for name in ["bare", "odd"] {
+            assert!(
+                row(name).contains(&format!(
+                    "<td>{EMPTY_DASH}</td><td>{EMPTY_DASH}</td><td>{EMPTY_DASH}</td>"
+                )),
+                "{name}: {html}"
+            );
+            assert!(row(name).contains(&format!("editProfile('{name}')")));
+        }
+        // A present null is the release's `"" + null`, as before.
+        assert!(row("null-ctx").contains("<td><code>null</code></td>"));
+    }
+
+    #[test]
+    fn services_without_port_model_or_profile_show_placeholders() {
+        // C57: each of these is a release throw that fails the whole table.
+        let good = h(
+            r#"{"id":"abcdefghij","profile":"chat","node_id":"n","port":1,"alive":true,"model_path":"/m/a.gguf"}"#,
+        );
+        let listed = [
+            h(
+                r#"{"id":"noport","profile":"p","node_id":"n","alive":true,"model_path":"/m/b.gguf"}"#,
+            ),
+            h(r#"{"id":"nomodel","profile":"p","node_id":"n","port":2,"alive":true}"#),
+            h(r#"{"id":"n","node_id":"n","alive":true}"#),
+            h(
+                r#"{"node_id":"n","port":3,"model_path":5,"gpus":{"a":1},"device":"gpu","profile_version":"x"}"#,
+            ),
+            good.clone(),
+        ];
+        let html =
+            render_services(&listed, &h(r#"{"p":{"__version":2}}"#), &["down".into()]).unwrap();
+        assert!(html.starts_with("<p class=\"warn\">No answer from down;"));
+        assert_eq!(html.matches("<tr><td>").count(), 5, "{html}");
+        assert!(html.contains(&format!(
+            "<td><strong>p</strong></td><td>n</td><td><span class=\"meta\">—</span></td><td>{EMPTY_DASH}</td>"
+        )));
+        assert!(html.contains(&format!(
+            "<td>{EMPTY_DASH}</td><td class=\"id\">nomodel…</td>"
+        )));
+        assert!(html.contains(&format!("<td><strong>{EMPTY_DASH}</strong></td>")));
+        assert!(html.contains("stopService('n','','n')"));
+        assert!(html.contains(&format!("<td class=\"id\">{EMPTY_DASH}</td>")));
+        assert!(html.contains("<span class=\"badge badge-state-active\">GPU</span>"));
+        // The well-formed row is exactly what it was.
+        let alone = render_services(std::slice::from_ref(&good), &h("{}"), &[]).unwrap();
+        let row = &alone[alone.find("<tr><td>").unwrap()..alone.find("</tbody>").unwrap()];
+        assert!(html.contains(row));
+        assert!(row.contains("<td><code>1</code></td>"));
+        assert!(row.contains("<td><code>a.gguf</code></td><td class=\"id\">abcdefgh…</td>"));
+    }
+
+    fn view<'a>(
+        node: &'a DashNode,
+        samples: &'a Samples,
+        services: Option<&'a [HValue]>,
+    ) -> NodeView<'a> {
+        NodeView {
+            node,
+            samples,
+            unmanaged: None,
+            services,
+        }
+    }
+
+    fn dash_node(id: &str, hardware: &str) -> DashNode {
+        DashNode {
+            node_id: HValue::Str(id.into()),
+            hostname: HValue::Str(format!("{id}-host")),
+            role: HValue::Str("gpu".into()),
+            hardware: h(hardware),
+            age_seconds: HValue::Int(1),
+            state: HValue::Str("active".into()),
+            runtime: HValue::Null,
+            auto_restart: None,
+            agent_version: HValue::Str(WITCHGRID_VERSION.into()),
+        }
+    }
+
+    #[test]
+    fn one_bad_node_report_never_fails_the_node_cards() {
+        // C56: a GPU without name, a disk without role and a service
+        // without port are drawn with placeholders; a report that still
+        // cannot be drawn gets a minimal card, and the other nodes render.
+        let samples = Samples::default();
+        let good = dash_node(
+            "good",
+            r#"{"gpus":[{"index":0,"name":"RTX","total_mb":100,"free_mb":50}]}"#,
+        );
+        let odd = dash_node(
+            "odd",
+            r#"{"gpus":[{"index":0,"total_mb":10,"free_mb":5}],
+                "disks":[{"path":"/m","total_mb":10,"free_mb":1}]}"#,
+        );
+        let broken = dash_node(
+            "bro'ken",
+            r#"{"gpus":[{"index":0,"name":"X","total_mb":10}]}"#,
+        );
+        let services = [
+            h(r#"{"id":"noport","profile":"p","alive":true,"agent_host":"h"}"#),
+            h(r#"{"id":"nullprof","profile":null,"port":5,"model_path":7}"#),
+        ];
+        let views = [
+            view(&good, &samples, None),
+            view(&odd, &samples, Some(&services)),
+            view(&broken, &samples, None),
+        ];
+        let html = render_nodes(&views, 90).unwrap();
+        assert!(html.contains("GPU 0 <span class=\"meta\">RTX</span>"));
+        assert!(html.contains("GPU 0 <span class=\"meta\"></span>"));
+        assert!(html.contains("disk  <span class=\"badge badge-scan\">scan</span>"));
+        assert!(html.contains("<code class=\"proc-port\">—</code>"));
+        assert!(html.contains("showConnect('noport','p','odd','h',null,'llama-server')"));
+        assert!(html.contains(&format!(
+            "<strong class=\"proc-name\">{EMPTY_DASH}</strong>"
+        )));
+        assert!(html.contains("<code class=\"proc-port\">:5</code>"));
+        assert!(html.contains("data-detail-key=\"node-bro&#39;ken\""));
+        assert!(html.contains("unreadable report"));
+        assert!(html.contains("editNode('bro\\&#39;ken','active')"));
+        // The good node's card is exactly what it is alone.
+        let alone = render_nodes(&[view(&good, &samples, None)], 90).unwrap();
+        assert!(
+            html.contains(
+                alone
+                    .trim_start_matches("<div class=\"node-cards\">\n")
+                    .trim_end_matches("</div>")
+            )
+        );
+    }
+
+    #[test]
+    fn transfers_without_status_or_sizes_show_placeholders() {
+        // C59: the release throws on a transfer without status or sizes.
+        let items: Vec<Item> = vec![
+            Item::Value(h(r#"{"id":"t","node_id":"n"}"#)),
+            Item::Value(h(r#"{}"#)),
+            Item::Rune('x'),
+            Item::Value(h(
+                r#"{"alias":"a","node_id":"n","source_kind":"peer","source_url":"u","status":"error",
+                              "error":5,"bytes_downloaded":"x","bytes_total":10,"started_at":"s"}"#,
+            )),
+            Item::Value(h(
+                r#"{"alias":"ok","node_id":"n","source_kind":"other","status":"complete",
+                              "bytes_downloaded":2097152,"bytes_total":4194304,"started_at":"s"}"#,
+            )),
+        ];
+        let html = render_transfers(&items).unwrap();
+        assert_eq!(html.matches("<tr><td>").count(), 4, "{html}");
+        assert!(html.contains(&format!(
+            "<tr><td><code></code></td><td><strong>n</strong></td><td>?</td><td>{EMPTY_DASH}</td><td>{EMPTY_DASH}</td>"
+        )));
+        assert!(html.contains("<span class=\"alive-no\">error</span></td>"));
+        assert!(
+            html.contains("2 MB / 4 MB <span class=\"meta\">(50%)</span>"),
+            "{html}"
+        );
     }
 
     #[test]

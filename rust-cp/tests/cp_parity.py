@@ -476,6 +476,16 @@ def lab(engine):
             instance.close()
 
 
+def mark_fixed(extra, steps, defect, *, release=500, contains=(), lacks=(), release_lacks=(),
+               content_type="text/html; charset=utf-8"):
+    """Mark the last step of `steps` as one where the Rust CP fixes the
+    release defect `defect` (a rust-agent/DEVIATIONS.md id): see
+    Differential.run_fixed."""
+    extra.setdefault("fixed", {})[len(steps) - 1] = {
+        "defect": defect, "release": release, "contains": list(contains), "lacks": list(lacks),
+        "release_lacks": list(release_lacks), "content_type": content_type}
+
+
 class Differential(unittest.TestCase):
     maxDiff = None
 
@@ -497,6 +507,55 @@ class Differential(unittest.TestCase):
                               if index < len(transcripts["hemlock"]) else None}, sort_keys=True, default=show),
                   flush=True)
         assert_steps(self, transcripts["hemlock"], transcripts["rust"], name, **semantic)
+        return transcripts, extras
+
+    def run_fixed(self, scenario, **semantic):
+        """Like run_both for a scenario some of whose steps hit a fixed
+        release defect (rust-cp/PARITY.md "Fixed release defects"; the C47
+        pattern): `scenario` marks each such step with `mark_fixed`. At a
+        marked step the release must still show its defect (a 500
+        `{"error":"internal"}`, or a 200 missing `release_lacks`) and Rust
+        must answer 200 with the listed content; every other step must be
+        equal between the engines (assert_steps). Returns (transcripts,
+        extras) by engine."""
+        transcripts, extras = {}, {}
+        for engine in ENGINES:
+            with lab(engine) as instance:
+                extra = {}
+                transcripts[engine] = scenario(instance, extra)
+                extras[engine] = extra
+        name = self.id().rsplit(".", 1)[-1]
+        hemlock, rust = transcripts["hemlock"], transcripts["rust"]
+        for index, step in enumerate(rust):
+            print(json.dumps({"scenario": name, "step": index, "rust": step,
+                              "hemlock": hemlock[index] if index < len(hemlock) else None},
+                             sort_keys=True, default=show), flush=True)
+        self.assertEqual(len(hemlock), len(rust))
+        fixed = extras["rust"].get("fixed", {})
+        self.assertTrue(fixed)
+        self.assertEqual(fixed, extras["hemlock"].get("fixed"))
+        for index, mark in fixed.items():
+            release, ours = hemlock[index], rust[index]
+            label = f"{name} step {index} ({mark['defect']}, {ours['request']})"
+            # The release oracle keeps its defect.
+            if mark["release"] == 500:
+                self.assertEqual(release["status"], 500, label)
+                self.assertIn(release["body"], ({"error": "internal"}, '{"error":"internal"}'), label)
+            else:
+                self.assertEqual(release["status"], 200, label)
+            for text in mark["release_lacks"]:
+                self.assertNotIn(text, release["body"], label)
+            # Rust: the view is served, with the expected content.
+            self.assertEqual(ours["status"], 200, label)
+            if mark["content_type"] is not None:
+                self.assertEqual(ours["headers"].get("content-type"), mark["content_type"], label)
+            for text in mark["contains"]:
+                self.assertIn(text, ours["body"], label)
+            for text in mark["lacks"]:
+                self.assertNotIn(text, ours["body"], label)
+        # Everything else is the release's.
+        rest = [i for i in range(len(rust)) if i not in fixed]
+        assert_steps(self, [hemlock[i] for i in rest], [rust[i] for i in rest], name, **semantic)
         return transcripts, extras
 
     def run_concurrently(self, scenarios, **semantic):
@@ -4289,8 +4348,15 @@ def age_buckets(text):
     return re.sub(r" (500|501)$", " <age 500>", text, flags=re.M)
 
 
+CONTENT_TYPE_METRICS = "text/plain; version=0.0.4; charset=utf-8"
+
+
 class Metrics(Differential):
     def test_exposition_numbers_staleness_and_label_injection(self):
+        """Fixed release defect at two steps (C60, rust-cp/PARITY.md "Fixed
+        release defects"): a GPU entry without `free_mb`, or one whose
+        `free_mb` cannot be subtracted, makes the release's whole scrape
+        500; Rust skips that entry and emits every other series."""
         hardware = {"ram_free_mb": 1.0, "ram_total_mb": 1.5, "cpu_cores": "8", "cpu_temp_c": 1e20,
                     "gpus": [{"index": 0, "free_mb": 0.5, "total_mb": 250.5, "power_draw_w": 0.1, "temp_c": True},
                              {"index": "x", "free_mb": 10.0, "total_mb": 20, "power_draw_w": None},
@@ -4324,13 +4390,16 @@ class Metrics(Differential):
             steps.append({"status": status, "content-type": response_headers.get("content-type"),
                           "body": age_buckets(text)})
             steps += [l.call("GET", "/metrics?x=1"), l.call("POST", "/metrics")]
-            # A GPU entry the release cannot subtract fails the whole scrape.
-            l.execute("update nodes set hardware_json = ? where node_id = 'old'",
-                      ('{"gpus":[{"index":0,"free_mb":"5","total_mb":10}]}',))
-            steps.append(l.call("GET", "/metrics"))
-            l.execute("update nodes set hardware_json = '{\"gpus\":[{\"index\":0,\"total_mb\":10}]}' "
-                      "where node_id = 'old'")
-            steps.append(l.call("GET", "/metrics"))
+            # A GPU entry the release cannot subtract (or without free_mb)
+            # fails its whole scrape; Rust skips that entry (C60).
+            gone = '{node="old",gpu='
+            for hardware in ('{"gpus":[{"index":0,"free_mb":"5","total_mb":10}]}',
+                             '{"gpus":[{"index":0,"total_mb":10}]}'):
+                l.execute("update nodes set hardware_json = ? where node_id = 'old'", (hardware,))
+                steps.append(l.call("GET", "/metrics"))
+                mark_fixed(extra, steps, "C60", content_type=CONTENT_TYPE_METRICS, lacks=[gone], contains=[
+                    'witchgrid_node_up{node="old"} 0\n', 'witchgrid_gpu_used_mb{node="gpu",gpu="0"} 250.0\n',
+                    'witchgrid_gpu_free_mb{node="cpu",gpu="7"} 1\n'])
             l.execute("update nodes set hardware_json = 'not json' where node_id = 'old'")
             steps.append(l.call("GET", "/metrics"))
             l.execute("delete from nodes where node_id = 'old'")
@@ -4344,7 +4413,13 @@ class Metrics(Differential):
             steps.append(scrape(l)[0])
             return steps
 
-        _, extras = self.run_both(scenario)
+        transcripts, extras = self.run_fixed(scenario)
+        # Rust's fixed scrapes are the full scrape (equal to the release's)
+        # without the skipped entry's series: every other series is emitted.
+        full = [line for line in transcripts["hemlock"][6]["body"].splitlines() if '{node="old",gpu=' not in line]
+        for index in extras["rust"]["fixed"]:
+            body = transcripts["rust"][index]["body"]
+            self.assertEqual(age_buckets(unescape_labels(body)).splitlines(), full, index)
         hemlock, rust = extras["hemlock"]["raw"], extras["rust"]["raw"]
         # Safety deviation: the release writes ids into labels raw, so a
         # node id can inject series; Rust escapes them.
@@ -5375,7 +5450,9 @@ def dashboard_fleet(l, hostile=False):
          "exit_code": 1},
     ])
     cpu.set("/services", 200, [])
-    stale.set("/services", 200, [{"id": "never", "profile": "p", "alive": True, "port": 1}])
+    # Asked only where `old` is fresh (dashboard_browser.py's 900 s window).
+    stale.set("/services", 200, [{"id": "never", "profile": "p", "alive": True, "port": 1,
+                                  "model_path": "/m/relic.gguf"}])
     for fake in (gpu, cpu):
         fake.set("/capabilities", 200, {"llama-server": {
             "--ctx-size": {"short": "-c", "longs": ["--ctx-size"], "value": "N",
@@ -5501,7 +5578,21 @@ class UiFragments(Differential):
         self.run_both(scenario)
 
     def test_fragment_edge_values_and_release_errors(self):
-        def scenario(l, _):
+        """Edge values, and fixed release defects (rust-cp/PARITY.md "Fixed
+        release defects"; each marked step names its rust-agent/
+        DEVIATIONS.md row): where one malformed agent or profile value makes
+        the release answer 500 for a fleet-wide fragment, Rust renders it
+        with placeholders. `/ui/profiles` with intent-only profiles (C55);
+        `/ui/nodes` with a GPU without `name`, a disk without `role` or a
+        service without `port` (C56); `/ui/services` with a service without
+        `port`/`model_path` and non-list listings (C57); a null `profile`
+        no longer drops the node's services from its card (C58);
+        `/ui/transfers` with a transfer without `status` and sizes (C59).
+        Every other step must match the release."""
+        dash = '<span class="empty">—</span>'
+        edge_card = 'data-detail-key="node-edge"'
+
+        def scenario(l, extra):
             l.start()
             agent = l.fake("agent")
             steps = []
@@ -5517,35 +5608,73 @@ class UiFragments(Differential):
             agent.set("/services", 200, [{"id": "s", "profile": "never-defined", "alive": True, "port": 3},
                                          {"id": "s2", "profile": "chat-mahou", "alive": True}])
             agent.set("/models/transfers", 200, [{"id": "t"}, {}])
+            fixed = {
+                "/ui/nodes": ("C56", [edge_card, '<code class="proc-port">:3</code>',
+                                      '<code class="proc-port">—</code>', "<code>s2…</code>"]),
+                "/ui/services": ("C57", ["<td><strong>never-defined</strong></td>",
+                                         f"<td><strong>chat-mahou</strong></td><td>edge</td><td>"
+                                         f'<span class="meta">—</span></td><td>{dash}</td>']),
+                "/ui/transfers": ("C59", [f"<td><strong>edge</strong></td><td>?</td><td>{dash}</td><td>{dash}</td>"]),
+            }
             for path in FRAGMENTS:
                 steps.append(html_step(l, path))
-            # Listings the release drops whole (a null profile) or renders
-            # from (non-list bodies).
+                if path in fixed:
+                    defect, contains = fixed[path]
+                    mark_fixed(extra, steps, defect, contains=contains)
+            # Listings the release drops whole from the node cards (a null
+            # profile) or renders from (non-list bodies).
+            null_row = f"<td><strong>{dash}</strong></td><td>edge</td>"
             for listing in ([{"id": "n", "alive": True}], {"k": {"id": "o", "profile": "chat-mahou"}}, "x", 5):
                 agent.set("/services", 200, listing)
                 for path in ("/ui/nodes", "/ui/services", "/ui/stats"):
                     steps.append(html_step(l, path))
+                    if path == "/ui/nodes" and isinstance(listing, list):
+                        mark_fixed(extra, steps, "C58", release=200, release_lacks=["proc-item"],
+                                   contains=[edge_card, f'<strong class="proc-name">{dash}</strong>',
+                                             "<code>n…</code>"])
+                    elif path == "/ui/nodes" and isinstance(listing, dict):
+                        mark_fixed(extra, steps, "C56", contains=[
+                            edge_card, '<strong class="proc-name">chat-mahou</strong>',
+                            '<code class="proc-port">—</code>', "<code>o…</code>"])
+                    elif path == "/ui/services" and isinstance(listing, list):
+                        mark_fixed(extra, steps, "C57", contains=[null_row, '<td class="id">n…</td>'])
+                    elif path == "/ui/services":
+                        # Not a list: a warning line for the node, as for an
+                        # unreachable agent, with its last good listing.
+                        mark_fixed(extra, steps, "C57", contains=[
+                            '<p class="warn">No answer from edge;', null_row, '<td class="id">n…</td>'])
             # Profile shapes the profiles fragment reads.
-            for name, profile in (("no-ctx", {"binary": "llama-server", "intent": {}}),
-                                  ("sd", {"binary": "sd-server", "default_port": 7861}),
-                                  ("pinned", {"binary": "llama-server", "intent": {"context": 1024},
-                                              "pin": {"node_id": "edge", "gpus": [0, 1], "port": 18300}})):
+            for name, profile, cells in (
+                    ("no-ctx", {"binary": "llama-server", "intent": {}},
+                     f"<td>{dash}</td><td>{dash}</td><td>{dash}</td>"),
+                    ("sd", {"binary": "sd-server", "default_port": 7861},
+                     f"<td>{dash}</td><td>{dash}</td><td><code>7861</code></td>"),
+                    ("pinned", {"binary": "llama-server", "intent": {"context": 1024},
+                                "pin": {"node_id": "edge", "gpus": [0, 1], "port": 18300}},
+                     f"<td><code>1024</code></td><td>{dash}</td><td>{dash}</td>")):
                 steps.append(l.call("POST", "/api/profiles", {"name": name, "profile": profile}))
                 steps.append(html_step(l, "/ui/profiles"))
+                mark_fixed(extra, steps, "C55", contains=[
+                    f"<strong>{name}</strong> <span class=\"meta\">v1</span></td>{cells}",
+                    "<strong>chat-mahou</strong>", "<td><code>131072</code></td><td><code>q4_0</code></td>"])
             l.execute("insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, status, "
                       "started_at) values ('e', 'edge', 'p', 'x', 1, 1, 'queued', '2026-12-20 00:00:00')")
             steps.append(html_step(l, "/ui/bench"))
-            # Hardware the node cards cannot render (a GPU without a name,
-            # a disk without a role): the release answers 500.
-            for node, hardware in (("noname", {"gpus": [{"index": 0, "total_mb": 1, "free_mb": 1}]}),
-                                   ("norole", {"disks": [{"path": "/", "total_mb": 1, "free_mb": 1}]})):
+            # Hardware the release's node cards cannot render (a GPU without
+            # a name, a disk without a role): 500 for the whole fleet.
+            for node, hardware, shown in (
+                    ("noname", {"gpus": [{"index": 0, "total_mb": 1, "free_mb": 1}]},
+                     'GPU 0 <span class="meta"></span>'),
+                    ("norole", {"disks": [{"path": "/", "total_mb": 1, "free_mb": 1}]},
+                     '<span class="badge badge-scan">scan</span> <code class="meta">/</code>')):
                 steps.append(l.call("POST", "/register", register_body(node, None, hardware=hardware)))
                 steps.append(html_step(l, "/ui/nodes"))
+                mark_fixed(extra, steps, "C56", contains=[f'data-detail-key="node-{node}"', shown, edge_card])
                 steps.append(html_step(l, "/ui/stats"))
                 l.execute("delete from nodes where node_id = ?", (node,))
             steps.append(agent_logs(l, agent))
             return steps
-        self.run_both(scenario)
+        self.run_fixed(scenario)
 
     def test_hostile_agent_strings(self):
         """Agent-reported strings the release interpolates unsafely. The

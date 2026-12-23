@@ -2870,13 +2870,79 @@ async fn metrics_render_the_registry_with_release_numbers_and_escaped_labels() {
         ]
     );
     assert!(!r.body.lines().any(|l| l.starts_with("fake_metric")));
-    // A GPU entry the release cannot subtract makes the whole scrape 500.
+    // A GPU entry the release cannot subtract made its whole scrape 500;
+    // here only that entry is skipped (C60).
     exec(
         &cp,
         "update nodes set hardware_json = '{\"gpus\":[{\"index\":0,\"free_mb\":\"5\",\"total_mb\":10}]}' \
          where node_id = 'old'",
     );
-    assert_eq!(get(cp.port, "/metrics").await.status, 500);
+    let skipped = get(cp.port, "/metrics").await;
+    assert_eq!(skipped.status, 200, "{}", skipped.body);
+    let without: Vec<&str> = skipped
+        .body
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect();
+    assert_eq!(without, series);
+}
+
+#[tokio::test]
+async fn metrics_skip_malformed_gpu_entries_for_their_node_only() {
+    let cp = start_cp(AuthConfig::default()).await;
+    for node in ["good", "bad", "worse"] {
+        assert_eq!(
+            post(
+                cp.port,
+                "/register",
+                &json!({"node_id": node, "hostname": node})
+            )
+            .await
+            .status,
+            200
+        );
+    }
+    exec(
+        &cp,
+        r#"update nodes set registered_at = '2000-01-01 00:00:03',
+             hardware_json = '{"ram_free_mb":5,"gpus":[{"index":0,"free_mb":1,"total_mb":3,"temp_c":40}]}'
+             where node_id = 'good';
+           update nodes set registered_at = '2000-01-01 00:00:02',
+             hardware_json = '{"cpu_cores":4,"gpus":[{"index":0,"total_mb":3,"temp_c":41},
+               {"free_mb":1,"total_mb":2},{"index":2,"free_mb":1},{"index":3,"free_mb":1,"total_mb":9}]}'
+             where node_id = 'bad';
+           update nodes set registered_at = '2000-01-01 00:00:01',
+             hardware_json = '{"gpus":7}' where node_id = 'worse';"#,
+    );
+    let r = get(cp.port, "/metrics").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let series: Vec<&str> = r.body.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(
+        series,
+        [
+            "witchgrid_build_info{version=\"0.9.7\"} 1",
+            "witchgrid_up 1",
+            "witchgrid_nodes_total 3",
+            "witchgrid_node_up{node=\"good\"} 1",
+            "witchgrid_node_up{node=\"bad\"} 1",
+            "witchgrid_node_up{node=\"worse\"} 1",
+            "witchgrid_node_last_seen_seconds{node=\"good\"} 0",
+            "witchgrid_node_last_seen_seconds{node=\"bad\"} 0",
+            "witchgrid_node_last_seen_seconds{node=\"worse\"} 0",
+            "witchgrid_node_cpu_cores{node=\"bad\"} 4",
+            "witchgrid_node_ram_free_mb{node=\"good\"} 5",
+            "witchgrid_gpu_free_mb{node=\"good\",gpu=\"0\"} 1",
+            "witchgrid_gpu_free_mb{node=\"bad\",gpu=\"3\"} 1",
+            "witchgrid_gpu_total_mb{node=\"good\",gpu=\"0\"} 3",
+            "witchgrid_gpu_total_mb{node=\"bad\",gpu=\"3\"} 9",
+            "witchgrid_gpu_used_mb{node=\"good\",gpu=\"0\"} 2",
+            "witchgrid_gpu_used_mb{node=\"bad\",gpu=\"3\"} 8",
+            "witchgrid_gpu_temp_celsius{node=\"good\",gpu=\"0\"} 40",
+        ]
+    );
+    // Still 15 HELP/TYPE pairs, one per metric.
+    assert_eq!(r.body.matches("# TYPE ").count(), 15);
+    assert_eq!(r.body.matches("# HELP ").count(), 15);
 }
 
 /// An open `/events` connection: the response head and the decoded body
@@ -4212,7 +4278,8 @@ async fn ui_fragments_render_a_fleet_with_stale_and_unreachable_nodes() {
     assert_eq!(bench.status, 200);
     assert!(bench.body.contains("p&lt;x&gt;") && bench.body.contains("boom &lt;y&gt;"));
 
-    // A GPU without a name is a release 500, reproduced.
+    // A GPU without a name was a release 500 for the whole fleet; here it
+    // is drawn without a name and the other cards are unchanged (C56).
     let r = post(
         cp.port,
         "/register",
@@ -4222,9 +4289,211 @@ async fn ui_fragments_render_a_fleet_with_stale_and_unreachable_nodes() {
     .await;
     assert_eq!(r.status, 200);
     let r = get(cp.port, "/ui/nodes").await;
-    assert_eq!(
-        (r.status, r.body.as_str()),
-        (500, r#"{"error":"internal"}"#)
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("data-detail-key=\"node-noname\""));
+    assert!(r.body.contains("GPU 0 <span class=\"meta\"></span>"));
+    assert!(r.body.contains("RTX &lt;A&gt;"));
+    assert!(r.body.contains("'1);alert(2);//'"));
+}
+
+const DASH: &str = "<span class=\"empty\">—</span>";
+
+#[tokio::test]
+async fn ui_profiles_render_intent_only_profiles() {
+    // C55: v0.9.7 answers 500 as soon as one profile lacks the legacy
+    // top-level `context`.
+    let cp = start_cp(AuthConfig::default()).await;
+    for (name, profile) in [
+        ("no-ctx", json!({"binary": "llama-server", "intent": {}})),
+        ("sd", json!({"binary": "sd-server", "default_port": 7861})),
+        (
+            "pinned",
+            json!({"binary": "llama-server", "intent": {"context": 1024, "kv_cache_k": "q8_0"},
+                   "pin": {"node_id": "edge", "gpus": [0], "port": 18300}}),
+        ),
+    ] {
+        let r = post(
+            cp.port,
+            "/api/profiles",
+            &json!({"name": name, "profile": profile}),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{name}: {}", r.body);
+    }
+    let r = get(cp.port, "/ui/profiles").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.headers["content-type"], "text/html; charset=utf-8");
+    let row = |name: &str| {
+        let start = r.body.find(&format!("<strong>{name}</strong>")).unwrap();
+        let end = start + r.body[start..].find("</tr>").unwrap();
+        r.body[start..end].to_owned()
+    };
+    assert!(row("no-ctx").contains(&format!("<td>{DASH}</td><td>{DASH}</td><td>{DASH}</td>")));
+    assert!(row("sd").contains(&format!(
+        "<td>{DASH}</td><td>{DASH}</td><td><code>7861</code></td>"
+    )));
+    assert!(row("pinned").contains(&format!(
+        "<td><code>1024</code></td><td><code>q8_0</code></td><td>{DASH}</td>"
+    )));
+    // The seeded profiles keep their legacy cells.
+    assert!(
+        row("chat-mahou").contains(
+            "<td><code>131072</code></td><td><code>q4_0</code></td><td><code>18080</code></td>"
+        ),
+        "{}",
+        row("chat-mahou")
+    );
+}
+
+#[tokio::test]
+async fn ui_nodes_survive_malformed_hardware_and_listings() {
+    // C56 + C58: v0.9.7 answers 500 for the whole fleet on a GPU without
+    // `name`, a disk without `role` or a listed service without `port`,
+    // and drops a node's services when one entry has a null `profile`.
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": "good", "hostname": "good-host", "agent_url": agent.url(),
+                "hardware": {"gpus": [{"index": 0, "name": "RTX", "total_mb": 100, "free_mb": 50}],
+                             "disks": [{"path": "/m", "total_mb": 10, "free_mb": 9}]}}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": "odd", "hostname": "odd-host",
+                "hardware": {"gpus": [{"index": 0, "total_mb": 10, "free_mb": 5}],
+                             "disks": [{"path": "/d", "total_mb": 10, "free_mb": 1}]}}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    agent.set(
+        "/services",
+        200,
+        json!([{"id": "noport", "profile": "chat-mahou", "alive": true, "model_path": "/m/a.gguf"},
+               {"id": "nullprof", "profile": null, "alive": true, "port": 5},
+               {"id": "fine", "profile": "chat-mahou", "alive": true, "port": 6,
+                "model_path": "/m/b.gguf"}])
+        .to_string(),
+    );
+    let r = get(cp.port, "/ui/nodes").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let body = &r.body;
+    assert!(body.contains("GPU 0 <span class=\"meta\">RTX</span>"));
+    assert!(body.contains("GPU 0 <span class=\"meta\"></span>"));
+    assert!(body.contains(
+        "disk  <span class=\"badge badge-scan\">scan</span> <code class=\"meta\">/d</code>"
+    ));
+    assert!(
+        body.contains("<code class=\"proc-port\">—</code><code class=\"proc-model\">a.gguf</code>")
+    );
+    assert!(body.contains(&format!("<strong class=\"proc-name\">{DASH}</strong>")));
+    assert!(body.contains("<code class=\"proc-port\">:5</code>"));
+    assert!(
+        body.contains(
+            "<code class=\"proc-port\">:6</code><code class=\"proc-model\">b.gguf</code>"
+        )
+    );
+    assert_eq!(body.matches("class=\"proc-item\"").count(), 3, "{body}");
+    // A report that still cannot be drawn gets a minimal card; the rest
+    // of the fleet is drawn as before.
+    exec(
+        &cp,
+        r#"update nodes set hardware_json = '{"gpus":[{"index":0,"name":"X","total_mb":10}]}'
+             where node_id = 'odd'"#,
+    );
+    let r = get(cp.port, "/ui/nodes").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("data-detail-key=\"node-odd\""));
+    assert!(r.body.contains("unreadable report"));
+    assert!(r.body.contains("GPU 0 <span class=\"meta\">RTX</span>"));
+}
+
+#[tokio::test]
+async fn ui_services_survive_entries_without_port_or_model_and_non_list_listings() {
+    // C57: v0.9.7 answers 500 for an entry without `port` or `model_path`
+    // and, through the stale cache, for a listing that is not a list.
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    assert_eq!(register(&cp, "edge", &agent.url()).await.status, 200);
+    agent.set(
+        "/services",
+        200,
+        json!([{"id": "s", "profile": "never-defined", "alive": true, "port": 3},
+               {"id": "s2", "profile": "chat-mahou", "alive": true}])
+        .to_string(),
+    );
+    let r = get(cp.port, "/ui/services").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains(&format!(
+        "<td><code>3</code></td><td class=\"alive-yes\">● live</td><td>{DASH}</td><td class=\"id\">s…</td>"
+    )));
+    assert!(r.body.contains(&format!(
+        "<td><strong>chat-mahou</strong></td><td>edge</td><td><span class=\"meta\">—</span></td><td>{DASH}</td>"
+    )));
+    agent.set(
+        "/services",
+        200,
+        json!([{"id": "n", "alive": true}]).to_string(),
+    );
+    let r = get(cp.port, "/ui/services").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        r.body
+            .contains(&format!("<td><strong>{DASH}</strong></td><td>edge</td>"))
+    );
+    for listing in [
+        json!({"k": {"id": "o", "profile": "chat-mahou"}}),
+        json!("x"),
+        json!(5),
+    ] {
+        agent.set("/services", 200, listing.to_string());
+        let r = get(cp.port, "/ui/services").await;
+        assert_eq!(r.status, 200, "{listing}: {}", r.body);
+        // Shown like an unreachable agent, with its last good listing.
+        assert!(
+            r.body.starts_with(
+                "<p class=\"warn\">No answer from edge; their services aren't listed."
+            ),
+            "{listing}: {}",
+            r.body
+        );
+        assert!(
+            r.body
+                .contains(&format!("<td><strong>{DASH}</strong></td><td>edge</td>"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn ui_transfers_survive_entries_without_status_or_sizes() {
+    // C59: v0.9.7 answers 500 for a transfer without `status` and sizes.
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    assert_eq!(register(&cp, "edge", &agent.url()).await.status, 200);
+    agent.set(
+        "/models/transfers",
+        200,
+        json!([{"id": "t"}, {},
+               {"id": "ok", "alias": "m", "status": "downloading", "bytes_downloaded": 1048576,
+                "bytes_total": 2097152, "source_kind": "peer", "source_url": "http://x",
+                "started_at": "2026-12-20 10:00:00"}])
+        .to_string(),
+    );
+    let r = get(cp.port, "/ui/transfers").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body.matches("<tr><td>").count(), 3, "{}", r.body);
+    assert!(r.body.contains(&format!(
+        "<tr><td><code></code></td><td><strong>edge</strong></td><td>?</td><td>{DASH}</td><td>{DASH}</td>"
+    )));
+    assert!(
+        r.body
+            .contains("1 MB / 2 MB <span class=\"meta\">(50%)</span>"),
+        "{}",
+        r.body
     );
 }
 
