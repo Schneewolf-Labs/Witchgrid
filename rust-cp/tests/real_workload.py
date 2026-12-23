@@ -1343,7 +1343,11 @@ class MixedRun(RealRun):
         must(caps["status"] == 200, f"capabilities: {caps}")
         self.record("M1.capabilities", caps)
         ui = self.html("/ui/nodes")
-        self.record("M1.ui-drift-badges", len(fi.DRIFT_BADGE.findall(ui["html"])))
+        # One Rust agent: v0.9.7 badges it as drift, the Rust CP compares
+        # it with its own version and does not (C88, #70).
+        badges = len(fi.DRIFT_BADGE.findall(ui["html"]))
+        self.record("M1.ui-drift-badges-as-expected-per-cp-c88",
+                    badges == (1 if self.c.cp_engine == "hemlock" else 0))
         ui["html"] = fi.AGENT_LABEL.sub("agent <build></span>", fi.DRIFT_BADGE.sub("", ui["html"]))
         ui["html"] = SPARK_PATH.sub(r'\1<live>"', ui["html"])
         self.record("M1.ui-nodes", ui)
@@ -1499,7 +1503,7 @@ class MixedFleet(unittest.TestCase):
         # the Rust agent (drops it; rust-agent/DEVIATIONS.md C10).
         self.assertEqual((observed["secret-in-child-env-chat"], observed["secret-in-child-env-chatb"]),
                          (True, False))
-        self.assertEqual(values["M1.ui-drift-badges"], 1)
+        self.assertTrue(values["M1.ui-drift-badges-as-expected-per-cp-c88"])
         self.assertIn(observed["nvidia-smi"], ("ok", "skipped"))
         # The two children differ only by node, model file and port.
         self.assertEqual(values["M4.argv-chat"], values["M4.argv-chatb"])

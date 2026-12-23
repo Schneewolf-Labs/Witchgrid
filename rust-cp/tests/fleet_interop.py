@@ -656,11 +656,15 @@ class Run:
         self.record("1.state", c.call("GET", "/api/state"))
         self.record("1.metrics", self.metrics_nodes())
         ui = self.html("/ui/nodes")
-        # A Rust agent reports its own build (witchgrid-rust-agent/x.y.z), so
-        # both CPs badge it as version drift against 0.9.7.
+        # A Rust agent reports its own build (witchgrid-rust-agent/x.y.z).
+        # v0.9.7 badges it as version drift against 0.9.7; the Rust CP
+        # compares it with its own version (same crates, same version), so
+        # neither a Rust agent nor a v0.9.7 one is badged there (C88, #70).
+        # Asserted per CP engine; the recorded value is the same on both.
         drift = len(DRIFT_BADGE.findall(ui.text))
         rust_agents = sum(node.engine == "rust" for node in c.nodes.values())
-        self.record("1.ui-drift-badges-equal-rust-agents", drift == rust_agents)
+        expected = rust_agents if c.cp_engine == "hemlock" else 0
+        self.record("1.ui-drift-badges-as-expected-per-cp-c88", drift == expected)
         ui.text = AGENT_LABEL.sub("agent <build></span>", DRIFT_BADGE.sub("", ui.text))
         self.record("1.ui-nodes", ui)
 
@@ -1157,7 +1161,7 @@ class Matrix(unittest.TestCase):
     def test_0_baseline_all_v097(self):
         steps = dict(self.base())
         self.assertEqual(steps["1.node-order"], ["node-a", "node-b"])
-        self.assertTrue(steps["1.ui-drift-badges-equal-rust-agents"])
+        self.assertTrue(steps["1.ui-drift-badges-as-expected-per-cp-c88"])
 
     def test_cp_rust_agents_v097(self):
         self.check("cp-rust/agents-hemlock")

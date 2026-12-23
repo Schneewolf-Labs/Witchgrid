@@ -16,8 +16,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// render_nodes). Fleets are mixed during the swap: with `VERSION` here
 /// every v0.9.7 agent would get a false drift badge, and the
 /// `fleet_interop.py` contract (drift badges == Rust agents, on both CPs)
-/// would break. So the badge keeps the release's behavior.
+/// would break. So Hemlock agents keep the release's reference; Rust agents
+/// are compared with `VERSION` (C88, #70, [`RUST_AGENT_PREFIX`]).
 pub const DRIFT_REFERENCE_VERSION: &str = "0.9.7";
+
+/// The `agent_version` prefix a Rust agent reports before its crate
+/// version (`witchgrid-rust-agent/<version>`, C30). `/ui/nodes` compares
+/// such an agent with this CP's `VERSION`, not with
+/// [`DRIFT_REFERENCE_VERSION`] (C88, #70).
+pub const RUST_AGENT_PREFIX: &str = "witchgrid-rust-agent/";
 
 /// `--version` output: `witchgrid-rust-cp <VERSION>`, newline-terminated.
 pub fn version_line() -> String {

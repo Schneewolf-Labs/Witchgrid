@@ -33,7 +33,7 @@
 //! for a missing value and a minimal card for a node whose report still
 //! cannot be drawn. Present, well-formed values render as in the release.
 
-use crate::config::DRIFT_REFERENCE_VERSION;
+use crate::config::{DRIFT_REFERENCE_VERSION, RUST_AGENT_PREFIX, VERSION};
 use crate::hjson::{HValue, concat_float};
 use crate::hrt::{self, Item};
 use crate::http::Reply;
@@ -632,13 +632,14 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
         )
     } else {
         let line = format!("<span class=\"id\">agent {}</span>", esc(Some(av)));
-        let drift = if is(Some(av), DRIFT_REFERENCE_VERSION) {
+        let reference = drift_reference(av);
+        let drift = if is(Some(av), &reference) {
             String::new()
         } else {
             format!(
                 "<span class=\"badge badge-state-draining\" title=\"agent {} ≠ control plane {} — version drift\">drift: agent {}</span>",
                 esc(Some(av)),
-                esc_str(DRIFT_REFERENCE_VERSION),
+                esc_str(&reference),
                 esc(Some(av))
             )
         };
@@ -1725,6 +1726,22 @@ pub fn render_layout(view: &[(HValue, Vec<HValue>)]) -> R<String> {
     Ok(html)
 }
 
+/// The `agent_version` `/ui/nodes` expects from a node, so a node reporting
+/// anything else gets the drift badge (C88, #70). A Rust agent reports
+/// `witchgrid-rust-agent/<semver>`; it is the same product as this CP (the
+/// crates are versioned together), so it is expected at this CP's
+/// `VERSION`. Any other value is a v0.9.7-line agent and is expected at the
+/// release string, as before. v0.9.7 compares every agent with its own
+/// version, so it badges each Rust agent.
+pub fn drift_reference(agent_version: &HValue) -> String {
+    match agent_version {
+        HValue::Str(v) if v.starts_with(RUST_AGENT_PREFIX) => {
+            format!("{RUST_AGENT_PREFIX}{VERSION}")
+        }
+        _ => DRIFT_REFERENCE_VERSION.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2040,6 +2057,36 @@ mod tests {
             auto_restart: None,
             agent_version: HValue::Str(DRIFT_REFERENCE_VERSION.into()),
         }
+    }
+
+    #[test]
+    fn rust_agents_at_this_version_draw_no_drift_badge_c88() {
+        let samples = Samples::default();
+        let badge = |version: HValue| {
+            let mut node = dash_node("n", r#"{"gpus":[]}"#);
+            node.agent_version = version;
+            let html = render_nodes(&[view(&node, &samples, None)], 90).unwrap();
+            html.contains("version drift\">drift: agent ")
+        };
+        let rust = |v: &str| HValue::Str(format!("{RUST_AGENT_PREFIX}{v}"));
+        // A Rust agent at this CP's version and a v0.9.7 agent: no badge.
+        assert!(!badge(rust(VERSION)));
+        assert!(!badge(HValue::Str(DRIFT_REFERENCE_VERSION.into())));
+        // A Rust agent at another version, a Hemlock agent at another
+        // release, and a Rust agent compared as if Hemlock: badged.
+        assert!(badge(rust("999.0.0")));
+        assert!(badge(HValue::Str("0.9.2".into())));
+        assert!(badge(HValue::Str(VERSION.into())) == (VERSION != DRIFT_REFERENCE_VERSION));
+        assert_eq!(
+            drift_reference(&rust("9.9.9")),
+            format!("{RUST_AGENT_PREFIX}{VERSION}")
+        );
+        let mut node = dash_node("n", r#"{"gpus":[]}"#);
+        node.agent_version = rust("999.0.0");
+        let html = render_nodes(&[view(&node, &samples, None)], 90).unwrap();
+        assert!(html.contains(&format!(
+            "title=\"agent {RUST_AGENT_PREFIX}999.0.0 ≠ control plane {RUST_AGENT_PREFIX}{VERSION} — version drift\""
+        )), "{html}");
     }
 
     #[test]
