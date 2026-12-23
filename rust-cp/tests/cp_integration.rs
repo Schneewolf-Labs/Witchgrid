@@ -1263,6 +1263,7 @@ async fn llama_proxy_forwards_buffered_requests_to_the_running_service() {
     let agent = agent_with_listing(
         &cp,
         json!([{"profile": "chat", "alive": false, "port": 1},
+               {"profile": "gone", "alive": false, "port": 1},
                {"profile": "chat", "alive": true, "port": work.port}]),
     )
     .await;
@@ -1317,6 +1318,13 @@ async fn llama_proxy_forwards_buffered_requests_to_the_running_service() {
             json!({"error": "unknown profile: ghost", "profile": "ghost"})
         )
     );
+    // A name an agent lists (not alive) is not unknown, stored or not: the
+    // release's 503.
+    let r = call(cp.port, "POST", "/v1/llama/gone/x", &[], "{}").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (503, json!({"error": "no agent advertises profile: gone"}))
+    );
     for path in ["/v1/llama/", "/v1/llama//x"] {
         let r = call(cp.port, "DELETE", path, &[], "").await;
         assert_eq!(
@@ -1342,7 +1350,7 @@ async fn llama_proxy_forwards_buffered_requests_to_the_running_service() {
             .ends_with("Content-Length: 11\r\n\r\n{\"a\":\"b\0c\"}")
     );
     // One listing per request that named a profile.
-    assert_eq!(agent.seen("/services").len(), 5);
+    assert_eq!(agent.seen("/services").len(), 6);
 }
 
 /// C77 (#38): a body the upstream cuts short is not passed on as complete.
@@ -1556,10 +1564,10 @@ async fn llama_proxy_streams_sse_chunks_as_they_arrive() {
         stream_call(cp.port, "/v1/llama/chat/completion", r#"{"stream":true}"#).await;
     let head = head.to_lowercase();
     assert!(head.starts_with("http/1.1 200"));
-    // The upstream's own headers (C77, #37): its type, and no
-    // Cache-Control it did not send.
+    // The upstream's own headers (C77, #37), and the release's no-cache
+    // for a stream when the upstream sets no Cache-Control.
     assert!(head.contains("content-type: text/event-stream"));
-    assert!(!head.contains("cache-control"));
+    assert!(head.contains("cache-control: no-cache"));
     assert!(head.contains("connection: close"));
     assert!(!head.contains("content-length"));
     let texts: Vec<&str> = pieces.iter().map(|(_, t)| t.as_str()).collect();

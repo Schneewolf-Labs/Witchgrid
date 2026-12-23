@@ -565,6 +565,17 @@ def mark_fixed(extra, steps, defect, *, release=500, contains=(), lacks=(), rele
         "content_type": content_type}
 
 
+def mark_split(extra, steps, defect, *, release, rust):
+    """Mark the last step of `steps` as one where the Rust CP fixes the
+    release defect `defect` (a rust-agent/DEVIATIONS.md id, e.g. "C77 #37")
+    and the two engines' answers are each pinned exactly: see
+    Differential.run_split. `release` and `rust` are each engine's expected
+    step: for an answer (a Step) a dict with its "status", "headers" (the
+    whole compared header dict) and "body" (normalized); for any other step
+    {"value": <the whole step>}."""
+    extra.setdefault("split", {})[len(steps) - 1] = {"defect": defect, "release": release, "rust": rust}
+
+
 class Differential(unittest.TestCase):
     maxDiff = None
 
@@ -638,6 +649,43 @@ class Differential(unittest.TestCase):
                 self.assertNotIn(text, ours["body"], label)
         # Everything else is the release's.
         rest = [i for i in range(len(rust)) if i not in fixed]
+        assert_steps(self, [hemlock[i] for i in rest], [rust[i] for i in rest], name, **semantic)
+        return transcripts, extras
+
+    def run_split(self, scenario, **semantic):
+        """Like run_both for a scenario some of whose steps hit a release
+        defect the Rust CP fixes with an answer of its own (C77): `scenario`
+        marks each such step with `mark_split`. At a marked step each
+        engine's step must be exactly what the mark expects of it (the
+        release keeps its defect, Rust shows the fix; a Step's framing is
+        checked too); every other step must be equal between the engines
+        (assert_steps). Returns (transcripts, extras) by engine."""
+        transcripts, extras = {}, {}
+        for engine in ENGINES:
+            with lab(engine) as instance:
+                extra = {}
+                transcripts[engine] = scenario(instance, extra)
+                extras[engine] = extra
+        name = self.id().rsplit(".", 1)[-1]
+        hemlock, rust = transcripts["hemlock"], transcripts["rust"]
+        for index, step in enumerate(rust):
+            print(json.dumps({"scenario": name, "step": index, "rust": step,
+                              "hemlock": hemlock[index] if index < len(hemlock) else None},
+                             sort_keys=True, default=show), flush=True)
+        self.assertEqual(len(hemlock), len(rust))
+        split = extras["rust"].get("split", {})
+        self.assertTrue(split)
+        self.assertEqual(split, extras["hemlock"].get("split"))
+        for index, mark in split.items():
+            for engine, side in (("hemlock", "release"), ("rust", "rust")):
+                got, want = transcripts[engine][index], mark[side]
+                label = f"{name} step {index} ({mark['defect']}, {engine})"
+                if isinstance(got, Step):
+                    sem.check_framing(got.wire)
+                    self.assertEqual({k: got[k] for k in ("status", "headers", "body")}, want, label)
+                else:
+                    self.assertEqual({"value": got}, want, label)
+        rest = [i for i in range(len(rust)) if i not in split]
         assert_steps(self, [hemlock[i] for i in rest], [rust[i] for i in rest], name, **semantic)
         return transcripts, extras
 
@@ -1751,6 +1799,10 @@ class RawWorkload:
         self.port = self.sock.getsockname()[1]
         self.lock = threading.Lock()
         self.requests = []
+        # Per request, the client fields the Rust CP forwarded (C77, #43;
+        # filled by upstream_log), and how many requests it has logged.
+        self.forwarded = []
+        self.logged = 0
         self.probes = 0
         self.ready_at = None
         self.act = json_act(200, b'{"answer":42}')
@@ -1908,12 +1960,15 @@ def raw_exchange_full(port, method, path, body=b"", headers=b"", *, timeout=120)
         return next(t for t, total in arrivals if total >= end)
     pieces = []
     if "chunked" in response_headers.get("transfer-encoding", ""):
-        framing = "chunked"
+        # "chunked, cut": the connection ended without the terminating
+        # chunk (C77, #38: how the Rust CP aborts a stream cut upstream).
+        framing = "chunked, cut"
         while rest:
             size_line, _, after = rest.partition(b"\r\n")
             size = int(size_line, 16)
             offset += len(size_line) + 2
             if size == 0:
+                framing = "chunked"
                 break
             pieces.append((when(offset + size), after[:size]))
             offset += size + 2
@@ -1968,8 +2023,79 @@ def sse_events(pieces):
     return events
 
 
-def upstream_log(l, w):
-    return {"upstream": [l.normalize(r) for r in w.seen()]}
+RELEASE_STREAM_HEAD = ["User-Agent: hemlock/1.0", "Accept: text/event-stream, application/json, */*"]
+# Client fields the Rust CP must never send upstream (C77, #43).
+NEVER_FORWARDED = ("host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer",
+                   "upgrade", "content-length", "expect", "authorization", "origin")
+
+
+def release_stream_flag(body):
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload.get("stream") is True
+
+
+def check_upstream_head(test_engine, raw):
+    """Check one request as a workload received it against its engine's
+    head shape and return (request line, body bytes, forwarded client
+    fields). v0.9.7 sends its fixed libwebsockets head whatever the client
+    sent (the defect C77 #43 fixes); Rust sends Host with the port, the
+    client's end-to-end fields as hyper lowercased them, then its own
+    capitalized Content-Type (only for a typeless body), Connection and
+    Content-Length."""
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    request_line, fields = lines[0], lines[1:]
+    what = f"{test_engine} upstream request {raw[:200]!r}"
+    if test_engine == "hemlock":
+        host = fields[2].removeprefix("Host: ") if len(fields) > 2 else ""
+        expected = (["Pragma: no-cache", "Cache-Control: no-cache", f"Host: {host}", f"Origin: http://{host}",
+                     "connection: close"] + (RELEASE_STREAM_HEAD if release_stream_flag(body) else [])
+                    + ["Content-Type: application/json"] + ([f"Content-Length: {len(body)}"] if body else []))
+        if ":" in host or fields != expected:
+            raise AssertionError(f"{what}: not the release head {expected}")
+        return request_line, body, None
+    if not fields or not re.fullmatch(r"Host: [^:]+:\d+", fields[0]):
+        raise AssertionError(f"{what}: Host must name the workload with its port")
+    tail = fields[1:]
+    length = None
+    if tail and tail[-1].startswith("Content-Length: "):
+        length = int(tail.pop().removeprefix("Content-Length: "))
+    if not tail or tail.pop() != "Connection: close":
+        raise AssertionError(f"{what}: Connection: close missing")
+    default_type = bool(tail) and tail[-1] == "Content-Type: application/json"
+    if default_type:
+        tail.pop()
+    forwarded = [tuple(f.split(": ", 1)) for f in tail]
+    names = [n for n, _ in forwarded]
+    if (length is None and body) or (length is not None and length != len(body)):
+        raise AssertionError(f"{what}: Content-Length {length} for {len(body)} body bytes")
+    if default_type != (bool(body) and "content-type" not in names):
+        raise AssertionError(f"{what}: the default Content-Type only for a typeless body")
+    for name, value in forwarded:
+        if name != name.lower() or name in NEVER_FORWARDED or name.startswith("proxy-") or SECRET in value:
+            raise AssertionError(f"{what}: {name!r} must not be forwarded")
+    return request_line, body, forwarded
+
+
+def upstream_log(l, w, *, proxied=True):
+    """The requests `w` received since the last upstream_log, each checked
+    against its engine's head (check_upstream_head) and compared as its
+    request line and body: the heads differ by design (C77 #43), what goes
+    upstream must not. Rust's forwarded client fields go to w.forwarded.
+    `proxied=False` for requests the CP makes itself (the bench), which
+    both engines send with the release head."""
+    with w.lock:
+        new, w.logged = w.requests[w.logged:], len(w.requests)
+    out = []
+    for raw in new:
+        line, body, forwarded = check_upstream_head(l.engine if proxied else "hemlock", raw)
+        if forwarded is not None:
+            w.forwarded.append(forwarded)
+        out.append(l.normalize(line + "\r\n\r\n" + body.decode("utf-8", "backslashreplace")))
+    return {"upstream": out}
 
 
 def llama_fleet(l, *, env=None, headers=None):
@@ -2019,7 +2145,25 @@ class LlamaProxy(Differential):
     auto-spawn, readiness and auth against the v0.9.7 binary."""
 
     def test_existing_service_buffered_forwarding(self):
-        def scenario(l, _):
+        """Routing and buffered forwarding against v0.9.7. Fixed release
+        defects C77 (rust-agent/DEVIATIONS.md; rust-cp/PARITY.md "Fixing
+        reproduced v0.9.7 defects"), each marked step pinned per engine:
+        the release keeps its defect, Rust shows the fix.
+        - #37: the release relabels every answer application/json (none
+          for a 204) and drops the upstream's headers; Rust relays them.
+        - #38: the release passes a body cut short as complete; Rust 502s.
+        - #39: the release cuts request and response bodies at the first
+          NUL; Rust forwards them whole.
+        - #40: the release takes "chat?x=1" as the profile name and answers
+          every unknown name 503; Rust routes chat with "/?x=1" and answers
+          an unknown name 404.
+        - #43: the release sends its own fixed head upstream; Rust forwards
+          the client's end-to-end fields (checked in upstream_log, and the
+          forwarded ones per request below)."""
+        plain = {"content-type": "text/plain", "x-upstream": "1"}
+        json_type = {"content-type": "application/json"}
+
+        def scenario(l, extra):
             l.start()
             agent = l.fake("agent")
             # Nothing is a health path here, so "/" is forwarded like any suffix.
@@ -2029,35 +2173,83 @@ class LlamaProxy(Differential):
             steps = [l.call("POST", "/register", register_body("box", agent.url))]
             l.execute("insert into profile_aliases values ('lily', 'chat', 'x', 'x')")
             work.act = json_act(201, b"plain-text", b"text/plain", b"X-Upstream: 1\r\n")
+
+            def relabelled(issue):
+                mark_split(extra, steps, f"C77 {issue}",
+                           release={"status": 201, "headers": json_type, "body": "plain-text"},
+                           rust={"status": 201, "headers": plain, "body": "plain-text"})
             steps.append(llama_step(l, "POST", "/v1/llama/lily/v1/chat/completions?a=1&b=2", b'{"x":1}',
                                     b"Authorization: Bearer zz\r\nX-Custom: y\r\nAccept: text/foo\r\n"))
+            relabelled("#37")
             steps.append(llama_step(l, "GET", "/v1/llama/chat"))
+            relabelled("#37")
             steps.append(llama_step(l, "DELETE", "/v1/llama/chat/", b"not json"))
+            relabelled("#37")
             steps.append(llama_step(l, "PATCH", "/v1/llama/chat/x", b'{"a":1}'))
-            for path in ("/v1/llama/", "/v1/llama//x", "/v1/llama/chat?x=1", "/v1/llama/ghost/x"):
+            relabelled("#37")
+            steps.append(upstream_log(l, work))
+            # Authorization is the CP's field (never forwarded, C77 #43);
+            # the client's other fields go on in order.
+            extra["forwarded"] = work.forwarded
+            for path in ("/v1/llama/", "/v1/llama//x"):
                 steps.append(llama_step(l, "POST", path, b"{}"))
-            for name, act in (
-                ("204", json_act(204, b"")),
+            steps.append(llama_step(l, "POST", "/v1/llama/chat?x=1", b"{}"))
+            mark_split(extra, steps, "C77 #40",
+                       release={"status": 503, "headers": json_type,
+                                "body": {"error": "no agent advertises profile: chat?x=1"}},
+                       rust={"status": 201, "headers": plain, "body": "plain-text"})
+            steps.append(upstream_log(l, work))
+            mark_split(extra, steps, "C77 #40", release={"value": {"upstream": []}},
+                       rust={"value": {"upstream": ["POST /?x=1 HTTP/1.1\r\n\r\n{}"]}})
+            steps.append(llama_step(l, "POST", "/v1/llama/ghost/x", b"{}"))
+            mark_split(extra, steps, "C77 #40",
+                       release={"status": 503, "headers": json_type,
+                                "body": {"error": "no agent advertises profile: ghost"}},
+                       rust={"status": 404, "headers": json_type,
+                             "body": {"error": "unknown profile: ghost", "profile": "ghost"}})
+            cut = "sent an incomplete response: the connection closed before the body was complete"
+            for name, act, release, rust in (
+                ("204", json_act(204, b""), {"status": 204, "headers": {}, "body": None},
+                 {"status": 204, "headers": json_type, "body": None}),
                 ("chunked", raw_act(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                                    b"Transfer-Encoding: chunked\r\n\r\n3\r\n{\"a\r\n4\r\n\":1}\r\n0\r\n\r\n")),
-                ("close-delimited", raw_act(b"HTTP/1.1 500 Boom\r\nContent-Type: text/html\r\n\r\n<b>x</b>")),
-                ("truncated", raw_act(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")),
-                ("nul", json_act(200, b"abc\x00def")),
-                ("utf8", json_act(200, "é✓".encode())),
-                ("not-utf8", json_act(200, b"\xff\xfe")),
+                                    b"Transfer-Encoding: chunked\r\n\r\n3\r\n{\"a\r\n4\r\n\":1}\r\n0\r\n\r\n"),
+                 None, None),
+                ("close-delimited", raw_act(b"HTTP/1.1 500 Boom\r\nContent-Type: text/html\r\n\r\n<b>x</b>"),
+                 {"status": 500, "headers": json_type, "body": "<b>x</b>"},
+                 {"status": 500, "headers": {"content-type": "text/html"}, "body": "<b>x</b>"}),
+                ("truncated", raw_act(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"),
+                 {"status": 200, "headers": json_type, "body": "partial"},
+                 {"status": 502, "headers": json_type,
+                  "body": {"error": f"llama-server at http://127.0.0.1:<port:work>/x {cut}"}}),
+                ("nul", json_act(200, b"abc\x00def"),
+                 {"status": 200, "headers": json_type, "body": "abc"},
+                 {"status": 200, "headers": json_type, "body": "abc\x00def"}),
+                ("utf8", json_act(200, "é✓".encode()), None, None),
+                ("not-utf8", json_act(200, b"\xff\xfe"), None, None),
             ):
                 work.act = act
                 step = llama_step(l, "POST", "/v1/llama/chat/x", b'{"stream":false,"t":"\xc3\xa9"}')
                 step["case"] = name
                 steps.append(step)
-            # Request bodies end at the first NUL; other bytes pass as sent.
+                if release is not None:
+                    issue = {"204": "#37", "close-delimited": "#37", "truncated": "#38", "nul": "#39"}[name]
+                    mark_split(extra, steps, f"C77 {issue}", release=release, rust=rust)
+            steps.append(upstream_log(l, work))
+            # Request bodies: the release ends them at the first NUL, Rust
+            # forwards them whole (C77 #39); other bytes pass as sent.
             work.act = json_act(200, b"{}")
             steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b'{"a":"b\x00c"}'))
+            steps.append(upstream_log(l, work))
+            mark_split(extra, steps, "C77 #39", release={"value": {"upstream": ['POST /x HTTP/1.1\r\n\r\n{"a":"b']}},
+                       rust={"value": {"upstream": ['POST /x HTTP/1.1\r\n\r\n{"a":"b\x00c"}']}})
             steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b'{"a":"\xff\xfe"}'))
             steps.append(upstream_log(l, work))
             steps.append(agent_logs(l, agent))
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_split(scenario)
+        self.assertEqual(extras["hemlock"]["forwarded"], [])
+        self.assertEqual(extras["rust"]["forwarded"][:4],
+                         [[("x-custom", "y"), ("accept", "text/foo")], [], [], []])
 
     def test_unreachable_workloads_and_listing_shapes(self):
         def scenario(l, _):
@@ -2084,7 +2276,16 @@ class LlamaProxy(Differential):
         self.run_both(scenario)
 
     def test_sse_streaming_order_framing_and_disconnect(self):
+        """Streaming against v0.9.7. Fixed release defects C77 (rust-agent/
+        DEVIATIONS.md), pinned per engine at the marked steps: #37, the
+        release labels any answer to a stream request text/event-stream (a
+        JSON 400, a 204) where Rust relays the upstream's type and headers;
+        #38, a chunked upstream that dies mid-stream ends the release's
+        answer as if complete, where Rust cuts the connection without the
+        terminating chunk. A close-delimited upstream that dies cannot be
+        told from one that finished, on either engine."""
         events = [b'data: {"i":%d}\n\n' % i for i in range(4)]
+        sse_headers = [("cache-control", "no-cache"), ("content-type", "text/event-stream")]
 
         def scenario(l, extra):
             l.start()
@@ -2104,7 +2305,7 @@ class LlamaProxy(Differential):
                 ("no-response", raw_act(b"")),
             ):
                 work.act = act
-                status, _, pairs, _, pieces = raw_exchange_full(
+                status, _, pairs, framing, pieces = raw_exchange_full(
                     l.port, "POST", "/v1/llama/chat/completion", b'{"stream":true}')
                 response_headers = {k.lower(): v for k, v in pairs}
                 received = sse_events(pieces)
@@ -2115,13 +2316,28 @@ class LlamaProxy(Differential):
                     flushed = received[-1][0] - received[0][0] >= 1.0 and received[0][0] < 0.3
                 body = b"".join(p for _, p in pieces)
                 check_length(pairs, body, f"{l.engine} {name}")
-                if sem.is_json_type(response_headers.get("content-type")):
+                if body and sem.is_json_type(response_headers.get("content-type")):
                     events_out = l.normalize(json.loads(body))
                 else:
                     # The SSE frames as a client splits them, exact text.
                     events_out = [e for _, e in received]
-                steps.append({"case": name, "status": status, "headers": app_headers(pairs, l.normalize),
-                              "events": events_out, "flushed": flushed})
+                # Whether the answer ended as its framing says (a release
+                # stream is close-delimited, so always).
+                step = {"case": name, "status": status, "headers": app_headers(pairs, l.normalize),
+                        "events": events_out, "flushed": flushed, "complete": framing != "chunked, cut"}
+                steps.append(step)
+                if name == "json-400":
+                    mark_split(extra, steps, "C77 #37", release={"value": dict(
+                        step, headers=sse_headers, events=['{"error":"bad"}'])}, rust={"value": dict(
+                            step, headers=[("cache-control", "no-cache"), ("content-type", "application/json"),
+                                           ("x-upstream", "1")], events={"error": "bad"})})
+                elif name == "204":
+                    mark_split(extra, steps, "C77 #37", release={"value": dict(step, headers=sse_headers)},
+                               rust={"value": dict(step, headers=[("cache-control", "no-cache"),
+                                                                  ("content-type", "application/json")])})
+                elif name == "chunked-dies":
+                    mark_split(extra, steps, "C77 #38", release={"value": dict(step, complete=True)},
+                               rust={"value": dict(step, complete=False)})
             steps.append(upstream_log(l, work))
             # Client disconnect mid-stream: what happens to the upstream.
             record = []
@@ -2135,7 +2351,14 @@ class LlamaProxy(Differential):
             deadline(lambda: record, limit=15)
             extra["disconnect"] = record[0]
             return steps
-        _, extras = self.run_both(scenario)
+        transcripts, extras = self.run_split(scenario)
+        # At the marked steps everything but what C77 fixes is the same.
+        for case in ("json-400", "204", "chunked-dies"):
+            release, rust = (next(s for s in transcripts[e] if s.get("case") == case) for e in ENGINES)
+            self.assertEqual({k: v for k, v in release.items() if k not in ("headers", "events", "complete")},
+                             {k: v for k, v in rust.items() if k not in ("headers", "events", "complete")}, case)
+        chunked_dies = next(s for s in transcripts["rust"] if s.get("case") == "chunked-dies")
+        self.assertEqual(chunked_dies["events"], [e.decode().removesuffix("\n\n") for e in events[:2]])
         # Observed difference 15 (framing: the release delimits the stream by
         # closing the connection, hyper uses chunked transfer coding) is not
         # compared: clients see the same frames in the same order, which the
@@ -2336,10 +2559,15 @@ class LlamaProxy(Differential):
         `_auth_token` included: it still admits the request on both engines.
         Fixed release defect C73 (#42; rust-cp/PARITY.md "Fixed release
         defects"): v0.9.7 forwards that token to the workload inside the
-        body, and Rust cuts the member out first. The workload's request log
-        is asserted per engine: the release's must still carry the token,
-        Rust's must not, and with the member removed from the release's
-        requests (body and Content-Length) the two logs are equal."""
+        body, and Rust cuts the member out first. Fixed release defect C77
+        #43: Rust forwards the client's own fields but never Authorization
+        (the CP's credential field) or the secret; and #37: a stream
+        request answered with JSON keeps its JSON type on Rust (the marked
+        steps). The workload's request log is asserted per engine: the
+        release's must still carry the token, Rust's must not carry it, the
+        secret or an Authorization field at all, and with the member removed
+        from the release's requests the two logs (request lines and bodies)
+        are equal."""
         def scenario(l, extra):
             steps = []
             bearer = {"Authorization": f"Bearer {SECRET}"}
@@ -2359,12 +2587,21 @@ class LlamaProxy(Differential):
                 steps.append(llama_step(l, "POST", "/v1/llama/chat/x",
                                         json.dumps({"_auth_token": SECRET}).encode()))
                 steps.append(llama_step(l, "POST", "/v1/llama/chat/x", b'{"stream":true}'))
+                if steps[-1]["status"] == 200:
+                    body = {"answer": 42}
+                    mark_split(extra, steps, "C77 #37",
+                               release={"status": 200, "body": body, "headers": {
+                                   "cache-control": "no-cache", "content-type": "text/event-stream"}},
+                               rust={"status": 200, "body": body, "headers": {
+                                   "cache-control": "no-cache", "content-type": "application/json"}})
+            with work.lock:
+                extra["raw"] = [r.decode("utf-8", "backslashreplace") for r in work.requests]
             extra["upstream"] = upstream_log(l, work)["upstream"]
             steps.append(agent_logs(l, agent))
             return steps
-        _, extras = self.run_both(scenario)
+        _, extras = self.run_split(scenario)
         token_body = json.dumps({"_auth_token": SECRET})
-        release, rust = extras["hemlock"]["upstream"], extras["rust"]["upstream"]
+        release, rust = extras["hemlock"]["raw"], extras["rust"]["raw"]
         forwarded = [r for r in release if r.endswith("\r\n\r\n" + token_body)]
         # The release oracle keeps its defect: the credential reaches the
         # workload in each of the three envs (it is what admits the request
@@ -2374,11 +2611,12 @@ class LlamaProxy(Differential):
         for request in rust:
             self.assertNotIn(SECRET, request)
             self.assertNotIn("_auth_token", request)
-        # Everything else is the release's request, byte for byte: the
-        # token-only body arrives as `{}` with its length recomputed.
-        stripped = [r.replace(f"Content-Length: {len(token_body)}\r\n", "Content-Length: 2\r\n")
-                    .removesuffix(token_body) + "{}" if r in forwarded else r for r in release]
-        self.assertEqual(rust, stripped)
+            self.assertNotIn("authorization", request.lower())
+        # Everything else is the release's request: the token-only body
+        # arrives as `{}`.
+        stripped = [r.removesuffix(token_body) + "{}" if r.endswith("\r\n\r\n" + token_body) else r
+                    for r in extras["hemlock"]["upstream"]]
+        self.assertEqual(extras["rust"]["upstream"], stripped)
 
 
 class HangingAgent:
@@ -4612,29 +4850,34 @@ DIFF_14_HEMLOCK = {
     'upstream 999 stream': {"status": 999, "headers": SSE, "body": '{"s":1}'},
 }
 
+# The Rust side also relays the upstream's own Content-Type (fixed release
+# defect C77 #37: the release labels every relayed answer application/json,
+# text/event-stream for a stream request) and marks a relayed stream
+# no-cache when the upstream sets no Cache-Control, as the release does.
+CC_JSON = [("cache-control", "no-cache"), ("content-type", "application/json")]
 DIFF_14_RUST = {
     'DELETE alias': {"status": 204, "headers": [], "body": ''},
     'DELETE profile': {"status": 204, "headers": [], "body": ''},
     'HEAD /healthz': {"status": 404, "headers": JSON, "body": ''},
-    'HEAD /v1/llama': {"status": 200, "headers": [], "body": ''},
-    'upstream 0': {"status": 500, "headers": [], "body": ''},
-    'upstream 0 stream': {"status": 500, "headers": SSE, "body": ''},
+    'HEAD /v1/llama': {"status": 200, "headers": JSON, "body": ''},
+    'upstream 0': {"status": 500, "headers": JSON, "body": ''},
+    'upstream 0 stream': {"status": 500, "headers": CC_JSON, "body": ''},
     'upstream 100': {"status": 500, "headers": [], "body": ''},
     'upstream 100 stream': {"status": 500, "headers": [], "body": ''},
     'upstream 1000': {"status": 500, "headers": JSON, "body": '{"s":1}'},
-    'upstream 1000 stream': {"status": 500, "headers": SSE, "body": '{"s":1}'},
-    'upstream 101': {"status": 101, "headers": [], "body": ''},
-    'upstream 101 stream': {"status": 101, "headers": SSE, "body": ''},
-    'upstream 204': {"status": 204, "headers": [], "body": ''},
-    'upstream 204 stream': {"status": 204, "headers": SSE, "body": ''},
-    'upstream 304': {"status": 304, "headers": [], "body": ''},
-    'upstream 304 stream': {"status": 304, "headers": SSE, "body": ''},
+    'upstream 1000 stream': {"status": 500, "headers": CC_JSON, "body": '{"s":1}'},
+    'upstream 101': {"status": 101, "headers": JSON, "body": ''},
+    'upstream 101 stream': {"status": 101, "headers": CC_JSON, "body": ''},
+    'upstream 204': {"status": 204, "headers": JSON, "body": ''},
+    'upstream 204 stream': {"status": 204, "headers": CC_JSON, "body": ''},
+    'upstream 304': {"status": 304, "headers": JSON, "body": ''},
+    'upstream 304 stream': {"status": 304, "headers": CC_JSON, "body": ''},
     'upstream 600': {"status": 600, "headers": JSON, "body": '{"s":1}'},
-    'upstream 600 stream': {"status": 600, "headers": SSE, "body": '{"s":1}'},
-    'upstream 99': {"status": 500, "headers": [], "body": ''},
-    'upstream 99 stream': {"status": 500, "headers": SSE, "body": ''},
+    'upstream 600 stream': {"status": 600, "headers": CC_JSON, "body": '{"s":1}'},
+    'upstream 99': {"status": 500, "headers": JSON, "body": ''},
+    'upstream 99 stream': {"status": 500, "headers": CC_JSON, "body": ''},
     'upstream 999': {"status": 999, "headers": JSON, "body": '{"s":1}'},
-    'upstream 999 stream': {"status": 999, "headers": SSE, "body": '{"s":1}'},
+    'upstream 999 stream': {"status": 999, "headers": CC_JSON, "body": '{"s":1}'},
 }
 
 # Difference 20: the release's curl inherits a blocked SIGTERM, so a
@@ -5949,7 +6192,7 @@ class Bench(Differential):
             run("headers at 25 s", 25)
             mark_fixed(extra, steps, "C61", release=200, content_type=None)
             steps.append(agent_logs(l, a))
-            steps.append(upstream_log(l, w))
+            steps.append(upstream_log(l, w, proxied=False))
             return steps
         transcripts, extras = self.run_fixed(scenario)
         timing = {engine: extras[engine]["timing"] for engine in ENGINES}
@@ -6002,7 +6245,7 @@ class Bench(Differential):
             rows = scrub_bench(tables(l, BENCH_ROWS))
             extra["completed_at"] = [row.pop("completed_at") for row in rows["bench_runs"]]
             steps += [scrub_bench(r), {"elapsed_118_to_135": 118 < elapsed < 135, "probes": w.probes},
-                      rows, agent_logs(l, a), upstream_log(l, w)]
+                      rows, agent_logs(l, a), upstream_log(l, w, proxied=False)]
             return steps
         _, extras = self.run_both(scenario)
         # The release oracle keeps its defect; Rust's error row is finished.

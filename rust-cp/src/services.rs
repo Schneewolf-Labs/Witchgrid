@@ -521,6 +521,17 @@ pub(crate) async fn find_service_for_profile(
     app: &Arc<App>,
     profile_name: &str,
 ) -> HResult<Option<Target>> {
+    Ok(find_service_or_listing(app, profile_name).await?.0)
+}
+
+/// [`find_service_for_profile`], and whether any agent asked lists a
+/// service under that name at all, alive or not (C77, #40: such a name is
+/// not unknown, whatever the profile store says).
+pub(crate) async fn find_service_or_listing(
+    app: &Arc<App>,
+    profile_name: &str,
+) -> HResult<(Option<Target>, bool)> {
+    let mut listed = false;
     let agents = list_all_agents(&app.db(), app.config.stale_node_seconds)?;
     for (_, agent_url) in agents {
         let Ok(response) = agent_get(app, &format!("{agent_url}/services")).await else {
@@ -534,23 +545,25 @@ pub(crate) async fn find_service_for_profile(
         };
         let matched = (|| -> HResult<Option<Value>> {
             for e in &entries {
-                if opt(e, "profile")?.and_then(Value::as_str) == Some(profile_name)
-                    && opt(e, "alive")? == Some(&Value::Bool(true))
-                {
-                    return Ok(Some(field(e, "port")?.clone()));
+                if opt(e, "profile")?.and_then(Value::as_str) == Some(profile_name) {
+                    listed = true;
+                    if opt(e, "alive")? == Some(&Value::Bool(true)) {
+                        return Ok(Some(field(e, "port")?.clone()));
+                    }
                 }
             }
             Ok(None)
         })();
         // A malformed listing counts as an unreachable agent in the release.
         if let Ok(Some(port)) = matched {
-            return Ok(Some(Target {
+            let target = Target {
                 host: extract_host(&agent_url).to_owned(),
                 port,
-            }));
+            };
+            return Ok((Some(target), true));
         }
     }
-    Ok(None)
+    Ok((None, listed))
 }
 
 fn alias_from(path: &str, prefix: &str) -> Option<String> {

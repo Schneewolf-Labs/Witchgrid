@@ -26,8 +26,9 @@
 //!   chunk ([`StreamCut`]), so the client sees an incomplete response.
 //! - #39: request and response bodies are bytes, NULs included.
 //! - #40: `/v1/llama/{p}?q` names profile `p` and forwards `/?q`; a name
-//!   that is neither a profile nor an alias, with no service running under
-//!   it, is a 404 naming it (other cold-start refusals stay 503).
+//!   that is neither a profile nor an alias and that no agent lists is a
+//!   404 naming it ([`unknown_profile`]); every other cold-start refusal
+//!   stays the release's 503.
 //!
 //! Upstream timing is the budget the release's source asks for, not what
 //! the release binary does (fixed release defect C61, PARITY.md "Fixed
@@ -69,8 +70,7 @@ use crate::profiles::{all_profiles_map, fetch_profile_by_name};
 use crate::registry::{extract_host, lookup_agent};
 use crate::rpc;
 use crate::services::{
-    Target, find_service_for_profile, health_path_for, health_path_for_profile,
-    resolve_profile_name,
+    Target, find_service_or_listing, health_path_for, health_path_for_profile, resolve_profile_name,
 };
 
 pub const LLAMA_PREFIX: &str = "/v1/llama/";
@@ -166,6 +166,17 @@ pub fn upstream_head(
         head.push_str(&format!("Content-Length: {body_len}\r\n"));
     }
     head
+}
+
+/// The 404 for a name that is no stored profile or alias and that no agent
+/// lists (fixed release defect C77, #40): v0.9.7 answers it with the 503
+/// "no agent advertises profile" of a profile it cannot start, so a typo
+/// looks like a fleet outage. A name an agent lists keeps the 503.
+fn unknown_profile(profile_name: &str) -> Reply {
+    Reply::value(
+        404,
+        &json!({"error": format!("unknown profile: {profile_name}"), "profile": profile_name}),
+    )
 }
 
 fn error_reply(status: u16, message: String) -> Reply {
@@ -347,9 +358,12 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     }
     let profile_name = resolve_profile_name(&app.db(), &alias)?;
     let looked_at = app.cold_starts.completed();
-    let target = match find_service_for_profile(app, &profile_name).await? {
-        Some(target) => target,
-        None => match cold_start(app, &profile_name, looked_at).await? {
+    let target = match find_service_or_listing(app, &profile_name).await? {
+        (Some(target), _) => target,
+        (None, false) if fetch_profile_by_name(&app.db(), &json!(profile_name))?.is_none() => {
+            return Ok(unknown_profile(&profile_name));
+        }
+        (None, _) => match cold_start(app, &profile_name, looked_at).await? {
             Ok(target) => target,
             Err(reply) => return Ok(reply),
         },
@@ -531,7 +545,15 @@ pub(crate) async fn forward(
         .await
         {
             Ok(mut upstream) => {
-                let headers = relayed_headers(&std::mem::take(&mut upstream.headers));
+                let mut headers = relayed_headers(&std::mem::take(&mut upstream.headers));
+                // The release marks every relayed stream uncacheable; kept
+                // as a default the upstream's own Cache-Control overrides.
+                if !headers
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("cache-control"))
+                {
+                    headers.push(("Cache-Control".into(), "no-cache".into()));
+                }
                 Reply::upstream(
                     upstream.status,
                     headers,
@@ -972,12 +994,11 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
     let name = Value::String(profile_name.to_owned());
     let stored = fetch_profile_by_name(&app.db(), &name)?;
     let Some(mut profile_h) = stored else {
-        // C77 (#40): v0.9.7 answers every unknown name with this proxy's
-        // 503 "no agent advertises profile", the same as a known profile
-        // it cannot start, so a typo looks like a fleet outage.
-        return Ok(Err(Reply::value(
-            404,
-            &json!({"error": format!("unknown profile: {profile_name}"), "profile": profile_name}),
+        // An agent lists the name (not alive), or the profile went away
+        // since `handle` looked: the release's 503.
+        return Ok(Err(error_reply(
+            503,
+            format!("no agent advertises profile: {profile_name}"),
         )));
     };
     let device = resolve_device(None, &profile_h.to_serde())?;
@@ -1703,6 +1724,7 @@ mod tests {
             let reply = fwd(&target, "/x", "POST", br#"{"stream":true}"#).await;
             assert_eq!(reply.status, status);
             assert_eq!(header(&reply, "content-type"), kind);
+            assert_eq!(header(&reply, "cache-control"), Some("no-cache"));
             let (got, cut) = frames_and_end(reply, tokio::time::Instant::now()).await;
             assert_eq!(cut, None);
             let body: String = got.into_iter().map(|(_, d)| d).collect();
