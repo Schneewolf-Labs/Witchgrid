@@ -462,6 +462,7 @@ fn synthesized(method: &str, path: String, body: String) -> Req {
         path,
         authorization: None,
         raw: body.clone().into_bytes(),
+        headers: Default::default(),
         body,
     }
 }

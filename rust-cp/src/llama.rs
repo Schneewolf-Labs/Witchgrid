@@ -12,6 +12,23 @@
 //! on to the workload: [`without_auth_token`] cuts the member out of the
 //! forwarded body (C73, issue #42; v0.9.7 forwards it as sent).
 //!
+//! Fixed release defects C77 (rust-agent/DEVIATIONS.md), where v0.9.7
+//! sends a fixed libwebsockets head upstream and relabels the answer:
+//! - #43: the client's end-to-end request headers are forwarded
+//!   ([`proxy_request_head`]); hop-by-hop fields, `Host` (set to the
+//!   workload's), `Expect` and anything carrying the CP's shared secret are
+//!   not. No `Origin` or `User-Agent` of the CP's own is added.
+//! - #37: the upstream's status and end-to-end response headers
+//!   (`Content-Type` included) are relayed ([`relayed_headers`]); framing
+//!   is the CP's own.
+//! - #38: an upstream body cut short is a 502 when buffered; a stream
+//!   whose headers were already sent is aborted without its terminating
+//!   chunk ([`StreamCut`]), so the client sees an incomplete response.
+//! - #39: request and response bodies are bytes, NULs included.
+//! - #40: `/v1/llama/{p}?q` names profile `p` and forwards `/?q`; a name
+//!   that is neither a profile nor an alias, with no service running under
+//!   it, is a 404 naming it (other cold-start refusals stay 503).
+//!
 //! Upstream timing is the budget the release's source asks for, not what
 //! the release binary does (fixed release defect C61, PARITY.md "Fixed
 //! release defects"). Measured against the pinned v0.9.7 binary, both
@@ -25,9 +42,8 @@
 //! request is bounded by 600 s as a whole ([`BUFFERED_TOTAL`]), and a
 //! stream ends after 600 s without a chunk ([`STREAM_IDLE`]). A refused
 //! connection is still an immediate 502 (a connect that hangs, after 20 s
-//! as before: [`UPSTREAM_CONNECT`]), and the wire format (statuses,
-//! content types, SSE framing, error bodies) is unchanged.
-use std::convert::Infallible;
+//! as before: [`UPSTREAM_CONNECT`]), and the CP's own error bodies are
+//! unchanged.
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -42,7 +58,7 @@ use tokio::sync::{mpsc, watch};
 use crate::App;
 use crate::client::{self, BodyEnd, Upstream};
 use crate::hjson::{self, HValue};
-use crate::http::{Reply, Req};
+use crate::http::{Reply, Req, UpstreamBody};
 use crate::hval::{HResult, Internal, bind, concat, opt, req as field};
 use crate::lora_share;
 use crate::placement::{
@@ -90,18 +106,23 @@ const BUFFERED_FAILURE: &str = "HTTP request failed or timed out";
 const STREAM_FAILURE: &str = "Streaming HTTP connection failed or timed out";
 
 /// Split the raw target after the prefix into `(profile, suffix)`. The
-/// profile is everything up to the first `/` (a query string with no
-/// slash stays part of it); the suffix keeps its leading `/` and query.
+/// profile is everything up to the first `/` or `?`; the suffix keeps its
+/// leading `/` and query, and a query straight after the profile is sent
+/// on as `/?query` (C77, #40: v0.9.7 makes `p?q=1` the profile name).
 pub fn split_target(path: &str) -> (String, String) {
     let after = path.get(LLAMA_PREFIX.len()..).unwrap_or("");
-    match after.find('/') {
+    match after.find(['/', '?']) {
         None => (after.to_owned(), "/".to_owned()),
+        Some(end) if after.as_bytes()[end] == b'?' => {
+            (after[..end].to_owned(), format!("/{}", &after[end..]))
+        }
         Some(slash) => (after[..slash].to_owned(), after[slash..].to_owned()),
     }
 }
 
-/// Hemlock strings are NUL-terminated: request and buffered response
-/// bodies end at the first NUL byte.
+/// Hemlock strings are NUL-terminated: in the release every request body
+/// ends at the first NUL byte. Every route but this proxy still sees
+/// bodies that way (`http::entry`); the bench reads its answers this way.
 pub fn c_string(bytes: &[u8]) -> &[u8] {
     match bytes.iter().position(|&b| b == 0) {
         Some(nul) => &bytes[..nul],
@@ -122,6 +143,8 @@ pub fn wants_stream(body: &[u8]) -> bool {
 
 /// The libwebsockets request head the release sends upstream, in wire
 /// order. Streams add `User-Agent` and `Accept`. `Host` carries no port.
+/// The bench's own completion requests still use it; the proxy forwards
+/// the client's headers instead ([`proxy_request_head`], C77).
 pub fn upstream_head(
     method: &str,
     suffix: &str,
@@ -149,6 +172,157 @@ fn error_reply(status: u16, message: String) -> Reply {
     Reply::value(status, &json!({"error": message}))
 }
 
+/// Hop-by-hop fields (RFC 9110 7.6.1 and the obsolete `Keep-Alive` and
+/// `Proxy-Connection`), lower case. Fields named `proxy-*` and fields
+/// listed in `Connection` are hop-by-hop too ([`is_hop_by_hop`]).
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+/// The lower-case field names a message's `Connection` values list.
+fn connection_listed<'a>(values: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+    values
+        .flat_map(|v| {
+            String::from_utf8_lossy(v)
+                .split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn is_hop_by_hop(name: &str, listed: &[String]) -> bool {
+    let name = name.to_ascii_lowercase();
+    HOP_BY_HOP.contains(&name.as_str()) || name.starts_with("proxy-") || listed.contains(&name)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// `value` of request field `name` without the CP's own credential, or
+/// `None` when nothing of it is to be forwarded (C77, #43). The CP admits
+/// `Authorization: Bearer <secret>` (and the body `_auth_token`, cut by
+/// [`without_auth_token`]); whatever field carries the secret, under any
+/// spelling, is the CP's and stays here. A `Cookie` loses only the pairs
+/// that carry it. With no secret configured there is no CP credential,
+/// and every field is the client's to send on (an upstream API key, say).
+fn without_secret<'a>(
+    name: &str,
+    value: &'a [u8],
+    secret: &str,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    use std::borrow::Cow;
+    let secret = secret.as_bytes();
+    if !contains(value, secret) {
+        return Some(Cow::Borrowed(value));
+    }
+    if !name.eq_ignore_ascii_case("cookie") {
+        return None;
+    }
+    let kept: Vec<&[u8]> = value
+        .split(|&b| b == b';')
+        .filter(|pair| !contains(pair, secret))
+        .map(<[u8]>::trim_ascii)
+        .filter(|pair| !pair.is_empty())
+        .collect();
+    (!kept.is_empty()).then(|| Cow::Owned(kept.join(&b"; "[..])))
+}
+
+/// `host:port` for a `Host` field (IPv6 literals bracketed).
+fn authority(target: &Target) -> String {
+    let port = concat(&target.port);
+    if target.host.contains(':') && !target.host.starts_with('[') {
+        format!("[{}]:{port}", target.host)
+    } else {
+        format!("{}:{port}", target.host)
+    }
+}
+
+/// The request head sent to the workload (fixed release defect C77, #43;
+/// v0.9.7 sends [`upstream_head`] whatever the client sent): the request
+/// line, `Host` naming the workload, the client's header fields in their
+/// order except hop-by-hop ones, `Host`, `Content-Length`, `Expect` and
+/// any that carry the CP's secret ([`without_secret`]), then
+/// `Content-Type: application/json` when the client sent a body without a
+/// type (the release's label, which llama-server endpoints expect),
+/// `Connection: close` and the body's `Content-Length` (when there is a
+/// body, or the client framed an empty one).
+pub(crate) fn proxy_request_head(
+    method: &str,
+    suffix: &str,
+    target: &Target,
+    client: &axum::http::HeaderMap,
+    body_len: usize,
+    secret: &str,
+) -> Vec<u8> {
+    let mut head = format!(
+        "{method} {suffix} HTTP/1.1\r\nHost: {}\r\n",
+        authority(target)
+    )
+    .into_bytes();
+    let listed = connection_listed(client.get_all("connection").iter().map(|v| v.as_bytes()));
+    let (mut typed, mut framed) = (false, false);
+    for (name, value) in client {
+        let name = name.as_str();
+        if matches!(name, "content-length" | "transfer-encoding") {
+            framed = true;
+        }
+        if matches!(name, "host" | "content-length" | "expect") || is_hop_by_hop(name, &listed) {
+            continue;
+        }
+        let Some(value) = without_secret(name, value.as_bytes(), secret) else {
+            continue;
+        };
+        typed |= name == "content-type";
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(&value);
+        head.extend_from_slice(b"\r\n");
+    }
+    if !typed && body_len > 0 {
+        head.extend_from_slice(b"Content-Type: application/json\r\n");
+    }
+    head.extend_from_slice(b"Connection: close\r\n");
+    if body_len > 0 || framed {
+        head.extend_from_slice(format!("Content-Length: {body_len}\r\n").as_bytes());
+    }
+    head
+}
+
+/// The upstream response fields relayed to the client (fixed release
+/// defect C77, #37; v0.9.7 relabels every answer `application/json`, or
+/// `text/event-stream` for a `stream: true` request): all of them in their
+/// order except hop-by-hop ones and `Content-Length` (the CP frames the
+/// body itself), and `Access-Control-*`: the CP serves no CORS, and an
+/// upstream's (llama-server allows any origin) would let any web page a
+/// LAN user opens read the inference plane through the CP.
+pub fn relayed_headers(upstream: &[(String, String)]) -> Vec<(String, String)> {
+    let listed = connection_listed(
+        upstream
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("connection"))
+            .map(|(_, v)| v.as_bytes()),
+    );
+    upstream
+        .iter()
+        .filter(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            lower != "content-length"
+                && !lower.starts_with("access-control-")
+                && !is_hop_by_hop(&lower, &listed)
+        })
+        .cloned()
+        .collect()
+}
+
 pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let (alias, suffix) = split_target(&req.path);
     if alias.is_empty() {
@@ -163,8 +337,19 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             Err(reply) => return Ok(reply),
         },
     };
-    let body = without_auth_token(c_string(&req.raw));
-    Ok(forward(&target, &suffix, &req.method, &body).await)
+    let body = without_auth_token(&req.raw);
+    let client = Client {
+        headers: &req.headers,
+        secret: &app.config.auth.shared_secret,
+    };
+    Ok(forward(&target, &suffix, &req.method, &body, &client).await)
+}
+
+/// What [`forward`] sends on from the client besides the body.
+pub(crate) struct Client<'a> {
+    pub headers: &'a axum::http::HeaderMap,
+    /// The CP's shared secret ("" when none): never forwarded.
+    pub secret: &'a str,
 }
 
 /// The body sent to the workload: `body` without its top-level
@@ -299,10 +484,25 @@ fn skip_value(body: &[u8], mut i: usize) -> Option<usize> {
 
 /// Send the request to the running workload at `target` and relay its
 /// answer: streamed when the body asks for `stream: true`, else buffered.
-pub(crate) async fn forward(target: &Target, suffix: &str, method: &str, body: &[u8]) -> Reply {
+/// Either way the upstream's status and end-to-end headers are relayed
+/// (C77, #37).
+pub(crate) async fn forward(
+    target: &Target,
+    suffix: &str,
+    method: &str,
+    body: &[u8],
+    client: &Client<'_>,
+) -> Reply {
     let url = format!("http://{}:{}{}", target.host, concat(&target.port), suffix);
+    let head = proxy_request_head(
+        method,
+        suffix,
+        target,
+        client.headers,
+        body.len(),
+        client.secret,
+    );
     if wants_stream(body) {
-        let head = upstream_head(method, suffix, &target.host, body.len(), true);
         return match client::open_upstream(
             &url,
             &head,
@@ -313,37 +513,63 @@ pub(crate) async fn forward(target: &Target, suffix: &str, method: &str, body: &
         )
         .await
         {
-            Ok(upstream) => Reply::stream(upstream.status, SseBody::pump(upstream)),
+            Ok(mut upstream) => {
+                let headers = relayed_headers(&std::mem::take(&mut upstream.headers));
+                Reply::upstream(
+                    upstream.status,
+                    headers,
+                    UpstreamBody::Stream(SseBody::pump(upstream)),
+                )
+            }
             Err(_) => unreachable_reply(&url, STREAM_FAILURE),
         };
     }
-    let head = upstream_head(method, suffix, &target.host, body.len(), false);
     let buffered = tokio::time::timeout(
         BUFFERED_TOTAL,
-        buffered_exchange(&url, &head, body, method, UPSTREAM_HEADERS),
+        fetch(&url, &head, body, method, UPSTREAM_HEADERS),
     )
     .await;
     match buffered {
-        Ok(Some((status, bytes))) => Reply::bytes(status, c_string(&bytes).to_vec()),
+        Ok(Some(answer)) if answer.complete => Reply::upstream(
+            answer.status,
+            relayed_headers(&answer.headers),
+            UpstreamBody::Bytes(answer.body),
+        ),
+        // C77 (#38): v0.9.7 relays a cut body as if it were the answer.
+        Ok(Some(_)) => error_reply(
+            502,
+            format!("llama-server at {url} sent an incomplete response: {TRUNCATED}"),
+        ),
         _ => unreachable_reply(&url, BUFFERED_FAILURE),
     }
 }
+
+/// Why a relayed upstream body is incomplete.
+const TRUNCATED: &str = "the connection closed before the body was complete";
 
 fn unreachable_reply(url: &str, failure: &str) -> Reply {
     error_reply(502, format!("llama-server unreachable at {url}: {failure}"))
 }
 
-/// The whole upstream answer, or `None` for the release's 502. Response
-/// headers are waited for up to `headers`. A body cut short by the
-/// upstream is returned as received, as the release does. The caller
-/// bounds the whole exchange.
-pub(crate) async fn buffered_exchange(
+/// A whole buffered upstream answer.
+pub(crate) struct Fetched {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// False when the upstream closed or broke framing before the end.
+    pub complete: bool,
+}
+
+/// The whole upstream answer, or `None` for the release's 502 (no
+/// response headers within `headers`, a stalled body, or a body over
+/// [`MAX_BUFFERED_BYTES`]). The caller bounds the whole exchange.
+async fn fetch(
     url: &str,
-    head: &str,
+    head: &[u8],
     body: &[u8],
     method: &str,
     headers: Duration,
-) -> Option<(u16, Vec<u8>)> {
+) -> Option<Fetched> {
     let mut upstream = client::open_upstream(url, head, body, method, UPSTREAM_CONNECT, headers)
         .await
         .ok()?;
@@ -358,10 +584,31 @@ pub(crate) async fn buffered_exchange(
                 }
                 out.extend_from_slice(&piece);
             }
-            Err(BodyEnd::Complete | BodyEnd::Truncated) => return Some((upstream.status, out)),
+            Err(end @ (BodyEnd::Complete | BodyEnd::Truncated)) => {
+                return Some(Fetched {
+                    status: upstream.status,
+                    headers: std::mem::take(&mut upstream.headers),
+                    body: out,
+                    complete: end == BodyEnd::Complete,
+                });
+            }
             Err(BodyEnd::Idle) => return None,
         }
     }
+}
+
+/// The bench's exchange: the status and body, or `None` for the release's
+/// 502. A body cut short by the upstream is returned as received, as the
+/// release does (the bench then fails to parse it).
+pub(crate) async fn buffered_exchange(
+    url: &str,
+    head: &str,
+    body: &[u8],
+    method: &str,
+    headers: Duration,
+) -> Option<(u16, Vec<u8>)> {
+    let fetched = fetch(url, head.as_bytes(), body, method, headers).await?;
+    Some((fetched.status, fetched.body))
 }
 
 // ── streaming body ────────────────────────────────────────────────────
@@ -370,8 +617,30 @@ pub(crate) async fn buffered_exchange(
 /// read by a task that stops, and closes the upstream connection, when
 /// the client goes away; the one-slot channel gives backpressure.
 pub struct SseBody {
-    rx: mpsc::Receiver<Bytes>,
+    feed: Feed,
 }
+
+enum Feed {
+    /// Ends cleanly when the sender is dropped (`/events`).
+    Plain(mpsc::Receiver<Bytes>),
+    /// An upstream relay: an `Err` aborts the response (C77, #38).
+    Relay(mpsc::Receiver<Result<Bytes, StreamCut>>),
+}
+
+/// A relayed stream that did not end the way its framing says: the client
+/// connection is aborted, without the terminating chunk, so the client
+/// sees an incomplete response rather than a complete short one (fixed
+/// release defect C77, #38; v0.9.7 ends it cleanly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamCut(&'static str);
+
+impl std::fmt::Display for StreamCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for StreamCut {}
 
 impl std::fmt::Debug for SseBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -382,42 +651,63 @@ impl std::fmt::Debug for SseBody {
 impl SseBody {
     /// A body fed by another task; it ends when `tx` is dropped.
     pub fn from_channel(rx: mpsc::Receiver<Bytes>) -> Self {
-        SseBody { rx }
+        SseBody {
+            feed: Feed::Plain(rx),
+        }
     }
 
+    /// Relay `upstream`'s body. It ends cleanly only when the upstream's
+    /// framing says the body is complete; a connection cut short, broken
+    /// framing, or [`STREAM_IDLE`] without a byte end it with a
+    /// [`StreamCut`].
     pub fn pump(mut upstream: Upstream) -> Self {
-        let (tx, rx) = mpsc::channel::<Bytes>(1);
+        let (tx, rx) = mpsc::channel::<Result<Bytes, StreamCut>>(1);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = tx.closed() => break,
                     next = upstream.next_chunk(STREAM_IDLE) => match next {
                         Ok(piece) => {
-                            if tx.send(Bytes::from(piece)).await.is_err() {
+                            if tx.send(Ok(Bytes::from(piece))).await.is_err() {
                                 break;
                             }
                         }
-                        Err(_) => break,
+                        Err(BodyEnd::Complete) => break,
+                        Err(BodyEnd::Truncated) => {
+                            let _ = tx.send(Err(StreamCut(TRUNCATED))).await;
+                            break;
+                        }
+                        Err(BodyEnd::Idle) => {
+                            let _ = tx.send(Err(StreamCut("no data from the upstream for 600 s"))).await;
+                            break;
+                        }
                     },
                 }
             }
             // Dropping `upstream` closes the connection to the workload.
         });
-        SseBody { rx }
+        SseBody {
+            feed: Feed::Relay(rx),
+        }
     }
 }
 
 impl http_body::Body for SseBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = StreamCut;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        self.rx
-            .poll_recv(cx)
-            .map(|piece| piece.map(|data| Ok(Frame::data(data))))
+    ) -> Poll<Option<Result<Frame<Bytes>, StreamCut>>> {
+        match &mut self.feed {
+            Feed::Plain(rx) => rx
+                .poll_recv(cx)
+                .map(|piece| piece.map(|data| Ok(Frame::data(data)))),
+            Feed::Relay(rx) => rx
+                .poll_recv(cx)
+                .map(|piece| piece.map(|item| item.map(Frame::data))),
+        }
     }
 }
 
@@ -665,9 +955,12 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
     let name = Value::String(profile_name.to_owned());
     let stored = fetch_profile_by_name(&app.db(), &name)?;
     let Some(mut profile_h) = stored else {
-        return Ok(Err(error_reply(
-            503,
-            format!("no agent advertises profile: {profile_name}"),
+        // C77 (#40): v0.9.7 answers every unknown name with this proxy's
+        // 503 "no agent advertises profile", the same as a known profile
+        // it cannot start, so a typo looks like a fleet outage.
+        return Ok(Err(Reply::value(
+            404,
+            &json!({"error": format!("unknown profile: {profile_name}"), "profile": profile_name}),
         )));
     };
     let device = resolve_device(None, &profile_h.to_serde())?;
@@ -901,6 +1194,7 @@ async fn auto_spawn_pinned(
         authorization: None,
         body: json!({"profile": profile_name}).to_string(),
         raw: Vec::new(),
+        headers: Default::default(),
     };
     let reply = placement::spawn(app, &request).await?;
     if !(200..300).contains(&reply.status) {
@@ -1124,9 +1418,20 @@ mod tests {
         );
         assert_eq!(s("/v1/llama/chat"), ("chat".into(), "/".into()));
         assert_eq!(s("/v1/llama/chat/"), ("chat".into(), "/".into()));
-        assert_eq!(s("/v1/llama/chat?x=1"), ("chat?x=1".into(), "/".into()));
         assert_eq!(s("/v1/llama/"), (String::new(), "/".into()));
         assert_eq!(s("/v1/llama//x"), (String::new(), "/x".into()));
+    }
+
+    /// C77 (#40): a query straight after the profile is not part of its
+    /// name; it goes upstream on `/`. v0.9.7 names the profile "chat?x=1".
+    #[test]
+    fn a_query_after_the_profile_is_forwarded_c77() {
+        let s = |p: &str| split_target(p);
+        assert_eq!(s("/v1/llama/chat?x=1"), ("chat".into(), "/?x=1".into()));
+        assert_eq!(s("/v1/llama/chat?a=/b"), ("chat".into(), "/?a=/b".into()));
+        assert_eq!(s("/v1/llama/chat?"), ("chat".into(), "/?".into()));
+        assert_eq!(s("/v1/llama/?x=1"), (String::new(), "/?x=1".into()));
+        assert_eq!(s("/v1/llama/c/d?e=f"), ("c".into(), "/d?e=f".into()));
     }
 
     #[test]
@@ -1147,6 +1452,272 @@ mod tests {
         assert_eq!(c_string(b"abc\0def"), b"abc");
         assert_eq!(c_string(b"\xff\xfe"), b"\xff\xfe");
         assert_eq!(c_string(b"\0"), b"");
+    }
+
+    fn header_map(pairs: &[(&str, &[u8])]) -> axum::http::HeaderMap {
+        let mut map = axum::http::HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_bytes(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    fn target(host: &str, port: u16) -> Target {
+        Target {
+            host: host.into(),
+            port: json!(port),
+        }
+    }
+
+    /// C77 (#43): the client's end-to-end fields go upstream in order;
+    /// hop-by-hop ones, Host, Expect and the CP's credential do not, and
+    /// the CP adds no Origin or User-Agent of its own.
+    #[test]
+    fn client_headers_are_forwarded_without_hop_by_hop_or_the_cp_secret_c77() {
+        let client = header_map(&[
+            ("host", b"cp.lan:8765"),
+            ("user-agent", b"openai-python/1.0"),
+            ("accept", b"text/event-stream"),
+            ("x-custom", b"y\xff"),
+            ("authorization", b"Bearer s3cret"),
+            ("x-api-key", b"s3cret"),
+            ("cookie", b"a=1; _auth_token=s3cret; b=2"),
+            ("connection", b"keep-alive, X-Drop"),
+            ("x-drop", b"gone"),
+            ("keep-alive", b"timeout=5"),
+            ("te", b"trailers"),
+            ("trailer", b"x"),
+            ("upgrade", b"h2c"),
+            ("proxy-authorization", b"Basic eA=="),
+            ("proxy-connection", b"keep-alive"),
+            ("transfer-encoding", b"chunked"),
+            ("content-length", b"99"),
+            ("expect", b"100-continue"),
+            ("content-type", b"application/json; charset=utf-8"),
+            ("x-custom", b"second"),
+        ]);
+        let head = proxy_request_head(
+            "POST",
+            "/v1/x?a=1",
+            &target("10.0.0.5", 18080),
+            &client,
+            7,
+            "s3cret",
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&head),
+            "POST /v1/x?a=1 HTTP/1.1\r\nHost: 10.0.0.5:18080\r\nuser-agent: openai-python/1.0\r\n\
+             accept: text/event-stream\r\nx-custom: y\u{fffd}\r\nx-custom: second\r\n\
+             cookie: a=1; b=2\r\ncontent-type: application/json; charset=utf-8\r\n\
+             Connection: close\r\nContent-Length: 7\r\n"
+        );
+        // Header bytes pass as sent.
+        assert!(contains(&head, b"x-custom: y\xff\r\n"));
+        assert!(!contains(&head, b"s3cret"));
+        for gone in [
+            "origin",
+            "hemlock",
+            "pragma",
+            "x-drop",
+            "keep-alive",
+            "upgrade",
+            "proxy",
+            "expect",
+        ] {
+            assert!(
+                !String::from_utf8_lossy(&head)
+                    .to_ascii_lowercase()
+                    .contains(gone),
+                "{gone}"
+            );
+        }
+        // A bearer that is not the CP's (an upstream API key) is the
+        // client's, and so is everything when the CP has no secret.
+        let key = header_map(&[("authorization", b"Bearer sk-upstream")]);
+        let head = proxy_request_head("GET", "/", &target("h", 1), &key, 0, "s3cret");
+        assert!(contains(&head, b"authorization: Bearer sk-upstream\r\n"));
+        let open = header_map(&[("authorization", b"Bearer s3cret")]);
+        let head = proxy_request_head("GET", "/", &target("h", 1), &open, 0, "");
+        assert!(contains(&head, b"authorization: Bearer s3cret\r\n"));
+        // Any spelling of the secret stays with the CP; a cookie that is
+        // only the secret goes entirely.
+        for (name, value) in [
+            ("authorization", &b"bearer s3cret"[..]),
+            ("authorization", b"Bearer s3cret "),
+            ("cookie", b"_auth_token=s3cret"),
+            ("x-auth-token", b"s3cret"),
+        ] {
+            let head = proxy_request_head(
+                "GET",
+                "/",
+                &target("h", 1),
+                &header_map(&[(name, value)]),
+                0,
+                "s3cret",
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&head),
+                "GET / HTTP/1.1\r\nHost: h:1\r\nConnection: close\r\n",
+                "{name}"
+            );
+        }
+        // No client type: the release's JSON label, only when there is a
+        // body. A framed empty body keeps its explicit zero length.
+        let none = axum::http::HeaderMap::new();
+        let head = String::from_utf8(proxy_request_head(
+            "POST",
+            "/c",
+            &target("::1", 5),
+            &none,
+            2,
+            "",
+        ))
+        .unwrap();
+        assert_eq!(
+            head,
+            "POST /c HTTP/1.1\r\nHost: [::1]:5\r\nContent-Type: application/json\r\n\
+             Connection: close\r\nContent-Length: 2\r\n"
+        );
+        let framed = header_map(&[("content-length", b"0")]);
+        let head = String::from_utf8(proxy_request_head(
+            "POST",
+            "/c",
+            &target("h", 5),
+            &framed,
+            0,
+            "",
+        ))
+        .unwrap();
+        assert_eq!(
+            head,
+            "POST /c HTTP/1.1\r\nHost: h:5\r\nConnection: close\r\nContent-Length: 0\r\n"
+        );
+    }
+
+    /// C77 (#37): the upstream's end-to-end fields come back, in order;
+    /// hop-by-hop ones, Content-Length and CORS do not.
+    #[test]
+    fn upstream_headers_are_relayed_without_hop_by_hop_c77() {
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect()
+        };
+        let upstream = pairs(&[
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("Content-Length", "10"),
+            ("Connection", "close, X-Hop"),
+            ("X-Hop", "1"),
+            ("Keep-Alive", "timeout=5"),
+            ("Transfer-Encoding", "chunked"),
+            ("Trailer", "X"),
+            ("Upgrade", "h2c"),
+            ("Proxy-Authenticate", "Basic"),
+            ("Access-Control-Allow-Origin", "*"),
+            ("X-Upstream", "1"),
+            ("Server", "llama.cpp"),
+            ("Set-Cookie", "a=1"),
+            ("Set-Cookie", "b=2"),
+        ]);
+        assert_eq!(
+            relayed_headers(&upstream),
+            pairs(&[
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("X-Upstream", "1"),
+                ("Server", "llama.cpp"),
+                ("Set-Cookie", "a=1"),
+                ("Set-Cookie", "b=2"),
+            ])
+        );
+    }
+
+    fn header<'a>(reply: &'a Reply, name: &str) -> Option<&'a str> {
+        reply
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// C77 (#37, #39): buffered and streamed answers keep the upstream's
+    /// status, type and bytes (NULs included); v0.9.7 labels them
+    /// application/json or text/event-stream and cuts at the first NUL.
+    #[tokio::test]
+    async fn answers_keep_the_upstream_status_type_and_bytes_c77() {
+        let target = scripted_workload(vec![Act::Send(
+            b"HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nX-Up: 1\r\n\
+              Content-Length: 7\r\n\r\nab\0c\xffde",
+        )])
+        .await;
+        let reply = fwd(&target, "/x", "POST", b"{}").await;
+        assert_eq!(reply.status, 201);
+        assert!(reply.passthrough);
+        assert_eq!(header(&reply, "content-type"), Some("text/plain"));
+        assert_eq!(header(&reply, "x-up"), Some("1"));
+        assert_eq!(header(&reply, "content-length"), None);
+        assert_eq!(reply.raw.as_deref(), Some(&b"ab\0c\xffde"[..]));
+        // A JSON 400 to a stream request is a JSON 400, and a 204 has no
+        // type at all.
+        for (answer, status, kind) in [
+            (
+                &b"HTTP/1.1 400 Bad\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"[..],
+                400,
+                Some("application/json"),
+            ),
+            (&b"HTTP/1.1 204 No Content\r\n\r\n"[..], 204, None),
+        ] {
+            let target = scripted_workload(vec![Act::Send(answer)]).await;
+            let reply = fwd(&target, "/x", "POST", br#"{"stream":true}"#).await;
+            assert_eq!(reply.status, status);
+            assert_eq!(header(&reply, "content-type"), kind);
+            let (got, cut) = frames_and_end(reply, tokio::time::Instant::now()).await;
+            assert_eq!(cut, None);
+            let body: String = got.into_iter().map(|(_, d)| d).collect();
+            assert_eq!(body, if status == 400 { "{}" } else { "" });
+        }
+    }
+
+    /// C77 (#38): a buffered body cut short is a 502 in the CP's error
+    /// shape; a cut stream ends with a StreamCut (the client connection is
+    /// aborted). v0.9.7 passes both on as complete.
+    #[tokio::test]
+    async fn a_truncated_upstream_body_is_not_passed_as_complete_c77() {
+        for cut in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        ] {
+            let target = scripted_workload(vec![Act::Send(cut)]).await;
+            let reply = fwd(&target, "/c", "POST", b"{}").await;
+            assert_eq!(reply.status, 502);
+            let url = format!("http://127.0.0.1:{}/c", concat(&target.port));
+            assert_eq!(
+                serde_json::from_str::<Value>(&reply.body).unwrap(),
+                json!({"error": format!("llama-server at {url} sent an incomplete response: {TRUNCATED}")})
+            );
+        }
+        let target = scripted_workload(vec![Act::Send(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+              Transfer-Encoding: chunked\r\n\r\n9\r\ndata: 0\n\n\r\n",
+        )])
+        .await;
+        let reply = fwd(&target, "/c", "POST", br#"{"stream":true}"#).await;
+        assert_eq!(reply.status, 200);
+        let (got, cut) = frames_and_end(reply, tokio::time::Instant::now()).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "data: 0\n\n");
+        assert_eq!(cut, Some(StreamCut(TRUNCATED)));
+        // A close-delimited stream ends with the connection: complete.
+        let target = scripted_workload(vec![Act::Send(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: 0\n\n",
+        )])
+        .await;
+        let reply = fwd(&target, "/c", "POST", br#"{"stream":true}"#).await;
+        let (_, cut) = frames_and_end(reply, tokio::time::Instant::now()).await;
+        assert_eq!(cut, None);
     }
 
     #[test]
@@ -1273,17 +1844,47 @@ mod tests {
 
     use super::fake_workload::{Act, scripted_workload};
 
-    /// Every frame of a streamed reply with its arrival time after `start`.
-    async fn frames(reply: Reply, start: tokio::time::Instant) -> Vec<(Duration, String)> {
+    /// Every frame of a streamed reply with its arrival time after `start`,
+    /// and how the body ended (`None`: cleanly).
+    async fn frames_and_end(
+        reply: Reply,
+        start: tokio::time::Instant,
+    ) -> (Vec<(Duration, String)>, Option<StreamCut>) {
         let mut body = reply.stream.expect("a streamed reply");
         let mut out = Vec::new();
         while let Some(frame) =
             std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx)).await
         {
-            let data = frame.unwrap().into_data().unwrap();
-            out.push((start.elapsed(), String::from_utf8(data.to_vec()).unwrap()));
+            match frame {
+                Ok(frame) => {
+                    let data = frame.into_data().unwrap();
+                    out.push((start.elapsed(), String::from_utf8_lossy(&data).into_owned()));
+                }
+                Err(cut) => return (out, Some(cut)),
+            }
         }
+        (out, None)
+    }
+
+    /// The frames of a stream that must end cleanly.
+    async fn frames(reply: Reply, start: tokio::time::Instant) -> Vec<(Duration, String)> {
+        let (out, cut) = frames_and_end(reply, start).await;
+        assert_eq!(cut, None, "{out:?}");
         out
+    }
+
+    /// No client headers, no secret.
+    fn bare() -> Client<'static> {
+        static EMPTY: std::sync::LazyLock<axum::http::HeaderMap> =
+            std::sync::LazyLock::new(Default::default);
+        Client {
+            headers: &EMPTY,
+            secret: "",
+        }
+    }
+
+    async fn fwd(target: &Target, suffix: &str, method: &str, body: &[u8]) -> Reply {
+        forward(target, suffix, method, body, &bare()).await
     }
 
     fn secs(d: Duration) -> u64 {
@@ -1301,7 +1902,7 @@ mod tests {
         let target =
             scripted_workload(vec![Act::Wait(Duration::from_secs(25)), Act::Send(OK_BODY)]).await;
         let start = tokio::time::Instant::now();
-        let reply = forward(&target, "/completion", "POST", br#"{"prompt":"p"}"#).await;
+        let reply = fwd(&target, "/completion", "POST", br#"{"prompt":"p"}"#).await;
         assert_eq!(reply.status, 200);
         assert_eq!(reply.raw.as_deref(), Some(&br#"{"content":"x"}"#[..]));
         assert_eq!(secs(start.elapsed()), 25);
@@ -1311,7 +1912,7 @@ mod tests {
             Act::Send(OK_BODY),
         ])
         .await;
-        let reply = forward(&target, "/completion", "POST", b"{}").await;
+        let reply = fwd(&target, "/completion", "POST", b"{}").await;
         assert_eq!(reply.status, 200);
     }
 
@@ -1323,7 +1924,7 @@ mod tests {
         ] {
             let target = scripted_workload(vec![Act::Hang]).await;
             let start = tokio::time::Instant::now();
-            let reply = forward(&target, "/c", "POST", body).await;
+            let reply = fwd(&target, "/c", "POST", body).await;
             assert_eq!(secs(start.elapsed()), 600, "{failure}");
             assert_eq!(reply.status, 502);
             assert!(reply.stream.is_none());
@@ -1348,7 +1949,7 @@ mod tests {
         ])
         .await;
         let start = tokio::time::Instant::now();
-        let reply = forward(&target, "/c", "POST", b"{}").await;
+        let reply = fwd(&target, "/c", "POST", b"{}").await;
         assert_eq!(secs(start.elapsed()), 600);
         assert_eq!(reply.status, 502);
         assert!(reply.body.ends_with(&format!("{BUFFERED_FAILURE}\"}}")));
@@ -1365,7 +1966,7 @@ mod tests {
         };
         for body in [&b"{}"[..], &br#"{"stream":true}"#[..]] {
             let start = tokio::time::Instant::now();
-            let reply = forward(&target, "/c", "POST", body).await;
+            let reply = fwd(&target, "/c", "POST", body).await;
             assert_eq!(reply.status, 502);
             assert_eq!(start.elapsed(), Duration::ZERO);
         }
@@ -1386,7 +1987,7 @@ mod tests {
         ])
         .await;
         let start = tokio::time::Instant::now();
-        let reply = forward(&target, "/completion", "POST", br#"{"stream":true}"#).await;
+        let reply = fwd(&target, "/completion", "POST", br#"{"stream":true}"#).await;
         assert_eq!(reply.status, 200);
         assert_eq!(secs(start.elapsed()), 25);
         let got = frames(reply, start).await;
@@ -1402,7 +2003,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stream_ends_after_600_s_without_a_chunk() {
+    async fn a_stream_is_aborted_after_600_s_without_a_chunk() {
         let target = scripted_workload(vec![
             Act::Send(SSE_HEAD),
             Act::Send(b"data: 0\n\n"),
@@ -1411,13 +2012,14 @@ mod tests {
         ])
         .await;
         let start = tokio::time::Instant::now();
-        let reply = forward(&target, "/completion", "POST", br#"{"stream":true}"#).await;
+        let reply = fwd(&target, "/completion", "POST", br#"{"stream":true}"#).await;
         assert_eq!(reply.status, 200);
-        let got = frames(reply, start).await;
+        let (got, cut) = frames_and_end(reply, start).await;
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].1, "data: 0\n\n");
-        // The body ended (frames() returned) at the idle deadline.
+        // The body ended at the idle deadline, as incomplete (C77, #38).
         assert_eq!(secs(start.elapsed()), 600);
+        assert!(cut.is_some());
     }
 
     #[tokio::test]

@@ -1043,6 +1043,8 @@ enum Act {
     },
     /// Accept and say nothing until the client goes away.
     Silent,
+    /// Send these bytes, then close.
+    Raw(&'static [u8]),
 }
 
 #[derive(Default)]
@@ -1156,6 +1158,9 @@ impl Workload {
             }
             Act::Silent => {
                 let _ = socket.read(&mut chunk).await;
+            }
+            Act::Raw(bytes) => {
+                let _ = socket.write_all(bytes).await;
             }
         }
     }
@@ -1273,29 +1278,43 @@ async fn llama_proxy_forwards_buffered_requests_to_the_running_service() {
         r#"{"x":1}"#,
     )
     .await;
-    // Status and body pass through; the upstream content type does not.
+    // Status, body and the upstream's end-to-end headers pass through
+    // (C77, #37: v0.9.7 relabels it application/json and drops the rest).
     assert_eq!((r.status, r.body.as_str()), (201, "plain-text"));
-    assert_eq!(header(&r, "content-type"), Some("application/json"));
-    assert_eq!(header(&r, "x-upstream"), None);
+    assert_eq!(header(&r, "content-type"), Some("text/plain"));
+    assert_eq!(header(&r, "x-upstream"), Some("1"));
+    assert_eq!(header(&r, "content-length"), Some("10"));
+    // The client's end-to-end headers go upstream, Host names the
+    // workload, and the CP adds no Origin or User-Agent (C77, #43).
     let seen = work.requests();
     assert_eq!(
         seen[0],
-        "POST /v1/chat/completions?a=1&b=2 HTTP/1.1\r\nPragma: no-cache\r\nCache-Control: no-cache\r\n\
-         Host: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nconnection: close\r\n\
-         Content-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"x\":1}"
+        format!(
+            "POST /v1/chat/completions?a=1&b=2 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+             authorization: Bearer zz\r\nx-custom: y\r\nContent-Type: application/json\r\n\
+             Connection: close\r\nContent-Length: 7\r\n\r\n{{\"x\":1}}",
+            work.port
+        )
     );
-    // No body, no length; a bare profile maps to "/".
+    // No body, an explicit zero length (the client framed it); a bare
+    // profile maps to "/".
     let r = call(cp.port, "GET", "/v1/llama/chat", &[], "").await;
     assert_eq!(r.status, 201);
     assert!(work.requests()[1].starts_with("GET / HTTP/1.1\r\n"));
-    assert!(!work.requests()[1].contains("Content-Length"));
-    // A query without a slash stays part of the profile name.
+    assert!(work.requests()[1].contains("Content-Length: 0\r\n"));
+    assert!(!work.requests()[1].contains("Content-Type"));
+    // A query straight after the profile is forwarded on "/" (C77, #40:
+    // v0.9.7 looks up a profile named "chat?x=1").
     let r = call(cp.port, "GET", "/v1/llama/chat?x=1", &[], "").await;
+    assert_eq!(r.status, 201);
+    assert!(work.requests()[2].starts_with("GET /?x=1 HTTP/1.1\r\n"));
+    // A name that is neither a profile nor an alias is a 404 naming it.
+    let r = call(cp.port, "POST", "/v1/llama/ghost/x?y", &[], "{}").await;
     assert_eq!(
         (r.status, r.json()),
         (
-            503,
-            json!({"error": "no agent advertises profile: chat?x=1"})
+            404,
+            json!({"error": "unknown profile: ghost", "profile": "ghost"})
         )
     );
     for path in ["/v1/llama/", "/v1/llama//x"] {
@@ -1308,15 +1327,99 @@ async fn llama_proxy_forwards_buffered_requests_to_the_running_service() {
             )
         );
     }
-    // Bodies end at the first NUL, as Hemlock strings do.
+    // Bodies are bytes, NULs included, both ways (C77, #39: v0.9.7 cuts
+    // both at the first NUL).
     work.act
         .lock()
         .unwrap()
         .clone_from(&Act::Json(200, "application/json", "abc\0def".into()));
-    let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}").await;
-    assert_eq!((r.status, r.body.as_str()), (200, "abc"));
+    let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], "{\"a\":\"b\0c\"}").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "abc\0def"));
+    assert!(
+        work.requests()
+            .last()
+            .unwrap()
+            .ends_with("Content-Length: 11\r\n\r\n{\"a\":\"b\0c\"}")
+    );
     // One listing per request that named a profile.
-    assert_eq!(agent.seen("/services").len(), 4);
+    assert_eq!(agent.seen("/services").len(), 5);
+}
+
+/// C77 (#38): a body the upstream cuts short is not passed on as complete.
+/// Buffered: a 502 in the CP's error shape. Streamed: the client
+/// connection ends without the terminating chunk.
+#[tokio::test]
+async fn llama_proxy_does_not_pass_a_truncated_body_as_complete_c77() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let work = Workload::start(Act::Raw(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\npartial",
+    ))
+    .await;
+    agent_with_listing(
+        &cp,
+        json!([{"profile": "chat", "alive": true, "port": work.port}]),
+    )
+    .await;
+    let r = call(cp.port, "POST", "/v1/llama/chat/x", &[], "{}").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            502,
+            json!({"error": format!(
+                "llama-server at http://127.0.0.1:{}/x sent an incomplete response: \
+                 the connection closed before the body was complete",
+                work.port
+            )})
+        )
+    );
+    assert_eq!(header(&r, "content-type"), Some("application/json"));
+    // Streamed: what arrived is relayed, then the connection is cut.
+    work.act.lock().unwrap().clone_from(&Act::Raw(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n\
+          9\r\ndata: 0\n\n\r\n",
+    ));
+    let raw = raw_exchange(
+        cp.port,
+        b"POST /v1/llama/chat/c HTTP/1.1\r\nHost: x\r\nContent-Length: 15\r\n\r\n{\"stream\":true}",
+    )
+    .await;
+    let text = String::from_utf8(raw).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(
+        head.to_lowercase().contains("transfer-encoding: chunked"),
+        "{head}"
+    );
+    assert!(body.starts_with("9\r\ndata: 0\n\n\r\n"), "{body:?}");
+    assert!(!body.contains("0\r\n\r\n"), "{body:?}");
+    // A stream that ends the way its framing says ends cleanly.
+    work.act.lock().unwrap().clone_from(&Act::Raw(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n\
+          9\r\ndata: 0\n\n\r\n0\r\n\r\n",
+    ));
+    let raw = raw_exchange(
+        cp.port,
+        b"POST /v1/llama/chat/c HTTP/1.1\r\nHost: x\r\nContent-Length: 15\r\n\r\n{\"stream\":true}",
+    )
+    .await;
+    assert!(String::from_utf8(raw).unwrap().ends_with("\r\n0\r\n\r\n"));
+}
+
+/// Write `request` and read until the CP closes the connection (cleanly or
+/// not).
+async fn raw_exchange(port: u16, request: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk)).await {
+            Ok(Ok(0) | Err(_)) => break,
+            Ok(Ok(n)) => raw.extend_from_slice(&chunk[..n]),
+            Err(_) => panic!("the CP neither finished nor cut the response"),
+        }
+    }
+    raw
 }
 
 #[tokio::test]
@@ -1332,7 +1435,7 @@ async fn upstream_without_response_headers_fails_at_the_deadline() {
     let started = Instant::now();
     let result = witchgrid_rust_cp::client::open_upstream(
         &url,
-        "POST /c HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+        b"POST /c HTTP/1.1\r\nHost: 127.0.0.1\r\n",
         b"",
         "POST",
         Duration::from_secs(5),
@@ -1453,8 +1556,10 @@ async fn llama_proxy_streams_sse_chunks_as_they_arrive() {
         stream_call(cp.port, "/v1/llama/chat/completion", r#"{"stream":true}"#).await;
     let head = head.to_lowercase();
     assert!(head.starts_with("http/1.1 200"));
+    // The upstream's own headers (C77, #37): its type, and no
+    // Cache-Control it did not send.
     assert!(head.contains("content-type: text/event-stream"));
-    assert!(head.contains("cache-control: no-cache"));
+    assert!(!head.contains("cache-control"));
     assert!(head.contains("connection: close"));
     assert!(!head.contains("content-length"));
     let texts: Vec<&str> = pieces.iter().map(|(_, t)| t.as_str()).collect();
@@ -1464,13 +1569,17 @@ async fn llama_proxy_streams_sse_chunks_as_they_arrive() {
     let last = pieces.last().unwrap().0;
     assert!(first < Duration::from_millis(250), "{first:?}");
     assert!(last - first >= Duration::from_millis(700), "{pieces:?}");
+    // No User-Agent or Accept of the CP's own (C77, #43).
     let request = &work.requests()[0];
-    assert!(request.contains(
-        "connection: close\r\nUser-Agent: hemlock/1.0\r\nAccept: text/event-stream, application/json, */*\r\n\
-         Content-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"stream\":true}"
+    assert!(request.ends_with(
+        "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 15\r\n\r\n\
+         {\"stream\":true}"
     ));
+    assert!(!request.contains("hemlock"));
+    assert!(!request.contains("Accept"));
 
-    // An upstream that dies mid-stream ends the body after what it sent.
+    // A close-delimited upstream that dies mid-stream cannot be told from
+    // one that finished: the body ends after what it sent.
     work.act.lock().unwrap().clone_from(&Act::Sse {
         events: events.clone(),
         delay: Duration::from_millis(100),
@@ -1480,7 +1589,8 @@ async fn llama_proxy_streams_sse_chunks_as_they_arrive() {
     let texts: Vec<&str> = pieces.iter().map(|(_, t)| t.as_str()).collect();
     assert_eq!(texts.concat(), events[..2].concat());
 
-    // A non-SSE answer to a stream request keeps its status, labelled SSE.
+    // A non-SSE answer to a stream request keeps its status and its own
+    // type (C77, #37: v0.9.7 labels it text/event-stream).
     work.act.lock().unwrap().clone_from(&Act::Json(
         400,
         "application/json",
@@ -1489,11 +1599,21 @@ async fn llama_proxy_streams_sse_chunks_as_they_arrive() {
     let (head, pieces) =
         stream_call(cp.port, "/v1/llama/chat/completion", r#"{"stream":true}"#).await;
     assert!(head.starts_with("HTTP/1.1 400"));
-    assert!(
-        head.to_lowercase()
-            .contains("content-type: text/event-stream")
-    );
+    let lower = head.to_lowercase();
+    assert!(lower.contains("content-type: application/json"), "{head}");
+    assert!(lower.contains("x-upstream: 1"), "{head}");
+    assert!(!lower.contains("text/event-stream"), "{head}");
     assert_eq!(pieces[0].1, r#"{"error":"bad"}"#);
+    // A 204 has no type and no body.
+    work.act.lock().unwrap().clone_from(&Act::Raw(
+        b"HTTP/1.1 204 No Content\r\nX-Upstream: 2\r\n\r\n",
+    ));
+    let (head, pieces) =
+        stream_call(cp.port, "/v1/llama/chat/completion", r#"{"stream":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 204"));
+    assert!(!head.to_lowercase().contains("content-type"), "{head}");
+    assert!(head.to_lowercase().contains("x-upstream: 2"), "{head}");
+    assert!(pieces.is_empty());
 }
 
 #[tokio::test]
@@ -1888,6 +2008,88 @@ async fn llama_proxy_inference_auth_tier() {
     );
 }
 
+/// C77 (#43): whatever carries the CP's secret stays at the CP; every
+/// other client field, an upstream API key included, goes on.
+#[tokio::test]
+async fn llama_proxy_never_forwards_the_cp_secret_in_headers_c77() {
+    let work = Workload::start(Act::Json(200, "application/json", "{}".into())).await;
+    let cp = start_cp(AuthConfig {
+        shared_secret: "sek".into(),
+        protect_inference: true,
+        ..AuthConfig::default()
+    })
+    .await;
+    let agent = Fake::start().await;
+    agent.set(
+        "GET /services",
+        200,
+        json!([{"profile": "chat", "alive": true, "port": work.port}]).to_string(),
+    );
+    let r = call(
+        cp.port,
+        "POST",
+        "/register",
+        &[("Authorization", "Bearer sek")],
+        &json!({"node_id": "box", "hostname": "box", "agent_url": agent.url()}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let r = call(
+        cp.port,
+        "POST",
+        "/v1/llama/chat/x",
+        &[
+            ("Authorization", "Bearer sek"),
+            ("Cookie", "theme=dark; _auth_token=sek"),
+            ("X-Api-Key", "sek"),
+            ("User-Agent", "openai-python/1.0"),
+            ("Accept", "application/json"),
+        ],
+        "{}",
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let (head, _) = last_upstream(&work);
+    assert!(!head.contains("sek"), "{head}");
+    assert!(head.contains("\r\ncookie: theme=dark\r\n"), "{head}");
+    assert!(
+        head.contains("\r\nuser-agent: openai-python/1.0\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("\r\naccept: application/json\r\n"), "{head}");
+    // Admitted by the body token, the client's own bearer (an upstream API
+    // key) is the client's and goes on; the body token does not.
+    let r = call(
+        cp.port,
+        "POST",
+        "/v1/llama/chat/x",
+        &[("Authorization", "Bearer sk-upstream")],
+        r#"{"_auth_token":"sek","p":1}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let (head, body) = last_upstream(&work);
+    assert!(
+        head.contains("\r\nauthorization: Bearer sk-upstream\r\n"),
+        "{head}"
+    );
+    assert_eq!(body, r#"{"p":1}"#);
+    // The body is forwarded whole, NULs included (#39), so the token is
+    // judged on the whole body: one before a NUL no longer admits it (the
+    // forwarded body would not be a JSON object it could be cut from).
+    let before = work.requests().len();
+    let r = call(
+        cp.port,
+        "POST",
+        "/v1/llama/chat/x",
+        &[],
+        "{\"_auth_token\":\"sek\"}\0x",
+    )
+    .await;
+    assert_eq!(r.status, 401);
+    assert_eq!(work.requests().len(), before);
+}
+
 /// The workload's view of its last request: (head, body).
 fn last_upstream(work: &Workload) -> (String, String) {
     let sent = work.requests().last().unwrap().clone();
@@ -1999,7 +2201,8 @@ async fn llama_proxy_body_token_authorizes_but_is_not_forwarded_c73() {
     assert!(streamed.contains("data: [DONE]"), "{streamed}");
     let (up_head, sent) = last_upstream(&work);
     assert_eq!(sent, r#"{"stream":true}"#);
-    assert!(up_head.contains("Accept: text/event-stream"), "{up_head}");
+    // The client sent no Accept, so none goes upstream (C77, #43).
+    assert!(!up_head.to_lowercase().contains("accept"), "{up_head}");
 }
 
 // ── declarative layout ────────────────────────────────────────────────

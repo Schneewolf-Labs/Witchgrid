@@ -38,6 +38,10 @@ pub struct Reply {
     pub stream: Option<crate::llama::SseBody>,
     /// `stream` is the `/events` feed (`handle_events` preamble headers).
     pub events: bool,
+    /// `headers` are an inference upstream's own (already without
+    /// hop-by-hop and framing fields) and are sent as they are: no default
+    /// content type is added (C77, #37).
+    pub passthrough: bool,
 }
 
 impl Reply {
@@ -49,6 +53,23 @@ impl Reply {
             raw: None,
             stream: None,
             events: false,
+            passthrough: false,
+        }
+    }
+
+    /// An inference upstream's answer relayed with its own status and
+    /// headers (C77, #37): `body` is buffered bytes or a stream.
+    pub fn upstream(status: u16, headers: Vec<(String, String)>, body: UpstreamBody) -> Self {
+        let (raw, stream) = match body {
+            UpstreamBody::Bytes(bytes) => (Some(bytes), None),
+            UpstreamBody::Stream(stream) => (None, Some(stream)),
+        };
+        Reply {
+            headers,
+            raw,
+            stream,
+            passthrough: true,
+            ..Self::json(status, "")
         }
     }
 
@@ -96,6 +117,12 @@ impl Reply {
     }
 }
 
+/// An inference upstream's body as relayed: buffered, or streamed.
+pub enum UpstreamBody {
+    Bytes(Vec<u8>),
+    Stream(crate::llama::SseBody),
+}
+
 pub struct Req {
     pub method: String,
     /// Raw request target, including any query string, as the release sees it.
@@ -103,8 +130,13 @@ pub struct Req {
     pub authorization: Option<String>,
     /// The body as text (invalid UTF-8 replaced), for the JSON routes.
     pub body: String,
-    /// The body bytes as received, for the inference passthrough.
+    /// The body bytes as received, for the inference passthrough. Other
+    /// routes get only the bytes before the first NUL, as in the release;
+    /// the inference route gets them all (C77, #39).
     pub raw: Vec<u8>,
+    /// The request header fields, for the inference passthrough (C77,
+    /// #43); empty for every other route and for synthesized requests.
+    pub headers: axum::http::HeaderMap,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,7 +477,14 @@ async fn read_request_body(
         BodyRead::Failed => return Err(too_large()),
         BodyRead::Over(prefix) => prefix,
     };
-    let head = crate::llama::c_string(&prefix);
+    // The inference route's body is not cut at a NUL (C77, #39), so its
+    // token is looked for in the whole body, which past the scan cap has
+    // too many characters to be admitted.
+    let head = if keeps_nul(route) {
+        &prefix[..]
+    } else {
+        crate::llama::c_string(&prefix)
+    };
     if head.len() == prefix.len()
         || auth::check(
             &app.config.auth,
@@ -463,6 +502,12 @@ async fn read_request_body(
     }
 }
 
+/// The inference route takes its body as bytes, NULs included (C77, #39);
+/// every other route sees only the bytes before the first NUL.
+fn keeps_nul(route: &Route) -> bool {
+    route.handler == Llama
+}
+
 /// Axum fallback: adapt a hyper request to the release request model.
 pub async fn entry(app: Arc<App>, request: Request<Body>) -> Response<Body> {
     let method = request.method().as_str().to_owned();
@@ -475,20 +520,30 @@ pub async fn entry(app: Arc<App>, request: Request<Body>) -> Response<Body> {
         .get("authorization")
         .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned());
     let route = find_route(&method, &path);
-    let mut body = request.into_body();
+    let binary = route.is_some_and(keeps_nul);
+    let (parts, mut body) = request.into_parts();
+    let headers = if binary {
+        parts.headers
+    } else {
+        Default::default()
+    };
     let reply = match read_request_body(&app, route, authorization.as_deref(), &mut body).await {
         Ok(mut bytes) => {
             // `parse_request` turns the body into a Hemlock string, which
-            // ends at the first NUL byte: every route sees only the bytes
-            // before it (rust-cp difference 11, matched).
-            let kept = crate::llama::c_string(&bytes).len();
-            bytes.truncate(kept);
+            // ends at the first NUL byte: every route but the inference
+            // proxy sees only the bytes before it (rust-cp difference 11,
+            // matched; the proxy's C77, #39).
+            if !binary {
+                let kept = crate::llama::c_string(&bytes).len();
+                bytes.truncate(kept);
+            }
             let req = Req {
                 method,
                 path,
                 authorization,
                 body: String::from_utf8_lossy(&bytes).into_owned(),
                 raw: bytes,
+                headers,
             };
             dispatch(&app, &req).await
         }
@@ -501,6 +556,25 @@ pub async fn entry(app: Arc<App>, request: Request<Body>) -> Response<Body> {
 /// handler set one, explicit length, and `connection: close`.
 pub fn into_response(reply: Reply) -> Response<Body> {
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if reply.passthrough {
+        // An inference upstream's answer: its status and headers as sent
+        // (C77, #37); hyper frames the body.
+        let mut builder = Response::builder().status(status);
+        for (name, value) in &reply.headers {
+            if let (Ok(name), Ok(value)) = (
+                axum::http::HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                builder = builder.header(name, value);
+            }
+        }
+        let builder = builder.header("connection", "close");
+        let body = match (reply.stream, reply.raw) {
+            (Some(stream), _) => Body::new(stream),
+            (None, raw) => Body::from(raw.unwrap_or_default()),
+        };
+        return builder.body(body).unwrap_or_else(|_| internal_response());
+    }
     if reply.events
         && let Some(stream) = reply.stream
     {

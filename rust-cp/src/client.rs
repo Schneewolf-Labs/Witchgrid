@@ -643,6 +643,8 @@ enum Framing {
 /// read incrementally.
 pub struct Upstream {
     pub status: u16,
+    /// The response header fields as received, in order (C77, #37).
+    pub headers: Vec<(String, String)>,
     stream: Conn,
     buffer: Vec<u8>,
     framing: Framing,
@@ -658,7 +660,7 @@ pub struct OpenError(pub String);
 /// and receiving the headers together share one `deadline`.
 pub async fn open_upstream(
     url: &str,
-    head: &str,
+    head: &[u8],
     body: &[u8],
     method: &str,
     connect_deadline: Duration,
@@ -675,7 +677,7 @@ pub async fn open_upstream(
 
 async fn open_exchange(
     target: Target,
-    head: &str,
+    head: &[u8],
     body: &[u8],
     method: &str,
     connect_deadline: Duration,
@@ -691,13 +693,13 @@ async fn open_exchange(
 /// Send the request on a connected `stream` and read the response headers.
 async fn open_on(
     mut stream: Conn,
-    head: &str,
+    head: &[u8],
     body: &[u8],
     method: &str,
 ) -> Result<Upstream, OpenError> {
     let fail = |what: &str| OpenError(what.to_owned());
     let mut request = Vec::with_capacity(head.len() + 2 + body.len());
-    request.extend_from_slice(head.as_bytes());
+    request.extend_from_slice(head);
     request.extend_from_slice(b"\r\n");
     request.extend_from_slice(body);
     stream
@@ -729,9 +731,16 @@ async fn open_on(
     let head_text =
         std::str::from_utf8(&buffer[..header_end]).map_err(|_| fail("malformed response"))?;
     let (status, framing) = upstream_framing(head_text, method)?;
+    let headers = head_text
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
+        .collect();
     buffer.drain(..header_end + 4);
     Ok(Upstream {
         status,
+        headers,
         stream,
         buffer,
         framing,
@@ -1266,14 +1275,19 @@ bqtg6MtvYW2Vs38AqtVy9y4HakqDOA==
         assert!(cut.unwrap_err().starts_with("read failed:"));
 
         let idle = Duration::from_secs(5);
-        let mut clean = open_on(tls_close_delimited(true), "GET /x HTTP/1.1\r\n", b"", "GET")
-            .await
-            .unwrap();
+        let mut clean = open_on(
+            tls_close_delimited(true),
+            b"GET /x HTTP/1.1\r\n",
+            b"",
+            "GET",
+        )
+        .await
+        .unwrap();
         assert_eq!(clean.next_chunk(idle).await, Ok(b"part".to_vec()));
         assert_eq!(clean.next_chunk(idle).await, Err(BodyEnd::Complete));
         let mut abrupt = open_on(
             tls_close_delimited(false),
-            "GET /x HTTP/1.1\r\n",
+            b"GET /x HTTP/1.1\r\n",
             b"",
             "GET",
         )

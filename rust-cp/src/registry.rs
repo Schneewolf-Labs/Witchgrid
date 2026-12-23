@@ -802,6 +802,7 @@ mod tests {
                 path: "/register".into(),
                 authorization: None,
                 raw: body.clone().into_bytes(),
+                headers: Default::default(),
                 body,
             };
             let reply = register(&app, &req).unwrap();
@@ -971,6 +972,7 @@ mod tests {
                 path: "/register".into(),
                 authorization: None,
                 raw: body.clone().into_bytes(),
+                headers: Default::default(),
                 body,
             };
             register(&app, &req).unwrap().status

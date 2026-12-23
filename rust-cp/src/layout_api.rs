@@ -1222,6 +1222,7 @@ async fn start(
         path: "/services".into(),
         authorization: None,
         raw: text.clone().into_bytes(),
+        headers: Default::default(),
         body: text,
     };
     let resp = crate::placement::spawn(app, &spawn_req).await?;
