@@ -7,6 +7,7 @@ Newest first, one line per item. Status by feature: [PARITY.md](PARITY.md), [rus
 ## 2026-12-23: real version, canonical 401, C62-C64
 
 - C82: a catalog spawn no GPU can hold is 503, not 400 (#23); the spawn reply's `device` follows the `gpus` sent, forced CPU sends `gpus: []`, an unknown stored `default_device` is refused (#25).
+- C83: explicit placement is checked (lone `gpus` 400, lone `node_id` places on that node, unknown/stale/drained nodes refused, local declarations required, a port picked instead of `null`) (#26); a pinned sharing profile joins a shared server on its pin before spawning new (#27).
 - Both crates report their own `CARGO_PKG_VERSION` (C30 reversed, issue #72): CP `/healthz`, `/api/config`, MCP `serverInfo`, `witchgrid_build_info`, startup logs, agent `agent_version` `witchgrid-rust-agent/<version>`; `--version` on all three binaries. The `/ui/nodes` drift badge still compares with `0.9.7` (redesign is a follow-up).
 - The agent's 401 status line is `401 Unauthorized` (was `401 OK`, byte-equal to v0.9.7; no v0.9.7 client reads the reason phrase).
 - 3b07c90: `/ui/stats`, `/metrics` and `/ui/nodes` survive missing GPU numbers, non-numeric samples and unparsable stored hardware (C62-C64).
