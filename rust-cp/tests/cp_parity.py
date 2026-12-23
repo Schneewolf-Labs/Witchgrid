@@ -7407,25 +7407,43 @@ class Mcp(Differential):
             steps.append(tool_call(l, 17, "spawn_service", {"profile": "img", "node_id": "b", "gpus": [0],
                                                             "model": "/srv/img.gguf",
                                                             "port": work["img"].port}))
+            # C82 #25: explicit gpus sent, so the reply's device is "gpu" (the
+            # release reads intent.gpu_layers alone: "cpu").
+            mark_split(extra, steps, "C82 #25", release=c82_mcp_spawned(17, "b-img-2", "cp", "w-img", [0], "cpu"),
+                       rust=c82_mcp_spawned(17, "b-img-2", "cp", "w-img", [0], "gpu"))
             # C76: a device outside the schema's enum is refused before the
             # tool runs (asserted per engine below; the release's handler
             # refuses it without calling an agent, so the logs still match).
             extra["tpu"] = tool_call(l, 18, "spawn_service", {"profile": "sick", "device": "tpu"})
+            # C82 #25: a forced `device: cpu` sends gpus [] (the release sends
+            # the pin's [0]). Pinned here; its agent requests are cut from the
+            # agent log step and asserted by assert_mcp_cpu_spawn_c82.
+            seen = {f.name: len(f.log()) for f in (a.fake, b.fake)}
             steps.append(tool_call(l, 19, "spawn_service", {"profile": "embed", "device": "cpu"}))
+            logs = {f.name: f.log() for f in (a.fake, b.fake)}
+            extra["c82 agent"] = {name: l.normalize(log[seen[name]:]) for name, log in logs.items()}
+            extra["c82 cuts"] = [{name: (seen[name], len(log)) for name, log in logs.items()}]
+            mark_split(extra, steps, "C82 #25", release=c82_mcp_spawned(19, "b-embed-3", "pin", "w-embed", [0], "cpu"),
+                       rust=c82_mcp_spawned(19, "b-embed-3", "pin", "w-embed", [], "cpu"))
             spawned = [e["id"] for e in b.listing() if e["profile"] == "img"]
             steps.append(tool_call(l, 20, "stop_service", {"id": spawned[0] if spawned else "none",
                                                            "node_id": "b"}))
             steps.append(tool_call(l, 21, "stop_service", {"id": "ghost", "node_id": "b"}))
             steps.append(tool_call(l, 22, "list_services"))
+            # C82 #25: the forced-CPU embed (b-embed-3) holds no GPU on Rust.
+            mark_split(extra, steps, "C82 #25", release=c82_mcp_listing({"gpus": [0], "vram_mb": {"0": 2000},
+                                                                         "vram_total_mb": 2000}),
+                       rust=c82_mcp_listing({"gpus": [], "vram_mb": {}, "vram_total_mb": 0}))
             steps.append(mcp_step(l, {"jsonrpc": "2.0", "method": "notifications/cancelled",
                                       "params": {"requestId": 22}}))
             steps.append(mcp_step(l, {"jsonrpc": "2.0", "id": 23, "method": "ping"}))
             steps.append(tables(l, ("profiles", "select name, profile_json, version from profiles "
                                                 "where name in ('chat', 'embed', 'img') order by name")))
             steps.append({"runs": run_rows(l)})
-            steps.append(agent_logs(l, a.fake, b.fake))
+            steps.append(agent_logs_without(l, (a.fake, b.fake), extra["c82 cuts"]))
             return steps
-        _, extras = self.run_both(scenario)
+        _, extras = self.run_split(scenario)
+        assert_mcp_cpu_spawn_c82(self, extras)
         release, rust = extras["hemlock"]["no_confirm"], extras["rust"]["no_confirm"]
         self.assertIs(release["body"]["result"]["isError"], True, release)
         self.assertIn("send confirm: true", json.dumps(tool_block(release)["text"]), release)
@@ -7436,6 +7454,50 @@ class Mcp(Differential):
         self.assertIs(release["body"]["result"]["isError"], True, release)
         self.assertEqual((rust["status"], rust["body"]["error"]["code"]), (200, -32602), rust)
         self.assertIn("arguments.device must be one of", rust["body"]["error"]["message"], rust)
+
+
+def c82_mcp_spawned(request_id, service, placed_by, port, gpus, device):
+    """The spawn_service tool result of Mcp.test_client_replay_every_tool on b."""
+    return {"status": 200, "headers": C79_JSON,
+            "body": {"id": request_id, "jsonrpc": "2.0", "result": {"isError": False, "content": [
+                {"type": "text", "text": {"device": device, "gpus": gpus, "id": service, "node_id": "b",
+                                          "placed_by": placed_by, "port": f"<port:{port}>",
+                                          "state": "starting"}}]}}}
+
+
+def c82_mcp_listing(cpu_embed):
+    """The list_services tool result (id 22) of
+    Mcp.test_client_replay_every_tool; `cpu_embed` is the gpus/vram of the
+    forced-CPU b-embed-3 (C82 #25)."""
+    def service(sid, node, profile, model, port, gpus, vram_mb, total):
+        return {"alive": True, "binary": "llama-server", "gpus": gpus, "id": sid, "model_path": model,
+                "node_id": node, "port": f"<port:{port}>", "profile": profile, "profile_fp": "<run>",
+                "state": "running", "vram_mb": vram_mb, "vram_total_mb": total}
+    listing = [service("a-chat-2", "a", "chat", "/models/m7.gguf", "w-chat", [1], {"1": 7000}, 7000),
+               service("b-embed-1", "b", "embed", "/srv/m7.gguf", "w-embed", [0], {"0": 2000}, 2000),
+               dict(service("b-embed-3", "b", "embed", "/srv/m7.gguf", "w-embed", None, None, None),
+                    **cpu_embed)]
+    return {"status": 200, "headers": C79_JSON,
+            "body": {"id": 22, "jsonrpc": "2.0", "result": {"isError": False, "content": [
+                {"type": "text", "text": listing}]}}}
+
+
+def assert_mcp_cpu_spawn_c82(test, extras):
+    """C82 (#25): the agent requests of Mcp.test_client_replay_every_tool's
+    forced-CPU embed spawn (id 19). Both engines ask only b, with one POST
+    /services (gpu_layers 0, the pin's port); the release sends the pinned
+    gpus [0], Rust gpus [] and nothing else differs."""
+    release, rust = extras["hemlock"]["c82 agent"], extras["rust"]["c82 agent"]
+    for engine, got, gpus in (("hemlock", release, [0]), ("rust", rust, [])):
+        test.assertEqual(got["a"], [], engine)
+        posts = [r for r in got["b"] if r["method"] != "GET"]
+        test.assertEqual([(r["method"], r["path"]) for r in posts], [("POST", "/services")], engine)
+        body = posts[0]["body"]
+        test.assertEqual((body["profile_name"], body["gpus"], body["profile"]["intent"], body["port"],
+                          body["tensor_split"]),
+                         ("embed", gpus, {"context": 2048, "gpu_layers": 0}, "<port:w-embed>", None), engine)
+    test.assertEqual([dict(r, body=dict(r["body"], gpus=[])) if r["method"] == "POST" else r
+                      for r in release["b"]], rust["b"])
 
 
 MCP_CLIENT_ENV = "WITCHGRID_MCP_CLIENT_PYTHON"
