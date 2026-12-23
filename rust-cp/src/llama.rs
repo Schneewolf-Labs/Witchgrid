@@ -16,8 +16,8 @@
 //! sends a fixed libwebsockets head upstream and relabels the answer:
 //! - #43: the client's end-to-end request headers are forwarded
 //!   ([`proxy_request_head`]); hop-by-hop fields, `Host` (set to the
-//!   workload's), `Expect` and anything carrying the CP's shared secret are
-//!   not. No `Origin` or `User-Agent` of the CP's own is added.
+//!   workload's), `Expect`, `Authorization` (the CP's credential field)
+//!   and anything else carrying the CP's shared secret are not. No `Origin` or `User-Agent` of the CP's own is added.
 //! - #37: the upstream's status and end-to-end response headers
 //!   (`Content-Type` included) are relayed ([`relayed_headers`]); framing
 //!   is the CP's own.
@@ -209,11 +209,16 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// `value` of request field `name` without the CP's own credential, or
 /// `None` when nothing of it is to be forwarded (C77, #43). The CP admits
-/// `Authorization: Bearer <secret>` (and the body `_auth_token`, cut by
-/// [`without_auth_token`]); whatever field carries the secret, under any
-/// spelling, is the CP's and stays here. A `Cookie` loses only the pairs
-/// that carry it. With no secret configured there is no CP credential,
-/// and every field is the client's to send on (an upstream API key, say).
+/// `Authorization: Bearer <secret>` or a body `_auth_token` (cut by
+/// [`without_auth_token`]), so:
+/// - `Authorization` is the CP's field and is never forwarded, whatever it
+///   holds: it may be a CP token the CP does not check (auth off, a
+///   rotated secret), which must not end up in workload logs either. As in
+///   v0.9.7, nothing upstream depends on it; a workload API key can still
+///   go as `X-Api-Key` (which llama-server also reads).
+/// - A `Cookie` loses its `_auth_token` pairs and any pair carrying the
+///   secret; the rest goes on.
+/// - Any other field carrying the secret, under any spelling, stays here.
 fn without_secret<'a>(
     name: &str,
     value: &'a [u8],
@@ -221,19 +226,31 @@ fn without_secret<'a>(
 ) -> Option<std::borrow::Cow<'a, [u8]>> {
     use std::borrow::Cow;
     let secret = secret.as_bytes();
-    if !contains(value, secret) {
-        return Some(Cow::Borrowed(value));
-    }
-    if !name.eq_ignore_ascii_case("cookie") {
+    if name.eq_ignore_ascii_case("authorization") {
         return None;
     }
-    let kept: Vec<&[u8]> = value
-        .split(|&b| b == b';')
-        .filter(|pair| !contains(pair, secret))
-        .map(<[u8]>::trim_ascii)
-        .filter(|pair| !pair.is_empty())
-        .collect();
-    (!kept.is_empty()).then(|| Cow::Owned(kept.join(&b"; "[..])))
+    if name.eq_ignore_ascii_case("cookie") {
+        let token_name = crate::auth::BODY_TOKEN_KEY.as_bytes();
+        let pairs: Vec<&[u8]> = value
+            .split(|&b| b == b';')
+            .map(<[u8]>::trim_ascii)
+            .filter(|pair| !pair.is_empty())
+            .collect();
+        let kept: Vec<&[u8]> = pairs
+            .iter()
+            .copied()
+            .filter(|pair| {
+                let key = pair.split(|&b| b == b'=').next().unwrap_or_default();
+                key.trim_ascii() != token_name && !contains(pair, secret)
+            })
+            .collect();
+        return match (kept.len() == pairs.len(), kept.is_empty()) {
+            (true, _) => Some(Cow::Borrowed(value)),
+            (false, true) => None,
+            (false, false) => Some(Cow::Owned(kept.join(&b"; "[..]))),
+        };
+    }
+    (!contains(value, secret)).then_some(Cow::Borrowed(value))
 }
 
 /// `host:port` for a `Host` field (IPv6 literals bracketed).
@@ -250,7 +267,7 @@ fn authority(target: &Target) -> String {
 /// v0.9.7 sends [`upstream_head`] whatever the client sent): the request
 /// line, `Host` naming the workload, the client's header fields in their
 /// order except hop-by-hop ones, `Host`, `Content-Length`, `Expect` and
-/// any that carry the CP's secret ([`without_secret`]), then
+/// the CP's credentials ([`without_secret`]), then
 /// `Content-Type: application/json` when the client sent a body without a
 /// type (the release's label, which llama-server endpoints expect),
 /// `Connection: close` and the body's `Content-Length` (when there is a
@@ -1534,14 +1551,27 @@ mod tests {
                 "{gone}"
             );
         }
-        // A bearer that is not the CP's (an upstream API key) is the
-        // client's, and so is everything when the CP has no secret.
-        let key = header_map(&[("authorization", b"Bearer sk-upstream")]);
-        let head = proxy_request_head("GET", "/", &target("h", 1), &key, 0, "s3cret");
-        assert!(contains(&head, b"authorization: Bearer sk-upstream\r\n"));
-        let open = header_map(&[("authorization", b"Bearer s3cret")]);
-        let head = proxy_request_head("GET", "/", &target("h", 1), &open, 0, "");
-        assert!(contains(&head, b"authorization: Bearer s3cret\r\n"));
+        // Authorization is the CP's field: never forwarded, whether or not
+        // it holds the secret, and with no secret set; an upstream key goes
+        // as X-Api-Key. Without a secret only `_auth_token` cookies stay.
+        for secret in ["s3cret", ""] {
+            let client = header_map(&[
+                ("authorization", b"Bearer sk-upstream"),
+                ("x-api-key", b"sk-upstream"),
+                ("cookie", b"_auth_token=old; a=1"),
+            ]);
+            let head = proxy_request_head("GET", "/", &target("h", 1), &client, 0, secret);
+            assert_eq!(
+                String::from_utf8_lossy(&head),
+                "GET / HTTP/1.1\r\nHost: h:1\r\nx-api-key: sk-upstream\r\ncookie: a=1\r\n\
+                 Connection: close\r\n",
+                "{secret:?}"
+            );
+        }
+        // A cookie without CP parts passes as sent.
+        let plain = header_map(&[("cookie", b"a=1;b=2")]);
+        let head = proxy_request_head("GET", "/", &target("h", 1), &plain, 0, "s3cret");
+        assert!(contains(&head, b"cookie: a=1;b=2\r\n"));
         // Any spelling of the secret stays with the CP; a cookie that is
         // only the secret goes entirely.
         for (name, value) in [

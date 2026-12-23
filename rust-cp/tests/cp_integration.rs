@@ -1291,7 +1291,7 @@ async fn llama_proxy_forwards_buffered_requests_to_the_running_service() {
         seen[0],
         format!(
             "POST /v1/chat/completions?a=1&b=2 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
-             authorization: Bearer zz\r\nx-custom: y\r\nContent-Type: application/json\r\n\
+             x-custom: y\r\nContent-Type: application/json\r\n\
              Connection: close\r\nContent-Length: 7\r\n\r\n{{\"x\":1}}",
             work.port
         )
@@ -2057,22 +2057,24 @@ async fn llama_proxy_never_forwards_the_cp_secret_in_headers_c77() {
         "{head}"
     );
     assert!(head.contains("\r\naccept: application/json\r\n"), "{head}");
-    // Admitted by the body token, the client's own bearer (an upstream API
-    // key) is the client's and goes on; the body token does not.
+    // Admitted by the body token: Authorization (here a would-be upstream
+    // key) is the CP's field and stays, an X-Api-Key goes on, the body
+    // token does not.
     let r = call(
         cp.port,
         "POST",
         "/v1/llama/chat/x",
-        &[("Authorization", "Bearer sk-upstream")],
+        &[
+            ("Authorization", "Bearer sk-upstream"),
+            ("X-Api-Key", "sk-upstream"),
+        ],
         r#"{"_auth_token":"sek","p":1}"#,
     )
     .await;
     assert_eq!(r.status, 200);
     let (head, body) = last_upstream(&work);
-    assert!(
-        head.contains("\r\nauthorization: Bearer sk-upstream\r\n"),
-        "{head}"
-    );
+    assert!(!head.to_lowercase().contains("authorization"), "{head}");
+    assert!(head.contains("\r\nx-api-key: sk-upstream\r\n"), "{head}");
     assert_eq!(body, r#"{"p":1}"#);
     // The body is forwarded whole, NULs included (#39), so the token is
     // judged on the whole body: one before a NUL no longer admits it (the
