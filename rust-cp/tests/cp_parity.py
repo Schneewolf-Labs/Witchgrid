@@ -1774,6 +1774,41 @@ C79_LCPP = [
 ]
 
 
+def c79_405(method):
+    return {"status": 405, "headers": dict(C79_JSON, allow="PUT"), "body": {"error": (
+        f"method not allowed: {method} /api/nodes/{{id}}/auto-restart; "
+        'use PUT with {"auto_restart": true|false}')}}
+
+
+def c79_not_boolean(kind):
+    return {"status": 400, "headers": C79_JSON,
+            "body": {"error": f"auto_restart must be a JSON boolean, true or false (got {kind})"}}
+
+
+C79_ON = {"status": 200, "headers": C79_JSON, "body": {"auto_restart": True}}
+C79_AUTO_PATH = "/api/nodes/n1/auto-restart"
+# C79 #30, from auto_restart 1 and an agent whose PUT /settings answers
+# {"auto_restart": true}: (method, path, body, release answer, Rust answer,
+# what the release sends the agent (Rust sends nothing), n1's stored flag
+# after it on the release, on Rust).
+C79_AUTO = [
+    ("POST", C79_AUTO_PATH, '{"auto_restart":1}', C79_ON, c79_405("POST"),
+     c79_sent("PUT", "/settings", {"_auth_token": SECRET, "auto_restart": False}), 0, 1),
+    ("GET", C79_AUTO_PATH, None, {"status": 400, "headers": C79_JSON, "body": {"error": "bad json"}},
+     c79_405("GET"), [], 0, 1),
+    ("PUT", C79_AUTO_PATH, "[1]", {"status": 500, "headers": C79_JSON, "body": {"error": "internal"}},
+     {"status": 400, "headers": C79_JSON, "body": {
+         "error": 'body must be a JSON object {"auto_restart": true|false} (got an array)'}}, [], 0, 1),
+    ("PUT", "/api/nodes/n1/x/auto-restart-y", '{"auto_restart":true}', C79_ON,
+     {"status": 404, "headers": C79_JSON, "body": {"error": "not found"}},
+     c79_sent("PUT", "/settings", {"_auth_token": SECRET, "auto_restart": True}), 1, 1),
+    ("PUT", C79_AUTO_PATH, '{"auto_restart":1}', C79_ON, c79_not_boolean("a number"),
+     c79_sent("PUT", "/settings", {"_auth_token": SECRET, "auto_restart": False}), 0, 1),
+    ("PUT", C79_AUTO_PATH, '{"auto_restart":"true"}', C79_ON, c79_not_boolean("a string"),
+     c79_sent("PUT", "/settings", {"_auth_token": SECRET, "auto_restart": False}), 0, 1),
+]
+
+
 class Proxies(Differential):
     def test_node_llama_cpp_and_auto_restart(self):
         """Fixed release defect C79 #29 (rust-agent/DEVIATIONS.md): the
@@ -1783,7 +1818,12 @@ class Proxies(Differential):
         element. Rust forwards the method, 400s a body that is not JSON,
         and forwards other JSON values untouched. Those requests run after
         the compared agent log; each answer and the agent request it causes
-        is pinned per engine (C79_LCPP)."""
+        is pinned per engine (C79_LCPP). Fixed release defect C79 #30: the
+        release takes any method and any path containing /auto-restart
+        after a node segment, and disables on anything but a literal true;
+        Rust takes only PUT on the exact path (405 with Allow: PUT, or 404)
+        and refuses a value that is not a boolean with a 400 (C79_AUTO:
+        each answer, the agent request and the stored flag, per engine)."""
         def scenario(l, extra):
             l.start(WITCHGRID_SHARED_SECRET=SECRET)
             bearer = {"Authorization": f"Bearer {SECRET}"}
@@ -1814,14 +1854,11 @@ class Proxies(Differential):
                 ("GET", "/api/nodes/n1/other", None),
                 ("PUT", "/api/nodes/n1/auto-restart", '{"auto_restart":false}'),
                 ("PUT", "/api/nodes/n1/auto-restart", '{"auto_restart":true}'),
-                ("POST", "/api/nodes/n1/auto-restart", '{"auto_restart":1}'),
-                ("GET", "/api/nodes/n1/auto-restart", None),
+                # (POST, GET, "[1]", the inexact path, non-booleans: C79_AUTO.)
                 ("PUT", "/api/nodes/n1/auto-restart", "nope"),
                 ("PUT", "/api/nodes/n1/auto-restart", "{}"),
                 ("PUT", "/api/nodes/n1/auto-restart", '{"auto_restart":null}'),
-                ("PUT", "/api/nodes/n1/auto-restart", "[1]"),
                 ("PUT", "/api/nodes/auto-restart", '{"auto_restart":true}'),
-                ("PUT", "/api/nodes/n1/x/auto-restart-y", '{"auto_restart":true}'),
                 ("PUT", "/api/nodes/ghost/auto-restart", '{"auto_restart":true}'),
                 ("PUT", "/api/nodes/dead/auto-restart", '{"auto_restart":true}'),
             ):
@@ -1840,6 +1877,17 @@ class Proxies(Differential):
                 steps.append({"agent": l.normalize(agent.log()[seen:])})
                 mark_split(extra, steps, "C79 #29", release={"value": {"agent": release_sent}},
                            rust={"value": {"agent": rust_sent}})
+            agent.set("/settings", 200, {"auto_restart": True})
+            for method, path, body, release, rust, release_sent, release_db, rust_db in C79_AUTO:
+                seen = len(agent.log())
+                steps.append(l.call(method, path, body, bearer))
+                mark_split(extra, steps, "C79 #30", release=release, rust=rust)
+                steps.append({"agent": l.normalize(agent.log()[seen:])})
+                mark_split(extra, steps, "C79 #30", release={"value": {"agent": release_sent}},
+                           rust={"value": {"agent": []}})
+                steps.append(tables(l, ("auto", "select auto_restart from nodes where node_id = 'n1'")))
+                mark_split(extra, steps, "C79 #30", release={"value": {"auto": [{"auto_restart": release_db}]}},
+                           rust={"value": {"auto": [{"auto_restart": rust_db}]}})
             return steps
         self.run_split(scenario)
 

@@ -54,10 +54,20 @@ pub async fn node_subresource(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     if path.contains("/llama_cpp/") {
         return node_llama_cpp(app, req).await;
     }
-    if path.contains("/auto-restart") {
-        return node_auto_restart(app, req).await;
+    let rest = path.get("/api/nodes/".len()..).unwrap_or("");
+    match rest.split_once('/') {
+        Some((node_id, "auto-restart")) if !node_id.is_empty() => {
+            node_auto_restart(app, req, node_id).await
+        }
+        // No node id (v0.9.7's own 404 for a missing segment).
+        None if rest == "auto-restart" => Ok(expected_auto_restart()),
+        Some(("", "auto-restart")) => Ok(expected_auto_restart()),
+        _ => Ok(Reply::json(404, r#"{"error":"not found"}"#)),
     }
-    Ok(Reply::json(404, r#"{"error":"not found"}"#))
+}
+
+fn expected_auto_restart() -> Reply {
+    Reply::json(404, r#"{"error":"expected /api/nodes/{id}/auto-restart"}"#)
 }
 
 /// `parse_node_lcpp_path` of the path without its query: `(node_id,
@@ -130,24 +140,37 @@ fn llama_cpp_body(req: &Req) -> Result<LcppBody<'_>, Reply> {
     }
 }
 
-async fn node_auto_restart(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let rest = req.route_path().get("/api/nodes/".len()..).unwrap_or("");
-    let Some((node_id, _)) = rest.split_once('/') else {
-        return Ok(Reply::json(
-            404,
-            r#"{"error":"expected /api/nodes/{id}/auto-restart"}"#,
-        ));
-    };
+/// `PUT /api/nodes/{id}/auto-restart {"auto_restart": true|false}`: the
+/// dashboard's per-node toggle (and the documented curl), proxied to the
+/// agent's `PUT /settings`; the node row follows a 2xx.
+///
+/// Fixed release defect C79 (#30). v0.9.7 takes any method and any path
+/// containing `/auto-restart` after a node segment
+/// (`/api/nodes/n1/x/auto-restart-y`), and enables only on a literal
+/// `true`, so `{"auto_restart": 1}` disables. Here only that exact path
+/// is the route ([`node_subresource`]); a method other than PUT is `405`
+/// with `Allow: PUT` (no client sends another: a GET used to be `400 bad
+/// json`, #70); a value that is not a JSON boolean, or a body that is not
+/// an object, is a 400 naming what was expected, and the agent is not
+/// called. A missing or `null` value keeps v0.9.7's 400.
+async fn node_auto_restart(app: &Arc<App>, req: &Req, node_id: &str) -> HResult<Reply> {
+    if req.method != "PUT" {
+        return Ok(Reply::value(
+            405,
+            &json!({"error": format!(
+                "method not allowed: {} /api/nodes/{{id}}/auto-restart; use PUT with {{\"auto_restart\": true|false}}",
+                req.method
+            )}),
+        )
+        .header("allow", "PUT"));
+    }
     let Ok((_, payload)) = parse_body(&req.body) else {
         return Ok(Reply::json(400, r#"{"error":"bad json"}"#));
     };
-    let Some(wanted) = opt(&payload, "auto_restart")? else {
-        return Ok(Reply::json(
-            400,
-            r#"{"error":"auto_restart (bool) required"}"#,
-        ));
+    let on = match auto_restart_value(&payload) {
+        Ok(on) => on,
+        Err(reply) => return Ok(reply),
     };
-    let on = *wanted == Value::Bool(true);
     let Some(agent_url) = agent_for(app, &Value::String(node_id.to_owned()))? else {
         return Ok(no_agent("node_id", node_id));
     };
@@ -163,6 +186,50 @@ async fn node_auto_restart(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             Ok(Reply::json(response.status, response.body))
         }
         Err(error) => Ok(unreachable(&error)),
+    }
+}
+
+/// The `auto_restart` of a toggle body (C79, #30): a JSON boolean, else a
+/// 400 that says what is wanted.
+fn auto_restart_value(payload: &Value) -> Result<bool, Reply> {
+    let got = match payload {
+        Value::Null => None,
+        Value::Object(map) => map.get("auto_restart").filter(|v| !v.is_null()),
+        _ => {
+            return Err(Reply::value(
+                400,
+                &json!({"error": format!(
+                    "body must be a JSON object {{\"auto_restart\": true|false}} (got {})",
+                    json_kind(payload)
+                )}),
+            ));
+        }
+    };
+    match got {
+        None => Err(Reply::json(
+            400,
+            r#"{"error":"auto_restart (bool) required"}"#,
+        )),
+        Some(Value::Bool(on)) => Ok(*on),
+        Some(other) => Err(Reply::value(
+            400,
+            &json!({"error": format!(
+                "auto_restart must be a JSON boolean, true or false (got {})",
+                json_kind(other)
+            )}),
+        )),
+    }
+}
+
+/// A JSON value's kind, for error text.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
     }
 }
 
@@ -256,6 +323,54 @@ mod tests {
         );
         assert_eq!(parse_node_lcpp_path("/api/nodes/n1/x/llama_cpp/a"), None);
         assert_eq!(parse_node_lcpp_path("/api/nodes/llama_cpp/"), None);
+    }
+
+    /// C79 (#30): only a JSON boolean sets auto_restart; anything else is
+    /// a 400 that names what it got.
+    #[test]
+    fn auto_restart_takes_only_booleans_c79() {
+        let value = |text: &str| {
+            let (_, payload) = parse_body(text).unwrap();
+            auto_restart_value(&payload).map_err(|reply| (reply.status, reply.body))
+        };
+        assert_eq!(value(r#"{"auto_restart":true}"#), Ok(true));
+        assert_eq!(value(r#"{"auto_restart":false}"#), Ok(false));
+        assert_eq!(value(r#"{"x":1,"auto_restart":true}"#), Ok(true));
+        let required = Err((
+            400,
+            r#"{"error":"auto_restart (bool) required"}"#.to_owned(),
+        ));
+        for text in ["{}", r#"{"auto_restart":null}"#, "null"] {
+            assert_eq!(value(text), required, "{text}");
+        }
+        for (text, kind) in [
+            (r#"{"auto_restart":1}"#, "a number"),
+            (r#"{"auto_restart":0}"#, "a number"),
+            (r#"{"auto_restart":"true"}"#, "a string"),
+            (r#"{"auto_restart":[true]}"#, "an array"),
+            (r#"{"auto_restart":{}}"#, "an object"),
+        ] {
+            let error = format!("auto_restart must be a JSON boolean, true or false (got {kind})");
+            assert_eq!(
+                value(text),
+                Err((400, json!({"error": error}).to_string())),
+                "{text}"
+            );
+        }
+        for (text, kind) in [
+            ("[1]", "an array"),
+            ("5", "a number"),
+            ("true", "a boolean"),
+        ] {
+            let error = format!(
+                r#"body must be a JSON object {{"auto_restart": true|false}} (got {kind})"#
+            );
+            assert_eq!(
+                value(text),
+                Err((400, json!({"error": error}).to_string())),
+                "{text}"
+            );
+        }
     }
 
     fn req(method: &str, body: &str) -> Req {

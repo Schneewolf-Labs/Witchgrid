@@ -6813,3 +6813,139 @@ async fn llama_cpp_proxy_keeps_the_method_and_non_object_bodies_c79() {
         ]
     );
 }
+
+/// C79 (#30): `PUT /api/nodes/{id}/auto-restart` is the only toggle route,
+/// and only a JSON boolean sets it. v0.9.7 takes any method and any path
+/// containing `/auto-restart` after a node segment, and disables on
+/// anything but a literal `true` (`{"auto_restart": 1}` turns it off).
+#[tokio::test]
+async fn auto_restart_is_an_exact_put_of_a_boolean_c79() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    agent.set("PUT /settings", 200, r#"{"auto_restart":"as sent"}"#);
+    register(&cp, "n1", &agent.url()).await;
+    let state = || -> Option<i64> {
+        cp.app
+            .db()
+            .query_row(
+                "select auto_restart from nodes where node_id = 'n1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let toggle = |method: &'static str, path: &'static str, body: &'static str| {
+        let port = cp.port;
+        async move { call(port, method, path, &[], body).await }
+    };
+    const PATH: &str = "/api/nodes/n1/auto-restart";
+
+    // What the dashboard sends (PUT, a JSON boolean) works as before.
+    let r = toggle("PUT", PATH, r#"{"auto_restart":false}"#).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(state(), Some(0));
+    let r = toggle("PUT", PATH, r#"{"auto_restart":true}"#).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(state(), Some(1));
+    let sent = agent.requests().len();
+
+    // A value that is not a boolean is refused; the node stays enabled.
+    for (body, kind) in [
+        (r#"{"auto_restart":1}"#, "a number"),
+        (r#"{"auto_restart":0}"#, "a number"),
+        (r#"{"auto_restart":"false"}"#, "a string"),
+    ] {
+        let r = toggle("PUT", PATH, body).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (
+                400,
+                json!({"error": format!("auto_restart must be a JSON boolean, true or false (got {kind})")})
+            ),
+            "{body}"
+        );
+    }
+    let r = toggle("PUT", PATH, "[1]").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            400,
+            json!({"error": r#"body must be a JSON object {"auto_restart": true|false} (got an array)"#})
+        )
+    );
+    for body in ["{}", r#"{"auto_restart":null}"#] {
+        let r = toggle("PUT", PATH, body).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (400, json!({"error": "auto_restart (bool) required"}))
+        );
+    }
+    // Other methods: 405 with Allow: PUT.
+    for method in ["POST", "GET", "DELETE"] {
+        let r = toggle(method, PATH, r#"{"auto_restart":false}"#).await;
+        assert_eq!(r.status, 405, "{method}: {}", r.body);
+        assert_eq!(header(&r, "allow"), Some("PUT"), "{method}");
+        assert!(
+            r.json()["error"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("method not allowed: {method} ")),
+            "{}",
+            r.body
+        );
+    }
+    // Only the exact path.
+    for path in [
+        "/api/nodes/n1/x/auto-restart-y",
+        "/api/nodes/n1/auto-restart/",
+        "/api/nodes/n1/auto-restart-y",
+        "/api/nodes/n1/x/auto-restart",
+    ] {
+        let r = toggle("PUT", path, r#"{"auto_restart":false}"#).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (404, json!({"error": "not found"})),
+            "{path}"
+        );
+    }
+    for path in ["/api/nodes/auto-restart", "/api/nodes//auto-restart"] {
+        let r = toggle("PUT", path, r#"{"auto_restart":false}"#).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (
+                404,
+                json!({"error": "expected /api/nodes/{id}/auto-restart"})
+            ),
+            "{path}"
+        );
+    }
+    assert_eq!(state(), Some(1));
+    assert_eq!(
+        agent.requests().len(),
+        sent,
+        "a refused toggle reached the agent"
+    );
+
+    // A query does not change the route (C79, #21).
+    let r = toggle(
+        "PUT",
+        "/api/nodes/n1/auto-restart?x=1",
+        r#"{"auto_restart":false}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(state(), Some(0));
+    let bodies: Vec<String> = agent
+        .requests()
+        .into_iter()
+        .map(|(m, p, _, b)| format!("{m} {p} {b}"))
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            r#"PUT /settings {"auto_restart":false}"#,
+            r#"PUT /settings {"auto_restart":true}"#,
+            r#"PUT /settings {"auto_restart":false}"#,
+        ]
+    );
+}

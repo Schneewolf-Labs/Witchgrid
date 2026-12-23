@@ -790,7 +790,21 @@ class Run:
             self.record(f"5.agent-settings-{value}", c.norm({"auto_restart": settings.get("auto_restart")}))
             wait(lambda: [n for n in self.nodes() if n["node_id"] == "node-b"][0].get("auto_restart") is value,
                  "node auto_restart refreshed by heartbeat")
-            self.record(f"5.get-{value}", c.call("GET", "/api/nodes/node-b/auto-restart"))
+            # The toggle is PUT-only. Fixed release defect C79 #30
+            # (rust-agent/DEVIATIONS.md): the release answers this GET 400
+            # "bad json" (#70), the Rust CP 405 with Allow: PUT. Asserted
+            # per CP here; the step records what both share: refused,
+            # nothing changed.
+            reply = c.call("GET", "/api/nodes/node-b/auto-restart")
+            if c.cp_engine == "rust":
+                must((reply["status"], reply.header("allow")) == (405, "PUT")
+                     and reply["body"]["error"].startswith("method not allowed: GET "),
+                     f"Rust CP GET auto-restart: {reply['status']} {reply['body']}")
+            else:
+                must((reply["status"], reply["body"]) == (400, {"error": "bad json"}),
+                     f"v0.9.7 CP GET auto-restart: {reply['status']} {reply['body']}")
+            kept = [n for n in self.nodes() if n["node_id"] == "node-b"][0].get("auto_restart")
+            self.record(f"5.get-{value}", {"refused": 400 <= reply["status"] < 500, "auto_restart": kept})
 
     def logs_and_stop(self):
         c = self.c
