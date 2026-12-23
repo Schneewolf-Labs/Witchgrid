@@ -2,10 +2,11 @@
 //!
 //! The DDL below is copied verbatim from `cp/cp.hml::init_db` for the tables
 //! the ported routes read or write, so either implementation can open a file
-//! the other created, including `bench_runs`, which is reaped at startup as
-//! in the release (`reap_stale_bench_runs`), and `layout_runs`, whose rows
-//! left `running` by an earlier process are finished at startup (C68, a
-//! fixed release defect). It uses `create table if not exists` throughout.
+//! the other created, including `bench_runs` and `layout_runs`, whose rows
+//! left in flight by an earlier process are finished at startup (C72 and
+//! C68, fixed release defects: `reap_stale_bench_runs`,
+//! `finish_interrupted_layout_runs`). It uses `create table if not exists`
+//! throughout.
 
 use std::path::Path;
 use std::time::Duration;
@@ -198,28 +199,25 @@ pub fn finish_interrupted_layout_runs(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// `reap_stale_bench_runs`: a run still `running` ten minutes after it
-/// started was orphaned by a CP restart; mark it errored. Queued and
-/// spawning rows are left alone, as in the release.
+/// Error text of a bench run swept at startup (C72).
+pub const BENCH_INTERRUPTED: &str = "interrupted by a CP restart";
+
+/// Finish every bench run still `queued`, `spawning` or `running` (C72,
+/// issue #68). Bench tasks live in the process that started them, so at
+/// startup none can still be in flight. Each becomes `error` (v0.9.7's own
+/// terminal status) with [`BENCH_INTERRUPTED`] and `completed_at` set; its
+/// other columns are kept. v0.9.7's `reap_stale_bench_runs` only takes
+/// `running` rows older than ten minutes (as "crashed mid-run during CP
+/// restart"), so a younger `running` row, or a `queued` or `spawning` one of
+/// any age, stays in flight forever. No schema change.
 pub fn reap_stale_bench_runs(db: &Connection) -> rusqlite::Result<()> {
-    let stale: i64 = db.query_row(
-        "select count(*) as n from bench_runs \
-         where status = 'running' \
-         and started_at < datetime('now', '-10 minutes')",
-        [],
-        |row| row.get(0),
+    let reaped = db.execute(
+        "update bench_runs set status = 'error', error = ?, completed_at = datetime('now') \
+         where status in ('queued', 'spawning', 'running')",
+        [BENCH_INTERRUPTED],
     )?;
-    if stale > 0 {
-        db.execute(
-            "update bench_runs \
-             set status = 'error', \
-                 error = 'crashed mid-run during CP restart', \
-                 completed_at = datetime('now') \
-             where status = 'running' \
-             and started_at < datetime('now', '-10 minutes')",
-            [],
-        )?;
-        println!("[cp] reaped {stale} stale bench_runs row(s)");
+    if reaped > 0 {
+        println!("[cp] finished {reaped} bench run(s) interrupted by a CP restart");
     }
     Ok(())
 }
@@ -372,6 +370,73 @@ mod tests {
             serde_json::from_str::<Value>(crate::layout_api::INTERRUPTED_RESULT).unwrap(),
             serde_json::json!({"ok": false, "error": "interrupted by a CP restart"})
         );
+    }
+
+    #[test]
+    fn bench_runs_left_in_flight_are_errors_at_startup_c72() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        db.execute_batch(
+            "insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, \
+                                     status, started_at) values
+               ('old', 'n', 'p', 'x', 1, 1, 'running', datetime('now', '-11 minutes')),
+               ('new', 'n', 'p', 'x', 1, 1, 'running', datetime('now', '-1 minutes')),
+               ('q', 'n', 'p', 'x', 1, 1, 'queued', datetime('now', '-60 minutes')),
+               ('s', 'n', 'p', 'x', 1, 1, 'spawning', datetime('now')),
+               ('s2', 'n', 'p', 'x', 1, 1, 'spawning', datetime('now', '-3 days'));
+             insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, \
+                                     tok_per_sec_median, status, error, started_at, completed_at) values
+               ('done', 'n', 'p', 'x', 4, 2, 20.5, 'complete', null, '2026-01-01 00:00:00',
+                '2026-01-01 00:01:00'),
+               ('bad', 'n', 'p', 'x', 4, 2, null, 'error', 'spawn HTTP 500: boom',
+                '2026-01-01 00:00:00', '2026-01-01 00:00:05'),
+               ('odd', 'n', 'p', 'x', 4, 2, null, 'error', 'no completion', '2026-01-01 00:00:00', null);",
+        )
+        .unwrap();
+        init(&db).unwrap();
+        type Row = (String, String, Option<String>, Option<String>, i64);
+        let read =
+            |db: &Connection| -> Vec<Row> {
+                db.prepare(
+                "select id, status, error, completed_at, n_predict from bench_runs order by rowid",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+            };
+        let rows = read(&db);
+        for (id, status, error, completed, _) in &rows[..5] {
+            assert_eq!(status, "error", "{id}");
+            assert_eq!(error.as_deref(), Some(BENCH_INTERRUPTED), "{id}");
+            assert!(completed.is_some(), "{id}");
+        }
+        // Finished rows are left exactly as they were.
+        let s = |v: &str| Some(v.to_owned());
+        assert_eq!(
+            rows[5..].to_vec(),
+            vec![
+                (
+                    "done".into(),
+                    "complete".into(),
+                    None,
+                    s("2026-01-01 00:01:00"),
+                    4
+                ),
+                (
+                    "bad".into(),
+                    "error".into(),
+                    s("spawn HTTP 500: boom"),
+                    s("2026-01-01 00:00:05"),
+                    4
+                ),
+                ("odd".into(), "error".into(), s("no completion"), None, 4),
+            ]
+        );
+        // A second startup has nothing left to finish.
+        init(&db).unwrap();
+        assert_eq!(read(&db), rows);
     }
 
     #[test]

@@ -3342,9 +3342,60 @@ def transport_error(step, prefix):
 SETTINGS_ROWS = ("settings", "select key, value, typeof(value) as t, updated_at from cp_settings order by rowid")
 
 
+SETTINGS_INTERVAL = "db_backup_interval_min must be an integer 0-2147483647 (minutes; 0 disables backups)"
+SETTINGS_KEEP = "db_backup_keep must be an integer 1-2147483647"
+SETTINGS_DIR = "db_backup_dir must be 1-256 characters of A-Z a-z 0-9 / . - _"
+# Fixed release defect C72 (issue #50; rust-cp/PARITY.md "Fixed release
+# defects"): `PUT /api/settings` bodies v0.9.7 takes (200, storing each
+# allowed member's JSON text, a duplicate twice) or throws on (500), and
+# Rust refuses whole with 400 {"error": …}, writing nothing. (body, release
+# status, Rust error).
+SETTINGS_C72 = [
+    ('{"hf_trusted_authors":" Other , ,x","db_backup_keep":5,"bogus":1,'
+     '"db_backup_dir":{"a":[1,2.5]},"db_backup_interval_min":null}', 200, SETTINGS_DIR),
+    ('{"db_backup_keep":true,"db_backup_dir":1.5,"db_backup_interval_min":[1,"a"]}', 200, SETTINGS_KEEP),
+    ('{"db_backup_keep":"1","db_backup_keep":"2","db_backup_last_at":"x"}', 200,
+     "duplicate setting: db_backup_keep"),
+    ('{"db_backup_interval_min":-1e400,"db_backup_dir":"\\u00e9\\n"}', 200, SETTINGS_INTERVAL),
+    ('{"db_backup_interval_min":"-1"}', 200, SETTINGS_INTERVAL),
+    ('{"db_backup_interval_min":"soon"}', 200, SETTINGS_INTERVAL),
+    ('{"db_backup_keep":"0"}', 200, SETTINGS_KEEP),
+    ('{"db_backup_dir":"bad dir!"}', 200, SETTINGS_DIR),
+    ('{"hf_trusted_authors":5}', 200, "hf_trusted_authors must be a string"),
+    ("[1]", 500, "body must be a JSON object"), ('"s"', 500, "body must be a JSON object"),
+    ("5", 500, "body must be a JSON object"), ("null", 500, "body must be a JSON object"),
+    ("true", 500, "body must be a JSON object"), ("", 500, "bad json"), ("x", 500, "bad json"),
+    ('{"bogus":1,"bogus":2}', 200, "duplicate setting: bogus"),
+]
+# C72, the unknown-key half: both engines skip keys they do not know (the
+# dashboard's import promises it) and write the same values; Rust's reply
+# adds `ignored`, the unknown keys in body order. (body, updated, ignored).
+SETTINGS_IGNORED_C72 = [
+    # dashboard_browser.py `a_settings_import`'s file, as importConfig() PUTs it.
+    ('{"db_backup_keep":"9","db_backup_dir":"./bk-import","unknown_key":"x"}',
+     ["db_backup_keep", "db_backup_dir"], ["unknown_key"]),
+    ('{"bogus":1,"hf_trusted_authors":"q","zz":{"a":[1]}}', ["hf_trusted_authors"], ["bogus", "zz"]),
+    ('{"db_backup_last_at":"x","nope":null}', [], ["nope"]),
+]
+
+
+def settings_values(l):
+    with l.db() as db:
+        return dict(db.execute("select key, value from cp_settings"))
+
+
 class Settings(Differential):
     def test_seed_list_update_config_and_restart(self):
-        def scenario(l, _):
+        """Settings are the release's except where Rust fixes C72 (#50):
+        the SETTINGS_C72 bodies are asserted per engine (the release keeps
+        its defect, Rust answers 400 and writes nothing), and so are the
+        SETTINGS_IGNORED_C72 replies (same writes, Rust adds `ignored`);
+        a PUT of every
+        writable key then brings both engines to the same values and the
+        rest is compared. The dashboard's exact bodies (dashboard/
+        settings.html save(), saveTrusted(), importConfig() of an
+        exportConfig() file) are compared steps."""
+        def scenario(l, extra):
             env = {"WITCHGRID_SHARED_SECRET": SECRET, "WITCHGRID_AUTH_PROTECT_INFERENCE": "1"}
             l.start(**env)
             bearer = {"Authorization": f"Bearer {SECRET}"}
@@ -3352,15 +3403,33 @@ class Settings(Differential):
                      l.call("PUT", "/api/settings", {"db_backup_keep": "1"}),
                      l.call("PUT", "/api/settings", {"db_backup_keep": "1", "_auth_token": "wrong"})]
             for body in (
-                '{"hf_trusted_authors":" Other , ,x","db_backup_keep":5,"bogus":1,'
-                '"db_backup_dir":{"a":[1,2.5]},"db_backup_interval_min":null}',
-                '{"db_backup_keep":true,"db_backup_dir":1.5,"db_backup_interval_min":[1,"a"]}',
-                '{"db_backup_keep":"1","db_backup_keep":"2","db_backup_last_at":"x"}',
-                '{"db_backup_interval_min":-1e400,"db_backup_dir":"\\u00e9\\n"}',
-                "{}", "[1]", "", "x", '"s"', "5", "null", "true",
+                '{"hf_trusted_authors":" Other , ,x","db_backup_keep":5}',
+                # save(): String(parseInt(…)) for the integers.
+                '{"db_backup_interval_min":"0","db_backup_dir":"./backups","db_backup_keep":"24"}',
+                # saveTrusted(): the trimmed, comma-joined list.
+                '{"hf_trusted_authors":"bartowski,mradermacher,unsloth"}',
+                "{}",
                 f'{{"_auth_token":"{SECRET}","hf_trusted_authors":"a"}}',
             ):
                 steps.append(l.call("PUT", "/api/settings", body, bearer))
+            # importConfig() of an exportConfig() file: `GET /api/config`
+            # `settings` (every row, the backup stamps included) PUT back.
+            exported = l.call("GET", "/api/config", headers=bearer)["body"]["settings"]
+            steps.append(l.call("PUT", "/api/settings", json.dumps(exported, indent=2), bearer))
+            ignored = []
+            for body, _, _ in SETTINGS_IGNORED_C72:
+                step = l.call("PUT", "/api/settings", body, bearer)
+                ignored.append((body, step, settings_values(l)))
+            extra["c72_ignored"] = ignored
+            refused = []
+            for body, _, _ in SETTINGS_C72:
+                before = settings_values(l)
+                step = l.call("PUT", "/api/settings", body, bearer)
+                refused.append((body, step, before, settings_values(l)))
+            extra["c72"] = refused
+            # Same values on both engines again.
+            steps.append(l.call("PUT", "/api/settings", '{"hf_trusted_authors":" Other , ,x","db_backup_keep":5,'
+                                '"db_backup_dir":"./backups","db_backup_interval_min":"0"}', bearer))
             steps += [l.call("GET", "/api/settings"), l.call("GET", "/api/config"), tables(l, SETTINGS_ROWS),
                       l.call("POST", "/api/settings", "{}", bearer), l.call("GET", "/api/settings?x=1")]
             # Edits survive a restart: seeding is insert-or-ignore.
@@ -3375,7 +3444,46 @@ class Settings(Differential):
                       l.call("GET", "/api/capabilities"),
                       l.call("GET", "/api/config", headers=bearer)]
             return steps
-        self.run_both(scenario)
+        transcripts, extras = self.run_both(scenario)
+        imported = transcripts["rust"][10]
+        self.assertEqual(imported["body"], {"updated": ["db_backup_dir", "db_backup_interval_min",
+                                                        "db_backup_keep", "hf_trusted_authors"]}, imported)
+        for (body, updated, ignored), theirs, ours in zip(SETTINGS_IGNORED_C72, extras["hemlock"]["c72_ignored"],
+                                                          extras["rust"]["c72_ignored"], strict=True):
+            # The release skips unknown keys without a word; Rust lists them.
+            self.assertEqual((theirs[1]["status"], theirs[1]["body"]), (200, {"updated": updated}), body)
+            self.assertEqual((ours[1]["status"], ours[1]["body"]), (200, {"updated": updated, "ignored": ignored}),
+                             body)
+            # The same values written on both, the unknown keys on neither.
+            self.assertEqual(ours[2], theirs[2], body)
+            for key in ignored:
+                self.assertNotIn(key, ours[2], body)
+        # A fully known body gets the release's reply on Rust: no `ignored`
+        # (the compared steps above, e.g. the export re-import).
+        self.assertNotIn("ignored", imported["body"])
+        hemlock, rust = extras["hemlock"]["c72"], extras["rust"]["c72"]
+        self.assertEqual(len(hemlock), len(SETTINGS_C72))
+        for (body, release_status, error), theirs, ours in zip(SETTINGS_C72, hemlock, rust):
+            # The release oracle keeps its defect.
+            self.assertEqual(theirs[1]["status"], release_status, (body, theirs[1]))
+            if release_status == 500:
+                self.assertIn(theirs[1]["body"], ({"error": "internal"}, '{"error":"internal"}'), body)
+            # Rust: a 400 with the reason, nothing written.
+            self.assertEqual(ours[1]["status"], 400, (body, ours[1]))
+            self.assertEqual(ours[1]["body"], {"error": error}, body)
+            self.assertEqual(ours[3], ours[2], body)
+        # What the release wrote: JSON text, duplicates twice (first value),
+        # unknown keys dropped.
+        first, dup = hemlock[0], hemlock[2]
+        self.assertEqual(first[1]["body"], {"updated": ["hf_trusted_authors", "db_backup_keep", "db_backup_dir",
+                                                        "db_backup_interval_min"]})
+        self.assertEqual({k: first[3][k] for k in ("db_backup_dir", "db_backup_interval_min", "db_backup_keep")},
+                         {"db_backup_dir": '{"a":[1,2.5]}', "db_backup_interval_min": "null",
+                          "db_backup_keep": "5"})
+        self.assertNotIn("bogus", first[3])
+        self.assertEqual(dup[1]["body"], {"updated": ["db_backup_keep", "db_backup_keep"]})
+        self.assertEqual(dup[3]["db_backup_keep"], "1")
+        self.assertEqual(dup[3]["db_backup_last_at"], "")
 
 
 class Catalog(Differential):
@@ -3992,6 +4100,8 @@ NUL_BODIES = [
     ("POST", "/models/distribute", b'{"alias":"a"}\x00x'),
     ("POST", "/api/layout/plan", b'{"services":[]}\x00x'),
 ]
+# NUL_BODIES entries cut to invalid JSON at the NUL (C72: 500 → 400).
+NUL_SETTINGS_C72 = (1, 2)
 
 MCP_THROWS = [
     ("spawn_service", {"profile": "p-str"}), ("spawn_service", {"profile": "p-null"}),
@@ -4167,14 +4277,24 @@ class RcDifferences(Differential):
         self.assertEqual(transcripts["hemlock"][0]["status"], 500)
 
     def test_diff_11_request_bodies_end_at_the_first_nul(self):
-        def scenario(l, _):
+        """Fixed release defect C72 (#50): the two settings bodies cut to
+        invalid JSON at the NUL are a 500 in the release and a 400
+        `bad json` in Rust (asserted per engine, the rest compared)."""
+        def scenario(l, extra):
             l.start()
-            steps = [l.call(method, path, body) for method, path, body in NUL_BODIES]
+            steps, extra["c72"] = [], []
+            for index, (method, path, body) in enumerate(NUL_BODIES):
+                (extra["c72"] if index in NUL_SETTINGS_C72 else steps).append(l.call(method, path, body))
             steps += [l.call("GET", "/api/settings"), l.call("GET", "/nodes"), l.call("GET", "/api/profile-aliases")]
             return steps
-        transcripts, _ = self.run_both(scenario)
+        transcripts, extras = self.run_both(scenario)
         self.assertEqual(transcripts["hemlock"][0]["status"], 200)
-        self.assertEqual(transcripts["hemlock"][7]["body"], {"jsonrpc": "2.0", "id": 1, "result": {}})
+        self.assertEqual(transcripts["hemlock"][5]["body"], {"jsonrpc": "2.0", "id": 1, "result": {}})
+        for theirs, ours in zip(extras["hemlock"]["c72"], extras["rust"]["c72"], strict=True):
+            self.assertEqual(theirs["status"], 500, theirs)
+            self.assertIn(theirs["body"], ({"error": "internal"}, '{"error":"internal"}'), theirs)
+            self.assertEqual((ours["status"], ours["body"]), (400, {"error": "bad json"}), ours)
+        self.assertEqual(len(extras["rust"]["c72"]), len(NUL_SETTINGS_C72))
 
     def test_diff_12_typed_ports_and_odd_listings_in_placement(self):
         def scenario(l, _):
@@ -5468,18 +5588,47 @@ class Bench(Differential):
         self.assertEqual(extras["hemlock"]["completed_at"], [None])
         self.assertEqual(extras["rust"]["completed_at"], ["<ts>"])
 
-    def test_stale_running_rows_are_reaped_at_startup(self):
+    def test_rows_left_in_flight_are_finished_at_startup_on_rust_c72(self):
+        """Fixed release defect C72 (#68 stale rows): v0.9.7 reaps only
+        `running` rows older than ten minutes ("crashed mid-run during CP
+        restart") and leaves younger running, queued and spawning rows in
+        flight forever; Rust finishes all of them (`error`, "interrupted by
+        a CP restart", completed_at). Asserted per engine with `unreap`,
+        then compared; finished rows are untouched by both."""
         def scenario(l, _):
             l.start()
             l.stop()
             for row in [("old", "running", "-11 minutes"), ("new", "running", "-9 minutes"),
-                        ("q", "queued", "-60 minutes"), ("s", "spawning", "-60 minutes"),
-                        ("done", "complete", "-60 minutes")]:
+                        ("q", "queued", "-60 minutes"), ("s", "spawning", "-61 minutes"),
+                        ("s2", "spawning", "-0 minutes"), ("done", "complete", "-62 minutes")]:
+                # Distinct ages: `GET /api/bench` orders by started_at alone.
                 l.execute("insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, "
                           "status, started_at) values (?, 'n', 'p', 'x', 1, 1, ?, datetime('now', ?))", row)
+            l.execute("insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, "
+                      "status, error, started_at, completed_at) values ('bad', 'n', 'p', 'x', 1, 1, 'error', "
+                      "'spawn HTTP 500: boom', '2026-01-01 00:00:00', '2026-01-01 00:00:09')")
             l.start()
-            return [tables(l, BENCH_ROWS), l.call("GET", "/api/bench/old")]
-        self.run_both(scenario)
+            return [tables(l, BENCH_ROWS), l.call("GET", "/api/bench/old"), l.call("GET", "/api/bench/s"),
+                    l.call("GET", "/api/bench")]
+        def compare(transcripts):
+            hemlock, rust = transcripts["hemlock"], transcripts["rust"]
+            by_id = {r["id"]: (r["status"], r["error"], r["completed_at"]) for r in hemlock[0]["bench_runs"]}
+            # The release oracle keeps its defect.
+            self.assertEqual(by_id, {"old": ("error", RELEASE_REAPED, "<ts>"), "new": ("running", None, None),
+                                     "q": ("queued", None, None), "s": ("spawning", None, None),
+                                     "s2": ("spawning", None, None), "done": ("complete", None, None),
+                                     "bad": ("error", "spawn HTTP 500: boom", "<ts>")})
+            unreap(self, "bench startup (rust)", {
+                "old": ("error", RELEASE_REAPED, True), "new": ("running", None, False),
+                "q": ("queued", None, False), "s": ("spawning", None, False), "s2": ("spawning", None, False),
+            }, rust)
+            assert_steps(self, hemlock, rust, "bench startup")
+        transcripts = {}
+        for engine in ENGINES:
+            with lab(engine) as instance:
+                transcripts[engine] = scenario(instance, {})
+        print(json.dumps(transcripts, sort_keys=True, default=show), flush=True)
+        compare(transcripts)
 
 
 class Backup(Differential):
@@ -5561,13 +5710,24 @@ def wait_backup_line(l, prefix, started, limit):
     return line, time.monotonic() - started
 
 
+def store_settings(l, settings):
+    """Write settings straight into cp_settings. The values these scenarios
+    feed the backup loop (unsafe directories, unparsable integers) are ones
+    v0.9.7's `PUT /api/settings` stores and Rust's refuses (C72, #50), and
+    a database a v0.9.7 CP wrote can still hold them: how each loop handles
+    them is compared on values stored this way."""
+    for key, value in settings.items():
+        l.execute("update cp_settings set value = ?, updated_at = datetime('now') where key = ?", (value, key))
+    return {"stored": settings}
+
+
 def backup_boot(l, settings, prepare=None):
-    """Write the settings through the API on a first boot, stop, prepare
-    the working directory, then boot again: the loop's first read of the
-    interval happens at this second boot, so passes come at about 60, 120,
-    180 s after `started`."""
+    """Store the settings (`store_settings`) after a first boot, stop,
+    prepare the working directory, then boot again: the loop's first read
+    of the interval happens at this second boot, so passes come at about
+    60, 120, 180 s after `started`."""
     l.start()
-    l.call("PUT", "/api/settings", settings)
+    store_settings(l, settings)
     l.stop()
     if prepare is not None:
         prepare(l.root / "cwd")
@@ -5582,8 +5742,9 @@ class BackupEdges(Differential):
     granularity, several passes per CP. The oracle has no tunable minute,
     so each engine runs real minutes; the three scenarios and both engines
     run concurrently (about 4.5 minutes in all). Settings are changed
-    through `PUT /api/settings` between passes, which the loop re-reads on
-    every pass."""
+    between passes, which the loop re-reads on every pass: through `PUT
+    /api/settings` when the value is valid, else with `store_settings`
+    (C72: Rust's PUT refuses it)."""
 
     def test_unsafe_dir_mkdir_failure_and_unparsable_settings(self):
         # Older backups under names that sort before every millisecond stamp.
@@ -5620,7 +5781,8 @@ class BackupEdges(Differential):
             steps.append({"pass": 2, "line": line.split(" failed:")[0] + " failed:", "at_115_to_140": 115 < at < 140,
                           "f_is_a_file": (cwd / "f").is_file(), "cwd": sorted(os.listdir(cwd)),
                           "settings": backup_settings(l)})
-            steps.append(l.call("PUT", "/api/settings", {"db_backup_dir": "./bk", "db_backup_keep": "x"}))
+            steps.append(l.call("PUT", "/api/settings", {"db_backup_dir": "./bk"}))
+            steps.append(store_settings(l, {"db_backup_keep": "x"}))
             deadline(lambda: stamped(cwd / "bk"), limit=90)
             at = time.monotonic() - started
             time.sleep(2)
@@ -5662,7 +5824,7 @@ class BackupEdges(Differential):
             steps = []
             line, at = wait_backup_line(l, "[backup] refused:", started, 90)
             steps.append({"pass": 1, "line": line, "at_55_to_80": 55 < at < 80})
-            steps.append(l.call("PUT", "/api/settings", {"db_backup_dir": "./bké"}))
+            steps.append(store_settings(l, {"db_backup_dir": "./bké"}))
             line, at = deadline(lambda: next(((x, time.monotonic() - started) for x in backup_lines(l)
                                               if x.startswith("[backup] refused:") and "bk" in x and "bbb" not in x),
                                              None), limit=90)
@@ -6830,6 +6992,62 @@ def busy_probe(c, l, ctx):
 INTERRUPTED = {"ok": False, "error": "interrupted by a CP restart"}
 
 
+# C72: what the Rust CP writes, at startup, into a bench run left queued,
+# spawning or running; and what v0.9.7's own reaper writes into a running
+# row older than ten minutes (the only kind it takes).
+BENCH_INTERRUPTED = "interrupted by a CP restart"
+RELEASE_REAPED = "crashed mid-run during CP restart"
+
+
+def unreap(test, label, release, steps=(), dumps=()):
+    """Fixed release defect C72 (issue #68 stale rows; rust-cp/PARITY.md
+    "Fixed release defects"): the Rust CP finishes, at startup, every bench
+    run left `queued`, `spawning` or `running` (`error`, BENCH_INTERRUPTED,
+    completed_at set); v0.9.7 reaps only `running` rows older than ten
+    minutes. `release` maps each such run's id to what v0.9.7 leaves it as,
+    `(status, error, completed_at is set)`. For transcripts and dumps that
+    went through such a startup, assert every place one of those rows shows
+    up (bench rows in any step, as objects carrying id/status/error, and the
+    dumps' bench_runs) holds exactly the swept values, then put the
+    release's values back, in place, so everything else is compared with
+    the release as before. Each id must show up in each dump, and in the
+    steps when steps are given."""
+    test.assertTrue(release, label)
+    seen = set()
+
+    def restore(run_id, status, error, completed):
+        test.assertEqual((status, error), ("error", BENCH_INTERRUPTED), (label, run_id))
+        test.assertIsNotNone(completed, (label, run_id))
+        want_status, want_error, want_completed = release[run_id]
+        return want_status, want_error, completed if want_completed else None
+
+    def walk(value):
+        if isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, dict) or isinstance(value, Step):
+            if value.get("id") in release and {"status", "error", "completed_at"} <= set(value.keys()):
+                value["status"], value["error"], value["completed_at"] = restore(
+                    value["id"], value["status"], value["error"], value["completed_at"])
+                seen.add(value["id"])
+            for key in list(value.keys()):
+                walk(value[key])
+    for step in steps:
+        walk(step)
+    if steps:
+        test.assertEqual(seen, set(release), label)
+    for dump in dumps:
+        names = [c[1] for c in dump["columns"]["bench_runs"]]
+        at = {name: names.index(name) for name in ("id", "status", "error", "completed_at")}
+        found = set()
+        for row in dump["rows"]["bench_runs"]:
+            if row[at["id"]] in release:
+                row[at["status"]], row[at["error"]], row[at["completed_at"]] = restore(
+                    row[at["id"]], row[at["status"]], row[at["error"]], row[at["completed_at"]])
+                found.add(row[at["id"]])
+        test.assertEqual(found, set(release), label)
+
+
 def running_run_ids(dump):
     """Ids of the `layout_runs` rows still `running` in a dump."""
     names = [c[1] for c in dump["columns"]["layout_runs"]]
@@ -6902,9 +7120,11 @@ def unsweep(test, label, ids, steps=(), dumps=()):
 
 class Handoff(Comparing):
     """CP persistence and rollback: a database populated by one engine,
-    with work in flight at shutdown, opened by the other. The layout run in
-    flight is the one difference: Rust finishes it at startup (C68, see
-    `unsweep`), the release leaves it `running`."""
+    with work in flight at shutdown, opened by the other. The work in
+    flight is the one difference: Rust finishes the layout run (C68, see
+    `unsweep`) and the bench runs (C72, see `unreap`) at startup; the
+    release leaves the run `running`, and of the bench runs reaps only the
+    one running for over ten minutes."""
 
     def boot_both(self, c, source, ctx, engines, **options):
         out = {}
@@ -6937,17 +7157,26 @@ class Handoff(Comparing):
     def check_pending(self, label, result, swept):
         """What every engine does with the work in flight at shutdown.
         `swept`: the layout run in flight was finished at startup (C68)."""
-        bench =next(s for s in result[1] if isinstance(s, dict) and "bench_runs" in s)["bench_runs"]
-        by_name = {r["profile_name"]: (r["status"], r["error"]) for r in bench}
-        self.assertEqual(by_name, {
-            "bquick": ("complete", None),
-            # running for 11 minutes: reaped at boot.
-            "bslow": ("error", "crashed mid-run during CP restart"),
-            # running, but younger than 10 minutes: left alone.
-            "bslow2": ("running", None),
-            # spawning is never reaped, however old.
-            "bnever": ("spawning", None),
-        }, label)
+        bench = next(s for s in result[1] if isinstance(s, dict) and "bench_runs" in s)["bench_runs"]
+        by_name = {r["profile_name"]: (r["status"], r["error"], r["completed_at"] is not None) for r in bench}
+        if swept:
+            # C72: every row left in flight is finished at a Rust startup.
+            self.assertEqual(by_name, {
+                "bquick": ("complete", None, True),
+                "bslow": ("error", BENCH_INTERRUPTED, True),
+                "bslow2": ("error", BENCH_INTERRUPTED, True),
+                "bnever": ("error", BENCH_INTERRUPTED, True),
+            }, label)
+        else:
+            self.assertEqual(by_name, {
+                "bquick": ("complete", None, True),
+                # running for 11 minutes: reaped at boot.
+                "bslow": ("error", RELEASE_REAPED, True),
+                # v0.9.7: running, but younger than 10 minutes: left alone.
+                "bslow2": ("running", None, False),
+                # v0.9.7: spawning is never reaped, however old.
+                "bnever": ("spawning", None, False),
+            }, label)
         busy = result[4]
         if swept:
             # C68: nothing is running any more, so the next apply goes ahead.
@@ -6959,8 +7188,12 @@ class Handoff(Comparing):
             self.assertEqual(busy["status"], 409, (label, busy))
             self.assertEqual(busy["body"]["error"], "a layout apply is already running", (label, busy))
 
-    def unsweep_result(self, label, ids, result):
+    def unsweep_result(self, label, ids, result, ctx):
         unsweep(self, label, ids, result[1], [result[3]])
+        bench = ctx["bench"]
+        unreap(self, label, {bench["bslow"]: ("error", RELEASE_REAPED, True),
+                             bench["bslow2"]: ("running", None, False),
+                             bench["bnever"]: ("spawning", None, False)}, result[1], [result[3]])
 
     def handoff(self, first, second):
         with chain() as c:
@@ -6975,7 +7208,7 @@ class Handoff(Comparing):
         self.assertEqual(len(in_flight), 1, in_flight)
         for engine in (second, first):
             self.check_pending(f"{label} ({engine})", result[engine], swept=engine == "rust")
-        self.unsweep_result(f"{label} (rust)", in_flight, result["rust"])
+        self.unsweep_result(f"{label} (rust)", in_flight, result["rust"], ctx)
         self.check_pair(label, source_dump, result[second], result[first])
 
     def test_hemlock_db_opens_in_rust(self):
@@ -6998,7 +7231,7 @@ class Handoff(Comparing):
             self.check_pending("hemlock->hemlock (with writes)", middle["hemlock"], swept=False)
             # Compared on copies: the middle dumps are compared again below.
             rust_middle = (middle["rust"][0], middle["rust"][1], None, copy.deepcopy(middle["rust"][3]))
-            self.unsweep_result("hemlock->rust (with writes)", in_flight, rust_middle)
+            self.unsweep_result("hemlock->rust (with writes)", in_flight, rust_middle, ctx)
             self.same("hemlock->rust vs hemlock->hemlock (with writes)", rust_middle[1], middle["hemlock"][1])
             self.same_dump("middle dump", middle["rust"][0], rust_middle[3], middle["hemlock"][3])
             final = {}
@@ -7010,7 +7243,7 @@ class Handoff(Comparing):
         # finished row as Rust left it, and is not blocked by it.
         self.check_pending("hemlock->rust->hemlock", final["rust"], swept=True)
         self.check_pending("hemlock->hemlock->hemlock", final["hemlock"], swept=False)
-        self.unsweep_result("hemlock->rust->hemlock", in_flight, final["rust"])
+        self.unsweep_result("hemlock->rust->hemlock", in_flight, final["rust"], ctx)
         self.check_pair("hemlock->rust->hemlock vs hemlock->hemlock->hemlock", None, final["rust"],
                         final["hemlock"])
         # What was written under Rust is there after the rollback.
@@ -7289,6 +7522,14 @@ class LegacySchema(Comparing):
                              f"{tag}: the second Rust boot changed layout_runs")
             unsweep(self, f"{tag} (rust)", running_run_ids(before), rust[1], [rust[3], rust[4]])
             self.assertEqual(running_run_ids(hemlock[3]), running_run_ids(before), tag)
+        # C72: so are the legacy bench runs left running (A2, which the
+        # release reaps itself) and queued (A3, which it leaves queued).
+        if "bench_runs" in before["rows"]:
+            self.assertEqual(rust[4]["rows"]["bench_runs"], rust[3]["rows"]["bench_runs"],
+                             f"{tag}: the second Rust boot changed bench_runs")
+            unreap(self, f"{tag} (rust)", {"00000000000000A2": ("error", RELEASE_REAPED, True),
+                                           "00000000000000A3": ("queued", None, False)},
+                   rust[1], [rust[3], rust[4]])
         self.same(f"{tag} reads", rust[1], hemlock[1])
         self.same_dump(f"{tag} migrated dump", rust[0], rust[3], hemlock[3])
         for engine, result in results.items():

@@ -19,7 +19,7 @@ use crate::hjson::{self, HValue};
 use crate::http::{Reply, Req};
 use crate::hval::{HResult, Internal};
 
-/// Keys `PUT /api/settings` may write; everything else is skipped.
+/// Keys `PUT /api/settings` may write (each checked by [`check_setting`]).
 pub const SETTING_KEYS_ALLOWED: [&str; 4] = [
     "db_backup_interval_min",
     "db_backup_dir",
@@ -138,73 +138,348 @@ pub fn get_config(app: &Arc<App>) -> HResult<Reply> {
     Ok(Reply::json(200, cfg.stringify()).header("content-type", "application/json"))
 }
 
-/// The allowed `(key, "" + value)` writes of a `PUT /api/settings` body, in
-/// body order. Duplicate members are each written with the first value, as
-/// the release's `payload.keys()` / `payload[k]` do. A non-object body
-/// throws (500).
-pub fn settings_updates(payload: &HValue) -> Result<Vec<(String, String)>, String> {
-    let HValue::Obj(fields) = payload else {
-        return Err(format!(
-            "keys() requires an object (got {})",
-            crate::hrt::type_name(payload)
-        ));
-    };
-    Ok(fields
-        .iter()
-        .filter(|(key, _)| SETTING_KEYS_ALLOWED.contains(&key.as_str()))
-        .map(|(key, _)| {
-            let first = payload.get(key).unwrap_or(&HValue::Null);
-            (key.clone(), first.concat_text())
-        })
-        .collect())
+/// Keys the CP stamps itself after each backup. A `PUT /api/settings` body
+/// may carry them (the dashboard's export, `GET /api/config` `settings`,
+/// lists every row, and its import PUTs that file back), but they are
+/// skipped, never written, and not listed in `updated`.
+pub const SETTING_KEYS_READ_ONLY: [&str; 2] = ["db_backup_last_at", "db_backup_last_path"];
+
+/// `_auth_token`: the body fallback for the bearer ([`crate::auth`]), not a
+/// setting. Skipped like the read-only keys.
+const AUTH_TOKEN_KEY: &str = "_auth_token";
+
+/// Largest value either integer setting takes: the CP (and a v0.9.7 CP
+/// rolled back onto the same database) reads both with `i32(text)`.
+pub const SETTING_INT_MAX: i64 = i32::MAX as i64;
+
+/// An integer setting value: a JSON integer, or a string of ASCII digits
+/// (what the dashboard sends, `String(parseInt(…))`). No sign, spaces,
+/// fraction or exponent, so the stored text reads back as exactly this
+/// number under `i32(text)`.
+fn setting_int(value: &HValue) -> Option<i64> {
+    match value {
+        HValue::Int(i) => Some(*i),
+        HValue::Str(s)
+            if !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            s.parse().ok()
+        }
+        _ => None,
+    }
 }
 
-/// `PUT /api/settings {key: value, …}` → `{updated: [keys]}`.
+/// The check each writable key gets, matching how the CP reads it (C72,
+/// issue #50):
+/// - `db_backup_interval_min`: an integer 0 to i32 max. The backup loop
+///   reads it with `i32()` every pass; below 1 it is off, so 0 is the one
+///   "off" value and negatives are refused. An unparsable value ended the
+///   loop for the life of the process.
+/// - `db_backup_keep`: an integer 1 to i32 max, read with `i32()` after
+///   each backup (below 1 acted as 1; an unparsable value ended the loop).
+/// - `db_backup_dir`: a string passing [`crate::backup::safe_dir_path`]
+///   (1-256 characters of `[A-Za-z0-9/._-]`); the loop refuses any other
+///   directory, so storing one only disables backups silently.
+/// - `hf_trusted_authors`: a string (comma-separated handles, split and
+///   trimmed by `POST /api/hf/discover`; empty trusts nobody).
+pub fn check_setting(key: &str, value: &HValue) -> Result<(), String> {
+    let int_in = |min: i64| setting_int(value).filter(|n| (min..=SETTING_INT_MAX).contains(n));
+    let ok = match key {
+        "db_backup_interval_min" => int_in(0).is_some(),
+        "db_backup_keep" => int_in(1).is_some(),
+        "db_backup_dir" => matches!(value, HValue::Str(dir) if crate::backup::safe_dir_path(dir)),
+        "hf_trusted_authors" => matches!(value, HValue::Str(_)),
+        _ => return Err(format!("not a writable setting: {key}")),
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(match key {
+        "db_backup_interval_min" => {
+            format!("{key} must be an integer 0-{SETTING_INT_MAX} (minutes; 0 disables backups)")
+        }
+        "db_backup_keep" => format!("{key} must be an integer 1-{SETTING_INT_MAX}"),
+        "db_backup_dir" => format!("{key} must be 1-256 characters of A-Z a-z 0-9 / . - _"),
+        _ => format!("{key} must be a string"),
+    })
+}
+
+/// What a valid `PUT /api/settings` body asks for.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SettingsUpdate {
+    /// The `(key, "" + value)` writes, in body order.
+    pub writes: Vec<(String, String)>,
+    /// Keys the CP does not know, in body order: skipped, as in v0.9.7,
+    /// but reported (C72).
+    pub ignored: Vec<String>,
+}
+
+/// A `PUT /api/settings` body as writes and ignored keys, or the reason it
+/// is refused (a 400; nothing is written). Fixed release defects (C72,
+/// issue #50): v0.9.7 stores any JSON value as its text, writes a duplicate
+/// member twice with its first value, drops unknown keys without saying so
+/// and throws (500) on a non-object body. Here the body must be an object,
+/// every writable member is checked before anything is written
+/// ([`check_setting`]) and a key given twice refuses the whole request.
+/// Unknown keys are still skipped, as the dashboard's import relies on
+/// ("applies recognized keys and skips the rest"), and listed in
+/// [`SettingsUpdate::ignored`]; [`SETTING_KEYS_READ_ONLY`] and `_auth_token`
+/// are known and skipped as before, unlisted. Accepted values are stored as
+/// the release stores them.
+pub fn settings_updates(payload: &HValue) -> Result<SettingsUpdate, String> {
+    let HValue::Obj(fields) = payload else {
+        return Err("body must be a JSON object".to_owned());
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    let mut update = SettingsUpdate::default();
+    for (key, value) in fields {
+        if seen.contains(&key.as_str()) {
+            return Err(format!("duplicate setting: {key}"));
+        }
+        seen.push(key);
+        if key == AUTH_TOKEN_KEY || SETTING_KEYS_READ_ONLY.contains(&key.as_str()) {
+            continue;
+        }
+        if !SETTING_KEYS_ALLOWED.contains(&key.as_str()) {
+            update.ignored.push(key.clone());
+            continue;
+        }
+        check_setting(key, value)?;
+        update.writes.push((key.clone(), value.concat_text()));
+    }
+    Ok(update)
+}
+
+fn bad_request(message: String) -> Reply {
+    Reply::json(
+        400,
+        HValue::Obj(vec![("error".into(), HValue::Str(message))]).stringify(),
+    )
+}
+
+/// `PUT /api/settings {key: value, …}` → `{updated: [keys]}`, plus
+/// `ignored: [keys]` when the body had keys the CP does not know (omitted
+/// otherwise, so a fully known body gets v0.9.7's exact reply), or a 400
+/// `{error}` with nothing written.
 pub fn update_settings(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let payload = hjson::parse_str(&req.body).map_err(Internal)?;
-    let updates = settings_updates(&payload).map_err(Internal)?;
-    let db = app.db();
+    let Ok(payload) = hjson::parse_str(&req.body) else {
+        return Ok(bad_request("bad json".into()));
+    };
+    let update = match settings_updates(&payload) {
+        Ok(update) => update,
+        Err(message) => return Ok(bad_request(message)),
+    };
+    let mut db = app.db();
+    let tx = db.transaction()?;
     let mut updated = Vec::new();
-    for (key, value) in updates {
-        setting_set(&db, &key, &value)?;
+    for (key, value) in update.writes {
+        setting_set(&tx, &key, &value)?;
         updated.push(HValue::Str(key));
     }
-    let body = HValue::Obj(vec![("updated".into(), HValue::Arr(updated))]);
-    Ok(Reply::json(200, body.stringify()))
+    tx.commit()?;
+    let mut body = vec![("updated".into(), HValue::Arr(updated))];
+    if !update.ignored.is_empty() {
+        let ignored = update.ignored.into_iter().map(HValue::Str).collect();
+        body.push(("ignored".into(), HValue::Arr(ignored)));
+    }
+    Ok(Reply::json(200, HValue::Obj(body).stringify()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The writes alone, for bodies without unknown keys.
+    fn updates(body: &str) -> Result<Vec<(String, String)>, String> {
+        settings_updates(&hjson::parse_str(body).unwrap()).map(|u| {
+            assert_eq!(u.ignored, Vec::<String>::new(), "{body}");
+            u.writes
+        })
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
     #[test]
-    fn updates_follow_allowlist_order_and_concat_rules() {
-        let payload = hjson::parse_str(
-            r#"{"hf_trusted_authors":" A ,b","bogus":1,"db_backup_keep":5,
-                "db_backup_dir":{"a":[1,2.5]},"db_backup_interval_min":null,
-                "db_backup_keep":"x","db_backup_last_at":"t"}"#,
-        )
-        .unwrap();
+    fn valid_bodies_are_written_in_body_order_as_text_c72() {
         assert_eq!(
-            settings_updates(&payload).unwrap(),
-            vec![
-                ("hf_trusted_authors".into(), " A ,b".into()),
-                ("db_backup_keep".into(), "5".into()),
-                ("db_backup_dir".into(), r#"{"a":[1,2.5]}"#.into()),
-                ("db_backup_interval_min".into(), "null".into()),
-                ("db_backup_keep".into(), "5".into()),
-            ]
+            updates(
+                r#"{"hf_trusted_authors":" A ,b","db_backup_keep":5,"db_backup_dir":"./bk",
+                    "db_backup_interval_min":"0"}"#
+            ),
+            Ok(pairs(&[
+                ("hf_trusted_authors", " A ,b"),
+                ("db_backup_keep", "5"),
+                ("db_backup_dir", "./bk"),
+                ("db_backup_interval_min", "0"),
+            ]))
         );
-        for body in ["[1]", "5", "null", "\"s\"", "true"] {
-            assert!(settings_updates(&hjson::parse_str(body).unwrap()).is_err());
-        }
-        let bools = hjson::parse_str(r#"{"db_backup_keep":true,"db_backup_dir":1.5}"#).unwrap();
+        assert_eq!(updates("{}"), Ok(vec![]));
+        // The bounds themselves.
         assert_eq!(
-            settings_updates(&bools).unwrap(),
-            vec![
-                ("db_backup_keep".into(), "true".into()),
-                ("db_backup_dir".into(), "1.5".into()),
-            ]
+            updates(r#"{"db_backup_interval_min":2147483647,"db_backup_keep":"1"}"#),
+            Ok(pairs(&[
+                ("db_backup_interval_min", "2147483647"),
+                ("db_backup_keep", "1"),
+            ]))
+        );
+        let long = format!(r#"{{"db_backup_dir":"{}"}}"#, "a".repeat(256));
+        assert_eq!(updates(&long).unwrap().len(), 1);
+        assert_eq!(
+            updates(r#"{"hf_trusted_authors":""}"#),
+            Ok(pairs(&[("hf_trusted_authors", "")]))
+        );
+    }
+
+    #[test]
+    fn the_dashboard_bodies_are_accepted_c72() {
+        // dashboard/settings.html save(): String(parseInt(…)) for the
+        // integers, the directory as typed (or ./backups).
+        assert_eq!(
+            updates(
+                r#"{"db_backup_interval_min":"0","db_backup_dir":"./backups","db_backup_keep":"24"}"#
+            ),
+            Ok(pairs(&[
+                ("db_backup_interval_min", "0"),
+                ("db_backup_dir", "./backups"),
+                ("db_backup_keep", "24"),
+            ]))
+        );
+        // saveTrusted(): the trimmed, comma-joined list.
+        assert_eq!(
+            updates(r#"{"hf_trusted_authors":"bartowski,mradermacher,unsloth"}"#),
+            Ok(pairs(&[(
+                "hf_trusted_authors",
+                "bartowski,mradermacher,unsloth"
+            )]))
+        );
+        // importConfig() of an exportConfig() file (`GET /api/config`
+        // `settings`, every row): the stamps are skipped, not refused.
+        assert_eq!(
+            updates(
+                r#"{"db_backup_dir":"./backups","db_backup_interval_min":"60","db_backup_keep":"24",
+                    "db_backup_last_at":"2026-12-23 10:00:00",
+                    "db_backup_last_path":"./backups/witchgrid.db.bak.1797814940641",
+                    "hf_trusted_authors":"bartowski,unsloth"}"#
+            ),
+            Ok(pairs(&[
+                ("db_backup_dir", "./backups"),
+                ("db_backup_interval_min", "60"),
+                ("db_backup_keep", "24"),
+                ("hf_trusted_authors", "bartowski,unsloth"),
+            ]))
+        );
+        // importConfig() of a file with a key no CP knows (the exact body of
+        // dashboard_browser.py `a_settings_import`): applied, key ignored.
+        assert_eq!(
+            settings_updates(
+                &hjson::parse_str(
+                    r#"{"db_backup_keep":"9","db_backup_dir":"./bk-import","unknown_key":"x"}"#
+                )
+                .unwrap()
+            ),
+            Ok(SettingsUpdate {
+                writes: pairs(&[("db_backup_keep", "9"), ("db_backup_dir", "./bk-import")]),
+                ignored: vec!["unknown_key".into()],
+            })
+        );
+        // The bearer's body fallback is not a setting.
+        assert_eq!(
+            updates(r#"{"_auth_token":"s","hf_trusted_authors":"a"}"#),
+            Ok(pairs(&[("hf_trusted_authors", "a")]))
+        );
+    }
+
+    #[test]
+    fn bad_bodies_are_refused_whole_c72() {
+        for body in ["[1]", "5", "null", "\"s\"", "true", "[]"] {
+            assert_eq!(
+                updates(body),
+                Err("body must be a JSON object".into()),
+                "{body}"
+            );
+        }
+        // Unknown keys are skipped and listed, their values unchecked; a
+        // bad known value still refuses the body.
+        assert_eq!(
+            settings_updates(
+                &hjson::parse_str(r#"{"zz":1,"db_backup_keep":"5","bogus":{"a":[1]},"x":null}"#)
+                    .unwrap()
+            ),
+            Ok(SettingsUpdate {
+                writes: pairs(&[("db_backup_keep", "5")]),
+                ignored: vec!["zz".into(), "bogus".into(), "x".into()],
+            })
+        );
+        assert_eq!(
+            settings_updates(&hjson::parse_str(r#"{"bogus":1,"db_backup_keep":"0"}"#).unwrap()),
+            Err("db_backup_keep must be an integer 1-2147483647".into())
+        );
+        assert_eq!(
+            updates(r#"{"bogus":1,"bogus":2}"#),
+            Err("duplicate setting: bogus".into())
+        );
+        assert_eq!(
+            updates(r#"{"db_backup_keep":"1","db_backup_keep":"2"}"#),
+            Err("duplicate setting: db_backup_keep".into())
+        );
+        assert_eq!(
+            updates(r#"{"db_backup_last_at":"x","db_backup_last_at":"y"}"#),
+            Err("duplicate setting: db_backup_last_at".into())
+        );
+        let interval =
+            "db_backup_interval_min must be an integer 0-2147483647 (minutes; 0 disables backups)";
+        let keep = "db_backup_keep must be an integer 1-2147483647";
+        let dir = "db_backup_dir must be 1-256 characters of A-Z a-z 0-9 / . - _";
+        let authors = "hf_trusted_authors must be a string";
+        for (value, why) in [
+            ("null", interval),
+            ("-1", interval),
+            ("\"-1\"", interval),
+            ("\"1.9\"", interval),
+            ("1.5", interval),
+            ("\" 2\"", interval),
+            ("\"\"", interval),
+            ("\"soon\"", interval),
+            ("true", interval),
+            ("[1]", interval),
+            ("2147483648", interval),
+            ("\"2147483648\"", interval),
+            ("\"99999999999\"", interval),
+            ("-1e400", interval),
+        ] {
+            let body = format!(r#"{{"db_backup_interval_min":{value}}}"#);
+            assert_eq!(updates(&body), Err(why.into()), "{body}");
+        }
+        for value in ["0", "\"0\"", "-3", "\"x\"", "true", "{}"] {
+            let body = format!(r#"{{"db_backup_keep":{value}}}"#);
+            assert_eq!(updates(&body), Err(keep.into()), "{body}");
+        }
+        let too_long = format!("\"{}\"", "b".repeat(257));
+        for value in [
+            "\"\"",
+            "\"bad dir!\"",
+            "\"./bk\u{e9}\"",
+            "\"\\u00e9\\n\"",
+            "\"x'; drop table nodes; --\"",
+            too_long.as_str(),
+            "1.5",
+            "{\"a\":[1,2.5]}",
+            "null",
+        ] {
+            let body = format!(r#"{{"db_backup_dir":{value}}}"#);
+            assert_eq!(updates(&body), Err(dir.into()), "{body}");
+        }
+        for value in ["null", "5", "[\"a\"]", "{}", "false"] {
+            let body = format!(r#"{{"hf_trusted_authors":{value}}}"#);
+            assert_eq!(updates(&body), Err(authors.into()), "{body}");
+        }
+        // A bad member anywhere refuses the good ones before it.
+        assert_eq!(
+            updates(r#"{"hf_trusted_authors":"a","db_backup_keep":true}"#),
+            Err(keep.into())
         );
     }
 

@@ -2476,9 +2476,9 @@ async fn settings_seed_update_config_and_trusted_authors() {
     assert_eq!(r.json().as_object().unwrap().len(), 6);
     assert_eq!(r.json()["db_backup_keep"]["value"], "24");
 
-    // Control tier: no bearer → 401; unknown keys skipped; values as text.
+    // Control tier: no bearer → 401. Valid values are stored as text.
     assert_eq!(put(cp.port, "/api/settings", "{}").await.status, 401);
-    let body = r#"{"hf_trusted_authors":" Other , ,x","db_backup_keep":5,"bogus":1,"db_backup_dir":{"a":[1,2.5]},"db_backup_interval_min":null}"#;
+    let body = r#"{"hf_trusted_authors":" Other , ,x","db_backup_keep":5,"db_backup_dir":"./bk","db_backup_interval_min":"0"}"#;
     let r = call(cp.port, "PUT", "/api/settings", &bearer, body).await;
     assert_eq!(
         (r.status, r.body.as_str()),
@@ -2487,17 +2487,126 @@ async fn settings_seed_update_config_and_trusted_authors() {
             r#"{"updated":["hf_trusted_authors","db_backup_keep","db_backup_dir","db_backup_interval_min"]}"#
         )
     );
-    for bad in ["[1]", "", "x", "5", "null", "\"s\""] {
+    let stored = || {
+        cp.app
+            .db()
+            .prepare("select key, value, updated_at from cp_settings order by rowid")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let before = stored();
+
+    // C72 (#50): refused bodies are 400 {error} and write nothing, not even
+    // the valid members next to the bad one.
+    for (bad, why) in [
+        ("[1]", "body must be a JSON object"),
+        ("5", "body must be a JSON object"),
+        ("null", "body must be a JSON object"),
+        ("\"s\"", "body must be a JSON object"),
+        ("", "bad json"),
+        ("x", "bad json"),
+        (
+            r#"{"hf_trusted_authors":"y","bogus":1,"db_backup_keep":0}"#,
+            "db_backup_keep must be an integer 1-2147483647",
+        ),
+        (r#"{"bogus":1,"bogus":2}"#, "duplicate setting: bogus"),
+        (
+            r#"{"db_backup_keep":"1","db_backup_keep":"2"}"#,
+            "duplicate setting: db_backup_keep",
+        ),
+        (
+            r#"{"hf_trusted_authors":"y","db_backup_dir":{"a":[1,2.5]}}"#,
+            "db_backup_dir must be 1-256 characters of A-Z a-z 0-9 / . - _",
+        ),
+        (
+            r#"{"db_backup_interval_min":null}"#,
+            "db_backup_interval_min must be an integer 0-2147483647 (minutes; 0 disables backups)",
+        ),
+        (
+            r#"{"db_backup_keep":true}"#,
+            "db_backup_keep must be an integer 1-2147483647",
+        ),
+        (
+            r#"{"hf_trusted_authors":5}"#,
+            "hf_trusted_authors must be a string",
+        ),
+    ] {
         let r = call(cp.port, "PUT", "/api/settings", &bearer, bad).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.body);
+        assert_eq!(r.json(), json!({"error": why}), "{bad}");
+        assert_eq!(stored(), before, "{bad}");
+    }
+    // Every write is a 200 with the dashboard's exact bodies
+    // (dashboard/settings.html save(), saveTrusted(), and importConfig() of
+    // an exportConfig() file, which carries the CP's own stamps).
+    for (body, updated) in [
+        (
+            r#"{"db_backup_interval_min":"0","db_backup_dir":"./backups","db_backup_keep":"24"}"#,
+            json!(["db_backup_interval_min", "db_backup_dir", "db_backup_keep"]),
+        ),
+        (
+            r#"{"hf_trusted_authors":"bartowski,mradermacher,unsloth"}"#,
+            json!(["hf_trusted_authors"]),
+        ),
+        (
+            r#"{"db_backup_dir":"./bk","db_backup_interval_min":"0","db_backup_keep":"5","db_backup_last_at":"","db_backup_last_path":"","hf_trusted_authors":" Other , ,x"}"#,
+            json!([
+                "db_backup_dir",
+                "db_backup_interval_min",
+                "db_backup_keep",
+                "hf_trusted_authors"
+            ]),
+        ),
+    ] {
+        let r = call(cp.port, "PUT", "/api/settings", &bearer, body).await;
+        assert_eq!(r.status, 200, "{body}: {}", r.body);
+        // A fully known body: v0.9.7's exact reply, no `ignored` member.
+        assert_eq!(r.body, json!({ "updated": updated }).to_string(), "{body}");
+    }
+    // C72: unknown keys are skipped, as the dashboard's import promises,
+    // and listed in body order (dashboard_browser.py's import body first).
+    for (body, updated, ignored) in [
+        (
+            r#"{"db_backup_keep":"9","db_backup_dir":"./bk-import","unknown_key":"x"}"#,
+            json!(["db_backup_keep", "db_backup_dir"]),
+            json!(["unknown_key"]),
+        ),
+        (
+            r#"{"zz":null,"db_backup_last_at":"t","bogus":{"a":[1]}}"#,
+            json!([]),
+            json!(["zz", "bogus"]),
+        ),
+    ] {
+        let r = call(cp.port, "PUT", "/api/settings", &bearer, body).await;
+        assert_eq!(r.status, 200, "{body}: {}", r.body);
         assert_eq!(
-            (r.status, r.body.as_str()),
-            (500, r#"{"error":"internal"}"#),
-            "{bad}"
+            r.json(),
+            json!({"updated": updated, "ignored": ignored}),
+            "{body}"
         );
     }
     let r = get(cp.port, "/api/settings").await.json();
-    assert_eq!(r["db_backup_dir"]["value"], r#"{"a":[1,2.5]}"#);
-    assert_eq!(r["db_backup_interval_min"]["value"], "null");
+    assert!(r.get("unknown_key").is_none() && r.get("zz").is_none());
+    let body = r#"{"db_backup_dir":"./bk","db_backup_keep":"5"}"#;
+    assert_eq!(
+        call(cp.port, "PUT", "/api/settings", &bearer, body)
+            .await
+            .status,
+        200
+    );
+    let r = get(cp.port, "/api/settings").await.json();
+    assert_eq!(r["db_backup_dir"]["value"], "./bk");
+    assert_eq!(r["db_backup_keep"]["value"], "5");
+    assert_eq!(r["db_backup_last_at"]["value"], "");
     assert!(r.get("bogus").is_none());
 
     let r = get(cp.port, "/api/config").await;
@@ -2508,7 +2617,7 @@ async fn settings_seed_update_config_and_trusted_authors() {
         json!({"version": env!("CARGO_PKG_VERSION"), "host": "127.0.0.1", "port": 0, "auth_enabled": true,
                "auth_protect_read": false, "auth_protect_inference": true,
                "stale_node_seconds": 90, "hf_trusted_authors": " Other , ,x",
-               "settings": {"db_backup_dir": "{\"a\":[1,2.5]}", "db_backup_interval_min": "null",
+               "settings": {"db_backup_dir": "./bk", "db_backup_interval_min": "0",
                             "db_backup_keep": "5", "db_backup_last_at": "",
                             "db_backup_last_path": "",
                             "hf_trusted_authors": " Other , ,x"}})
@@ -3835,39 +3944,65 @@ async fn bench_unusable_spawn_replies_are_errors_and_cleaned_up_c71() {
     assert_eq!(fleet.agent.seen("/services/stop").len(), stops);
 }
 
+/// C72 (#68): every bench row a restart left `queued`, `spawning` or
+/// `running` is an `error` after the next startup, whatever its age;
+/// finished rows are untouched.
 #[tokio::test]
-async fn stale_running_bench_rows_are_reaped_at_startup() {
+async fn bench_rows_left_in_flight_are_finished_at_startup_c72() {
     let cp = start_cp(AuthConfig::default()).await;
     exec(
         &cp,
         "insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, status, started_at) values
            ('old', 'n', 'p', 'x', 1, 1, 'running', datetime('now', '-11 minutes')),
            ('new', 'n', 'p', 'x', 1, 1, 'running', datetime('now', '-9 minutes')),
-           ('queued', 'n', 'p', 'x', 1, 1, 'queued', datetime('now', '-60 minutes'));",
+           ('queued', 'n', 'p', 'x', 1, 1, 'queued', datetime('now', '-60 minutes')),
+           ('spawning', 'n', 'p', 'x', 1, 1, 'spawning', datetime('now'));
+         insert into bench_runs (id, node_id, profile_name, prompt, n_predict, repetitions, status, error,
+                                 started_at, completed_at) values
+           ('done', 'n', 'p', 'x', 1, 1, 'complete', null, '2026-01-01 00:00:00', '2026-01-01 00:01:00'),
+           ('failed', 'n', 'p', 'x', 1, 1, 'error', 'spawn HTTP 500: boom', '2026-01-01 00:00:00',
+            '2026-01-01 00:00:09');",
     );
     db::init(&cp.app.db()).unwrap();
-    let rows: Vec<(String, String, Option<String>, bool)> = cp
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = cp
         .app
         .db()
-        .prepare("select id, status, error, completed_at is not null from bench_runs order by id")
+        .prepare("select id, status, error, completed_at from bench_runs order by rowid")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
+    let interrupted = Some("interrupted by a CP restart".to_owned());
+    for (id, status, error, completed) in &rows[..4] {
+        assert_eq!(
+            (status.as_str(), error, completed.is_some()),
+            ("error", &interrupted, true),
+            "{id}"
+        );
+    }
     assert_eq!(
-        rows,
+        rows[4..].to_vec(),
         [
-            ("new".into(), "running".into(), None, false),
             (
-                "old".into(),
-                "error".into(),
-                Some("crashed mid-run during CP restart".into()),
-                true
+                "done".into(),
+                "complete".into(),
+                None,
+                Some("2026-01-01 00:01:00".into())
             ),
-            ("queued".into(), "queued".into(), None, false),
+            (
+                "failed".into(),
+                "error".into(),
+                Some("spawn HTTP 500: boom".into()),
+                Some("2026-01-01 00:00:09".into())
+            ),
         ]
     );
+    // The API shows the swept row as a finished error.
+    let r = get(cp.port, "/api/bench/spawning").await.json();
+    assert_eq!(r["status"], "error");
+    assert_eq!(r["error"], "interrupted by a CP restart");
+    assert!(r["completed_at"].is_string(), "{r}");
 }
 
 // ── Shutdown ──────────────────────────────────────────────────────────
