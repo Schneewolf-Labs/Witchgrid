@@ -153,7 +153,7 @@ routes. They are not the production default yet, and the Hemlock `agent/` and
   Both are Linux x86-64 only.
 - **Where to read more.** Status is in
   [`rust-agent/PARITY.md`](rust-agent/PARITY.md) and
-  [`rust-cp/PARITY.md`](rust-cp/PARITY.md), and decided deviations are in
+  [`rust-cp/PARITY.md`](rust-cp/PARITY.md), and intentional differences are in
   [`rust-agent/DEVIATIONS.md`](rust-agent/DEVIATIONS.md). Operator details are
   in [`docs/operations.md`](docs/operations.md#rust-replacement-in-progress).
 

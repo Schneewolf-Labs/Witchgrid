@@ -121,7 +121,7 @@ On branch `oxana/rust-agent-prototype`, `rust-agent/` (agent + `witchgrid-inspec
 - **Install / rollback:** Linux x86-64 only.
   - Agent: `rust-agent/scripts/package.sh` builds the tarball. `install-agent.sh` does atomic installs with `.prev` / `.bak.<time>` backups, and `--rollback` restores `.prev`.
   - CP: `rust-cp/scripts/package.sh` builds the tarball. The runbook in `rust-cp/README.md` swaps the binary and unit under the same name on the same DB.
-- **Status:** row-by-row status is in `rust-agent/PARITY.md` + `rust-cp/PARITY.md`, and every decided deviation is in `rust-agent/DEVIATIONS.md`. The operator view is `docs/operations.md#rust-replacement-in-progress`.
+- **Status:** feature checklists are in `rust-agent/PARITY.md` + `rust-cp/PARITY.md`, intentional differences from v0.9.7 are in `rust-agent/DEVIATIONS.md`, and `rust-agent/PROGRESS.md` is the changelog. The operator view is `docs/operations.md#rust-replacement-in-progress`.
 
 ## Roadmap
 

@@ -19,7 +19,7 @@ This development-branch crate is the Rust replacement for the control plane (CP)
 - MCP: `POST /mcp` (buffered JSON-RPC: `initialize`, `ping`, notifications, `tools/list`, `tools/call` of the 12 release tools through the same handlers as the HTTP routes) and `GET /mcp` (405, `Allow: POST`).
 - Dashboard: the pages `GET /`, `/catalog`, `/transfers`, `/profiles`, `/bench`, `/utilities`, `/deploy`, `/settings` and the assets `GET /assets/styles.css`, `/assets/dashboard.js`, `/assets/logo.svg` (public, the release's bytes), and the HTML fragments `GET /ui/nodes`, `/ui/services`, `/ui/layout`, `/ui/profiles`, `/ui/capabilities`, `/ui/catalog`, `/ui/bench`, `/ui/transfers`, `/ui/missing`, `/ui/stats` (read tier).
 
-Every route of the v0.9.7 route table is served; there is no `501` placeholder any more. Scope, evidence and deviations are in [PARITY.md](PARITY.md). It is not ready for production. Run it only against disposable state.
+Every route of the v0.9.7 route table is served; there is no `501` placeholder any more. Feature status is in [PARITY.md](PARITY.md); intentional differences are in [rust-agent/DEVIATIONS.md](../rust-agent/DEVIATIONS.md). It is not ready for production. Run it only against disposable state.
 
 ## Running
 
@@ -109,13 +109,13 @@ sudo systemctl daemon-reload && sudo systemctl restart witchgrid-cp
 
 Everything the Rust CP wrote (nodes, profiles and versions, pins, aliases, settings, layout and bench runs, measured VRAM, HF cards) is read back by the release unchanged. Restore the step 3 backup only if the database itself is damaged; it loses what was written since.
 
-**Evidence** (`tests/cp_parity.py`, against the pinned v0.9.7 binary, loopback fakes; see [PARITY.md](PARITY.md#rows) "Persistence and rollback"):
+**Evidence** (`tests/cp_parity.py`, against the pinned v0.9.7 binary, loopback fakes; see [PARITY.md](PARITY.md#rows) "Persistence, WAL recovery, CP swap on one DB"):
 
 - `CpSwap.test_upgrade_hemlock_to_rust`, `CpSwap.test_rollback_rust_to_hemlock`: stop, then start the other engine on the same DB and port. Workloads answer during the gap, the new CP sends no agent request while booting and no spawn or stop afterwards, and `/v1/llama` and `/resolve` reach the same services; equal to a same-engine restart.
 - `Handoff.test_hemlock_db_opens_in_rust`, `Handoff.test_rust_db_opens_in_hemlock`, `Handoff.test_hemlock_rust_hemlock_round_trip`: populated databases (including work in flight at shutdown) give identical reads, rows and schema in either direction and after upgrade-write-rollback.
 - `WalRecovery.*` (a killed CP's `-wal`/`-shm`), `BackupRestore.*` (a backup-loop file as the primary DB), `LegacySchema.*` (databases from every older release schema).
 
-**Caveats.** A layout apply interrupted by the restart stays `running` and blocks new applies for 2 h, and a bench interrupted within 10 minutes of the restart is never reaped; both engines do this (release defects, [PARITY.md](PARITY.md)). Only the CP is swapped here; the Rust agent has its own installer (`rust-agent/scripts/install-agent.sh`). Not exercised: a real systemd restart, a real fleet, macOS (no CP service template; the macOS job only builds and tests).
+**Caveats.** A layout apply interrupted by the restart stays `running` and blocks new applies for 2 h, and a bench interrupted within 10 minutes of the restart is never reaped; both engines do this (reproduced release defects, listed in [PARITY.md at 03e3352](https://github.com/Schneewolf-Labs/Witchgrid/blob/03e3352/rust-cp/PARITY.md#reproduced-release-defects)). Only the CP is swapped here; the Rust agent has its own installer (`rust-agent/scripts/install-agent.sh`). Not exercised: a real systemd restart, a real fleet, macOS (no CP service template; the macOS job only builds and tests).
 
 ## Differential parity suite
 
@@ -153,8 +153,8 @@ The release CP calls `curl` and `sh` for its `/services` fan-out, so `PATH` must
 
 - Inference proxy timing follows the release's source, not its binary (fixed release defect C61): a workload gets up to 600 s to send its response headers (v0.9.7 gives up with a 502 after 20 s, so a non-streaming generation longer than that failed there), a buffered request is bounded by 600 s as a whole, and a stream ends after 600 s without a chunk (v0.9.7: 60 s). Connecting is still bounded by 20 s. Bench repetitions also wait for headers (v0.9.7: 20 s), within their 120 s budget. When a client disconnects mid-stream, the Rust CP closes the upstream connection; the release keeps reading it.
 
-- `https://` agent URLs are reached over rustls with certificate and host-name verification always on. Trust roots come from `$CURL_CA_BUNDLE`, else `$SSL_CERT_FILE`, else the system bundle. A configured file that is missing or unusable is never replaced by the system bundle: the agent is unreachable. Three differences from v0.9.7 are deliberate: POSTs (stop) work over https, a self-signed `CA:TRUE` certificate used as the server certificate is refused, and `CURL_CA_BUNDLE` alone trusts every call ([PARITY.md](PARITY.md) difference 3).
+- `https://` agent URLs are reached over rustls with certificate and host-name verification always on. Trust roots come from `$CURL_CA_BUNDLE`, else `$SSL_CERT_FILE`, else the system bundle. A configured file that is missing or unusable is never replaced by the system bundle: the agent is unreachable. Three differences from v0.9.7 are deliberate: POSTs (stop) work over https, a self-signed `CA:TRUE` certificate used as the server certificate is refused, and `CURL_CA_BUNDLE` alone trusts every call (C26 in [rust-agent/DEVIATIONS.md](../rust-agent/DEVIATIONS.md), formerly rust-cp difference 3).
 - The HF routes read at most 64 MiB of curl output; the release reads any amount, with a scan whose time grows quadratically (over 5 minutes for 1 MiB).
-- `/metrics` escapes label values and a failing bench completion stops the spawned service; the release does neither (safety deviations in [PARITY.md](PARITY.md)).
+- `/metrics` escapes label values and a failing bench completion stops the spawned service; the release does neither (C34, C35 in [rust-agent/DEVIATIONS.md](../rust-agent/DEVIATIONS.md)).
 - Request bodies larger than 32 MiB are refused with 413. The release has no limit. Unmatched routes read at most 64 KiB (then 404), and protected routes without a valid bearer at most 4 MiB (then 401), before answering.
-- See [PARITY.md](PARITY.md) for every observed difference and what is explicitly not done.
+- See [rust-agent/DEVIATIONS.md](../rust-agent/DEVIATIONS.md) for every intentional difference and [PARITY.md](PARITY.md) for what is not done.

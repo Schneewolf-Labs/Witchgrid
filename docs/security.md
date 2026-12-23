@@ -105,10 +105,18 @@ directly, keeping the CP out of the hot path.
 ## Secret handling details
 
 - The bearer is compared via SHA-256 digests, not raw bytes.
-- The CP's dashboard fan-outs shell out to `curl`; the bearer is passed via a
-  `0600` curl config file (`curl_auth.cfg` in the data dir, rewritten at every
-  boot, deleted when auth is off) — **not** via `-H` argv, which would be
-  world-readable through `/proc/<pid>/cmdline` on every fan-out.
+- **v0.9.7 (Hemlock CP):** the CP's dashboard fan-outs shell out to `curl`; the
+  bearer is passed via a `0600` curl config file (`curl_auth.cfg` in the data
+  dir, rewritten at every boot, deleted when auth is off) — **not** via `-H`
+  argv, which would be world-readable through `/proc/<pid>/cmdline` on every
+  fan-out.
+- **Rust CP (`rust-cp/`, in progress):** agent RPCs and fan-outs are made
+  in-process, so the bearer stays in the CP's memory and is never written to
+  disk or put on a child's argv. The Rust CP never writes `curl_auth.cfg`; at
+  boot it only deletes a stale copy left by v0.9.7 (a directory of that name
+  is left alone), and a v0.9.7 CP rolled back onto the same data dir rewrites
+  it at its next boot. Its only `curl` use is the unauthenticated Hugging Face
+  fetch. See `rust-cp/src/config.rs::retire_curl_auth_cfg`.
 - `GET /api/config` reports *whether* auth and the scope knobs are on; the
   secret itself is never exposed by any endpoint.
 - CP↔agent POSTs carry the secret as an in-band `_auth_token` body field (a

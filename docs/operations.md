@@ -584,10 +584,10 @@ Everything above describes the Hemlock binaries (`agent/`, `cp/`). On the
 replacements for them. Both target **v0.9.7 wire and database compatibility**:
 same environment variables, same `witchgrid-agent.db` / `witchgrid.db`, same
 ports and routes, so you can swap between Hemlock and Rust on the same state.
-Neither is the production default yet. Row-by-row status is in
+Neither is the production default yet. Feature status is in
 [`rust-agent/PARITY.md`](../rust-agent/PARITY.md) and
-[`rust-cp/PARITY.md`](../rust-cp/PARITY.md). Every decided deviation from
-v0.9.7, with its evidence and approval status, is in
+[`rust-cp/PARITY.md`](../rust-cp/PARITY.md). Intentional differences from
+v0.9.7 (what differs, why, what an operator notices) are in
 [`rust-agent/DEVIATIONS.md`](../rust-agent/DEVIATIONS.md).
 
 | Crate | Replaces | Binaries |
