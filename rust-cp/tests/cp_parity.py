@@ -4819,9 +4819,6 @@ class RcDifferences(Differential):
         self.assertEqual(rust_step["body"]["error"]["code"], -32602, rust_step)
         self.assertIn("arguments.wait_s must be an integer", rust_step["body"]["error"]["message"], rust_step)
         # C76: schema-refused arguments (the release throws in the tool).
-        for release, rust in zip(extras["hemlock"]["refused"], extras["rust"]["refused"]):
-            print(json.dumps({"refused": release.get("case"), "hemlock": release.get("body"),
-                              "rust": rust.get("body")}), flush=True)
         self.assertEqual(len(extras["hemlock"]["refused"]),
                          len(MCP_SCHEMA_REFUSED) + len(MCP_SCHEMA_REFUSED_RELEASE_SPAWNS))
         for index, (release, rust) in enumerate(zip(extras["hemlock"]["refused"], extras["rust"]["refused"])):
