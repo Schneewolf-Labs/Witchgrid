@@ -372,6 +372,64 @@ async fn health_unknown_routes_and_out_of_slice_routes() {
     assert_eq!(r.headers["content-type"], "text/html; charset=utf-8");
 }
 
+/// C87 (#63): the profile editor's prefill links (`/profiles?prefill_alias=`)
+/// and every other page or asset with a query serve the page itself, the
+/// same bytes and headers as without the query (v0.9.7: 404). Unknown paths
+/// with a query and API routes with one are unchanged.
+#[tokio::test]
+async fn pages_with_a_query_serve_the_page_c87() {
+    // Pages are public, also with every tier protected.
+    let cp = start_cp(AuthConfig {
+        shared_secret: "s3cret".into(),
+        protect_read: true,
+        protect_inference: true,
+    })
+    .await;
+    let plain = get(cp.port, "/profiles").await;
+    assert_eq!(plain.status, 200);
+    assert_eq!(plain.headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(
+        plain.body.as_bytes(),
+        witchgrid_rust_cp::dashboard::PROFILES_HTML
+    );
+    for path in [
+        "/profiles?prefill_alias=x",
+        "/profiles?prefill_alias=bartowski%2FMahou-GGUF%3AQ4_K_M&x=1",
+        "/profiles?",
+    ] {
+        let r = get(cp.port, path).await;
+        assert_eq!(r.status, 200, "{path}");
+        assert_eq!(r.body, plain.body, "{path}");
+        for header in ["content-type", "cache-control"] {
+            assert_eq!(r.headers[header], plain.headers[header], "{path} {header}");
+        }
+    }
+    for (page, _, content_type) in witchgrid_rust_cp::dashboard::STATIC {
+        let r = get(cp.port, &format!("{page}?v=2")).await;
+        assert_eq!(
+            (r.status, r.headers["content-type"].as_str()),
+            (200, content_type),
+            "{page}"
+        );
+    }
+    for (method, path) in [
+        ("GET", "/nope?prefill_alias=x"),
+        ("GET", "/profiles/x?prefill_alias=x"),
+        ("GET", "/profilesx?y"),
+        ("POST", "/profiles?prefill_alias=x"),
+    ] {
+        let r = call(cp.port, method, path, &[], "").await;
+        assert_eq!(
+            (r.status, r.body.as_str()),
+            (404, r#"{"error":"not found"}"#),
+            "{method} {path}"
+        );
+    }
+    // API routes still match the raw target: no auth challenge, a 404.
+    let r = get(cp.port, "/api/profiles?x=1").await;
+    assert_eq!(r.status, 404);
+}
+
 #[tokio::test]
 async fn register_validation_and_operator_state_survive_heartbeats() {
     let cp = start_cp(AuthConfig::default()).await;
@@ -5113,13 +5171,24 @@ fn backups(dir: &std::path::Path) -> Vec<String> {
     names
 }
 
+fn stamped(dir: &std::path::Path) -> Vec<String> {
+    backups(dir)
+        .into_iter()
+        .filter(|n| backup::stamp_of(n).is_some())
+        .collect()
+}
+
+/// The loop writes stamped backups and prunes them to `db_backup_keep`;
+/// C87 (#69): foreign `witchgrid.db.bak.*` names are neither pruned nor
+/// counted, and unparsable settings no longer end the loop.
 #[tokio::test]
-async fn backup_loop_writes_stamps_prunes_and_stops_on_bad_settings() {
+async fn backup_loop_writes_stamps_prunes_and_survives_bad_settings_c87() {
     let cp = start_cp_tuned(
         AuthConfig::default(),
         None,
         Tuning {
             backup_minute: Duration::from_millis(40),
+            backup_first_delay: Duration::from_millis(10),
             ..Tuning::default()
         },
     )
@@ -5127,8 +5196,17 @@ async fn backup_loop_writes_stamps_prunes_and_stops_on_bad_settings() {
     let dir = cp._scratch.0.join("bk");
     let dir_text = dir.to_str().unwrap().to_owned();
     std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("other"), "x").unwrap();
-    std::fs::write(dir.join("witchgrid.db.bak.0000000000001"), "old").unwrap();
+    let foreign = [
+        "other",
+        "witchgrid.db.bak.0000000000001",
+        "witchgrid.db.bak.zzz",
+        "witchgrid.db.bak.old",
+    ];
+    for name in foreign {
+        std::fs::write(dir.join(name), "x").unwrap();
+    }
+    // An old real backup (a stamp the CP writes), the first to be pruned.
+    std::fs::write(dir.join("witchgrid.db.bak.1000000000000"), "old").unwrap();
     exec(
         &cp,
         &format!(
@@ -5140,33 +5218,37 @@ async fn backup_loop_writes_stamps_prunes_and_stops_on_bad_settings() {
     let task = tokio::spawn(backup::run(Arc::clone(&cp.app)));
     // Disabled: nothing is written.
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(backups(&dir).len(), 2);
+    assert_eq!(backups(&dir).len(), 5);
     assert_eq!(setting(&cp, "db_backup_last_at"), "");
     exec(
         &cp,
         "update cp_settings set value = '1' where key = 'db_backup_interval_min'",
     );
-    wait_for("three backups", || {
-        let path = setting(&cp, "db_backup_last_path");
-        !path.is_empty() && {
-            let n = backups(&dir)
-                .iter()
-                .filter(|n| n.starts_with("witchgrid.db.bak.1"))
-                .count();
-            n == 2 && !backups(&dir).contains(&"witchgrid.db.bak.0000000000001".into())
-        }
+    // Keep 2: the old real backup goes once two new ones exist; the foreign
+    // names stay and do not count (v0.9.7 keeps `zzz` and `old` as the
+    // newest and deletes the fresh backups).
+    wait_for("two fresh backups, the old one pruned", || {
+        let real = stamped(&dir);
+        real.len() == 2 && !real.contains(&"witchgrid.db.bak.1000000000000".to_owned())
     })
     .await;
-    let names = backups(&dir);
-    assert!(names.contains(&"other".to_owned()));
-    let newest = names
-        .iter()
-        .filter(|n| n.starts_with("witchgrid.db.bak."))
-        .max()
-        .unwrap();
+    // Pause (interval 0) so the directory holds still while it is checked.
+    exec(
+        &cp,
+        "update cp_settings set value = '0' where key = 'db_backup_interval_min'",
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let real = stamped(&dir);
+    assert_eq!(real.len(), 2, "{real:?}");
+    for name in foreign {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+    let newest = real.iter().max_by_key(|n| backup::stamp_of(n)).unwrap();
     assert_eq!(newest.len(), "witchgrid.db.bak.".len() + 13);
-    let last = setting(&cp, "db_backup_last_path");
-    assert!(last.starts_with(&format!("{dir_text}/witchgrid.db.bak.")));
+    assert_eq!(
+        setting(&cp, "db_backup_last_path"),
+        format!("{dir_text}/{newest}")
+    );
     assert!(setting(&cp, "db_backup_last_at").len() == 19);
     // Each backup is a complete database.
     let copy = rusqlite::Connection::open(dir.join(newest)).unwrap();
@@ -5179,6 +5261,10 @@ async fn backup_loop_writes_stamps_prunes_and_stops_on_bad_settings() {
         .unwrap();
     assert_eq!(tables, 3);
     drop(copy);
+    exec(
+        &cp,
+        "update cp_settings set value = '1' where key = 'db_backup_interval_min'",
+    );
 
     // An unsafe directory is refused without writing or stamping.
     let unsafe_dir = cp._scratch.0.join("x y");
@@ -5194,12 +5280,108 @@ async fn backup_loop_writes_stamps_prunes_and_stops_on_bad_settings() {
     assert!(!unsafe_dir.exists());
     assert_eq!(setting(&cp, "db_backup_last_path"), "");
     assert!(!task.is_finished());
-    // An interval i32() cannot parse ends the loop, as in the release.
+
+    // C87: an unparsable keep uses the default 24: backups are written and
+    // nothing is pruned; the loop lives on.
     exec(
         &cp,
-        "update cp_settings set value = 'soon' where key = 'db_backup_interval_min'",
+        &format!(
+            "update cp_settings set value = '{dir_text}' where key = 'db_backup_dir';
+             update cp_settings set value = 'x' where key = 'db_backup_keep';"
+        ),
     );
-    wait_for("the loop to end", || task.is_finished()).await;
+    wait_for("backups past keep 2", || stamped(&dir).len() >= 4).await;
+    assert!(!task.is_finished());
+    // C87: an unparsable interval means off (the default 0), not a dead
+    // loop: nothing more is written, and a valid interval resumes backups.
+    exec(
+        &cp,
+        "update cp_settings set value = 'soon' where key = 'db_backup_interval_min';
+         update cp_settings set value = '3' where key = 'db_backup_keep';",
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let paused = stamped(&dir);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(stamped(&dir), paused);
+    assert!(!task.is_finished());
+    exec(
+        &cp,
+        "update cp_settings set value = '1' where key = 'db_backup_interval_min'",
+    );
+    wait_for("backups to resume, pruned to keep 3", || {
+        let now = stamped(&dir);
+        now.len() == 3 && now.iter().any(|n| !paused.contains(n))
+    })
+    .await;
+    for name in foreign {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+    assert!(!task.is_finished());
+    task.abort();
+}
+
+/// C87 (#69): the first backup comes `backup_first_delay` after the loop
+/// starts, not a whole interval later (v0.9.7); the next one an interval
+/// after it. A backup younger than an interval already in the directory
+/// postpones the first pass until it is an interval old. Intervals here are
+/// an hour long, so any pass before the test ends is a first pass.
+#[tokio::test]
+async fn the_first_backup_comes_shortly_after_startup_c87() {
+    let tuning = Tuning {
+        backup_minute: Duration::from_secs(60),
+        backup_first_delay: Duration::from_millis(50),
+        ..Tuning::default()
+    };
+    let cp = start_cp_tuned(AuthConfig::default(), None, tuning).await;
+    let dir = cp._scratch.0.join("bk");
+    exec(
+        &cp,
+        &format!(
+            "update cp_settings set value = '60' where key = 'db_backup_interval_min';
+             update cp_settings set value = '{}' where key = 'db_backup_dir';",
+            dir.display()
+        ),
+    );
+    let began = Instant::now();
+    let task = tokio::spawn(backup::run(Arc::clone(&cp.app)));
+    wait_for("the first backup", || stamped(&dir).len() == 1).await;
+    assert!(began.elapsed() < Duration::from_secs(10));
+    wait_for("its stamps", || {
+        !setting(&cp, "db_backup_last_path").is_empty()
+    })
+    .await;
+    // The next pass is an interval (an hour) away.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(stamped(&dir).len(), 1);
+    assert!(!task.is_finished());
+    task.abort();
+
+    // A second CP start on the same directory: its newest backup is
+    // seconds old, so no backup is taken for most of an hour (v0.9.7: a
+    // whole interval as well; a restart loop no longer prunes good backups
+    // away, nor goes without one).
+    let task = tokio::spawn(backup::run(Arc::clone(&cp.app)));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(stamped(&dir).len(), 1);
+    task.abort();
+    // An hour-old backup (only) is due at once.
+    let only = stamped(&dir).remove(0);
+    std::fs::remove_file(dir.join(&only)).unwrap();
+    let hour_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        - 3_600_000;
+    let old = format!("witchgrid.db.bak.{hour_ago}");
+    std::fs::write(dir.join(&old), "old").unwrap();
+    std::fs::write(dir.join("witchgrid.db.bak.zzz"), "foreign").unwrap();
+    let task = tokio::spawn(backup::run(Arc::clone(&cp.app)));
+    wait_for("a backup next to the hour-old one", || {
+        stamped(&dir).len() == 2
+    })
+    .await;
+    assert!(stamped(&dir).contains(&old));
+    task.abort();
 }
 
 /// C53: `VACUUM INTO` runs on its own connection, so the shared
@@ -5238,7 +5420,7 @@ async fn the_shared_connection_stays_usable_while_a_backup_runs() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let took = began.elapsed();
-    let pass = backup.await.unwrap().unwrap();
+    let pass = backup.await.unwrap();
     let backup::Pass::Wrote { path, pruned } = pass else {
         panic!("backup did not write: {pass:?}");
     };

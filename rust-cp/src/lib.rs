@@ -71,6 +71,9 @@ pub struct Tuning {
     pub bench_ready_timeout_s: i64,
     /// One "minute" of the backup loop (60 s).
     pub backup_minute: Duration,
+    /// How long after the backup loop starts its first pass comes (C87,
+    /// #69; 10 s). v0.9.7 waits a whole interval.
+    pub backup_first_delay: Duration,
     /// How long a card built from a failed HF fetch is served from memory
     /// before HF is asked again (C74, #51; 5 min). Never persisted.
     pub hf_card_retry: Duration,
@@ -83,6 +86,7 @@ impl Default for Tuning {
             sse_keepalive_ticks: 8,
             bench_ready_timeout_s: 120,
             backup_minute: Duration::from_secs(60),
+            backup_first_delay: Duration::from_secs(10),
             hf_card_retry: Duration::from_secs(300),
         }
     }

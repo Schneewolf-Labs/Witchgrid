@@ -1674,8 +1674,9 @@ def a_catalog_hf_pull_and_profile(t, f):
     t.fill("select", "cpu", within="tr", within_has="Mahou-Q4_K_M.gguf")
     t.click("button.row-action", within="tr", within_has="Mahou-Q4_K_M.gguf", text="pull")
     time.sleep(1.0)
-    # The hand-off to the profile editor (/profiles?prefill_alias=...) is a
-    # 404 on v0.9.7: page routes match exact paths only (reproduced).
+    # The hand-off to the profile editor (/profiles?prefill_alias=...): a
+    # 404 on v0.9.7 (its page routes match the raw target), the prefilled
+    # editor on Rust (C87 #63, c87_split_prefill_handoff).
     t.click("a.row-action", has="+ create profile for")
 
 
@@ -3205,6 +3206,80 @@ def c77_split_workload_headers(case, records):
     return split
 
 
+# Fixed release defect C87 (#63; rust-agent/DEVIATIONS.md, rust-cp/PARITY.md
+# "Fixed release defects", rust-cp/src/http.rs find_route): dashboard pages
+# match on the path before the query. a_catalog_hf_pull_and_profile ends on
+# the catalog's "+ create profile for …" link: v0.9.7 answers it 404 (Chrome
+# shows the JSON), Rust serves the profiles page, whose editor opens
+# prefilled from the query.
+C87_HANDOFF = "a_catalog_hf_pull_and_profile"
+C87_TARGET = ("/profiles?prefill_alias=mahou-q4_k_m&prefill_hf_file=Mahou-Q4_K_M.gguf"
+              "&prefill_hf_repo=bartowski%2FMahou-GGUF")
+# What each engine's tab requests from the CP after the click.
+C87_RELEASE_READS = sorted(["/favicon.ico", C87_TARGET])
+C87_RUST_READS = sorted([C87_TARGET, "/api/config", "/api/profile-aliases", "/assets/dashboard.js",
+                         "/assets/logo.svg", "/assets/styles.css", "/healthz", "/ui/capabilities",
+                         "/ui/profiles", "/ui/stats"])
+# The editor's fields openPrefilled fills from the query (dashboard.js; the
+# name is the alias with characters outside [a-z0-9-] turned into "-").
+C87_PREFILLED = {"name": "mahou-q4-k-m", "hf_repo": "bartowski/Mahou-GGUF", "hf_file": "Mahou-Q4_K_M.gguf"}
+
+
+def c87_walk(node, ancestors=()):
+    """(element, ancestors) for every element of a semantic_dom tree."""
+    for child in node.children:
+        if isinstance(child, str):
+            continue
+        yield child, ancestors + (node,)
+        yield from c87_walk(child, ancestors + (node,))
+
+
+def c87_split_prefill_handoff(case, records):
+    """Assert C87 #63 per engine on the hand-off record, then give the Rust
+    record the release's DOM and reads and drop the profiles page's agent
+    reads (its /ui/capabilities fan-out) so everything else (writes,
+    dialogs, the other agent requests, CP state, exceptions) is compared as
+    before. Returns the number of records split per engine."""
+    split = {}
+    handoff = {}
+    for engine in cpp.ENGINES:
+        found = [r for r in records[engine] if r.get("scenario") == C87_HANDOFF]
+        split[engine] = len(found)
+        if len(found) != 1:
+            continue
+        record = handoff[engine] = found[0]
+        case.assertEqual(record["exceptions"], [], engine)
+        if engine == "hemlock":
+            case.assertEqual(record["reads"], C87_RELEASE_READS, engine)
+            body = [e for e, _ in c87_walk(record["dom"]) if e.tag == "body"]
+            case.assertEqual(len(body), 1, engine)
+            case.assertIn('{"error":"not found"}', body[0].text(), engine)
+            continue
+        case.assertEqual(record["reads"], C87_RUST_READS, engine)
+        values = {}
+        for element, ancestors in c87_walk(record["dom"]):
+            model = element.attrs.get("x-model")
+            if element.tag == "input" and model in C87_PREFILLED:
+                backdrops = [a for a in ancestors if "modal-backdrop" in a.attrs.get("class", "").split()]
+                values.setdefault(model, []).append(
+                    (element.attrs.get("data-wg-value"),
+                     bool(backdrops) and all("none" not in a.attrs.get("style", "") for a in backdrops)))
+        # The profile editor (the first modal with these fields) is open,
+        # filled from the query.
+        for model, value in C87_PREFILLED.items():
+            case.assertIn((value, True), values.get(model, []), (engine, model, values))
+        for name, entries in record["agents"].items():
+            extra = [e for e in entries if (e["method"], e["path"]) == ("GET", "/capabilities")]
+            case.assertTrue(extra, (engine, name, "the profiles page's /ui/capabilities fan-out"))
+    case.assertEqual(sorted(handoff), sorted(cpp.ENGINES))
+    release, rust = handoff["hemlock"], handoff["rust"]
+    for name, entries in rust["agents"].items():
+        rust["agents"][name] = [e for e in entries if (e["method"], e["path"]) != ("GET", "/capabilities")
+                                or e in release["agents"].get(name, [])]
+    rust["dom"], rust["reads"] = release["dom"], release["reads"]
+    return split
+
+
 def assert_same_on_both(case, records):
     view = {engine: [status_views(r) for r in records[engine]] for engine in cpp.ENGINES}
     sdom.assert_same(case, view, unordered_paths=AGENT_UNORDERED)
@@ -3305,6 +3380,7 @@ class DashboardBrowser(unittest.TestCase):
                     self.assertEqual([(w["method"], w["path"]) for w in record["writes"]],
                                      EXPECTED_WRITES[record["scenario"]], (engine, record["scenario"]))
         self.assertEqual(c77_split_workload_headers(self, records), {engine: 1 for engine in cpp.ENGINES})
+        self.assertEqual(c87_split_prefill_handoff(self, records), {engine: 1 for engine in cpp.ENGINES})
         assert_same_on_both(self, records)
 
     def test_thirty_second_polls_refresh_the_same_on_both_cps(self):

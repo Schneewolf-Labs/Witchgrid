@@ -87,6 +87,7 @@ async fn run(config: Config) -> Result<(), String> {
     };
     let app = App::new(config, connection);
     // Detached, as in the release: a no-op until db_backup_interval_min > 0.
+    // Its first pass comes shortly after this, not an interval later (C87).
     tokio::spawn(backup::run(std::sync::Arc::clone(&app)));
     serve(app, listener, shutdown)
         .await

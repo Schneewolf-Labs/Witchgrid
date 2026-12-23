@@ -3,7 +3,8 @@
 //! The release matches the *raw request target* (path plus any query
 //! string) against its route table: first exact `(method, path)` routes,
 //! then prefix routes, in table order. A method mismatch is a 404, not a
-//! 405. Auth runs only after a route matched. The table is the release's
+//! 405. Auth runs only after a route matched. Dashboard pages and assets
+//! match on the path alone (C87, #63; see [`find_route`]). The table is the release's
 //! full route table; every route has a Rust handler.
 
 use std::sync::Arc;
@@ -333,11 +334,24 @@ pub const ROUTES: &[Route] = &[
 ];
 
 /// Exact routes first, then prefix routes, each in table order.
+///
+/// Dashboard pages and static assets ([`Handler::Page`]) match on the path
+/// before the query, so `/profiles?prefill_alias=x` is the profiles page
+/// and the page's own script reads the query (C87, #63; v0.9.7 matches the
+/// raw target and answers 404). Every other route still matches the raw
+/// target, as in v0.9.7.
 pub fn find_route(method: &str, path: &str) -> Option<&'static Route> {
     let method_match = |r: &Route| r.method == method || r.method == "*";
+    let exact = |r: &Route| {
+        if r.handler == Page {
+            r.path == path_only(path)
+        } else {
+            r.path == path
+        }
+    };
     ROUTES
         .iter()
-        .find(|r| !r.prefix && method_match(r) && r.path == path)
+        .find(|r| !r.prefix && method_match(r) && exact(r))
         .or_else(|| {
             ROUTES
                 .iter()
@@ -668,7 +682,8 @@ mod tests {
             find_route("POST", "/services/stop").unwrap().handler,
             StopService
         );
-        // The query string is part of the release match target.
+        // The query string is part of the release match target (API
+        // routes; pages match on the path alone, C87).
         assert!(find_route("GET", "/nodes?x=1").is_none());
         assert!(find_route("POST", "/nodes").is_none());
         assert!(find_route("GET", "/resolve").is_none());
@@ -704,6 +719,44 @@ mod tests {
             find_route("GET", "/resolve/p?x=1").unwrap().handler,
             Resolve
         );
+    }
+
+    /// C87 (#63): pages and assets match on the path before the query, so
+    /// the editor's `/profiles?prefill_alias=…` links reach the page; API
+    /// and fragment routes still match the raw target; unknown paths stay
+    /// unmatched with or without a query.
+    #[test]
+    fn pages_match_the_path_before_the_query_c87() {
+        for (path, _, _) in crate::dashboard::STATIC {
+            for target in [
+                format!("{path}?x=1"),
+                format!("{path}?"),
+                format!("{path}?prefill_alias=a/b?c"),
+            ] {
+                let route = find_route("GET", &target).unwrap();
+                assert_eq!((route.handler, route.path), (Page, path), "{target}");
+                assert_eq!(route.tier, Public, "{target}");
+            }
+            assert!(find_route("POST", &format!("{path}?x=1")).is_none());
+        }
+        for unknown in [
+            "/nope?x=1",
+            "/profiles/x?y=1",
+            "/profilesx?y",
+            "/profiles/?prefill_alias=x",
+            "?x=1",
+        ] {
+            assert!(find_route("GET", unknown).is_none(), "{unknown}");
+        }
+        for api in [
+            "/nodes?x=1",
+            "/api/profiles?x=1",
+            "/ui/profiles?x=1",
+            "/metrics?x=1",
+            "/healthz?x=1",
+        ] {
+            assert!(find_route("GET", api).is_none(), "{api}");
+        }
     }
 
     #[test]
@@ -754,7 +807,6 @@ mod tests {
         assert_eq!(find_route("GET", "/ui/transfers").unwrap().tier, Read);
         assert_eq!(find_route("GET", "/assets/logo.svg").unwrap().tier, Public);
         assert_eq!(find_route("GET", "/").unwrap().tier, Public);
-        assert!(find_route("GET", "/?x=1").is_none());
         // The release table's 69 routes, every one served (no 501 handler).
         assert_eq!(ROUTES.len(), 69);
         for (path, _, _) in crate::dashboard::STATIC {

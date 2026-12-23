@@ -7313,12 +7313,29 @@ class Bench(Differential):
         compare(transcripts)
 
 
+# C87 #69: when each engine's backup passes come, in seconds after the CP
+# (re)starts with a one-minute interval: the release waits a whole interval
+# before its first pass; Rust takes it Tuning::backup_first_delay (10 s)
+# after startup, then one an interval (60 s) apart, as the release does.
+C87_PASS_WINDOWS = {"hemlock": ((55, 80), (115, 140), (175, 200)),
+                    "rust": ((5, 25), (65, 85), (125, 145))}
+
+
+def c87_on_time(l, at, n):
+    """Whether pass `n` (1-based) came at `at` within this engine's window
+    (C87 #69)."""
+    low, high = C87_PASS_WINDOWS[l.engine][n - 1]
+    return low < at < high
+
+
 class Backup(Differential):
     def test_interval_naming_stamps_and_pruning(self):
-        """Two backup passes at the release's one-minute granularity (about
-        two minutes per engine). The unsafe-directory refusal, unparsable
-        settings and mkdir failures need more passes and are covered by the
-        Rust tests only."""
+        """Two backup passes (about 70 s on Rust, two minutes on the
+        release). The unsafe-directory refusal, unparsable settings and
+        mkdir failures are BackupEdges'. C87 #69: the passes come at each
+        engine's times (C87_PASS_WINDOWS), and pruning differs: the release
+        counts every `witchgrid.db.bak.*` name, Rust only the stamps it
+        writes."""
         def scenario(l, extra):
             l.start()
             steps = [l.call("PUT", "/api/settings", {"db_backup_interval_min": "1", "db_backup_keep": "2",
@@ -7327,34 +7344,48 @@ class Backup(Differential):
             bk = l.root / "cwd/bk"
             bk.mkdir()
             (bk / "other").write_text("x")
+            # Foreign to Rust (a stamp never has a leading zero) and sorting
+            # before every stamp.
             (bk / "witchgrid.db.bak.0000000000001").write_text("old")
-            # Release defect: a foreign entry sorting after the stamps is
-            # kept as the newest backup.
+            # A real, old backup (a 13-digit stamp the CP could have written).
+            (bk / "witchgrid.db.bak.1000000000000").write_text("old")
+            # Foreign, sorting after the stamps: the release keeps it as
+            # the newest backup.
             (bk / "witchgrid.db.bak.zzz").write_text("foreign")
             started = time.monotonic()
             l.start()
             l.call("POST", "/register", register_body("n1", None))
-            stamp = re.compile(r"^witchgrid\.db\.bak\.\d{13}$")
+            # A 13-digit stamp as the CPs write it (no leading zero, so the
+            # 0000000000001 fixture is shown by name).
+            stamp = re.compile(r"^witchgrid\.db\.bak\.[1-9]\d{12}$")
 
-            def stamped():
-                return sorted(n for n in os.listdir(bk) if stamp.match(n))
-            first, second, between = None, None, None
-            while time.monotonic() - started < 130:
-                now, current = time.monotonic() - started, stamped()
-                if first is None and current:
-                    first, first_set = now, current
-                elif first is not None and second is None and current != first_set:
-                    second = now
-                if between is None and now > 90:
-                    between = sorted(os.listdir(bk))
-                time.sleep(0.2)
+            def fresh():
+                return sorted(n for n in os.listdir(bk) if stamp.match(n) and n != "witchgrid.db.bak.1000000000000")
 
             def shape(names):
                 return [("<stamp>" if stamp.match(n) else n) for n in names]
-            steps.append({"after_first_pass": shape(between), "after_second_pass": shape(sorted(os.listdir(bk)))})
-            steps.append({"first_pass_55_to_70": first is not None and 55 < first < 70,
-                          "second_pass_115_to_130": second is not None and 115 < second < 130})
-            backups = sorted(n for n in os.listdir(bk) if stamp.match(n))
+            first = deadline(lambda: fresh() and time.monotonic() - started, limit=100)
+            time.sleep(2)
+            after_first, first_set = sorted(os.listdir(bk)), fresh()
+            second = deadline(lambda: fresh() != first_set and time.monotonic() - started, limit=100)
+            time.sleep(2)
+            after_second = sorted(os.listdir(bk))
+            steps.append({"after_first_pass": shape(after_first), "after_second_pass": shape(after_second)})
+            mark_split(extra, steps, "C87 #69", release={"value": {
+                # Keep 2 of [0000…1, 1000…, <new>, zzz]: the new one and zzz.
+                "after_first_pass": ["other", "<stamp>", "witchgrid.db.bak.zzz"],
+                # Keep 2 of [<first>, <second>, zzz]: one real backup left.
+                "after_second_pass": ["other", "<stamp>", "witchgrid.db.bak.zzz"]}},
+                rust={"value": {
+                    # Two real backups (1000… and the new one): none pruned.
+                    "after_first_pass": ["other", "witchgrid.db.bak.0000000000001", "<stamp>", "<stamp>",
+                                         "witchgrid.db.bak.zzz"],
+                    # Three real backups, keep 2: 1000… goes; foreign stay.
+                    "after_second_pass": ["other", "witchgrid.db.bak.0000000000001", "<stamp>", "<stamp>",
+                                          "witchgrid.db.bak.zzz"]}})
+            steps.append({"first_pass_on_time": c87_on_time(l, first, 1),
+                          "second_pass_on_time": c87_on_time(l, second, 2)})
+            backups = fresh()
             with l.db() as db:
                 last = dict(db.execute("select key, value from cp_settings where key like 'db_backup_last%'"
                                        ).fetchall())
@@ -7366,7 +7397,7 @@ class Backup(Differential):
                     "nodes": [r[0] for r in copy.execute("select node_id from nodes")],
                     "integrity": copy.execute("pragma integrity_check").fetchone()[0]})
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
 
 BACKUP_STAMP = re.compile(r"^witchgrid\.db\.bak\.\d{13}$")
@@ -7407,7 +7438,8 @@ def backup_boot(l, settings, prepare=None):
     """Store the settings (`store_settings`) after a first boot, stop,
     prepare the working directory, then boot again: the loop's first read
     of the interval happens at this second boot, so passes come at about
-    60, 120, 180 s after `started`."""
+    60, 120, 180 s after `started` on the release and 10, 70, 130 s on Rust
+    (C87 #69, C87_PASS_WINDOWS)."""
     l.start()
     store_settings(l, settings)
     l.stop()
@@ -7426,10 +7458,13 @@ class BackupEdges(Differential):
     run concurrently (about 4.5 minutes in all). Settings are changed
     between passes, which the loop re-reads on every pass: through `PUT
     /api/settings` when the value is valid, else with `store_settings`
-    (C72: Rust's PUT refuses it)."""
+    (C72: Rust's PUT refuses it). C87 #69: each engine's passes come at its
+    own times (C87_PASS_WINDOWS); an unparsable setting ends the release's
+    loop silently, while Rust warns, uses the default and carries on."""
 
     def test_unsafe_dir_mkdir_failure_and_unparsable_settings(self):
-        # Older backups under names that sort before every millisecond stamp.
+        # Older entries under names that sort before every millisecond
+        # stamp (foreign to Rust: a stamp has no leading zero).
         old = [f"witchgrid.db.bak.000{i}" for i in (1, 2, 3)]
 
         def stamped(directory):
@@ -7438,12 +7473,16 @@ class BackupEdges(Differential):
         def shape(names):
             return ["<stamp>" if BACKUP_STAMP.match(n) else n for n in names]
 
+        def warnings(l):
+            return [line for line in backup_lines(l) if line.startswith("[backup] warning")]
+
         def chain(l, extra):
             """Pass 1: unsafe directory. Pass 2: mkdir fails (a path under
             a regular file). Pass 3: a good directory but an unparsable
-            keep, which the release reads only after writing the backup:
-            the file and stamps are written, nothing is pruned, and the loop
-            ends. No pass 4, though the CP keeps serving."""
+            keep, which the loop reads only after writing the backup: the
+            file and stamps are written and nothing is pruned. The release's
+            loop then ends (no pass 4, though the CP keeps serving); Rust's
+            used keep 24 with a warning (C87 #69) and goes on with keep 2."""
             def prepare(cwd):
                 (cwd / "f").write_text("a regular file")
                 (cwd / "bk").mkdir()
@@ -7454,13 +7493,13 @@ class BackupEdges(Differential):
             cwd = l.root / "cwd"
             steps = []
             line, at = wait_backup_line(l, "[backup] refused:", started, 90)
-            steps.append({"pass": 1, "line": line, "at_55_to_80": 55 < at < 80, "cwd": sorted(os.listdir(cwd)),
+            steps.append({"pass": 1, "line": line, "on_time": c87_on_time(l, at, 1), "cwd": sorted(os.listdir(cwd)),
                           "settings": backup_settings(l)})
             steps.append(l.call("PUT", "/api/settings", {"db_backup_dir": "./f/sub"}))
             line, at = wait_backup_line(l, "[backup] mkdir ./f/sub failed:", started, 90)
             # The error text after "failed:" is the runtime's (pinned below).
             extra["mkdir_error"] = line
-            steps.append({"pass": 2, "line": line.split(" failed:")[0] + " failed:", "at_115_to_140": 115 < at < 140,
+            steps.append({"pass": 2, "line": line.split(" failed:")[0] + " failed:", "on_time": c87_on_time(l, at, 2),
                           "f_is_a_file": (cwd / "f").is_file(), "cwd": sorted(os.listdir(cwd)),
                           "settings": backup_settings(l)})
             steps.append(l.call("PUT", "/api/settings", {"db_backup_dir": "./bk"}))
@@ -7470,30 +7509,55 @@ class BackupEdges(Differential):
             time.sleep(2)
             written = stamped(cwd / "bk")
             settings = backup_settings(l)
-            steps.append({"pass": 3, "at_175_to_200": 175 < at < 200, "bk": shape(sorted(os.listdir(cwd / "bk"))),
+            steps.append({"pass": 3, "on_time": c87_on_time(l, at, 3), "bk": shape(sorted(os.listdir(cwd / "bk"))),
                           "old_kept": all((cwd / "bk" / n).exists() for n in old),
                           "last_path_is_the_backup": settings["db_backup_last_path"] == f"./bk/{written[0]}",
                           "last_at": settings["db_backup_last_at"]})
-            # A parsable keep now changes nothing: the loop is gone.
+            steps.append({"warnings": warnings(l)})
+            mark_split(extra, steps, "C87 #69", release={"value": {"warnings": []}}, rust={"value": {"warnings": [
+                '[backup] warning: db_backup_keep is not an integer: "x"; using the default 24 until it is fixed']}})
+            # A parsable keep: the release's loop is gone, so nothing
+            # changes; Rust's next passes keep the 2 newest backups, and
+            # the foreign names stay.
             steps.append(l.call("PUT", "/api/settings", {"db_backup_keep": "2"}))
             while time.monotonic() - started < 262:
                 time.sleep(0.5)
-            steps.append({"after_pass_4_window": shape(sorted(os.listdir(cwd / "bk"))),
-                          "cp_alive": l.proc.poll() is None, "healthz": l.call("GET", "/healthz")["status"],
+            steps.append({"bk_after_pass_4_window": shape(sorted(os.listdir(cwd / "bk")))})
+            mark_split(extra, steps, "C87 #69", release={"value": {"bk_after_pass_4_window": old + ["<stamp>"]}},
+                       rust={"value": {"bk_after_pass_4_window": old + ["<stamp>", "<stamp>"]}})
+            settings = backup_settings(l)
+            newest = stamped(cwd / "bk")[-1]
+            steps.append({"cp_alive": l.proc.poll() is None, "healthz": l.call("GET", "/healthz")["status"],
                           "nodes": [n["node_id"] for n in l.call("GET", "/nodes")["body"]],
-                          "settings": backup_settings(l)})
+                          "last_path_is_the_newest": settings["db_backup_last_path"] == f"./bk/{newest}",
+                          "settings": dict(settings, db_backup_last_path="<newest>")})
             extra["lines"] = backup_lines(l)
             return steps
 
         def bad_interval(l, extra):
-            """An unparsable interval at boot ends the loop before its first
-            sleep: a valid interval set afterwards never produces a backup."""
+            """An unparsable interval at boot. The release's loop ends
+            before its first sleep: a valid interval set afterwards never
+            produces a backup. Rust warns once, treats it as 0 (off) and
+            reads the interval again a minute later: the valid one gets a
+            first backup 10 s after that (C87 #69)."""
             started = backup_boot(l, {"db_backup_interval_min": "x", "db_backup_dir": "./bk2"})
             steps = [l.call("PUT", "/api/settings", {"db_backup_interval_min": "1"})]
             while time.monotonic() - started < 140:
                 time.sleep(0.5)
-            steps.append({"cwd": sorted(os.listdir(l.root / "cwd")), "cp_alive": l.proc.poll() is None,
-                          "healthz": l.call("GET", "/healthz")["status"], "settings": backup_settings(l)})
+            cwd = l.root / "cwd"
+            steps.append({"cwd_besides_bk2": sorted(n for n in os.listdir(cwd) if n != "bk2"),
+                          "cp_alive": l.proc.poll() is None, "healthz": l.call("GET", "/healthz")["status"]})
+            settings = backup_settings(l)
+            steps.append({"bk2_has_a_backup": (cwd / "bk2").is_dir() and bool(stamped(cwd / "bk2")),
+                          "last_path_in_bk2": settings["db_backup_last_path"].startswith("./bk2/witchgrid.db.bak."),
+                          "warnings": warnings(l)})
+            mark_split(extra, steps, "C87 #69", release={"value": {
+                "bk2_has_a_backup": False, "last_path_in_bk2": False, "warnings": []}},
+                rust={"value": {"bk2_has_a_backup": True, "last_path_in_bk2": True, "warnings": [
+                    '[backup] warning: db_backup_interval_min is not an integer: "x"; using the default 0 '
+                    '(backups off) until it is fixed']}})
+            steps.append({"settings": dict(settings, db_backup_last_at="<ts or empty>",
+                                           db_backup_last_path="<path or empty>")})
             extra["lines"] = backup_lines(l)
             return steps
 
@@ -7505,18 +7569,18 @@ class BackupEdges(Differential):
             cwd = l.root / "cwd"
             steps = []
             line, at = wait_backup_line(l, "[backup] refused:", started, 90)
-            steps.append({"pass": 1, "line": line, "at_55_to_80": 55 < at < 80})
+            steps.append({"pass": 1, "line": line, "on_time": c87_on_time(l, at, 1)})
             steps.append(store_settings(l, {"db_backup_dir": "./bké"}))
             line, at = deadline(lambda: next(((x, time.monotonic() - started) for x in backup_lines(l)
                                               if x.startswith("[backup] refused:") and "bk" in x and "bbb" not in x),
                                              None), limit=90)
-            steps.append({"pass": 2, "line": line, "at_115_to_140": 115 < at < 140, "cwd": sorted(os.listdir(cwd))})
+            steps.append({"pass": 2, "line": line, "on_time": c87_on_time(l, at, 2), "cwd": sorted(os.listdir(cwd))})
             steps.append(l.call("PUT", "/api/settings", {"db_backup_dir": long_ok}))
             deadline(lambda: (cwd / long_ok).is_dir() and stamped(cwd / long_ok), limit=90)
             at = time.monotonic() - started
             time.sleep(1)
             settings = backup_settings(l)
-            steps.append({"pass": 3, "at_175_to_200": 175 < at < 200, "dir": shape(sorted(os.listdir(cwd / long_ok))),
+            steps.append({"pass": 3, "on_time": c87_on_time(l, at, 3), "dir": shape(sorted(os.listdir(cwd / long_ok))),
                           "last_path_is_the_backup":
                               settings["db_backup_last_path"] == f"{long_ok}/{stamped(cwd / long_ok)[0]}"})
             extra["lines"] = backup_lines(l)
@@ -8158,6 +8222,35 @@ FRAGMENT_ROWS = (
 )
 
 
+# C87 #63: pages and assets requested with a query. The first two are the
+# links the catalog and deploy pages build to the profile editor.
+C87_PAGE_QUERIES = ("/profiles?prefill_alias=x",
+                    "/profiles?prefill_alias=bartowski%2FMahou-GGUF&prefill_hf_repo=bartowski%2FMahou-GGUF"
+                    "&prefill_hf_file=Mahou-Q4_K_M.gguf",
+                    "/?x=1", "/catalog?", "/assets/styles.css?v=2")
+C87_NOT_FOUND = b'{"error":"not found"}'
+
+
+def c87_release_page_404(path):
+    """page_step of the release's 404 for a page with a query (C87 #63)."""
+    return {"request": f"GET {path}", "status": 404,
+            "headers": {"content-type": "application/json", "cache-control": None, "www-authenticate": None},
+            "length": len(C87_NOT_FOUND), "sha256": hashlib.sha256(C87_NOT_FOUND).hexdigest()}
+
+
+def c87_page(path):
+    """page_step of Rust's answer for a page with a query (C87 #63): the
+    page itself, exactly as without the query."""
+    data = (CRATE.parent / ASSET_FILES[path.split("?", 1)[0]]).read_bytes()
+    content_type = {"/assets/styles.css": "text/css; charset=utf-8",
+                    "/assets/dashboard.js": "application/javascript; charset=utf-8",
+                    "/assets/logo.svg": "image/svg+xml"}.get(path.split("?", 1)[0], "text/html; charset=utf-8")
+    return {"request": f"GET {path}", "status": 200,
+            "headers": {"content-type": content_type, "cache-control": "public, max-age=60",
+                        "www-authenticate": None},
+            "length": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
 class DashboardPages(Differential):
     """Stage 2: the static dashboard pages and assets (`/`, `/catalog`, ...,
     `/assets/*`): bytes, content types, cache headers and auth tier."""
@@ -8168,7 +8261,7 @@ class DashboardPages(Differential):
             with self.subTest(path=path):
                 self.assertTrue((repo / file).is_file(), file)
 
-        def scenario(l, _):
+        def scenario(l, extra):
             steps = []
             for env in ({}, {"WITCHGRID_SHARED_SECRET": SECRET},
                         {"WITCHGRID_SHARED_SECRET": SECRET, "WITCHGRID_AUTH_PROTECT_READ": "1"}):
@@ -8177,15 +8270,24 @@ class DashboardPages(Differential):
                     steps.append(page_step(l, "GET", path))
                 steps.append(page_step(l, "GET", "/", {"Authorization": "Bearer wrong"}))
                 for method, path in (("POST", "/"), ("GET", "/index.html"), ("GET", "/assets/nope.css"),
-                                     ("GET", "/assets/"), ("GET", "/catalog/"), ("GET", "/?x=1"),
-                                     ("DELETE", "/assets/logo.svg"), ("GET", "/ui/nope")):
+                                     ("GET", "/assets/"), ("GET", "/catalog/"), ("DELETE", "/assets/logo.svg"),
+                                     ("GET", "/ui/nope"), ("GET", "/nope?prefill_alias=x"),
+                                     ("GET", "/profiles/?prefill_alias=x"), ("POST", "/profiles?prefill_alias=x"),
+                                     ("GET", "/api/profiles?x=1")):
                     steps.append(l.call(method, path))
+                # C87 #63: the release answers a page with a query 404 (its
+                # page routes match the raw target), so the profile
+                # editor's prefill links are dead; Rust serves the page.
+                for path in C87_PAGE_QUERIES:
+                    steps.append(page_step(l, "GET", path))
+                    mark_split(extra, steps, "C87 #63", release={"value": c87_release_page_404(path)},
+                               rust={"value": c87_page(path)})
                 l.stop()
             return steps
-        transcripts, _ = self.run_both(scenario)
+        transcripts, _ = self.run_split(scenario)
         repo = CRATE.parent
         for step in transcripts["rust"]:
-            path = step["request"].split(" ", 1)[1]
+            path = step["request"].split(" ", 1)[1].split("?", 1)[0]
             if "sha256" in step and step["status"] == 200:
                 self.assertEqual(step["sha256"], hashlib.sha256((repo / ASSET_FILES[path]).read_bytes()).hexdigest())
 
@@ -9238,7 +9340,8 @@ class BackupRestore(Recovered):
             small_writes(source, agent)
             source.call("PUT", "/api/settings", {"db_backup_interval_min": "1", "db_backup_keep": "2",
                                                  "db_backup_dir": "./bk"})
-            # As in `Backup`: restart so the loop's first pass is a minute out.
+            # As in `Backup`: restart so the loop's first pass is a minute
+            # out (10 s on Rust, C87 #69).
             source.stop()
             bk = source.root / "cwd/bk"
             bk.mkdir()
