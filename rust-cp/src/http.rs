@@ -19,11 +19,6 @@ use crate::hval::Internal;
 /// any Content-Length; agents' register payloads are far below this.
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-/// An unmatched route reads at most this much before its 404: enough to
-/// drain an ordinary request so the answer is not lost to a reset, and
-/// never the 32 MiB a matched, authorized route may take.
-const UNMATCHED_BODY_BYTES: usize = 65536;
-
 /// A protected route whose `Authorization` header does not pass reads at
 /// most this much while looking for the `_auth_token` body fallback. The
 /// fallback needs fewer than `auth::BODY_TOKEN_LIMIT` characters of the
@@ -413,14 +408,22 @@ fn too_large() -> Reply {
 /// bearer cannot be refused from its headers alone, because v0.9.7 admits
 /// a body `_auth_token` (rust-cp PARITY "Auth"; `cp_parity.py` Auth sends
 /// one); its body read is bounded instead, 4 MiB rather than 32 MiB.
-/// - No route: up to 64 KiB, then the 404 (the release's answer for any
-///   body; the Rust CP used to read up to 32 MiB and answer 413 past it).
+/// - No route: the 404 at once, the body unread (the release's answer for
+///   any body). The connection's lingering close (`server::Lingering`)
+///   drains what the client still sends, so the answer is not lost to a
+///   reset; this used to read up to 64 KiB first, which a client could
+///   stall (C65).
 /// - Open tier or a passing bearer: up to 32 MiB as before (413 past it).
 /// - Otherwise only the `_auth_token` fallback can admit the request, so
 ///   at most `TOKEN_SCAN_BYTES` are read before deciding; a body admitted
 ///   by its token is then read on up to 32 MiB. The 401 for a body past
 ///   32 MiB used to be a 413; every outcome for smaller bodies (the
 ///   `cp_parity.py` Auth cases) is unchanged.
+///
+/// Every read here is also bounded in time by the server's body deadline
+/// (`server::body_deadline`, C65): a body that has not fully arrived in
+/// time fails the read, and the client gets a 408 instead of the 413 or
+/// 401 this function returns.
 async fn read_request_body(
     app: &App,
     route: Option<&Route>,
@@ -428,10 +431,7 @@ async fn read_request_body(
     body: &mut Body,
 ) -> Result<Vec<u8>, Reply> {
     let Some(route) = route else {
-        return match read_body(body, Vec::new(), UNMATCHED_BODY_BYTES).await {
-            BodyRead::Failed => Err(too_large()),
-            _ => Err(Reply::not_found()),
-        };
+        return Err(Reply::not_found());
     };
     if auth::check(&app.config.auth, route.tier, authorization, "").is_none() {
         return match read_body(body, Vec::new(), MAX_BODY_BYTES).await {
@@ -730,9 +730,9 @@ mod tests {
                 .map(|r| r.0),
             Some(404)
         );
-        // An unmatched route stops reading at 64 KiB and answers 404 (not
-        // 413) even though the client never finishes its body.
-        let big = vec![vec![b'x'; UNMATCHED_BODY_BYTES + 1]];
+        // An unmatched route answers 404 (not 413) without reading the
+        // body, even one that never finishes (C65).
+        let big = vec![vec![b'x'; 65537]];
         assert_eq!(
             answer(&app, "POST", "/x", None, big, false)
                 .await

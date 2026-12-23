@@ -37,6 +37,7 @@ Bar: feature parity with v0.9.7, better where v0.9.7 is defective. Intentional d
 | Bench | Ported | `Bench.test_validation_lifecycle_error_paths_and_cleanup`, `Bench.test_slow_completion_headers`, `Bench.test_stale_running_rows_are_reaped_at_startup` |
 | DB backup loop | Ported | `Backup.test_interval_naming_stamps_and_pruning`, `BackupEdges.test_unsafe_dir_mkdir_failure_and_unparsable_settings`, `the_shared_connection_stays_usable_while_a_backup_runs` |
 | Persistence, WAL recovery, CP swap on one DB | Ported | `Handoff`, `WalRecovery`, `BackupRestore`, `CpSwap` |
+| Bounded request bodies (C65: 30 s body deadline, 408 + close; unmatched routes 404 without reading the body) | Ported | `server::tests::a_stalled_body_on_a_matched_route_gets_408_and_closes`, `a_stalled_auth_token_body_gets_408_and_closes`, `an_unmatched_route_answers_404_without_waiting_for_the_body`, `stalled_bodies_do_not_hold_the_connection_cap`, `a_slow_body_inside_the_deadline_still_succeeds` |
 | Graceful shutdown (bounded drain, WAL checkpoint) | Ported | `cp_integration::shutdown_ends_open_event_streams_and_checkpoints_the_wal`, `shutdown_drain_is_bounded_by_the_drain_timeout` |
 | MCP server (`POST`/`GET /mcp`, all tools) | Ported | `Mcp.test_framing_errors_and_tool_argument_shapes`, `McpSdkClient` (Python SDK only; other clients: B7) |
 | Dashboard pages and assets | Ported | `dashboard_browser.py` `DashboardBrowser`, `FirefoxPages`, `PackagedBinary` |
