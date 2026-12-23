@@ -1451,17 +1451,24 @@ class Spawn(Differential):
             {"profile": "chat", "node_id": "cpu", "gpus": []},
             {"profile": "huge"},
             {"profile": "split"},
-            {"profile": "bare"},
             {"profile": "noalias"},
             {"profile": "selfport"},
         ]
 
-        def scenario(l, _):
+        def scenario(l, extra):
             steps, fakes, headers = build_fleet(l, secret=SECRET)
             steps += self.spawn_all(l, bodies, headers)
             steps.append(agent_logs(l, *fakes))
+            # C78 #24: `bare` (a catalog row with only alias/path/size_mb).
+            seen = {f.name: len(f.log()) for f in fakes}
+            for body, rust_body in C78_BARE_SPAWNS:
+                steps.append(l.call("POST", "/services", body, headers))
+                mark_split(extra, steps, "C78 #24", release=C78_INTERNAL,
+                           rust={"status": 200, "headers": {"content-type": "application/json"}, "body": rust_body})
+            extra["c78 agent"] = {f.name: l.normalize(f.log()[seen[f.name]:]) for f in fakes}
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_split(scenario)
+        assert_bare_spawns_reach_the_agent_c78(self, extras)
 
     def test_pins_and_devices(self):
         bodies = [
@@ -1534,6 +1541,31 @@ class Spawn(Differential):
         self.run_both(scenario)
 
 
+# C78 (#24): spawns of `bare` (build_fleet's catalog row with only
+# alias/path/size_mb on gpu1) and Rust's answer; the release 500s on each.
+C78_INTERNAL = {"status": 500, "headers": {"content-type": "application/json"}, "body": {"error": "internal"}}
+C78_BARE_SPAWNS = [
+    ({"profile": "bare"},
+     {"id": "svc-new", "state": "starting", "node_id": "gpu1", "placed_by": "cp", "gpus": [0], "device": "gpu"}),
+    ({"profile": "bare", "device": "cpu"},
+     {"id": "svc-new", "state": "starting", "node_id": "gpu1", "placed_by": "cp", "gpus": [], "device": "cpu"}),
+]
+
+
+def assert_bare_spawns_reach_the_agent_c78(test, extras):
+    """C78 (#24): only Rust asks gpu1's agent (`a`) to spawn `bare`, once per
+    C78_BARE_SPAWNS entry, after its usual port probing; no other agent is
+    asked anything."""
+    release, rust = extras["hemlock"]["c78 agent"], extras["rust"]["c78 agent"]
+    test.assertEqual(release, {"a": [], "b": [], "c": []})
+    test.assertEqual((rust["b"], rust["c"]), ([], []))
+    spawns = [r["body"] for r in rust["a"] if (r["method"], r["path"]) == ("POST", "/services")]
+    test.assertEqual([(s["profile_name"], s["model"], s["gpus"]) for s in spawns],
+                     [("bare", "/models/bare.gguf", [0]), ("bare", "/models/bare.gguf", [])])
+    test.assertEqual({(r["method"], r["path"]) for r in rust["a"]},
+                     {("GET", "/services"), ("POST", "/port_check"), ("POST", "/services")})
+
+
 class Preview(Differential):
     def test_placement_preview_matrix(self):
         bodies = [
@@ -1547,20 +1579,34 @@ class Preview(Differential):
             {"profile_name": "local-voice"}, {"profile_name": "local-voice", "device": "cpu"},
             {"profile_name": "local-cpu"}, {"profile_name": "local-huge"}, {"profile_name": "local-missing"},
             {"profile_name": "chat-mahou"}, {"profile_name": "image-niku"}, {"profile_name": "lily"},
-            {"profile_name": "bare"}, {"profile": "chat"},
+            {"profile": "chat"},
+        ]
+        # C78 #24 (rust-agent/DEVIATIONS.md; rust-cp/PARITY.md): `bare` has
+        # only alias/path/size_mb. The release 500s; Rust sizes it by its
+        # weights (10 + 1024 MB overhead). Pinned per engine.
+        bare = {"est_mb": 1034, "model_path": "/models/bare.gguf", "node_id": "gpu1", "ok": True}
+        bare_previews = [
+            ({"profile_name": "bare"},
+             dict(bare, cpu_only=False, gpu_indices=[0], free_mb_on_picked_gpus=20000)),
+            ({"profile_name": "bare", "device": "cpu"},
+             dict(bare, cpu_only=True, gpu_indices=[], free_mb_on_picked_gpus=64000)),
         ]
 
-        def scenario(l, _):
+        def scenario(l, extra):
             steps, fakes, headers = build_fleet(l)
             steps.append(l.call("PUT", "/api/profile-aliases", {"alias_name": "lily", "target_profile": "chat"}))
             steps += [l.call("POST", "/api/placement_preview", body) for body in bodies]
+            for body, rust_body in bare_previews:
+                steps.append(l.call("POST", "/api/placement_preview", body))
+                mark_split(extra, steps, "C78 #24", release=C78_INTERNAL,
+                           rust={"status": 200, "headers": {"content-type": "application/json"}, "body": rust_body})
             l.execute("update nodes set state = 'disabled' where node_id = 'gpu1'")
             steps += [l.call("POST", "/api/placement_preview", body) for body in
                       ({"profile_name": "chat"}, {"profile_name": "split"}, {"profile_name": "cpuchat"},
                        {"profile_name": "local-voice"})]
             steps.append(agent_logs(l, *fakes))
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
     def test_many_gpu_nodes_pick_the_same_subset(self):
         """Above 16 GPUs the Rust CP selects without enumerating 2^n masks;
@@ -4487,6 +4533,23 @@ EST_INGREDIENTS = [
 ]
 # (context, kv_type) per profile. kv_type is the profile's top-level
 # field (what placement reads); "q2_k" is not a KV type the CP knows.
+# EST_INGREDIENTS rows v0.9.7 cannot estimate (500) and Rust sizes by their
+# weights (C78, #24).
+EST_NO_INGREDIENTS_C78 = ("heads-zero", "heads-missing", "layers-missing")
+
+
+def weights_only_preview_c78(alias, layers):
+    """Rust's preview of an EST_NO_INGREDIENTS_C78 alias on the GPU-less
+    node `cpu`: placed for gpu_layers 0, else no fit; size_mb + 1024 MB."""
+    est = dict(EST_INGREDIENTS)[alias]["size_mb"] + 1024
+    if layers == 0:
+        return {"cpu_only": True, "est_mb": est, "free_mb_on_picked_gpus": 0, "gpu_indices": [],
+                "model_path": f"/models/{alias}.gguf", "node_id": "cpu", "ok": True}
+    return {"est_mb": est, "ok": False,
+            "reason": f"no node has free VRAM to fit the model (~{est} MB needed; the catalog entry has "
+                      f"no architecture metadata, so the KV cache is not counted)"}
+
+
 EST_SHAPES = [(8192, "f16"), (131072, "q8_0"), (1, "q4_0"), (0, "q5_0"), (4096, "f32"), (2048, "fp16"),
               (100000000, "q4_0"), (4096, "q2_k")]
 
@@ -4548,7 +4611,13 @@ class VramEstimates(Differential):
     when the estimator throws."""
 
     def test_ingredients_through_placement_preview(self):
-        def scenario(l, _):
+        """Fixed release defect C78 #24 (rust-agent/DEVIATIONS.md;
+        rust-cp/PARITY.md): a row whose n_heads is 0 or missing, or whose
+        n_layers is missing (EST_NO_INGREDIENTS_C78), makes the release
+        500; Rust sizes it by its weights (size_mb + 1024 MB, KV cache not
+        counted). Pinned per engine except under the unknown KV type q2_k,
+        which is still a 500 on both (the profile's error) and compared."""
+        def scenario(l, extra):
             l.start()
             a = l.fake("a")
             models = []
@@ -4566,8 +4635,12 @@ class VramEstimates(Differential):
                             "binary": "llama-server", "intent": {"gpu_layers": layers}, "context": ctx,
                             "kv_type": kv, "default_port": 18080, "model_alias": alias}})["status"])
                         steps.append(l.call("POST", "/api/placement_preview", {"profile_name": name}))
+                        if alias in EST_NO_INGREDIENTS_C78 and kv != "q2_k":
+                            mark_split(extra, steps, "C78 #24", release=C78_INTERNAL,
+                                       rust={"status": 200, "headers": {"content-type": "application/json"},
+                                             "body": weights_only_preview_c78(alias, layers)})
             return steps
-        transcripts, _ = self.run_both(scenario)
+        transcripts, _ = self.run_split(scenario)
         previews = [s for s in transcripts["hemlock"] if isinstance(s, dict) and "placement_preview" in s["request"]]
         # Not parity of nothing: real estimates on both paths.
         self.assertTrue(any(p["body"].get("ok") is False and "est_mb" in p["body"] for p in previews))

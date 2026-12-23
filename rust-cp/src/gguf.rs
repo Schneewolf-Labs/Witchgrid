@@ -301,6 +301,61 @@ pub fn estimate_from_ingredients(
     Ok(finish(weights_mb, kv_per_token_b, context_tokens))
 }
 
+/// What a `node_models` row lets placement say about a model's VRAM
+/// (C78, #24). v0.9.7 throws (a 500 from spawn and preview) on a row
+/// without the architecture ingredients, e.g. `{alias, path, size_mb}`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RowEstimate {
+    /// Every ingredient is usable: `estimate_from_ingredients`, unchanged.
+    Full(Estimate),
+    /// A usable `size_mb` but no usable `n_heads` (non-zero), `n_layers`,
+    /// `embedding_length` or `n_kv_heads`: weights plus the activation
+    /// overhead, the KV cache not counted (`kv_total_mb` 0).
+    WeightsOnly(Estimate),
+    /// No usable `size_mb`: the model cannot be sized.
+    Unsized,
+}
+
+impl RowEstimate {
+    pub fn total_mb(&self) -> Option<f64> {
+        match self {
+            RowEstimate::Full(e) | RowEstimate::WeightsOnly(e) => Some(e.total_mb),
+            RowEstimate::Unsized => None,
+        }
+    }
+}
+
+/// [`estimate_from_ingredients`] over a catalog row whose ingredients may
+/// be missing (C78, #24): a missing, `null` or non-numeric cell is
+/// unknown, never an error. An unknown `kv_type` is still an error (it is
+/// the profile's, not the row's).
+pub fn estimate_catalog_row(
+    row: &Value,
+    context_tokens: i64,
+    kv_type: &Value,
+) -> HResult<RowEstimate> {
+    kv_bytes_per_elem(kv_type)?;
+    let cell = |key: &str| opt(row, key).ok().flatten().filter(|v| !v.is_null());
+    let num = |key: &str| cell(key).and_then(|v| to_f64(v).ok());
+    let Some(weights_mb) = num("size_mb") else {
+        return Ok(RowEstimate::Unsized);
+    };
+    let heads_ok = num("n_heads").is_some_and(|h| h != 0.0);
+    let kv_heads_ok = cell("n_kv_heads").is_none_or(|v| to_f64(v).is_ok());
+    if heads_ok && kv_heads_ok && num("n_layers").is_some() && num("embedding_length").is_some() {
+        let mut ing = row.clone();
+        if let Value::Object(map) = &mut ing {
+            map.entry("n_kv_heads").or_insert(Value::Null);
+        }
+        return Ok(RowEstimate::Full(estimate_from_ingredients(
+            &ing,
+            context_tokens,
+            kv_type,
+        )?));
+    }
+    Ok(RowEstimate::WeightsOnly(finish(weights_mb, 0.0, 0)))
+}
+
 /// `estimate_vram_mb(parsed, context_tokens, kv_type)`.
 pub fn estimate_vram_mb(
     parsed: &Parsed,
@@ -437,5 +492,63 @@ mod tests {
                               "embedding_length": 1});
         assert!(estimate_from_ingredients(&no_heads, 1, &json!("f16")).is_err());
         assert!(estimate_from_ingredients(&ing, 1, &json!("q3")).is_err());
+    }
+
+    #[test]
+    fn catalog_rows_without_ingredients_are_sized_by_weights_c78() {
+        let full = json!({"size_mb": 7000, "n_layers": 40, "n_heads": 32, "n_kv_heads": 8,
+                          "embedding_length": 5120});
+        let q4 = json!("q4_0");
+        assert_eq!(
+            estimate_catalog_row(&full, 131072, &q4).unwrap(),
+            RowEstimate::Full(estimate_from_ingredients(&full, 131072, &q4).unwrap())
+        );
+        // n_kv_heads null or absent falls back to n_heads, as in the release.
+        let mha = json!({"size_mb": 1, "n_layers": 2, "n_heads": 4, "embedding_length": 64});
+        let mut mha_null = mha.clone();
+        mha_null["n_kv_heads"] = Value::Null;
+        assert_eq!(
+            estimate_catalog_row(&mha, 4096, &json!("f16")).unwrap(),
+            RowEstimate::Full(estimate_from_ingredients(&mha_null, 4096, &json!("f16")).unwrap())
+        );
+        let weights_only = RowEstimate::WeightsOnly(Estimate {
+            kv_total_mb: 0.0,
+            total_mb: 10.0 + 1024.0,
+        });
+        // The #24 row: only alias/path/size_mb.
+        let bare = json!({"alias": "bare", "path": "/models/bare.gguf", "size_mb": 10});
+        assert_eq!(
+            estimate_catalog_row(&bare, 8192, &json!("q8_0")).unwrap(),
+            weights_only
+        );
+        for (key, value) in [
+            ("n_heads", Value::Null),
+            ("n_heads", json!(0)),
+            ("n_layers", Value::Null),
+            ("embedding_length", Value::Null),
+            ("n_layers", json!("many")),
+            ("n_kv_heads", json!([1])),
+        ] {
+            let mut row = json!({"size_mb": 10, "n_layers": 4, "n_heads": 8, "n_kv_heads": 8,
+                                 "embedding_length": 512});
+            row[key] = value.clone();
+            assert_eq!(
+                estimate_catalog_row(&row, 8192, &json!("f16")).unwrap(),
+                weights_only,
+                "{key} = {value}"
+            );
+        }
+        for size in [Value::Null, json!("big"), json!({})] {
+            let mut row = full.clone();
+            row["size_mb"] = size;
+            assert_eq!(
+                estimate_catalog_row(&row, 1, &q4).unwrap(),
+                RowEstimate::Unsized
+            );
+        }
+        assert_eq!(RowEstimate::Unsized.total_mb(), None);
+        assert_eq!(weights_only.total_mb(), Some(1034.0));
+        // An unknown KV type is the profile's error, as before.
+        assert!(estimate_catalog_row(&bare, 1, &json!("q3")).is_err());
     }
 }

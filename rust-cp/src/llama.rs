@@ -1027,6 +1027,15 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
         if let Some(p) = &pick {
             resolved_model = Some(p.model_path.clone());
         }
+        if pick.is_none()
+            && opt(&profile, "default_model")?.is_none()
+            && let Some(reason) = placement::unsized_alias_reason(app, alias, &profile)?
+        {
+            return Ok(Err(error_reply(
+                503,
+                format!("auto-spawn declined: {reason}"),
+            )));
+        }
     }
     if pick.is_none() {
         let Some(default_model) = opt(&profile, "default_model")?.cloned() else {

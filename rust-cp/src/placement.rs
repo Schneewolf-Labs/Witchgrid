@@ -253,7 +253,9 @@ pub fn pick_placement_via_alias(
         )?;
         let Some(n) = nodes.first() else { continue };
         let (context, kv) = gguf::profile_context_and_kv(profile)?;
-        let est = gguf::estimate_from_ingredients(&cand, context, &kv)?;
+        // C78 (#24): a row without ingredients is sized by its weights, or
+        // not at all; v0.9.7 throws (500).
+        let est = gguf::estimate_catalog_row(&cand, context, &kv)?;
         let node_id = field(&cand, "node_id")?.clone();
         let agent_url = concat(field(n, "agent_url")?);
         let model_path = field(&cand, "path")?.clone();
@@ -263,24 +265,48 @@ pub fn pick_placement_via_alias(
                 agent_url,
                 gpu_indices: json!([]),
                 tensor_split: Value::Null,
-                est_mb: f64_value(est.total_mb),
+                est_mb: est.total_mb().map_or(Value::Null, f64_value),
                 model_path,
                 decl: Value::Null,
             }));
         }
+        // An unsized row cannot be fitted to a GPU: try the next one.
+        let Some(total_mb) = est.total_mb() else {
+            continue;
+        };
         let hw = parse_json(field(n, "hardware_json")?)?;
         let gpus = opt(&hw, "gpus")?.cloned().unwrap_or_else(|| json!([]));
-        if let Some(subset) = pick_gpu_subset(&gpus, est.total_mb)? {
+        if let Some(subset) = pick_gpu_subset(&gpus, total_mb)? {
             return Ok(Some(subset_pick(
-                node_id,
-                agent_url,
-                subset,
-                est.total_mb,
-                model_path,
+                node_id, agent_url, subset, total_mb, model_path,
             )));
         }
     }
     Ok(None)
+}
+
+/// C78 (#24): for a GPU profile whose alias is in some catalog but whose
+/// every row lacks a usable `size_mb` (so `pick_placement_via_alias` could
+/// size none of them), the 503 reason; `None` otherwise.
+pub fn unsized_alias_reason(app: &App, alias: &Value, profile: &Value) -> HResult<Option<String>> {
+    if is_zero(gpu_layers(profile)?.as_ref()) {
+        return Ok(None);
+    }
+    let candidates = nodes_with_alias(&app.db(), alias)?;
+    let cannot_size = |row: &Value| {
+        matches!(
+            gguf::estimate_catalog_row(row, 0, &json!("f16")),
+            Ok(gguf::RowEstimate::Unsized)
+        )
+    };
+    if candidates.is_empty() || !candidates.iter().all(cannot_size) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "the catalog entry for alias '{}' has no usable size_mb, so the CP cannot size it for a GPU; \
+         re-scan the node's models or run the profile on CPU (device: cpu)",
+        concat(alias)
+    )))
 }
 
 /// `pick_placement(model_path, profile)`: `Err((status, message))` for the
@@ -933,6 +959,12 @@ pub async fn spawn(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             if let Some(p) = &pick {
                 resolved_model = Some(p.model_path.clone());
             }
+            if pick.is_none()
+                && opt(&profile, "default_model")?.is_none()
+                && let Some(reason) = unsized_alias_reason(app, alias, &profile)?
+            {
+                return Ok(error_reply(503, reason));
+            }
         }
         if pick.is_none() {
             if resolved_model.is_none() {
@@ -1117,17 +1149,45 @@ pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             )));
         };
         let (context, kv) = gguf::profile_context_and_kv(&profile)?;
-        let est = gguf::estimate_from_ingredients(first, context, &kv)?;
-        return Ok(Reply::value(
-            200,
-            &json!({
-                "ok": false,
-                "reason": format!(
+        // C78 (#24): a row without ingredients is reported, not a 500; the
+        // first row that can be sized is the one reported.
+        let sized = |row: &&Value| {
+            !matches!(
+                gguf::estimate_catalog_row(row, context, &kv),
+                Ok(gguf::RowEstimate::Unsized)
+            )
+        };
+        let first = candidates.iter().find(sized).unwrap_or(first);
+        let (reason, est_mb) = match gguf::estimate_catalog_row(first, context, &kv)? {
+            gguf::RowEstimate::Full(est) => (
+                format!(
                     "no node has free VRAM to fit the model + KV cache (~{} MB needed)",
                     est.total_mb.trunc() as i64
                 ),
-                "est_mb": f64_value(est.total_mb),
-            }),
+                f64_value(est.total_mb),
+            ),
+            gguf::RowEstimate::WeightsOnly(est) => (
+                format!(
+                    "no node has free VRAM to fit the model (~{} MB needed; the catalog entry \
+                     has no architecture metadata, so the KV cache is not counted)",
+                    est.total_mb.trunc() as i64
+                ),
+                f64_value(est.total_mb),
+            ),
+            gguf::RowEstimate::Unsized => (
+                unsized_alias_reason(app, &alias, &profile)?.unwrap_or_else(|| {
+                    format!(
+                        "the catalog entry for alias '{}' has no usable size_mb, so the CP cannot \
+                         size it for a GPU",
+                        concat(&alias)
+                    )
+                }),
+                Value::Null,
+            ),
+        };
+        return Ok(Reply::value(
+            200,
+            &json!({"ok": false, "reason": reason, "est_mb": est_mb}),
         ));
     };
     let indices = as_list(&pick.gpu_indices)?.clone();

@@ -6304,3 +6304,140 @@ async fn metrics_ui_nodes_and_stats_survive_unparsable_stored_hardware() {
         );
     }
 }
+
+/// A GPU node `box` (one 20 GB card) whose catalog has `bare` (only
+/// alias/path/size_mb, the #24 row), `nosize` (a non-numeric size) and
+/// `heavy` (a size, no ingredients, too big for the card).
+async fn ingredientless_fleet(cp: &Cp) -> Fake {
+    let agent = Fake::start().await;
+    agent.set("GET /services", 200, "[]");
+    agent.set("/port_check", 200, r#"{"available":true}"#);
+    agent.set("POST /services", 201, r#"{"id":"svc-new","port":18080}"#);
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": "box", "hostname": "box", "agent_url": agent.url(),
+                "hardware": {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000}],
+                             "ram_free_mb": 64000},
+                "models": [{"alias": "bare", "path": "/models/bare.gguf", "size_mb": 10},
+                           {"alias": "nosize", "path": "/models/nosize.gguf", "size_mb": "unknown"},
+                           {"alias": "heavy", "path": "/models/heavy.gguf", "size_mb": 90000}]}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    for alias in ["bare", "nosize", "heavy"] {
+        for (suffix, layers) in [("gpu", 99), ("cpu", 0)] {
+            create_profile(
+                cp,
+                &format!("{alias}-{suffix}"),
+                json!({"binary": "llama-server", "intent": {"context": 8192, "gpu_layers": layers},
+                       "context": 8192, "kv_type": "q8_0", "default_port": 18080,
+                       "model_alias": alias}),
+            )
+            .await;
+        }
+    }
+    agent
+}
+
+#[tokio::test]
+async fn spawn_and_preview_place_catalog_rows_without_ingredients_c78() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = ingredientless_fleet(&cp).await;
+    let preview = |name: &str| {
+        let body = json!({"profile_name": name});
+        async move { post(cp.port, "/api/placement_preview", &body).await }
+    };
+    // Weights + the 1024 MB overhead; the KV cache is unknown.
+    for (name, cpu_only, gpus) in [
+        ("bare-gpu", false, json!([0])),
+        ("bare-cpu", true, json!([])),
+    ] {
+        let r = preview(name).await;
+        assert_eq!(r.status, 200, "{name}: {}", r.body);
+        let v = r.json();
+        assert_eq!(
+            (
+                v["ok"].clone(),
+                v["cpu_only"].clone(),
+                v["gpu_indices"].clone()
+            ),
+            (json!(true), json!(cpu_only), gpus),
+            "{name}"
+        );
+        assert_eq!(v["est_mb"].as_f64(), Some(1034.0), "{name}");
+        assert_eq!(v["model_path"], "/models/bare.gguf");
+    }
+    // No size: a CPU profile is still placed (estimate unknown), a GPU one
+    // is refused with the reason.
+    let v = preview("nosize-cpu").await.json();
+    assert_eq!(
+        (v["ok"].clone(), v["est_mb"].clone()),
+        (json!(true), Value::Null)
+    );
+    let v = preview("nosize-gpu").await.json();
+    assert_eq!(
+        (v["ok"].clone(), v["est_mb"].clone()),
+        (json!(false), Value::Null)
+    );
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("has no usable size_mb"),
+        "{v}"
+    );
+    let v = preview("heavy-gpu").await.json();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["est_mb"].as_f64(), Some(91024.0));
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("the KV cache is not counted"),
+        "{v}"
+    );
+
+    // Spawn: placed and forwarded like any catalog row.
+    for (name, gpus) in [
+        ("bare-gpu", json!([0])),
+        ("bare-cpu", json!([])),
+        ("nosize-cpu", json!([])),
+    ] {
+        let r = post(cp.port, "/services", &json!({"profile": name})).await;
+        assert_eq!(r.status, 201, "{name}: {}", r.body);
+        let v = r.json();
+        assert_eq!(
+            (v["node_id"].clone(), v["gpus"].clone()),
+            (json!("box"), gpus.clone())
+        );
+        let sent: Value = serde_json::from_str(&agent.seen("/services").last().unwrap().1).unwrap();
+        assert_eq!(sent["profile_name"], name);
+        assert_eq!(sent["gpus"], gpus);
+        assert!(sent["model"].as_str().unwrap().starts_with("/models/"));
+    }
+    let spawns = agent.count("POST", "/services");
+    let r = post(cp.port, "/services", &json!({"profile": "nosize-gpu"})).await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("has no usable size_mb")
+    );
+    let r = post(cp.port, "/services", &json!({"profile": "heavy-gpu"})).await;
+    assert_eq!(r.status, 400, "{}", r.body); // no fit, no default_model: as for any row
+    assert_eq!(agent.count("POST", "/services"), spawns);
+
+    // Auto-spawn of an unsizable GPU profile: a 503 that says why.
+    let r = call(cp.port, "POST", "/v1/llama/nosize-gpu/x", &[], "{}").await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(
+        r.json()["error"].as_str().unwrap().starts_with(
+            "auto-spawn declined: the catalog entry for alias 'nosize' has no usable size_mb"
+        ),
+        "{}",
+        r.body
+    );
+    assert_eq!(agent.count("POST", "/services"), spawns);
+}
