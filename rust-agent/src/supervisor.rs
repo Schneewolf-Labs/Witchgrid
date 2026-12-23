@@ -1,7 +1,7 @@
 use crate::declaration::{self, Declaration, gpu_csv};
 use crate::engine::{self, PlanError};
 use crate::models::Catalog;
-use crate::process::{self, Boot, Group, ProcessCapabilities};
+use crate::process::{self, Boot, ExecWrapper, Group, LaunchMatch, ProcessCapabilities};
 use crate::profile::{Profile, recovery_profile};
 use crate::store::{Row, RowKind, Store};
 use axum::http::StatusCode;
@@ -672,11 +672,24 @@ impl Supervisor {
             if process::number_available(row.pid).unwrap_or(false) {
                 return Ok(Observed::Gone);
             }
-            let verified = self.verify_launch(row, kind, profile, &capture, true);
-            if let Err(error) = verified {
-                return Ok(unverified(error));
-            }
+            let matched = match self.verify_launch(row, kind, profile, &capture, true) {
+                Ok(matched) => matched,
+                Err(error) => return Ok(unverified(error)),
+            };
             Store::save_identity(&self.db.0, &row.id, &self.boot.id, row.pid, capture.ticks)?;
+            if let LaunchMatch::ExecWrapper { exe } = matched {
+                // Once per adoption: the recorded identity skips this path.
+                let program = serde_json::from_str::<Vec<String>>(&row.argv)
+                    .ok()
+                    .and_then(|argv| argv.into_iter().next())
+                    .unwrap_or_default();
+                eprintln!(
+                    "[adopt] warning: adopted legacy exec-wrapper row {}: argv[0] {program} \
+                     exec'd into {}",
+                    row.id,
+                    exe.display()
+                );
+            }
         }
 
         let mut managed = Managed {
@@ -694,6 +707,8 @@ impl Supervisor {
     /// identity: UID, executable and argv, environment, working directory and
     /// a group-owned listener on the row's port (plus, for a handoff, a start
     /// time matching `started_at`). Boot orphan adoption skips the time.
+    /// Only a handoff of a declared local service may match as an exec
+    /// wrapper (see [`ExecWrapper`]); boot orphans and engines never do.
     fn verify_launch(
         &self,
         row: &Row,
@@ -701,7 +716,7 @@ impl Supervisor {
         profile: &Value,
         capture: &Group,
         check_start: bool,
-    ) -> Result<()> {
+    ) -> Result<LaunchMatch> {
         let argv: Vec<String> = serde_json::from_str(&row.argv).map_err(ApiError::bad)?;
         let gpus = row.placement_gpus().map_err(ApiError::bad)?;
         let (hides_gpus, cwd, program, mut env) = match kind {
@@ -740,25 +755,33 @@ impl Supervisor {
             env.push(("CUDA_VISIBLE_DEVICES", String::new()));
         }
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        if check_start {
+        let matched = if check_start {
             let timestamp = row
                 .started_epoch
                 .ok_or_else(|| ApiError::bad("legacy started_at is missing or malformed"))?;
+            let wrapper = if kind == RowKind::Local {
+                ExecWrapper::Allow
+            } else {
+                ExecWrapper::Refuse
+            };
             capture
-                .validate_legacy(&self.boot, timestamp, &program, &argv, row.port, &env)
-                .map_err(ApiError::conflict)?;
+                .validate_legacy(
+                    &self.boot, timestamp, &program, &argv, row.port, &env, wrapper,
+                )
+                .map_err(ApiError::conflict)?
         } else {
             capture
                 .validate_launch(&self.boot, &program, &argv, row.port, &env)
                 .map_err(ApiError::conflict)?;
-        }
+            LaunchMatch::Exact
+        };
         if !capture.cwd_matches(&cwd).map_err(ApiError::conflict)? {
             return Err(ApiError::conflict(
                 "legacy leader working directory differs from the launch",
             ));
         }
         capture.signal(0).map_err(ApiError::conflict)?;
-        Ok(())
+        Ok(matched)
     }
 
     pub fn list(&mut self) -> Result<Value> {

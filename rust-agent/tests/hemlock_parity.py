@@ -14,6 +14,7 @@ from queue import Queue
 import re
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -1691,8 +1692,68 @@ class ReleaseParity(unittest.TestCase):
             self.assertEqual(lab.row(record["id"])["state"], "stopped")
             self.assertEqual((lab.root / "work/drained").read_text(), "done")
 
+    def test_hemlock_exec_wrapper_launch_is_adopted_and_stopped_by_rust(self):
+        # Decided (DEVIATIONS, exec-wrapper adoption): a declaration whose
+        # argv[0] is a `#!` launcher that `exec`s python (production's
+        # bin/wan-host) runs as python under the launch PID. Rust adopts the
+        # v0.9.7 row on handoff once start time, UIDs, PORT, cwd and the
+        # group-owned listener all match, instead of reporting identity_error.
+        with fixture() as lab:
+            port = available_port()
+            wrapper = lab.root / "wan-host"
+            wrapper.write_text("#!/bin/sh\nexec /usr/bin/python3 -I "
+                               f"{shlex.quote(str(CRATE / 'tests/fake_service.py'))} \"$@\"\n")
+            wrapper.chmod(0o700)
+            declaration = {
+                "name": "fake", "argv": [str(wrapper), LITERAL, "port={port}"],
+                "cwd": str(lab.root / "work"), "env": {"DEVICE": "exec-wrapper", "DRAIN": "0.15"},
+                "port": port, "health_path": "/ready-test",
+            }
+            path = lab.root / "declarations/fake.json"
+            path.write_text(json.dumps(declaration))
+            path.chmod(0o600)
+            lab.agent("hemlock")
+            status, record = lab.call("POST", "/services", placement(port, []))
+            self.assertEqual(status, 201, record)
+            initial = lab.inspect(port)
+            self.assertEqual(initial["pgid"], record["pid"])
+            self.assertEqual(initial["argv"], [LITERAL, f"port={port}"])
+            # The precondition this test is about: the leader exec'd away
+            # from the script, so its cmdline no longer names the launch.
+            cmdline = Path(f"/proc/{record['pid']}/cmdline").read_bytes().split(b"\0")
+            self.assertEqual(cmdline[:2], [b"/usr/bin/python3", b"-I"])
+            self.assertNotIn(str(wrapper).encode(), cmdline)
+            leader = stat(record["pid"])
+            hemlock_list = from_client(*exchange(lab.agent_port, "GET", "/services"))
+            self.assertEqual(hemlock_list.status, 200)
 
-LEGACY_BINARY_WIRE = r'{"binary":"local","b\u0069nary":"unsupported-fixture","local_service":"fake"}'
+            lab.handoff()
+            lab.agent("rust")
+            rust_list = from_client(*exchange(lab.agent_port, "GET", "/services"))
+            # Same service in the same run: PIDs/ports/timestamps stay exact.
+            # VRAM observation time (as durable_fields) and uptime follow the clock.
+            assert_semantically_equal(hemlock_list, rust_list, volatile={},
+                                      ignore_fields=("vram_measured_at", "uptime_s"))
+            rows = json.loads(rust_list.body)
+            self.assertEqual(len(rows), 1, rows)
+            self.assertEqual((rows[0]["id"], rows[0]["pid"], rows[0]["alive"]), (record["id"], record["pid"], True))
+            self.assertNotIn("identity_error", rows[0])
+            self.assertEqual(stat(record["pid"])[1:], leader[1:])
+            self.assertEqual(lab.inspect(port), initial)
+            log = lab.logs[-1].read_text(errors="replace")
+            self.assertEqual(log.count("adopted legacy exec-wrapper row"), 1, log)
+
+            status, report = lab.call("POST", "/services/stop", {"id": record["id"], "grace_s": 2, "report": True})
+            self.assertTrue(200 <= status < 300, (status, report))
+            self.assertTrue(report["gone"])
+            self.assertFalse(report["killed"])
+            self.assertEqual((lab.root / "work/drained").read_text(), "done")
+            self.assertFalse(_group_present(record["pid"]))
+            self.assertEqual(lab.call("GET", "/services"), (200, []))
+            self.assertEqual(lab.row(record["id"])["state"], "stopped")
+
+
+LEGACY_BINARY_WIRE =r'{"binary":"local","b\u0069nary":"unsupported-fixture","local_service":"fake"}'
 LEGACY_BINARY_STORED = '{"binary":"local","binary":"unsupported-fixture","local_service":"fake"}'
 LEGACY_LOCAL_WIRE = r'{"binary":"local","local_service\u0000tail":"fake","local_service":"undeclared"}'
 LEGACY_LOCAL_STORED = '{"binary":"local","local_service":"fake","local_service":"undeclared"}'

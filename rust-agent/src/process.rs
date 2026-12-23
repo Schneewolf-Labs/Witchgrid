@@ -24,6 +24,48 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+/// Whether `Group::validate_legacy` may accept an exec wrapper: a row whose
+/// argv[0] is a `#!` launcher script that has since `exec`ed into another
+/// program, so the PID is the launch's but its cmdline and executable are
+/// the new program's. v0.9.7 refuses such rows; Rust adopts them on a
+/// handoff of a declared local service when every other identity check
+/// (start time, UIDs, environment, listener, working directory) passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecWrapper {
+    Refuse,
+    Allow,
+}
+
+/// Which launch evidence a legacy leader matched.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LaunchMatch {
+    /// argv and executable as launched (directly or via the `#!` interpreter).
+    Exact,
+    /// An exec wrapper ([`ExecWrapper::Allow`]); `exe` is what it exec'd into.
+    ExecWrapper { exe: std::path::PathBuf },
+}
+
+/// An exec wrapper's argv[0]: an absolute path to a regular file whose
+/// first two bytes are `#!`. Opened non-blocking and re-checked on the open
+/// descriptor so a FIFO swapped in cannot stall the caller; reads 2 bytes.
+fn shebang_file(program: &std::path::Path) -> io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !program.is_absolute() || !std::fs::metadata(program)?.is_file() {
+        return Ok(false);
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(program)?;
+    if !file.metadata()?.is_file() {
+        return Ok(false);
+    }
+    let mut head = Vec::with_capacity(2);
+    file.take(2).read_to_end(&mut head)?;
+    Ok(head == b"#!")
+}
+
 /// What `terminate_unmanaged` did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum UnmanagedTerm {
