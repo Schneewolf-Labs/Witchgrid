@@ -1524,21 +1524,36 @@ class Spawn(Differential):
         self.run_both(scenario)
 
     def test_agent_replies_are_tagged_or_passed_through(self):
-        def scenario(l, _):
+        """Object replies are tagged and non-2xx replies passed through, as
+        in v0.9.7. Fixed release defect C78 #28 (rust-agent/DEVIATIONS.md;
+        rust-cp/PARITY.md): a 2xx reply that is not a JSON object is a 502
+        naming the agent's protocol error on Rust; the release calls the
+        agent unreachable or tags the value by Hemlock's indexing rules.
+        Those steps are pinned per engine (C78_SPAWN_REPLIES)."""
+        def scenario(l, extra):
             steps, (a, b, c), headers = build_fleet(l, secret=SECRET)
             body = {"profile": "chat", "node_id": "gpu2", "gpus": [0]}
             for status, reply in ((200, {"b": 1, "node_id": "spoof", "a": [2]}), (201, {"id": "x"}),
-                                  (409, {"error": "port busy"}), (500, "plain text"), (200, "not json"),
-                                  (200, "[1]"), (200, "[]"), (200, "[1,2]"), (200, "5"), (200, "true"),
-                                  (200, "null"), (204, ""), (202, '"str"')):
+                                  (409, {"error": "port busy"}), (500, "plain text")):
                 b.set("/services", status, reply, method="POST")
                 steps.append(l.call("POST", "/services", body, headers))
+            for status, reply, release_status, release_body, what in C78_SPAWN_REPLIES:
+                b.set("/services", status, reply, method="POST")
+                steps.append(l.call("POST", "/services", body, headers))
+                mark_split(extra, steps, "C78 #28", release={
+                    "status": release_status, "headers": {"content-type": "application/json"},
+                    "body": release_body}, rust={
+                        "status": 502, "headers": {"content-type": "application/json"},
+                        "body": {"error": f"agent on node gpu2 accepted the spawn (HTTP {status}) but its reply is "
+                                          f"not a JSON object (got {what}); the service may be running: "
+                                          f"check GET /services",
+                                 "node_id": "gpu2", "port": 18080, "agent_status": status}})
             steps.append(l.call("POST", "/services", {"profile": "dflt", "node_id": "dead", "gpus": [0]},
                                 headers))
             steps.append(l.call("POST", "/services", {"profile": "chat"}))
             steps.append(agent_logs(l, a, b, c))
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
 
 # C78 (#24): spawns of `bare` (build_fleet's catalog row with only
@@ -1549,6 +1564,21 @@ C78_BARE_SPAWNS = [
      {"id": "svc-new", "state": "starting", "node_id": "gpu1", "placed_by": "cp", "gpus": [0], "device": "gpu"}),
     ({"profile": "bare", "device": "cpu"},
      {"id": "svc-new", "state": "starting", "node_id": "gpu1", "placed_by": "cp", "gpus": [], "device": "cpu"}),
+]
+
+
+# C78 (#28): 2xx spawn replies that are not a JSON object: (agent status,
+# reply, the release's status and normalized body, what Rust names).
+C78_SPAWN_REPLIES = [
+    (200, "not json", 502, {"error": "agent unreachable: <transport error>"}, "invalid JSON"),
+    (200, "[1]", 200, ["gpu"], "a JSON array"),
+    (200, "[]", 200, ["gpu"], "a JSON array"),
+    (200, "[1,2]", 200, ["gpu", 2], "a JSON array"),
+    (200, "5", 200, 5, "a JSON number"),
+    (200, "true", 200, True, "a JSON boolean"),
+    (200, "null", 200, None, "JSON null"),
+    (204, "", 502, {"error": "agent unreachable: <transport error>"}, "an empty body"),
+    (202, '"str"', 502, {"error": "agent unreachable: <transport error>"}, "a JSON string"),
 ]
 
 

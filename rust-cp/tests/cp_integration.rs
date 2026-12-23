@@ -6441,3 +6441,70 @@ async fn spawn_and_preview_place_catalog_rows_without_ingredients_c78() {
     );
     assert_eq!(agent.count("POST", "/services"), spawns);
 }
+
+#[tokio::test]
+async fn spawn_reports_non_object_agent_replies_as_502_c78() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = ingredientless_fleet(&cp).await;
+    let body = json!({"profile": "bare-cpu", "node_id": "box", "gpus": [], "port": 18090});
+    for (status, reply, what) in [
+        (204, "", "an empty body"),
+        (200, "not json", "invalid JSON"),
+        (200, "[1]", "a JSON array"),
+        (200, "[]", "a JSON array"),
+        (200, "5", "a JSON number"),
+        (200, "true", "a JSON boolean"),
+        (200, "null", "JSON null"),
+        (202, r#""str""#, "a JSON string"),
+    ] {
+        agent.set("POST /services", status, reply);
+        let r = post(cp.port, "/services", &body).await;
+        assert_eq!(r.status, 502, "{status} {reply}: {}", r.body);
+        assert_eq!(
+            r.json(),
+            json!({
+                "error": format!(
+                    "agent on node box accepted the spawn (HTTP {status}) but its reply is not a \
+                     JSON object (got {what}); the service may be running: check GET /services"),
+                "node_id": "box",
+                "port": 18090,
+                "agent_status": status,
+            }),
+            "{status} {reply}"
+        );
+    }
+    // No port sent: the one the agent binds, the profile's default_port.
+    let r = post(
+        cp.port,
+        "/services",
+        &json!({"profile": "bare-cpu", "node_id": "box", "gpus": []}),
+    )
+    .await;
+    assert_eq!((r.status, r.json()["port"].clone()), (502, json!(18080)));
+    // An object is still tagged and passed with the agent's status.
+    agent.set("POST /services", 201, r#"{"id":"x","node_id":"spoof"}"#);
+    let r = post(cp.port, "/services", &body).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        json!({"id": "x", "node_id": "box", "placed_by": "cp", "gpus": [], "device": "cpu"})
+    );
+    // A transport failure is still "agent unreachable".
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    register(&cp, "dead", &format!("http://127.0.0.1:{dead_port}")).await;
+    let r = post(
+        cp.port,
+        "/services",
+        &json!({"profile": "bare-cpu", "node_id": "dead", "gpus": [], "model": "/m.gguf"}),
+    )
+    .await;
+    assert_eq!(r.status, 502);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("agent unreachable: ")
+    );
+}

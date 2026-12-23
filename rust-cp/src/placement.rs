@@ -1057,8 +1057,24 @@ pub async fn spawn(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     if !rpc::is_2xx(&response) {
         return Ok(Reply::json(response.status, response.body));
     }
+    // C78 (#28): only a JSON object is a spawn reply the CP can tag.
+    let mut body = match crate::hjson::parse_str(&response.body) {
+        Ok(body @ HValue::Obj(_)) => body,
+        other => {
+            // The port the agent binds: the one sent, else the profile's.
+            let bound = port
+                .as_ref()
+                .filter(|p| !p.is_null())
+                .or(opt(&profile, "default_port")?);
+            return Ok(non_object_spawn_reply(
+                &node,
+                bound,
+                &response,
+                other.ok().as_ref(),
+            ));
+        }
+    };
     let tagged = (|| -> Result<String, String> {
-        let mut body = crate::hjson::parse_str(&response.body)?;
         body.set("node_id", HValue::from_serde(&node))?;
         let placed_by = if pinned_by_profile { "pin" } else { "cp" };
         body.set("placed_by", HValue::Str(placed_by.into()))?;
@@ -1078,6 +1094,46 @@ pub async fn spawn(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         Ok(body) => Reply::json(response.status, body),
         Err(error) => unreachable(&error),
     })
+}
+
+/// C78 (#28): the agent accepted a spawn (2xx) but its reply is not a JSON
+/// object (`parsed` is `None` when it is empty or not JSON). v0.9.7 calls
+/// that `502 agent unreachable`, or tags an array, number, boolean or
+/// `null` by Hemlock's indexing rules and answers 200. It is the agent
+/// breaking the protocol: a 502 that says so. The CP records nothing for
+/// a spawn (the agent's `GET /services` is the record), so nothing is left
+/// to undo; the answer names the node and the port the agent binds (`port`,
+/// `null` if unknown) to look at, since the agent may have started it.
+fn non_object_spawn_reply(
+    node: &Value,
+    port: Option<&Value>,
+    response: &crate::client::Response,
+    parsed: Option<&HValue>,
+) -> Reply {
+    let what = match parsed {
+        None if response.body.trim().is_empty() => "an empty body",
+        None => "invalid JSON",
+        Some(HValue::Arr(_)) => "a JSON array",
+        Some(HValue::Str(_)) => "a JSON string",
+        Some(HValue::Int(_) | HValue::Float(_)) => "a JSON number",
+        Some(HValue::Bool(_)) => "a JSON boolean",
+        Some(HValue::Null) => "JSON null",
+        Some(HValue::Obj(_)) => "a JSON object",
+    };
+    let node_text = concat(node);
+    Reply::value(
+        502,
+        &json!({
+            "error": format!(
+                "agent on node {node_text} accepted the spawn (HTTP {}) but its reply is not a \
+                 JSON object (got {what}); the service may be running: check GET /services",
+                response.status
+            ),
+            "node_id": node,
+            "port": port.cloned().unwrap_or(Value::Null),
+            "agent_status": response.status,
+        }),
+    )
 }
 
 fn unreachable(error: &str) -> Reply {
@@ -1312,5 +1368,55 @@ mod tests {
             json!("cpu")
         );
         assert_eq!(resolve_device(None, &json!({})).unwrap(), json!("auto"));
+    }
+
+    #[test]
+    fn non_object_spawn_replies_are_named_502s_c78() {
+        let reply = |status: u16, body: &str| {
+            let response = crate::client::Response {
+                status,
+                body: body.into(),
+            };
+            let parsed = crate::hjson::parse_str(body).ok();
+            let r = non_object_spawn_reply(
+                &json!("gpu2"),
+                Some(&json!(18080)),
+                &response,
+                parsed.as_ref(),
+            );
+            assert_eq!(r.status, 502, "{body}");
+            let v: Value = serde_json::from_str(&r.body).unwrap();
+            assert_eq!(v["node_id"], "gpu2");
+            assert_eq!(v["port"], 18080);
+            assert_eq!(v["agent_status"], status);
+            let error = v["error"].as_str().unwrap().to_owned();
+            assert!(!error.contains("unreachable"), "{error}");
+            assert!(
+                error.ends_with("); the service may be running: check GET /services"),
+                "{error}"
+            );
+            error
+        };
+        for (status, body, what) in [
+            (204, "", "an empty body"),
+            (200, "  ", "an empty body"),
+            (200, "not json", "invalid JSON"),
+            (200, "[1]", "a JSON array"),
+            (200, "[]", "a JSON array"),
+            (200, "5", "a JSON number"),
+            (200, "1.5", "a JSON number"),
+            (200, "true", "a JSON boolean"),
+            (200, "null", "JSON null"),
+            (202, "\"str\"", "a JSON string"),
+        ] {
+            let error = reply(status, body);
+            assert!(
+                error.starts_with(&format!(
+                    "agent on node gpu2 accepted the spawn (HTTP {status}) but its reply is not a \
+                     JSON object (got {what}); "
+                )),
+                "{error}"
+            );
+        }
     }
 }
