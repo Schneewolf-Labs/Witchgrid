@@ -178,24 +178,30 @@ fn type_matches(expected: &str, value: &HValue) -> bool {
     }
 }
 
-/// Check `value` against the subset of JSON Schema the advertised tool
-/// schemas use: `type`, `properties`, `required`, `items` and `enum`. A
-/// `null` member counts as absent (the handlers read members with `?.`,
-/// so a client's explicit `null` for an optional argument keeps working).
+/// Check `value` against the subset of JSON Schema the tool schemas use:
+/// `type` (a name or a list of alternatives), `properties`, `required`,
+/// `items` and `enum`. A `null` member counts as absent (the handlers
+/// read members with `?.`, so a client's explicit `null` for an optional
+/// argument keeps working).
 /// `additionalProperties` is not enforced: members the schema does not
 /// declare still reach the route handler, as before. `path` names the
 /// value in the error (`arguments`, `arguments.desired[0].gpus`).
 pub fn check_schema(schema: &HValue, value: &HValue, path: &str) -> Result<(), String> {
-    if let Some(expected) = schema.get("type").and_then(HValue::as_str)
-        && !type_matches(expected, value)
-    {
+    let expected: Vec<&str> = match schema.get("type") {
+        Some(HValue::Str(one)) => vec![one.as_str()],
+        Some(HValue::Arr(any)) => any.iter().filter_map(HValue::as_str).collect(),
+        _ => Vec::new(),
+    };
+    if !expected.is_empty() && !expected.iter().any(|name| type_matches(name, value)) {
+        let first = expected[0];
         return Err(format!(
-            "{path} must be {} {expected} (got {})",
-            if expected.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            "{path} must be {} {} (got {})",
+            if first.starts_with(['a', 'e', 'i', 'o', 'u']) {
                 "an"
             } else {
                 "a"
             },
+            expected.join(" or "),
             schema_type(value)
         ));
     }
@@ -248,13 +254,44 @@ fn tools() -> &'static HValue {
 
 /// The advertised `inputSchema` of a tool.
 pub fn input_schema(name: &str) -> Option<&'static HValue> {
-    let HValue::Arr(items) = tools() else {
+    schema_in(tools(), name)
+}
+
+fn schema_in<'a>(tools: &'a HValue, name: &str) -> Option<&'a HValue> {
+    let HValue::Arr(items) = tools else {
         return None;
     };
     items
         .iter()
         .find(|tool| tool.get("name").and_then(HValue::as_str) == Some(name))
         .and_then(|tool| tool.get("inputSchema"))
+}
+
+/// The schema `tools/call` arguments are checked against: the advertised
+/// `inputSchema` (served unchanged, as v0.9.7 does), widened where v0.9.7
+/// accepts more than it advertises and acts on it. `spawn_service` `gpus`
+/// may also be a string, forwarded to the agent as is, as `POST /services`
+/// and v0.9.7's tool do (`"gpus":"0"` pins GPU 0 on a v0.9.7 agent).
+pub fn accepted_schema(name: &str) -> Option<&'static HValue> {
+    static ACCEPTED: std::sync::LazyLock<HValue> = std::sync::LazyLock::new(|| {
+        let mut tools = tools().clone();
+        if let HValue::Arr(items) = &mut tools
+            && let Some(gpus) = items
+                .iter_mut()
+                .find(|tool| tool.get("name").and_then(HValue::as_str) == Some("spawn_service"))
+                .and_then(|tool| tool.get_mut("inputSchema"))
+                .and_then(|schema| schema.get_mut("properties"))
+                .and_then(|properties| properties.get_mut("gpus"))
+                .and_then(|gpus| gpus.get_mut("type"))
+        {
+            *gpus = HValue::Arr(vec![
+                HValue::Str("array".into()),
+                HValue::Str("string".into()),
+            ]);
+        }
+        tools
+    });
+    schema_in(&ACCEPTED, name)
 }
 
 /// A JSON-RPC id is a string, a number or `null` (JSON-RPC 2.0 §4); an id
@@ -403,7 +440,7 @@ pub fn dispatch(msg: &HValue) -> Step {
             let args = param("arguments")
                 .cloned()
                 .unwrap_or(HValue::Obj(Vec::new()));
-            if let Some(schema) = input_schema(tool)
+            if let Some(schema) = accepted_schema(tool)
                 && let Err(problem) = check_schema(schema, &args, "arguments")
             {
                 let message = format!("invalid params: {tool}: {problem}");
@@ -871,6 +908,16 @@ mod tests {
             ),
             (
                 "spawn_service",
+                r#"{"profile":"chat","gpus":5}"#,
+                "arguments.gpus must be an array or string (got integer)",
+            ),
+            (
+                "spawn_service",
+                r#"{"profile":"chat","gpus":{"0":1}}"#,
+                "arguments.gpus must be an array or string (got object)",
+            ),
+            (
+                "spawn_service",
                 r#"{"profile":"chat","device":"tpu"}"#,
                 r#"arguments.device must be one of "auto", "cpu", "gpu" (got "tpu")"#,
             ),
@@ -944,6 +991,11 @@ mod tests {
                 r#"{"profile":"chat","node_id":"a","gpus":[0,1.0],"port":19000,"device":"cpu"}"#,
             ),
             ("spawn_service", r#"{"profile":"nope","device":null}"#),
+            // v0.9.7 forwards a string gpus to the agent (see accepted_schema).
+            (
+                "spawn_service",
+                r#"{"profile":"chat","node_id":"gpu1","gpus":"0"}"#,
+            ),
             ("stop_service", r#"{"id":"s","node_id":"ghost"}"#),
             (
                 "plan_layout",
@@ -966,11 +1018,19 @@ mod tests {
             assert_eq!(called, name);
             assert_eq!(got, hjson::parse_str(args).unwrap(), "{name} {args}");
         }
-        // Every advertised tool has a schema the checker reads.
+        // Every advertised tool has a schema the checker reads, and the
+        // advertised one is v0.9.7's: only the checked one is widened.
         for name in TOOL_NAMES {
             let schema = input_schema(name).unwrap();
             assert_eq!(schema.get("type").and_then(HValue::as_str), Some("object"));
+            assert!(accepted_schema(name).is_some(), "{name}");
         }
+        let advertised = input_schema("spawn_service").unwrap();
+        let gpus = advertised.get("properties").and_then(|p| p.get("gpus"));
+        assert_eq!(
+            gpus.and_then(|g| g.get("type")).and_then(HValue::as_str),
+            Some("array")
+        );
     }
 
     #[test]

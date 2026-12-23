@@ -4491,16 +4491,20 @@ MCP_THROWS = [
     ("spawn_service", {"profile": "p-arr"}), ("spawn_service", {"profile": "p-big"}),
     ("get_layout_run", {"run_id": None}),
 ]
+# Off the advertised inputSchema, but v0.9.7 acts on them as POST /services
+# does (the string is forwarded to the agent): Rust's checked schema accepts
+# them too (C76 `accepted_schema`), compared.
+MCP_SCHEMA_ACCEPTED = [
+    ("spawn_service", {"profile": "chat", "gpus": "0", "node_id": "gpu1"}),
+]
 # Arguments that do not match the inputSchema: the release's handler throws
-# (a tool result naming the throw), Rust refuses them with -32602 before the
-# tool runs (C76, #57).
+# or refuses them (a tool result, isError true), Rust refuses them with
+# -32602 before the tool runs (C76, #57).
 MCP_SCHEMA_REFUSED = [
     ("spawn_service", {"profile": "chat", "node_id": {"a": 1}, "gpus": [0]}),
     ("spawn_service", {"profile": "chat", "node_id": [1], "gpus": [0]}),
     ("spawn_service", {"profile": {"a": 1}}), ("spawn_service", {"profile": ["chat"]}),
     ("spawn_service", {"profile": "chat", "device": 5}), ("spawn_service", {"profile": "chat", "device": {"x": 1}}),
-    ("spawn_service", {"profile": "chat", "gpus": "0", "node_id": "gpu1"}),
-    ("spawn_service", {"profile": "chat", "gpus": [0, "x"], "node_id": "gpu1"}),
     ("stop_service", {"id": {"a": 1}, "node_id": "gpu1"}), ("stop_service", {"id": "s", "node_id": {"a": 1}}),
     ("stop_service", {"id": "s", "node_id": [1, 2]}),
     ("get_layout_run", {"run_id": {"a": 1}}), ("get_layout_run", {"run_id": [1]}),
@@ -4513,6 +4517,11 @@ MCP_SCHEMA_REFUSED = [
     ("plan_layout", {"desired": [5]}),
     ("plan_layout", {"desired": [{"profile": "chat", "node_id": "gpu1", "gpus": [{"a": 1}]}]}),
     ("resolve_profile", {"profile": None}), ("resolve_profile", {}),
+]
+# Not a GPU index: the release forwards it and the agent spawns with
+# CUDA_VISIBLE_DEVICES "0,x" (isError false); Rust refuses it with -32602.
+MCP_SCHEMA_REFUSED_RELEASE_SPAWNS = [
+    ("spawn_service", {"profile": "chat", "gpus": [0, "x"], "node_id": "gpu1"}),
 ]
 
 
@@ -4767,7 +4776,7 @@ class RcDifferences(Differential):
                     "kv_type": "f16", "default_port": 18200, "model_alias": "m7"}})
                 set_stored_profile(l, name, default_port=port)
             steps = []
-            for index, (tool, arguments) in enumerate(MCP_THROWS):
+            for index, (tool, arguments) in enumerate(MCP_THROWS + MCP_SCHEMA_ACCEPTED):
                 step = tool_call(l, index, tool, arguments)
                 step["case"] = [tool, arguments]
                 steps.append(step)
@@ -4775,7 +4784,8 @@ class RcDifferences(Differential):
             # C76, asserted per engine below: after the logs, since the
             # release's tools may reach agents before they throw.
             refused = []
-            for index, (tool, arguments) in enumerate(MCP_SCHEMA_REFUSED, start=len(MCP_THROWS)):
+            for index, (tool, arguments) in enumerate(MCP_SCHEMA_REFUSED + MCP_SCHEMA_REFUSED_RELEASE_SPAWNS,
+                                                      start=len(MCP_THROWS) + len(MCP_SCHEMA_ACCEPTED)):
                 step = tool_call(l, index, tool, arguments)
                 step["case"] = [tool, arguments]
                 refused.append(step)
@@ -4810,8 +4820,16 @@ class RcDifferences(Differential):
         self.assertIn("arguments.wait_s must be an integer", rust_step["body"]["error"]["message"], rust_step)
         # C76: schema-refused arguments (the release throws in the tool).
         for release, rust in zip(extras["hemlock"]["refused"], extras["rust"]["refused"]):
+            print(json.dumps({"refused": release.get("case"), "hemlock": release.get("body"),
+                              "rust": rust.get("body")}), flush=True)
+        self.assertEqual(len(extras["hemlock"]["refused"]),
+                         len(MCP_SCHEMA_REFUSED) + len(MCP_SCHEMA_REFUSED_RELEASE_SPAWNS))
+        for index, (release, rust) in enumerate(zip(extras["hemlock"]["refused"], extras["rust"]["refused"])):
             self.assertEqual(release["status"], 200, release)
-            self.assertIs(release["body"]["result"]["isError"], True, release)
+            spawns = index >= len(MCP_SCHEMA_REFUSED)
+            self.assertIs(release["body"]["result"]["isError"], not spawns, release)
+            if spawns:
+                self.assertEqual(tool_block(release)["text"]["state"], "starting", release)
             self.assertEqual((rust["status"], rust["body"]["error"]["code"]), (200, -32602), rust)
             self.assertNotIn("result", rust["body"], rust)
         release_steps = transcripts["hemlock"] + extras["hemlock"]["refused"]
@@ -6279,7 +6297,8 @@ MCP_FRAMING = [
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":{"a":1}}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_layout_run","arguments":null}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_profile","arguments":{"profile":"x"}}}',
-    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan_layout","arguments":{"x":1e400}}}',
+    # Schema-valid, but not representable: both throw in stringify.
+    b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan_layout","arguments":{"desired":[],"x":1e400}}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn_service","arguments":{"profile":"nope"}}}',
     b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop_service","arguments":{"id":"s","node_id":"ghost"}}}',
 ]
@@ -6320,6 +6339,8 @@ MCP_FRAMING_C76 = [
         (b"resolve_profile", b"[1]"), (b"resolve_profile", b'"str"'),
         (b"apply_layout", b"[1]"), (b"apply_layout", b'"s"'), (b"apply_layout", b"{}"),
         (b"plan_layout", b"{}"), (b"plan_layout", b"[]"), (b"plan_layout", b'"x"'),
+        # No desired: refused before the release's stringify throw on 1e400.
+        (b"plan_layout", b'{"x":1e400}'),
         (b"spawn_service", b"{}"), (b"spawn_service", b'"x"'), (b"spawn_service", b"7"),
         (b"spawn_service", b"5000000000"),
         (b"stop_service", b"{}"), (b"stop_service", b'"x"'), (b"stop_service", b"[1]"), (b"stop_service", b"2.5"),
