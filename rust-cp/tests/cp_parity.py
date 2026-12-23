@@ -576,6 +576,21 @@ def mark_split(extra, steps, defect, *, release, rust):
     extra.setdefault("split", {})[len(steps) - 1] = {"defect": defect, "release": release, "rust": rust}
 
 
+def answer_of(step):
+    """The part of a Step that mark_split pins (status, compared headers,
+    normalized body): a Rust answer that must equal another request's."""
+    return {k: step[k] for k in ("status", "headers", "body")}
+
+
+C79_JSON = {"content-type": "application/json"}
+
+
+def c79_query(error):
+    """The release's answer where it took a query string as part of a name
+    (C79 #21): the 404 naming `error`."""
+    return {"status": 404, "headers": C79_JSON, "body": {"error": error}}
+
+
 class Differential(unittest.TestCase):
     maxDiff = None
 
@@ -905,7 +920,9 @@ class Registry(Differential):
         self.run_both(scenario)
 
     def test_patch_node_statuses(self):
-        def scenario(l, _):
+        """Fixed release defect C79 #21 (rust-agent/DEVIATIONS.md): the
+        release takes `n1?x=1` as the node id (404); Rust patches n1."""
+        def scenario(l, extra):
             l.start()
             steps = [l.call("POST", "/register", register_body("n1", "http://10.0.0.1:8766"))]
             for path, body in (
@@ -915,11 +932,16 @@ class Registry(Differential):
                 ("/api/nodes/n1", '{"state":"disabled"}'),
             ):
                 steps.append(l.call("PATCH", path, body))
+                if "?" in path:
+                    mark_split(extra, steps, "C79 #21", release=c79_query("no such node: n1?x=1"),
+                               rust={"status": 200, "headers": C79_JSON,
+                                     "body": {"node_id": "n1", "state": "active"}})
+            # n1 was already active: the fixed PATCH changes nothing after it.
             steps.append(l.call("POST", "/register", register_body("n1", "http://10.0.0.1:8766")))
             steps.append(l.call("GET", "/nodes"))
             steps.append(l.call("GET", "/api/nodes/n1"))
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
     def test_stale_nodes_stay_listed_with_operator_state(self):
         def scenario(l, _):
@@ -1059,6 +1081,8 @@ class Services(Differential):
 
 class Resolve(Differential):
     def test_resolve_and_ready_health_paths(self):
+        """Fixed release defect C79 #21: `/resolve/{p}?q` and
+        `/api/ready/{p}?q` name `p` on Rust; the release names `p?q`."""
         profiles = {
             "chat": {"binary": "llama-server"}, "image": {"binary": "sd-server"},
             "stt": {"binary": "whisper-server"}, "tts": {"binary": "piper"},
@@ -1067,7 +1091,7 @@ class Resolve(Differential):
             "nolocal": {"binary": "local"}, "nobin": {},
         }
 
-        def scenario(l, _):
+        def scenario(l, extra):
             l.start()
             agent, second, workload, decl = (l.fake(n) for n in ("agent", "second", "workload", "decl"))
             w = workload.port
@@ -1091,8 +1115,17 @@ class Resolve(Differential):
             l.execute("insert into profile_aliases values ('image-niku', 'stt', 'x', 'x')")
             for path in ("/resolve/lily", "/resolve/lily/extra", "/resolve/chat/", "/resolve/ghost",
                          "/resolve/", "/resolve//x", "/resolve/truthy", "/resolve/noport",
-                         "/resolve/image-niku", "/resolve/lily?x=1"):
+                         "/resolve/image-niku", "/resolve/lily?x=1", "/resolve/lily/extra?a=/b"):
                 steps.append(l.call("GET", path))
+                if path.endswith("lily?x=1"):
+                    # C79 #21: the release resolves the alias "lily?x=1";
+                    # Rust resolves lily, as without the query. (After a
+                    # "/" the query was never part of the name.)
+                    name = path[len("/resolve/"):]
+                    mark_split(extra, steps, "C79 #21", release={
+                        "status": 404, "headers": C79_JSON,
+                        "body": {"error": "no running service for profile", "profile": name, "alias": name}},
+                        rust=answer_of(steps[3]))
             health = {"lily": "/health", "image": "/sdapi/v1/options", "stt": "/", "tts": "/",
                       "voice": "/ready-test", "nodecl": "/health", "nolocal": "/health",
                       "nobin": "/health", "unknown": "/health"}
@@ -1102,6 +1135,12 @@ class Resolve(Differential):
                 workload.set(path, 200, "ok")
                 steps.append(l.call("GET", f"/api/ready/{profile}"))
                 workload.set(path, 404, "")
+            ready = l.call("GET", "/api/ready/lily")
+            steps.append(ready)
+            steps.append(l.call("GET", "/api/ready/lily?x=1"))
+            mark_split(extra, steps, "C79 #21", release={"status": 200, "headers": C79_JSON,
+                                                         "body": {"ready": False, "phase": "no-service"}},
+                       rust=answer_of(ready))
             steps.append(l.call("GET", "/api/ready/ghost"))
             steps.append(l.call("GET", "/api/ready/"))
             steps.append(l.call("GET", "/api/ready//"))
@@ -1117,7 +1156,7 @@ class Resolve(Differential):
             steps.append(down)
             steps.append({"probe_auth": sorted({str(r["authorization"]) for r in workload.server.seen})})
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
 
 def write_tiny_gguf(path):
@@ -1192,7 +1231,7 @@ class Profiles(Differential):
             {"binary": "local", "local_service": "v", "default_port": 9000.5},
         ]
 
-        def scenario(l, _):
+        def scenario(l, extra):
             l.start()
             agent, stale = l.fake("agent"), l.fake("stale")
             agent.set("/services", 200, [{"id": "s", "profile": "busy", "alive": True, "port": 1},
@@ -1202,9 +1241,15 @@ class Profiles(Differential):
             steps = [l.call("POST", "/register", register_body("box", agent.url)),
                      l.call("POST", "/register", register_body("old", stale.url))]
             l.execute("update nodes set last_seen_at = datetime('now', '-300 seconds') where node_id = 'old'")
+            plain = len(steps)
             for path in ("/api/profiles/chat-mahou", "/api/profiles/", "/api/profiles/ghost",
                          "/api/profiles/chat-mahou?x=1", "/api/profiles/chat-mahou/x"):
                 steps.append(l.call("GET", path))
+                if "?" in path:
+                    # C79 #21: the release looks up "chat-mahou?x=1"; Rust
+                    # answers as for chat-mahou.
+                    mark_split(extra, steps, "C79 #21", release=c79_query("no such profile: chat-mahou?x=1"),
+                               rust=answer_of(steps[plain]))
             for body in ("nope", "", "null", "[1]", "5", '{"name":"a"}', '{"profile":{}}',
                          '{"name":null,"profile":{}}', '{"name":"a","profile":null}'):
                 steps.append(l.call("POST", "/api/profiles", body))
@@ -1252,7 +1297,7 @@ class Profiles(Differential):
             steps.append(tables(l, self.PROFILE_ROWS))
             steps.append(agent_logs(l, agent, stale))
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
     def test_runtime_conversion_messages(self):
         """share_group validation embeds the runtime's i32()/f64() errors."""
@@ -1279,7 +1324,7 @@ class Profiles(Differential):
         self.run_both(scenario, compare_error_text=True)
 
     def test_aliases_and_collisions(self):
-        def scenario(l, _):
+        def scenario(l, extra):
             l.start()
             steps = [l.call("GET", "/api/profile-aliases")]
             for body in ("", "nope", "[1]", "null", "{}", '{"alias_name":"lily"}',
@@ -1308,11 +1353,21 @@ class Profiles(Differential):
             for path in ("/api/profile-aliases/", "/api/profile-aliases/ghost", "/api/profile-aliases/zed",
                          "/api/profile-aliases/5?x"):
                 steps.append(l.call("DELETE", path))
+            # C79 #21: both answer 204, but the release deletes the alias
+            # "5?x" (none) and keeps "5"; Rust deletes "5".
+            lily = {"alias_name": "lily", "created_at": "<ts>", "target_profile": "image-niku", "updated_at": "<ts>"}
+            five = {"alias_name": "5", "created_at": "<ts>", "target_profile": "embed-nomic", "updated_at": "<ts>"}
             steps.append(l.call("GET", "/api/profile-aliases"))
+            mark_split(extra, steps, "C79 #21",
+                       release={"status": 200, "headers": C79_JSON, "body": [five, lily]},
+                       rust={"status": 200, "headers": C79_JSON, "body": [lily]})
             steps.append(tables(l, ("aliases", "select alias_name, typeof(alias_name) as t, target_profile, "
                                                "created_at, updated_at from profile_aliases order by alias_name")))
+            mark_split(extra, steps, "C79 #21",
+                       release={"value": {"aliases": [dict(five, t="text"), dict(lily, t="text")]}},
+                       rust={"value": {"aliases": [dict(lily, t="text")]}})
             return steps
-        self.run_both(scenario)
+        self.run_split(scenario)
 
 
 PORT_TAKEN = {18081, 18201, 18094}
@@ -3416,7 +3471,8 @@ class Layout(Differential):
 
     def test_apply_in_background_and_busy_runs(self):
         """Background runs, the busy guard and the run reads are the
-        release's. Fixed release defect (C67, issue #47; rust-cp/PARITY.md
+        release's, but for `GET /api/layout/runs/{id}?x=1` (fixed release
+        defect C79 #21: the release looks up `id?x=1`). Fixed release defect (C67, issue #47; rust-cp/PARITY.md
         "Fixed release defects"): v0.9.7 reads `wait_s` with i32() only
         after it has created and started the run, so `"soon"` answers 500
         while the run goes ahead. Rust refuses it with a 400 before any run
@@ -3432,7 +3488,8 @@ class Layout(Differential):
                 run_id = db.execute("select id from layout_runs").fetchone()[0]
             wait_for_run(l, run_id)
             steps.append(layout_call(l, "GET", f"/api/layout/runs/{run_id}"))
-            steps.append(layout_call(l, "GET", f"/api/layout/runs/{run_id}?x=1"))
+            # C79 #21, asserted per engine below.
+            query = layout_call(l, "GET", f"/api/layout/runs/{run_id}?x=1")
             steps.append({"runs": run_rows(l)})
             steps.append(agent_logs(l, a.fake, b.fake))
             marks = [len(a.fake.log()), len(b.fake.log())]
@@ -3447,7 +3504,8 @@ class Layout(Differential):
             # its agent calls.
             time.sleep(1)
             traffic = agent_traffic(l, [a.fake, b.fake], marks)
-            return {"steps": steps, "soon": soon, "runs": run_rows(l), "traffic": traffic}
+            return {"steps": steps, "soon": soon, "runs": run_rows(l), "traffic": traffic,
+                    "query": query, "plain": steps[2]}
         transcripts = {}
         for engine in ENGINES:
             with lab(engine) as instance:
@@ -3471,6 +3529,11 @@ class Layout(Differential):
         self.assertEqual(len(rust["runs"]), 1, rust["runs"])
         assert_steps(self, [{"runs": hemlock["runs"][:1]}], [{"runs": rust["runs"]}], "runs after the refusal")
         self.assertEqual(rust["traffic"], {"a": [], "b": []}, rust["traffic"])
+        # C79 #21: the release looks up the run "<id>?x=1" (404); Rust
+        # answers as without the query.
+        self.assertEqual(answer_of(hemlock["query"]), c79_query("no such run: <run>?x=1"))
+        self.assertEqual(answer_of(rust["plain"])["status"], 200, rust["plain"])
+        self.assertEqual(answer_of(rust["query"]), answer_of(rust["plain"]))
 
     def test_apply_refuses_out_of_range_health_timeout_on_rust_c69(self):
         """Fixed release defect (C69, issue #49; rust-cp/PARITY.md "Fixed
@@ -6044,7 +6107,9 @@ class Bench(Differential):
         error ends its row `error` with completed_at, and a 2xx spawn reply
         without an id is an error whose service is found by port and
         stopped. Those steps (BENCH_C71) are asserted per engine: the
-        release keeps its reproduced value, Rust the fixed one."""
+        release keeps its reproduced value, Rust the fixed one. So are
+        `GET /api/bench/{id}?x=1` (C79 #21: the release looks up `id?x=1`,
+        Rust answers as without the query)."""
         def scenario(l, extra):
             steps, a, w, bearer = bench_fleet(l)
             extra["leak_stops"] = []
@@ -6164,6 +6229,9 @@ class Bench(Differential):
             steps += [listing, scrub_bench(l.call("GET", "/api/bench/")), l.call("GET", "/api/bench/nope"),
                       l.call("GET", "/api/bench/nope?x=1"), l.call("PUT", "/api/bench"),
                       l.call("DELETE", "/api/bench/x")]
+            # C79 #21: query index -> (the same request without the query,
+            # the release's answer); asserted per engine below.
+            extra["c79"] = {len(steps) - 3: (len(steps) - 4, c79_query("no such bench: nope?x=1"))}
             with l.db() as db:
                 some = db.execute("select id from bench_runs where status = 'complete' limit 1").fetchone()[0]
             assert BENCH_ID.match(some), some
@@ -6175,6 +6243,7 @@ class Bench(Differential):
                     lambda v: json.loads(json.dumps(v).replace(some, "<id>")))
 
             steps += [by_id(f"/api/bench/{some}"), by_id(f"/api/bench/{some}?x=1")]
+            extra["c79"][len(steps) - 1] = (len(steps) - 2, c79_query("no such bench: <id>?x=1"))
             l.stop()
             l.start(WITCHGRID_SHARED_SECRET=SECRET, WITCHGRID_AUTH_PROTECT_READ="1")
             steps += [l.call("GET", "/api/bench"), by_id(f"/api/bench/{some}")]
@@ -6255,8 +6324,15 @@ class Bench(Differential):
                 self.assertEqual([(e["method"], e["path"], e["body"]) for e in ours["agent"][n:]],
                                  [("GET", "/services", None),
                                   ("POST", "/services/stop", {"id": "svc-leak", "_auth_token": SECRET})], where)
+        # C79 #21: the release looks up the bench "<id>?x=1"; Rust answers
+        # as without the query.
+        c79 = extras["rust"]["c79"]
+        self.assertEqual(c79, extras["hemlock"]["c79"])
+        for index, (plain, release) in c79.items():
+            self.assertEqual(answer_of(hemlock[index]), release, index)
+            self.assertEqual(answer_of(rust[index]), answer_of(rust[plain]), index)
         # Every other step is the release's, the listing aside.
-        rest = [i for i in range(len(rust)) if i not in cases and i != listing]
+        rest = [i for i in range(len(rust)) if i not in cases and i != listing and i not in c79]
         assert_steps(self, [hemlock[i] for i in rest], [rust[i] for i in rest], name)
         # The listing: complete runs are equal; Rust lists no refused run,
         # and every other one ended `error` with completed_at.

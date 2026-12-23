@@ -467,10 +467,6 @@ fn synthesized(method: &str, path: String, body: String) -> Req {
     }
 }
 
-fn get(path: &str) -> Req {
-    synthesized("GET", path.to_owned(), String::new())
-}
-
 fn post(path: &str, args: &HValue) -> Result<Req, Internal> {
     Ok(synthesized("POST", path.to_owned(), stringify(args)?))
 }
@@ -490,7 +486,7 @@ async fn invoke(app: &Arc<App>, name: &str, args: &HValue) -> HResult<Reply> {
         "fleet_status" => crate::events::handle_state(app).await,
         "resolve_profile" => {
             let path = format!("/resolve/{}", arg_text(args, "profile")?);
-            crate::services::resolve(app, &synthesized("GET", path, String::new())).await
+            crate::services::resolve_target(app, &path).await
         }
         "spawn_service" => crate::placement::spawn(app, &post("/services", args)?).await,
         "stop_service" => crate::services::stop_service(app, &post("/services/stop", args)?).await,
@@ -503,10 +499,8 @@ async fn invoke(app: &Arc<App>, name: &str, args: &HValue) -> HResult<Reply> {
             }
             crate::layout_api::apply(app, &post("/api/layout/apply", &a)?).await
         }
-        "get_layout_run" => {
-            let path = format!("/api/layout/runs/{}", arg_text(args, "run_id")?);
-            crate::layout_api::get_run(app, &get(&path))
-        }
+        // The argument is a name, not a URL: a `?` in it is kept (C79).
+        "get_layout_run" => crate::layout_api::get_run_by_id(app, &arg_text(args, "run_id")?),
         other => Ok(Reply::value(
             404,
             &serde_json::json!({"error": format!("unknown tool: {other}")}),

@@ -97,12 +97,14 @@ pub fn list_profiles(app: &Arc<App>) -> HResult<Reply> {
     Ok(Reply::json(200, out.stringify()))
 }
 
+/// The name after `prefix` in `path`, the target without its query (C79,
+/// #21: v0.9.7 names the profile `p?x=1`).
 fn name_from(path: &str, prefix: &str) -> String {
     path.get(prefix.len()..).unwrap_or("").to_owned()
 }
 
 pub fn get_profile(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let name = name_from(&req.path, "/api/profiles/");
+    let name = name_from(req.route_path(), "/api/profiles/");
     if name.is_empty() {
         return Ok(Reply::json(400, r#"{"error":"profile name required"}"#));
     }
@@ -278,7 +280,7 @@ pub fn create_profile(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 }
 
 pub fn update_profile(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let name = name_from(&req.path, "/api/profiles/");
+    let name = name_from(req.route_path(), "/api/profiles/");
     if name.is_empty() {
         return Ok(Reply::json(400, r#"{"error":"profile name required"}"#));
     }
@@ -355,7 +357,7 @@ async fn nodes_running(app: &Arc<App>, name: &str) -> HResult<Vec<String>> {
 }
 
 pub async fn delete_profile(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let name = name_from(&req.path, "/api/profiles/");
+    let name = name_from(req.route_path(), "/api/profiles/");
     if name.is_empty() {
         return Ok(Reply::json(400, r#"{"error":"profile name required"}"#));
     }
@@ -461,7 +463,7 @@ pub fn upsert_alias(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 }
 
 pub fn delete_alias(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let alias = name_from(&req.path, "/api/profile-aliases/");
+    let alias = name_from(req.route_path(), "/api/profile-aliases/");
     if alias.is_empty() {
         return Ok(Reply::json(400, r#"{"error":"alias name required"}"#));
     }

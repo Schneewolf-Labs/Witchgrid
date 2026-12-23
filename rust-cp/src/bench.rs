@@ -393,9 +393,10 @@ pub fn list(app: &Arc<App>) -> HResult<Reply> {
     Ok(Reply::json(200, HValue::Arr(rows).stringify()))
 }
 
-/// `GET /api/bench/{id}`: the id is the raw remainder of the target.
+/// `GET /api/bench/{id}`: the id is the remainder of the path, without
+/// the query (C79, #21; v0.9.7 looks up `id?x=1`).
 pub fn get(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let id = req.path.get("/api/bench/".len()..).unwrap_or("");
+    let id = req.route_path().get("/api/bench/".len()..).unwrap_or("");
     if id.is_empty() {
         return Ok(Reply::json(400, r#"{"error":"bench id required"}"#));
     }

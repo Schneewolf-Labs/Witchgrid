@@ -6,7 +6,9 @@
 //!
 //! Each looks up the node's agent URL (404 when unknown or URL-less),
 //! forwards one request and passes the agent's status and body through;
-//! a transport failure is `502 agent unreachable: …`.
+//! a transport failure is `502 agent unreachable: …`. Node ids and the
+//! log's service id come from the path without its query (C79, #21); a
+//! query is forwarded to the agent as v0.9.7 forwards it.
 
 use std::sync::Arc;
 
@@ -48,16 +50,18 @@ fn agent_for(app: &App, node_id: &Value) -> HResult<Option<String>> {
 
 /// `/api/nodes/{id}/...` for every method but PATCH.
 pub async fn node_subresource(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    if req.path.contains("/llama_cpp/") {
+    let path = req.route_path();
+    if path.contains("/llama_cpp/") {
         return node_llama_cpp(app, req).await;
     }
-    if req.path.contains("/auto-restart") {
+    if path.contains("/auto-restart") {
         return node_auto_restart(app, req).await;
     }
     Ok(Reply::json(404, r#"{"error":"not found"}"#))
 }
 
-/// `parse_node_lcpp_path`: `(node_id, action)` or `None`.
+/// `parse_node_lcpp_path` of the path without its query: `(node_id,
+/// action)` or `None`.
 fn parse_node_lcpp_path(path: &str) -> Option<(String, String)> {
     let rest = path.strip_prefix("/api/nodes/")?;
     let (node_id, after) = rest.split_once('/')?;
@@ -66,7 +70,7 @@ fn parse_node_lcpp_path(path: &str) -> Option<(String, String)> {
 }
 
 async fn node_llama_cpp(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let Some((node_id, action)) = parse_node_lcpp_path(&req.path) else {
+    let Some((node_id, action)) = parse_node_lcpp_path(req.route_path()) else {
         return Ok(Reply::json(
             404,
             r#"{"error":"expected /api/nodes/{id}/llama_cpp/{action}"}"#,
@@ -75,7 +79,7 @@ async fn node_llama_cpp(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let Some(agent_url) = agent_for(app, &Value::String(node_id.clone()))? else {
         return Ok(no_agent("node_id", &node_id));
     };
-    let target = format!("{agent_url}/llama_cpp/{action}");
+    let target = format!("{agent_url}/llama_cpp/{action}{}", req.query());
     if req.method == "GET" {
         return Ok(passthrough(rpc::get(app, &target).await));
     }
@@ -89,7 +93,7 @@ async fn node_llama_cpp(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 }
 
 async fn node_auto_restart(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let rest = req.path.get("/api/nodes/".len()..).unwrap_or("");
+    let rest = req.route_path().get("/api/nodes/".len()..).unwrap_or("");
     let Some((node_id, _)) = rest.split_once('/') else {
         return Ok(Reply::json(
             404,
@@ -141,7 +145,7 @@ pub async fn kill_unmanaged(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 
 /// `GET /services/log/{node}/{id}`: the agent's log text, as text/plain.
 pub async fn service_log(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let rest = req.path.get("/services/log/".len()..).unwrap_or("");
+    let rest = req.route_path().get("/services/log/".len()..).unwrap_or("");
     let Some((node_id, id)) = rest.split_once('/').filter(|(node, _)| !node.is_empty()) else {
         return Ok(Reply::json(
             400,
@@ -152,7 +156,12 @@ pub async fn service_log(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         return Ok(no_agent("node", node_id));
     };
     Ok(
-        match rpc::get(app, &format!("{agent_url}/services/log/{id}")).await {
+        match rpc::get(
+            app,
+            &format!("{agent_url}/services/log/{id}{}", req.query()),
+        )
+        .await
+        {
             Ok(response) => Reply::json(response.status, response.body)
                 .header("content-type", "text/plain; charset=utf-8"),
             Err(error) => unreachable(&error),

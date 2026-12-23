@@ -574,9 +574,18 @@ fn alias_from(path: &str, prefix: &str) -> Option<String> {
     Some(raw.split('/').next().unwrap_or("").to_owned())
 }
 
+/// `GET /resolve/{p}`: the alias is the first segment of the path, without
+/// the query (C79, #21; v0.9.7 resolves `p?x=1`).
 pub async fn resolve(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    resolve_target(app, req.route_path()).await
+}
+
+/// Resolve the alias in `target` (`/resolve/{alias}[/...]`), taken as is.
+/// MCP `resolve_profile` builds it from its `profile` argument, a name in
+/// which a `?` is kept, as in v0.9.7.
+pub async fn resolve_target(app: &Arc<App>, target: &str) -> HResult<Reply> {
     const MISSING: &str = r#"{"error":"profile required: /resolve/{profile-or-alias}"}"#;
-    let Some(alias) = alias_from(&req.path, "/resolve/").filter(|a| !a.is_empty()) else {
+    let Some(alias) = alias_from(target, "/resolve/").filter(|a| !a.is_empty()) else {
         return Ok(Reply::json(400, MISSING));
     };
     let profile_name = resolve_profile_name(&app.db(), &alias)?;
@@ -604,7 +613,8 @@ pub async fn resolve(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 }
 
 pub async fn ready(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let Some(alias) = alias_from(&req.path, "/api/ready/") else {
+    // The query is not part of the name (C79, #21).
+    let Some(alias) = alias_from(req.route_path(), "/api/ready/") else {
         return Ok(Reply::json(
             400,
             r#"{"error":"profile required: /api/ready/{profile}"}"#,

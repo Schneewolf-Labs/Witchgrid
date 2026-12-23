@@ -139,6 +139,31 @@ pub struct Req {
     pub headers: axum::http::HeaderMap,
 }
 
+/// The request target without its query string: everything before the
+/// first `?` (C79, #21). Routes match the raw target as in v0.9.7, but a
+/// name or id taken from a path segment never includes the query (v0.9.7
+/// makes `/resolve/p?x=1` resolve the alias `p?x=1`).
+pub fn path_only(target: &str) -> &str {
+    target.split_once('?').map_or(target, |(path, _)| path)
+}
+
+/// The query string of the target with its leading `?`, or `""`.
+pub fn query_of(target: &str) -> &str {
+    target.find('?').map_or("", |at| &target[at..])
+}
+
+impl Req {
+    /// [`path_only`] of this request's target (C79, #21).
+    pub fn route_path(&self) -> &str {
+        path_only(&self.path)
+    }
+
+    /// [`query_of`] this request's target.
+    pub fn query(&self) -> &str {
+        query_of(&self.path)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handler {
     Register,
@@ -660,6 +685,25 @@ mod tests {
         assert_eq!(find_route("GET", "/services").unwrap().tier, Control);
         assert_eq!(find_route("GET", "/api/ready/x").unwrap().tier, Read);
         assert_eq!(find_route("DELETE", "/v1/llama/x").unwrap().tier, Inference);
+    }
+
+    /// C79 (#21): names and ids come from the path before the query.
+    #[test]
+    fn the_query_is_split_off_the_path_c79() {
+        assert_eq!(path_only("/resolve/p?x=1"), "/resolve/p");
+        assert_eq!(query_of("/resolve/p?x=1"), "?x=1");
+        assert_eq!(path_only("/api/nodes/n1?a=/b?c"), "/api/nodes/n1");
+        assert_eq!(query_of("/api/nodes/n1?a=/b?c"), "?a=/b?c");
+        assert_eq!(path_only("/resolve/p"), "/resolve/p");
+        assert_eq!(query_of("/resolve/p"), "");
+        assert_eq!(path_only("/resolve/p?"), "/resolve/p");
+        assert_eq!(query_of("/resolve/p?"), "?");
+        // Routing still matches the raw target, as in v0.9.7.
+        assert!(find_route("GET", "/nodes?x=1").is_none());
+        assert_eq!(
+            find_route("GET", "/resolve/p?x=1").unwrap().handler,
+            Resolve
+        );
     }
 
     #[test]

@@ -170,6 +170,8 @@ struct FakeState {
     on_hit: HashMap<String, (String, u16, String)>,
     /// Route → the Content-Type it answers with (default application/json).
     content_types: HashMap<String, String>,
+    /// "METHOD target" of every request, the query included.
+    targets: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -187,6 +189,10 @@ impl Fake {
             async move {
                 let method = request.method().to_string();
                 let path = request.uri().path().to_owned();
+                let target = request
+                    .uri()
+                    .path_and_query()
+                    .map_or_else(|| path.clone(), |p| p.as_str().to_owned());
                 let auth = request
                     .headers()
                     .get("authorization")
@@ -194,6 +200,7 @@ impl Fake {
                 let body = to_bytes(request.into_body(), 1 << 20).await.unwrap();
                 let delay = {
                     let mut state = state.lock().unwrap();
+                    state.targets.push(format!("{method} {target}"));
                     state.seen.push((
                         method.clone(),
                         path.clone(),
@@ -294,6 +301,11 @@ impl Fake {
 
     fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// "METHOD target" of every request so far, queries included.
+    fn targets(&self) -> Vec<String> {
+        self.state.lock().unwrap().targets.clone()
     }
 }
 
@@ -446,11 +458,12 @@ async fn register_validation_and_operator_state_survive_heartbeats() {
             404,
             json!({"error": "no such node: ghost"}),
         ),
+        // C79 (#21): the query is not part of the id (v0.9.7: 404 "n1?x").
         (
             "/api/nodes/n1?x",
             r#"{"state":"active"}"#,
-            404,
-            json!({"error": "no such node: n1?x"}),
+            200,
+            json!({"node_id": "n1", "state": "active"}),
         ),
     ] {
         let r = call(cp.port, "PATCH", path, &[], body).await;
@@ -4423,9 +4436,10 @@ async fn bench_spawns_measures_stops_and_records_medians() {
         (r.status, r.body.as_str()),
         (400, r#"{"error":"bench id required"}"#)
     );
+    // C79 (#21): the query is not part of the id (v0.9.7: 404 "id?x=1").
+    let plain = get(fleet.cp.port, &format!("/api/bench/{id}")).await;
     let r = get(fleet.cp.port, &format!("/api/bench/{id}?x=1")).await;
-    assert_eq!(r.status, 404);
-    assert_eq!(r.json()["error"], format!("no such bench: {id}?x=1"));
+    assert_eq!((r.status, r.json()), (200, plain.json()));
 }
 
 /// C70 (#68): bench readiness is a wall-clock budget. An upstream that
@@ -6584,5 +6598,111 @@ async fn pinned_auto_spawn_without_a_reply_port_waits_on_the_bound_port_c78() {
             .contains("but its reply is not a JSON object (got a JSON array)"),
         "{}",
         r.body
+    );
+}
+
+/// C79 (#21): a query string is not part of a name or id taken from a path
+/// segment. v0.9.7 resolves `lily?x=1`, patches node `n1?x=1`, looks up
+/// profile `chat?x=1`, and so on; the query itself still reaches the agent
+/// where the CP forwards the path.
+#[tokio::test]
+async fn query_strings_are_not_part_of_names_or_ids_c79() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let workload = Fake::start().await;
+    workload.set("/health", 200, "{}");
+    let agent = Fake::start().await;
+    let w = workload.port;
+    agent.set(
+        "/services",
+        200,
+        json!([{"profile": "chat", "alive": true, "port": w}]).to_string(),
+    );
+    agent.set("/services/log/svc-1", 200, "line\n");
+    agent.set("/llama_cpp/installed", 200, r#"{"installed":[]}"#);
+    register(&cp, "n1", &agent.url()).await;
+    exec(
+        &cp,
+        r#"insert into profiles (name, profile_json, version, created_at, updated_at) values
+           ('chat', '{"binary":"llama-server"}', 1, 'x', 'x');
+           insert into profile_aliases values ('lily', 'chat', 'x', 'x');"#,
+    );
+
+    let r = get(cp.port, "/resolve/lily?x=1").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            200,
+            json!({"profile": "chat", "alias": "lily", "host": "127.0.0.1", "port": w,
+                   "base_url": format!("http://127.0.0.1:{w}")})
+        )
+    );
+    let r = get(cp.port, "/resolve/lily/x?y=/z").await;
+    assert_eq!((r.status, r.json()["alias"].clone()), (200, json!("lily")));
+    let r = get(cp.port, "/resolve/?x=1").await;
+    assert_eq!(r.status, 400, "{}", r.body);
+
+    let r = get(cp.port, "/api/ready/lily?x=1").await;
+    assert_eq!((r.status, r.json()["ready"].clone()), (200, json!(true)));
+
+    let r = call(
+        cp.port,
+        "PATCH",
+        "/api/nodes/n1?x=1",
+        &[],
+        r#"{"state":"draining"}"#,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (200, json!({"node_id": "n1", "state": "draining"}))
+    );
+    let r = call(
+        cp.port,
+        "PATCH",
+        "/api/nodes/?x=1",
+        &[],
+        r#"{"state":"active"}"#,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (400, json!({"error": "node_id required"}))
+    );
+
+    let plain = get(cp.port, "/api/profiles/chat").await;
+    let r = get(cp.port, "/api/profiles/chat?x=1").await;
+    assert_eq!((r.status, r.json()), (200, plain.json()));
+    let r = get(cp.port, "/api/bench/nope?x=1").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (404, json!({"error": "no such bench: nope"}))
+    );
+    let r = get(cp.port, "/api/layout/runs/nope?x=1").await;
+    assert_eq!(
+        (r.status, r.json()),
+        (404, json!({"error": "no such run: nope"}))
+    );
+    let r = call(cp.port, "DELETE", "/api/profile-aliases/lily?x", &[], "").await;
+    assert_eq!(r.status, 204);
+    let left: i64 = cp
+        .app
+        .db()
+        .query_row("select count(*) from profile_aliases", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // Node ids before a query; the query goes on to the agent.
+    let r = get(cp.port, "/services/log/n1/svc-1?tail=5").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "line\n"));
+    let r = get(cp.port, "/api/nodes/n1/llama_cpp/installed?all=1").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let targets = agent.targets();
+    assert!(
+        targets.contains(&"GET /services/log/svc-1?tail=5".to_owned()),
+        "{targets:?}"
+    );
+    assert!(
+        targets.contains(&"GET /llama_cpp/installed?all=1".to_owned()),
+        "{targets:?}"
     );
 }

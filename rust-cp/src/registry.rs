@@ -660,7 +660,11 @@ pub fn list_nodes(app: &Arc<App>) -> HResult<Reply> {
 }
 
 pub fn patch_node(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let node_id = &req.path["/api/nodes/".len()..];
+    // The query is not part of the id (C79, #21).
+    let node_id = req
+        .route_path()
+        .get("/api/nodes/".len()..)
+        .unwrap_or_default();
     if node_id.is_empty() {
         return Ok(Reply::json(400, r#"{"error":"node_id required"}"#));
     }

@@ -1795,8 +1795,15 @@ pub async fn apply(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     }
 }
 
+/// `GET /api/layout/runs/{id}`: the id is the rest of the path, without the
+/// query (C79, #21; v0.9.7 looks up `id?x=1`).
 pub fn get_run(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let id = req.path.get(RUNS_PREFIX.len()..).unwrap_or("");
+    get_run_by_id(app, req.route_path().get(RUNS_PREFIX.len()..).unwrap_or(""))
+}
+
+/// One layout run by id (all recent runs for `""`). MCP `get_layout_run`
+/// passes its `run_id` argument as is: it is not a URL.
+pub fn get_run_by_id(app: &Arc<App>, id: &str) -> HResult<Reply> {
     let db = app.db();
     if id.is_empty() {
         let runs = rows(
