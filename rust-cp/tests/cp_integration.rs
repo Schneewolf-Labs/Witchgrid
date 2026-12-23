@@ -168,6 +168,8 @@ struct FakeState {
     seen: Vec<(String, String, Option<String>, String)>,
     /// "METHOD /path" → a route (as in `routes`) set when it is first hit.
     on_hit: HashMap<String, (String, u16, String)>,
+    /// Route → the Content-Type it answers with (default application/json).
+    content_types: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -216,9 +218,13 @@ impl Fake {
                     .or_else(|| state.routes.get(&path))
                     .cloned()
                     .unwrap_or((404, "{\"error\":\"not found\"}".into()));
+                let content_type = state
+                    .content_types
+                    .get(&path)
+                    .map_or("application/json", String::as_str);
                 Response::builder()
                     .status(status)
-                    .header("content-type", "application/json")
+                    .header("content-type", content_type)
                     .body(Body::from(body))
                     .unwrap()
             }
@@ -235,6 +241,16 @@ impl Fake {
             .unwrap()
             .routes
             .insert(path.into(), (status, body.into()));
+    }
+
+    /// `set`, answering with `content_type`.
+    fn set_typed(&self, path: &str, status: u16, content_type: &str, body: impl Into<String>) {
+        self.set(path, status, body);
+        self.state
+            .lock()
+            .unwrap()
+            .content_types
+            .insert(path.into(), content_type.into());
     }
 
     /// Once `trigger` ("METHOD /path") is requested, answer `route` with
@@ -3220,6 +3236,263 @@ async fn catalog_capabilities_and_transfers_fan_out() {
 }
 
 #[tokio::test]
+async fn fan_outs_name_failed_nodes_and_keep_valid_transfers_c75() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let good = agent_with_models(&cp, "good", json!([])).await;
+    let text = agent_with_models(&cp, "text", json!([])).await;
+    let mixed = agent_with_models(&cp, "mixed", json!([])).await;
+    let down = agent_with_models(&cp, "down", json!([])).await;
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    assert_eq!(register(&cp, "dead", &dead_url).await.status, 200);
+    good.set("/models/transfers", 200, r#"[{"id":"g1"}]"#);
+    // v0.9.7: a JSON string is merged character by character and the
+    // request is a 500; Rust drops the node and names it.
+    text.set("/models/transfers", 200, r#""running""#);
+    // v0.9.7: everything after the string element is lost.
+    mixed.set(
+        "/models/transfers",
+        200,
+        r#"[{"id":"m1"},"s",null,7,{"id":"m2"}]"#,
+    );
+    down.set("/models/transfers", 500, r#"{"error":"x"}"#);
+    let r = get(cp.port, "/api/transfers").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        json!([{"id": "g1", "node_id": "good"}, {"id": "m1", "node_id": "mixed"},
+               {"id": "m2", "node_id": "mixed"}])
+    );
+    let mut failed: Vec<&str> = r.headers["x-witchgrid-unreachable"].split(',').collect();
+    failed.sort_unstable();
+    assert_eq!(failed, ["dead", "down", "text"]);
+    // An object answer is not a list either.
+    text.set("/models/transfers", 200, r#"{"k":{"id":"t5"}}"#);
+    let r = get(cp.port, "/api/transfers").await;
+    assert!(!r.body.contains("t5"), "{}", r.body);
+    assert!(r.headers["x-witchgrid-unreachable"].contains("text"));
+    // The fragment reads the same merge: no 500, the valid rows rendered.
+    text.set("/models/transfers", 200, r#""running""#);
+    let r = get(cp.port, "/ui/transfers").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(!r.headers.contains_key("x-witchgrid-unreachable"));
+
+    good.set("/capabilities", 200, r#"{"llama-server":{}}"#);
+    text.set("/capabilities", 200, "not json");
+    mixed.set("/capabilities", 200, "[1]");
+    down.set("/capabilities", 503, "{}");
+    let r = get(cp.port, "/api/capabilities").await;
+    assert_eq!(r.status, 200);
+    // The body is v0.9.7's: parsable 2xx answers keyed by node id.
+    assert_eq!(
+        r.json(),
+        json!({"good": {"llama-server": {}}, "mixed": [1]})
+    );
+    let mut failed: Vec<&str> = r.headers["x-witchgrid-unreachable"].split(',').collect();
+    failed.sort_unstable();
+    assert_eq!(failed, ["dead", "down", "text"]);
+
+    // Every node answering: no header, bodies as before.
+    exec(
+        &cp,
+        "delete from nodes where node_id in ('text', 'down', 'dead')",
+    );
+    mixed.set("/models/transfers", 200, "[]");
+    let r = get(cp.port, "/api/transfers").await;
+    assert_eq!(r.body, r#"[{"id":"g1","node_id":"good"}]"#);
+    assert!(!r.headers.contains_key("x-witchgrid-unreachable"));
+    let r = get(cp.port, "/api/capabilities").await;
+    assert!(!r.headers.contains_key("x-witchgrid-unreachable"));
+}
+
+#[tokio::test]
+async fn distribute_and_pull_hf_refuse_unusable_targets_c75() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let peer = agent_with_models(
+        &cp,
+        "peer",
+        json!([{"alias": "m", "path": "/m/m.gguf", "size_mb": 1}]),
+    )
+    .await;
+    let mut targets = Vec::new();
+    for node in ["off", "old", "drain"] {
+        let fake = agent_with_models(&cp, node, json!([])).await;
+        fake.set("/models/pull", 202, r#"{"transfer_id":"t1"}"#);
+        targets.push(fake);
+    }
+    let body = json!({"node_id": "nourl", "hostname": "nourl", "agent_url": null});
+    assert_eq!(post(cp.port, "/register", &body).await.status, 200);
+    exec(
+        &cp,
+        "update nodes set state = 'disabled' where node_id = 'off'; \
+         update nodes set state = 'draining' where node_id = 'drain'; \
+         update nodes set last_seen_at = datetime('now', '-91 seconds') where node_id = 'old'",
+    );
+    for (path, base) in [
+        ("/models/distribute", json!({"alias": "m"})),
+        (
+            "/models/pull_hf",
+            json!({"repo": "o/n", "file": "f.gguf", "alias": "m"}),
+        ),
+    ] {
+        let send = |target: Value| {
+            let mut body = base.clone();
+            body["target_node"] = target;
+            let port = cp.port;
+            async move { post(port, path, &body).await }
+        };
+        for target in [json!(5), json!(true), json!([]), json!({}), json!(1.5)] {
+            let r = send(target.clone()).await;
+            assert_eq!(
+                (r.status, r.json()),
+                (400, json!({"error": "target_node must be a string"})),
+                "{path} {target}"
+            );
+        }
+        for (target, error) in [
+            ("ghost", "no agent for target_node: ghost"),
+            ("nourl", "no agent for target_node: nourl"),
+            (
+                "off",
+                "target_node off is disabled (set it active to pull models to it)",
+            ),
+            (
+                "old",
+                "target_node old is stale (no heartbeat in the last 90 s)",
+            ),
+        ] {
+            let r = send(json!(target)).await;
+            assert_eq!(
+                (r.status, r.json()),
+                (404, json!({"error": error})),
+                "{path} {target}"
+            );
+        }
+        let r = send(json!("drain")).await;
+        assert_eq!(r.status, 202, "{path}: draining only stops new spawns");
+        assert_eq!(r.json()["target_node"], "drain");
+    }
+    // Only the draining node was asked to pull, once per route.
+    for (fake, pulls) in targets.iter().zip([0, 0, 2]) {
+        assert_eq!(fake.count("POST", "/models/pull"), pulls);
+    }
+    assert_eq!(peer.count("POST", "/models/pull"), 0);
+}
+
+#[tokio::test]
+async fn pull_replies_report_acceptance_and_keep_agent_errors_c75() {
+    let cp = start_cp(AuthConfig::default()).await;
+    agent_with_models(
+        &cp,
+        "peer",
+        json!([{"alias": "m", "path": "/m/m.gguf", "size_mb": 1}]),
+    )
+    .await;
+    let target = agent_with_models(&cp, "target", json!([])).await;
+    let routes = [
+        (
+            "/models/distribute",
+            json!({"alias": "m", "target_node": "target"}),
+        ),
+        (
+            "/models/pull_hf",
+            json!({"repo": "o/n", "file": "f.gguf", "target_node": "target"}),
+        ),
+    ];
+    for (path, body) in &routes {
+        for (status, reply, want_status) in [
+            (200, r#""queued""#, 200),
+            (200, "[1,2]", 200),
+            (202, "not json", 202),
+            (204, "", 200),
+        ] {
+            target.set("/models/pull", status, reply);
+            let r = post(cp.port, path, body).await;
+            assert_eq!(r.status, want_status, "{path} {reply}: {}", r.body);
+            let got = r.json();
+            assert_eq!(got["target_node"], "target", "{path} {reply}");
+            let agent_reply =
+                serde_json::from_str(reply).unwrap_or_else(|_| Value::String(reply.into()));
+            assert_eq!(got["agent_reply"], agent_reply, "{path} {reply}");
+            assert!(got.get("error").is_none());
+        }
+        target.set("/models/pull", 202, r#"{"transfer_id":"t9"}"#);
+        let got = post(cp.port, path, body).await.json();
+        assert_eq!(
+            (&got["transfer_id"], &got["target_node"]),
+            (&json!("t9"), &json!("target"))
+        );
+        assert!(got.get("agent_reply").is_none());
+        target.set_typed("/models/pull", 409, "text/plain; charset=utf-8", "busy");
+        let r = post(cp.port, path, body).await;
+        assert_eq!(
+            (
+                r.status,
+                r.body.as_str(),
+                r.headers["content-type"].as_str()
+            ),
+            (409, "busy", "text/plain; charset=utf-8")
+        );
+        target.set_typed(
+            "/models/pull",
+            500,
+            "application/json",
+            r#"{"error":"disk full"}"#,
+        );
+        let r = post(cp.port, path, body).await;
+        assert_eq!(
+            (r.status, r.json(), r.headers["content-type"].as_str()),
+            (500, json!({"error": "disk full"}), "application/json")
+        );
+    }
+}
+
+#[tokio::test]
+async fn catalog_lists_only_reachable_nodes_c75() {
+    let cp = start_cp(AuthConfig::default()).await;
+    for node in ["live", "off", "old"] {
+        agent_with_models(
+            &cp,
+            node,
+            json!([{"alias": "m", "path": format!("/{node}/m.gguf"), "size_mb": 1}]),
+        )
+        .await;
+    }
+    let body = json!({"node_id": "nourl", "hostname": "nourl", "agent_url": null,
+                      "models": [{"alias": "y", "path": "/y", "size_mb": 2}]});
+    assert_eq!(post(cp.port, "/register", &body).await.status, 200);
+    exec(
+        &cp,
+        "update nodes set state = 'disabled' where node_id = 'off'; \
+         update nodes set last_seen_at = datetime('now', '-1 hour') where node_id = 'old'",
+    );
+    let r = get(cp.port, "/api/catalog").await;
+    assert_eq!(r.status, 200);
+    let catalog = r.json();
+    let entries = catalog.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{catalog}");
+    assert_eq!(entries[0]["alias"], "m");
+    // The disabled node is still listed: it still serves its blobs, and the
+    // dashboard's per-node delete is offered from on_nodes.
+    assert_eq!(
+        entries[0]["on_nodes"],
+        json!([{"node_id": "live", "path": "/live/m.gguf"}, {"node_id": "off", "path": "/off/m.gguf"}])
+    );
+    // MCP list_catalog answers the same document.
+    let (_, text) = tool(cp.port, &[], "list_catalog", json!({})).await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), catalog);
+    // The rows themselves are kept (no DB write), so the node reappears
+    // with its next heartbeat.
+    let rows: i64 = cp
+        .app
+        .db()
+        .query_row("select count(*) from node_models", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 4);
+}
+
+#[tokio::test]
 async fn distribute_and_pull_hf_forward_to_the_target_agent() {
     let cp = start_cp(AuthConfig {
         shared_secret: "s".into(),
@@ -3359,15 +3632,12 @@ async fn distribute_and_pull_hf_forward_to_the_target_agent() {
     target.set("/models/pull", 409, "busy");
     let r = pull(json!({"repo": "o/n", "file": "f.gguf", "target_node": "target"})).await;
     assert_eq!((r.status, r.body.as_str()), (409, "busy"));
+    // A 2xx answer that is not JSON is the agent accepting the pull (C75,
+    // #55; v0.9.7 answers 502 target agent unreachable).
     target.set("/models/pull", 200, "not json");
     let r = pull(json!({"repo": "o/n", "file": "f.gguf", "target_node": "target"})).await;
-    assert_eq!(r.status, 502);
-    assert!(
-        r.json()["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("target agent unreachable: ")
-    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["agent_reply"], "not json");
 }
 
 async fn create_profile_with(cp: &Cp, headers: &[(&str, &str)], name: &str, profile: Value) {

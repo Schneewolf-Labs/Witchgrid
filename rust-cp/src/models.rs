@@ -6,16 +6,16 @@
 //! The two fan-outs ask every agent in `list_all_agents` order with
 //! `cp_get` (60 s). The release asks one agent at a time; Rust asks them
 //! concurrently and merges in the same order (observed difference 5).
-//! A failed, non-2xx or unparsable answer drops that node silently.
+//! A failed, non-2xx or unparsable answer drops that node from the body,
+//! as in the release; Rust also names it in an `x-witchgrid-unreachable`
+//! header (C75, #54), the marker v0.9.7's own `GET /services` uses.
 
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::App;
-use crate::hf::{
-    ALIAS_ERROR, agent_for, error, no_target_agent, tag_pull_reply, target_unreachable,
-};
+use crate::hf::{ALIAS_ERROR, error, pull_target, tag_pull_reply, target_unreachable};
 use crate::hjson::{self, HValue};
 use crate::hrt::{self, Item};
 use crate::http::{Reply, Req};
@@ -25,7 +25,8 @@ use crate::rpc;
 use crate::settings::sql_value;
 
 /// `cp_get(<agent><suffix>)` on every fresh agent, concurrently; the
-/// results come back in `list_all_agents` order.
+/// results come back in `list_all_agents` order. `None`: the agent could
+/// not be asked or answered non-2xx.
 async fn fan_out(app: &Arc<App>, suffix: &str) -> HResult<Vec<(Value, Option<String>)>> {
     let agents = list_all_agents(&app.db(), app.config.stale_node_seconds)?;
     let mut tasks = tokio::task::JoinSet::new();
@@ -50,63 +51,96 @@ async fn fan_out(app: &Arc<App>, suffix: &str) -> HResult<Vec<(Value, Option<Str
         .collect())
 }
 
-/// `aggregated_capabilities`: `{node_id: <agent /capabilities>}`.
-pub async fn aggregated_capabilities(app: &Arc<App>) -> HResult<HValue> {
-    let mut out = HValue::Obj(Vec::new());
-    for (node, body) in fan_out(app, "/capabilities").await? {
-        if let Some(parsed) = body.and_then(|b| hjson::parse_str(&b).ok()) {
-            out.set(&crate::hval::concat(&node), parsed)
-                .map_err(Internal)?;
-        }
+/// The `x-witchgrid-unreachable` value naming the nodes whose answer was
+/// not used (C75, #54): node ids joined with `,` as on `GET /services`,
+/// each with `%`, `,` and any byte outside visible ASCII percent-encoded so
+/// the list stays one valid header value. `None` when every node answered.
+pub fn unreachable_header(nodes: &[Value]) -> Option<String> {
+    if nodes.is_empty() {
+        return None;
     }
-    Ok(out)
+    let encoded: Vec<String> = nodes
+        .iter()
+        .map(|node| {
+            let mut out = String::new();
+            for byte in crate::hval::concat(node).bytes() {
+                if byte.is_ascii_graphic() && byte != b',' && byte != b'%' {
+                    out.push(char::from(byte));
+                } else {
+                    out.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            out
+        })
+        .collect();
+    Some(encoded.join(","))
 }
 
-/// `GET /api/capabilities`.
+fn with_unreachable(reply: Reply, failed: &[Value]) -> Reply {
+    match unreachable_header(failed) {
+        Some(value) => reply.header("x-witchgrid-unreachable", value),
+        None => reply,
+    }
+}
+
+/// `aggregated_capabilities`: `{node_id: <agent /capabilities>}`, and the
+/// nodes left out (no answer, non-2xx or not JSON).
+pub async fn aggregated_capabilities(app: &Arc<App>) -> HResult<(HValue, Vec<Value>)> {
+    let mut out = HValue::Obj(Vec::new());
+    let mut failed = Vec::new();
+    for (node, body) in fan_out(app, "/capabilities").await? {
+        match body.and_then(|b| hjson::parse_str(&b).ok()) {
+            Some(parsed) => out
+                .set(&crate::hval::concat(&node), parsed)
+                .map_err(Internal)?,
+            None => failed.push(node),
+        }
+    }
+    Ok((out, failed))
+}
+
+/// `GET /api/capabilities`. The body is v0.9.7's object keyed by node id
+/// (the dashboard iterates its keys as nodes, so the failed nodes go in the
+/// header, not in a sibling key).
 pub async fn list_capabilities(app: &Arc<App>) -> HResult<Reply> {
-    let out = aggregated_capabilities(app).await?;
-    Ok(Reply::json(200, out.stringify()).header("content-type", "application/json"))
+    let (out, failed) = aggregated_capabilities(app).await?;
+    let reply = Reply::json(200, out.stringify()).header("content-type", "application/json");
+    Ok(with_unreachable(reply, &failed))
 }
 
 /// Merge one agent's `/models/transfers` answer, tagging each entry with
-/// `node_id`. Like the release's per-node `try`, a failure part way keeps
-/// the entries already merged and drops the rest of that node. A JSON
-/// string answer iterates as characters: the assignment into each is
-/// ignored and they are merged as they are (see [`list_transfers`]).
-pub fn merge_transfers(merged: &mut Vec<Item>, node_id: &HValue, body: &str) {
-    let Ok(entries) = hjson::parse_str(body) else {
-        return;
+/// `node_id` (C75, #54). An answer that is not a JSON array is that node
+/// failing (`false`, nothing merged): v0.9.7 iterates an object's values
+/// and a string's characters, which it then cannot serialize (500).
+/// Elements that are not objects are skipped and the rest kept: v0.9.7
+/// drops everything after the first string or `null` element.
+pub fn merge_transfers(merged: &mut Vec<Item>, node_id: &HValue, body: &str) -> bool {
+    let Ok(HValue::Arr(entries)) = hjson::parse_str(body) else {
+        return false;
     };
-    let Ok(items) = hrt::for_in(&entries) else {
-        return;
-    };
-    for item in items {
-        let item = match item {
-            Item::Value(mut entry) => {
-                if entry.set("node_id", node_id.clone()).is_err() {
-                    return;
-                }
-                Item::Value(entry)
-            }
-            rune @ Item::Rune(_) => rune,
-        };
-        merged.push(item);
-    }
-}
-
-/// `aggregated_transfers`.
-pub async fn aggregated_transfers(app: &Arc<App>) -> HResult<Vec<Item>> {
-    let mut merged = Vec::new();
-    for (node, body) in fan_out(app, "/models/transfers").await? {
-        if let Some(body) = body {
-            merge_transfers(&mut merged, &HValue::from_serde(&node), &body);
+    for mut entry in entries {
+        if matches!(entry, HValue::Obj(_)) && entry.set("node_id", node_id.clone()).is_ok() {
+            merged.push(Item::Value(entry));
         }
     }
-    Ok(merged)
+    true
 }
 
-/// Serialize merged transfers. A merged character cannot be serialized:
-/// the release's `stringify` throws and the request answers 500.
+/// `aggregated_transfers`, and the nodes whose answer was not used.
+pub async fn aggregated_transfers(app: &Arc<App>) -> HResult<(Vec<Item>, Vec<Value>)> {
+    let mut merged = Vec::new();
+    let mut failed = Vec::new();
+    for (node, body) in fan_out(app, "/models/transfers").await? {
+        let merged_ok = body
+            .is_some_and(|body| merge_transfers(&mut merged, &HValue::from_serde(&node), &body));
+        if !merged_ok {
+            failed.push(node);
+        }
+    }
+    Ok((merged, failed))
+}
+
+/// Serialize merged transfers (every entry is an object since C75).
 pub fn stringify_transfers(merged: Vec<Item>) -> HResult<String> {
     let mut values = Vec::with_capacity(merged.len());
     for item in merged {
@@ -122,22 +156,52 @@ pub fn stringify_transfers(merged: Vec<Item>) -> HResult<String> {
     Ok(HValue::Arr(values).stringify())
 }
 
-/// `GET /api/transfers`.
+/// `GET /api/transfers`: v0.9.7's bare array (clients iterate it), failed
+/// nodes in the header.
 pub async fn list_transfers(app: &Arc<App>) -> HResult<Reply> {
-    let merged = aggregated_transfers(app).await?;
-    Ok(Reply::json(200, stringify_transfers(merged)?))
+    let (merged, failed) = aggregated_transfers(app).await?;
+    Ok(with_unreachable(
+        Reply::json(200, stringify_transfers(merged)?),
+        &failed,
+    ))
 }
 
 /// `catalog_grouped`: one entry per alias (first node's metadata), each
-/// listing every node that has it, ordered by alias then node.
+/// listing every node that has it, ordered by alias then node. Every
+/// `node_models` row (the `/ui/catalog` and `/ui/stats` fragments).
 pub fn catalog_grouped(db: &rusqlite::Connection) -> HResult<HValue> {
-    let mut statement = db.prepare(
+    catalog_rows(db, None)
+}
+
+/// [`catalog_grouped`] over the nodes that can serve their models now
+/// (C75, #56): an agent URL and a heartbeat within `stale_seconds`, the
+/// window placement uses. Disabled and draining nodes stay listed: v0.9.7
+/// documents that they still serve catalog blobs (they are peer sources
+/// for `/models/distribute`), and the dashboard's catalog page offers its
+/// per-node delete from `on_nodes` and leaves the nodes in it out of the
+/// copy-to targets.
+pub fn catalog_reachable(db: &rusqlite::Connection, stale_seconds: i64) -> HResult<HValue> {
+    catalog_rows(db, Some(stale_seconds))
+}
+
+fn catalog_rows(db: &rusqlite::Connection, stale_seconds: Option<i64>) -> HResult<HValue> {
+    let filter = if stale_seconds.is_some() {
+        "where node_id in (select node_id from nodes where agent_url is not null \
+         and last_seen_at > datetime('now', ?1)) "
+    } else {
+        ""
+    };
+    let mut statement = db.prepare(&format!(
         "select alias, node_id, path, size_mb, architecture, \
          claimed_context, general_name, source_url \
-         from node_models order by alias asc, node_id asc",
-    )?;
+         from node_models {filter}order by alias asc, node_id asc"
+    ))?;
+    let params: Vec<String> = stale_seconds
+        .map(|s| format!("-{s} seconds"))
+        .into_iter()
+        .collect();
     let rows = statement
-        .query_map([], |row| {
+        .query_map(rusqlite::params_from_iter(params), |row| {
             (0..8)
                 .map(|i| row.get::<_, rusqlite::types::Value>(i).map(sql_value))
                 .collect::<Result<Vec<_>, _>>()
@@ -188,9 +252,9 @@ pub fn catalog_grouped(db: &rusqlite::Connection) -> HResult<HValue> {
     Ok(HValue::Arr(out))
 }
 
-/// `GET /api/catalog`.
+/// `GET /api/catalog` (and MCP `list_catalog`): models on reachable nodes.
 pub fn list_catalog(app: &Arc<App>) -> HResult<Reply> {
-    let out = catalog_grouped(&app.db())?;
+    let out = catalog_reachable(&app.db(), app.config.stale_node_seconds)?;
     Ok(Reply::json(200, out.stringify()))
 }
 
@@ -269,8 +333,9 @@ pub async fn distribute(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     if !crate::hf::valid_pull_alias(Some(alias))? {
         return Ok(error(400, ALIAS_ERROR));
     }
-    let Some(target_url) = agent_for(app, target_node)? else {
-        return Ok(no_target_agent(target_node));
+    let target_url = match pull_target(app, target_node)? {
+        Ok(url) => url,
+        Err(reply) => return Ok(reply),
     };
     let alias_text = alias.as_str().unwrap_or_default().to_owned();
     let sources = crate::llama::known_sources_for(
@@ -323,31 +388,115 @@ mod tests {
     }
 
     #[test]
-    fn transfers_merge_tags_and_partial_failures() {
+    fn transfers_merge_keeps_objects_and_fails_non_arrays_c75() {
         let mut merged = Vec::new();
         let node = HValue::Str("n1".into());
-        merge_transfers(
+        assert!(merge_transfers(
             &mut merged,
             &node,
             r#"[{"id":"t1"},{"id":"t2","node_id":"x"}]"#,
-        );
-        merge_transfers(&mut merged, &node, "not json");
-        merge_transfers(&mut merged, &node, r#"[{"id":"t3"},"s",{"id":"t4"}]"#);
-        merge_transfers(&mut merged, &node, "5");
-        merge_transfers(&mut merged, &node, r#"[7]"#);
-        merge_transfers(
+        ));
+        // Not JSON, and JSON that is not an array: the node failed.
+        for body in [
+            "not json",
+            "5",
+            "null",
+            r#""ab""#,
+            r#"{"k":{"id":"t5"},"s":"x"}"#,
+        ] {
+            assert!(!merge_transfers(&mut merged, &node, body), "{body}");
+        }
+        // Non-object elements are skipped; the objects after them are kept.
+        assert!(merge_transfers(
             &mut merged,
             &node,
-            r#"{"k":{"id":"t5"},"s":"x","z":{"id":"t6"}}"#,
-        );
+            r#"[{"id":"t3"},"s",null,7,[1],{"id":"t4"}]"#,
+        ));
+        assert!(merge_transfers(&mut merged, &node, "[]"));
         assert_eq!(
             stringify_transfers(merged).unwrap(),
-            r#"[{"id":"t1","node_id":"n1"},{"id":"t2","node_id":"n1"},{"id":"t3","node_id":"n1"},7,{"id":"t5","node_id":"n1"}]"#
+            r#"[{"id":"t1","node_id":"n1"},{"id":"t2","node_id":"n1"},{"id":"t3","node_id":"n1"},{"id":"t4","node_id":"n1"}]"#
         );
-        let mut runes = Vec::new();
-        merge_transfers(&mut runes, &node, r#""ab""#);
-        assert_eq!(runes.len(), 2);
-        assert!(stringify_transfers(runes).is_err());
+    }
+
+    #[test]
+    fn unreachable_header_names_nodes_as_one_valid_value_c75() {
+        assert_eq!(unreachable_header(&[]), None);
+        assert_eq!(
+            unreachable_header(&[json!("n1"), json!("gpu-box.lan")]).as_deref(),
+            Some("n1,gpu-box.lan")
+        );
+        assert_eq!(
+            unreachable_header(&[
+                json!("a,b"),
+                json!("50%"),
+                json!("x y\r\n"),
+                json!("é"),
+                json!(5)
+            ])
+            .as_deref(),
+            Some("a%2Cb,50%25,x%20y%0D%0A,%C3%A9,5")
+        );
+    }
+
+    #[test]
+    fn catalog_reachable_skips_stale_and_urlless_nodes_c75() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        for (node, url, seen, state) in [
+            ("live", Some("http://l"), "-1 seconds", "active"),
+            ("off", Some("http://d"), "-1 seconds", "disabled"),
+            ("drain", Some("http://r"), "-1 seconds", "draining"),
+            ("old", Some("http://o"), "-1 hours", "active"),
+            ("nourl", None, "-1 seconds", "active"),
+        ] {
+            db.execute(
+                "insert into nodes (node_id, hostname, role, hardware_json, agent_url, registered_at, \
+                 last_seen_at, state) values (?1, ?1, 'gpu', '{}', ?2, datetime('now'), \
+                 datetime('now', ?3), ?4)",
+                (node, url, seen, state),
+            )
+            .unwrap();
+        }
+        for node in ["live", "off", "drain", "old", "nourl", "unregistered"] {
+            db.execute(
+                "insert into node_models (node_id, alias, path, size_mb) values (?1, 'm', ?1, 1)",
+                [node],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "insert into node_models (node_id, alias, path, size_mb) values ('old', 'gone', 'g', 1)",
+            [],
+        )
+        .unwrap();
+        let on_nodes = |catalog: HValue| -> Vec<(String, Vec<String>)> {
+            let Value::Array(entries) = catalog.to_serde() else {
+                panic!()
+            };
+            entries
+                .iter()
+                .map(|e| {
+                    let nodes = e["on_nodes"].as_array().unwrap();
+                    (
+                        e["alias"].as_str().unwrap().to_owned(),
+                        nodes
+                            .iter()
+                            .map(|n| n["node_id"].as_str().unwrap().to_owned())
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            on_nodes(catalog_reachable(&db, 90).unwrap()),
+            [(
+                "m".to_owned(),
+                vec!["drain".to_owned(), "live".into(), "off".into()]
+            )]
+        );
+        // The fragments keep every row, as in v0.9.7.
+        assert_eq!(on_nodes(catalog_grouped(&db).unwrap()).len(), 2);
     }
 
     #[test]

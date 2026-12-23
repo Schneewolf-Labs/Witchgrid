@@ -102,6 +102,8 @@ sem = _load_semantic_http()
 # ports in fake listings, PIDs the fakes report, ...) is deterministic and
 # compared exactly: nothing is volatile.
 SEMANTIC = {"volatile": {}}
+# The fan-out reads whose failed nodes Rust names in a header (C75, #54).
+C75_MARKED = ("/api/capabilities", "/api/transfers")
 
 
 class Step(dict):
@@ -295,6 +297,7 @@ class FakeHandler(BaseHTTPRequestHandler):
                 "body": text,
             })
             route = server.routes.get((self.command, path), server.routes.get(path))
+        content_type = "application/json"
         if route is None:
             status, payload = 404, b'{"error":"not found"}'
         elif callable(route):
@@ -302,12 +305,12 @@ class FakeHandler(BaseHTTPRequestHandler):
             if not isinstance(payload, (bytes, str)):
                 payload = json.dumps(payload)
         else:
-            status, payload = route
+            status, payload, content_type = route
         if isinstance(payload, str):
             payload = payload.encode()
         self.send_response(status)
         if status not in (204, 304):
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -338,11 +341,11 @@ class Fake:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
-    def set(self, path, status, body, method=None):
+    def set(self, path, status, body, method=None, content_type="application/json"):
         if not isinstance(body, (bytes, str)):
             body = json.dumps(body)
         with self.server.lock:
-            self.server.routes[(method, path) if method else path] = (status, body)
+            self.server.routes[(method, path) if method else path] = (status, body, content_type)
 
     def answer(self, path, handler, method=None):
         """Route to a callable taking the request body text and returning
@@ -384,6 +387,8 @@ class Lab:
         self.log = None
         self.names = {}
         self.version = RELEASE_VERSION if engine == "hemlock" else RUST_CP_VERSION
+        # The x-witchgrid-unreachable header of the last C75_MARKED read.
+        self.last_unreachable = None
         for name in ("home", "data", "cwd"):
             (root / name).mkdir(mode=0o700, exist_ok=True)
         if engine == "hemlock":
@@ -505,9 +510,33 @@ class Lab:
                               f'{self.own_version(m.group(1), "witchgrid_build_info")}"}}', text)
 
     def call(self, method, path, body=None, headers=None, *, timeout=20):
-        """A Step, normalized by `normalize` at receipt."""
+        """A Step, normalized by `normalize` at receipt (and, for the fan-out
+        reads C75 marks, without the marker: see take_unreachable)."""
         status, reason, response_headers, data = exchange(self.port, method, path, body, headers, timeout=timeout)
-        return make_step(f"{method} {path}", status, response_headers, data, norm=self.normalize, reason=reason)
+        step = make_step(f"{method} {path}", status, response_headers, data, norm=self.normalize, reason=reason)
+        if method == "GET" and path.split("?", 1)[0] in C75_MARKED:
+            self.take_unreachable(step)
+        return step
+
+    def take_unreachable(self, step):
+        """Fixed release defect C75 (#54; rust-agent/DEVIATIONS.md): Rust
+        names the nodes GET /api/capabilities and /api/transfers left out in
+        an x-witchgrid-unreachable header (v0.9.7's own marker on GET
+        /services); the release answers the same body without it. The
+        release must never send it here. Rust's value (None when absent) is
+        kept in `last_unreachable` for the tests that assert it (Catalog)
+        and taken off the step, so every other read of these routes still
+        compares status, the other headers and the body."""
+        values = [v for k, v in step.wire.headers if k.lower() == "x-witchgrid-unreachable"]
+        if self.engine == "hemlock":
+            assert not values, f"the release marked failed nodes on {step['request']}: {values}"
+            return
+        assert len(values) <= 1, values
+        self.last_unreachable = values[0] if values else None
+        if values:
+            assert all(values[0].split(",")), f"empty node id in {values[0]!r}"
+        step.wire.headers = [(k, v) for k, v in step.wire.headers if k.lower() != "x-witchgrid-unreachable"]
+        step["headers"].pop("x-witchgrid-unreachable", None)
 
 
 @contextlib.contextmanager
@@ -3512,14 +3541,38 @@ class Settings(Differential):
 
 class Catalog(Differential):
     def test_catalog_capabilities_and_transfers(self):
-        def scenario(l, _):
+        """Fixed release defects C75 #54 and #56 (rust-cp/PARITY.md "Fixed
+        release defects"). The steps they touch are kept out of the compared
+        transcript (in `extra["c75"]`) and asserted per engine below; every
+        other step is compared as before.
+        #56: v0.9.7 lists the models of the stale node `old` and the
+        URL-less `nourl` in /api/catalog; Rust lists the same document
+        without them (the fresh `dead` node, whose agent is down but whose
+        heartbeat is current, stays: the placement window decides).
+        #54: v0.9.7 merges an /models/transfers answer that is not an array
+        (an object's values, a string's characters: a 500) and drops a
+        node's entries after its first string or null element; Rust treats
+        a non-array answer as that node failing and skips non-object
+        elements. Both routes keep v0.9.7's body shape; Rust names the nodes
+        left out in x-witchgrid-unreachable (Lab.take_unreachable), the
+        release never does. The capabilities bodies are compared."""
+        def scenario(l, extra):
             l.start(WITCHGRID_SHARED_SECRET=SECRET)
             bearer = {"Authorization": f"Bearer {SECRET}"}
             a, b, c, stale = l.fake("a"), l.fake("b"), l.fake("c"), l.fake("stale")
             dead = available_port()
             l.names[dead] = "dead"
-            steps = [l.call("GET", "/api/catalog"), l.call("GET", "/api/capabilities"),
-                     l.call("GET", "/api/transfers")]
+            c75 = extra["c75"] = {}
+
+            def fixed(name, path):
+                c75[name] = (l.call("GET", path), l.last_unreachable)
+
+            def compared(name, path):
+                steps.append(l.call("GET", path))
+                c75[name] = l.last_unreachable
+            steps = [l.call("GET", "/api/catalog")]
+            compared("empty capabilities", "/api/capabilities")
+            compared("empty transfers", "/api/transfers")
             for node, url, models in (
                 ("n1", a.url, [catalog_entry("b", "/m/b1.gguf", 21, claimed_context=8192, general_name="B",
                                              source_url="https://hf.co/x"),
@@ -3543,29 +3596,181 @@ class Catalog(Differential):
             b.set("/models/transfers", 200, [{"id": "t3"}, "s", {"id": "t4"}])
             c.set("/models/transfers", 200, {"k": {"id": "t5"}})
             stale.set("/models/transfers", 200, [{"id": "t9"}])
-            steps += [l.call("GET", "/api/catalog"), l.call("GET", "/api/capabilities"),
-                      l.call("GET", "/api/transfers")]
-            for body in ([7, None, {"id": "t6"}], "not json", 5, [], {"id": "solo"}, "\"str\""):
+            fixed("catalog", "/api/catalog")
+            compared("capabilities", "/api/capabilities")
+            fixed("transfers object", "/api/transfers")
+            for name, body in (("mixed", [7, None, {"id": "t6"}]), ("not json", "not json"), ("number", 5),
+                               ("empty", []), ("solo", {"id": "solo"}), ("string", "\"str\"")):
                 c.set("/models/transfers", 200, body)
-                steps.append(l.call("GET", "/api/transfers"))
+                fixed(f"transfers {name}", "/api/transfers")
             c.set("/models/transfers", 404, [{"id": "x"}])
             c.set("/capabilities", 200, [1, 2])
-            steps += [l.call("GET", "/api/transfers"), l.call("GET", "/api/capabilities"),
-                      l.call("GET", "/api/catalog?x=1"), l.call("POST", "/api/catalog")]
+            fixed("transfers 404", "/api/transfers")
+            compared("capabilities list", "/api/capabilities")
+            steps += [l.call("GET", "/api/catalog?x=1"), l.call("POST", "/api/catalog")]
             steps.append(agent_logs(l, a, b, c, stale))
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_both(scenario)
+        release, rust = extras["hemlock"]["c75"], extras["rust"]["c75"]
+        self.assertEqual(sorted(release), sorted(rust))
+
+        # Capabilities: compared bodies; the marker on Rust only (n2: 500,
+        # n3: not JSON, dead: no answer; old and nourl are never asked).
+        for name, marked in (("empty capabilities", None), ("empty transfers", None),
+                             ("capabilities", "n2,n3,dead"), ("capabilities list", "n2,dead")):
+            self.assertEqual((release[name], rust[name]), (None, marked), name)
+
+        # #56: Rust's catalog is the release's without the unreachable nodes.
+        step, marked = release["catalog"]
+        self.assertEqual(marked, None)
+        held = {(e["alias"], n["node_id"]) for e in step["body"] for n in e["on_nodes"]}
+        self.assertTrue({("a", "old"), ("y", "nourl"), ("z", "dead")} <= held, held)
+        reachable = []
+        for e in step["body"]:
+            on = [n for n in e["on_nodes"] if n["node_id"] not in ("old", "nourl")]
+            if on:
+                reachable.append({**e, "on_nodes": on})
+        self.assertEqual([e["alias"] for e in reachable], ["a", "b", "z"])
+        assert_steps(self, [step.remap(lambda v: reachable if v is step["body"] else v)], [rust["catalog"][0]],
+                     "catalog without unreachable nodes")
+
+        # #54: transfers per engine.
+        t1, t2 = {"id": "t1", "state": "running", "bytes": 5, "node_id": "n1"}, {"id": "t2", "node_id": "n1"}
+        t3, t4 = {"id": "t3", "node_id": "n2"}, {"id": "t4", "node_id": "n2"}
+        common_release, common_rust = [t1, t2, t3], [t1, t2, t3, t4]
+        want = {  # name: (release body, Rust body, Rust marker)
+            "transfers object": (common_release + [{"id": "t5", "node_id": "n3"}], common_rust, "n3,dead"),
+            # (The release merges 7 and null as they are: only a string
+            # element stops its loop.)
+            "transfers mixed": (common_release + [7, None, {"id": "t6", "node_id": "n3"}],
+                                common_rust + [{"id": "t6", "node_id": "n3"}], "dead"),
+            "transfers not json": (common_release, common_rust, "n3,dead"),
+            "transfers number": (common_release, common_rust, "n3,dead"),
+            "transfers empty": (common_release, common_rust, "dead"),
+            "transfers solo": (common_release, common_rust, "n3,dead"),
+            "transfers 404": (common_release, common_rust, "n3,dead"),
+        }
+        for name, (release_body, rust_body, marked) in want.items():
+            (theirs, none), (ours, mark) = release[name], rust[name]
+            self.assertEqual((theirs["status"], theirs["body"], none), (200, release_body, None), name)
+            self.assertEqual((ours["status"], ours["body"], mark), (200, rust_body, marked), name)
+            assert_steps(self, [theirs.remap(lambda v: rust_body if v is theirs["body"] else v)], [ours], name)
+        # A string answer: the release 500s (its characters cannot be
+        # serialized); Rust answers the other nodes' transfers.
+        (theirs, _), (ours, mark) = release["transfers string"], rust["transfers string"]
+        self.assertEqual(theirs["status"], 500)
+        self.assertIn(theirs["body"], ({"error": "internal"}, '{"error":"internal"}'))
+        self.assertEqual((ours["status"], ours["body"], mark), (200, common_rust, "n3,dead"))
+        self.assertEqual(ours["headers"].get("content-type"), "application/json")
+
+
+# Agent /models/pull replies (status, body, Content-Type) both distribute
+# and pull_hf are driven through. The release answers the compared ones
+# like Rust; the rest are fixed release defect C75 (#55).
+C75_PULL_REPLIES = (
+    (409, "busy", "application/json"), (500, {"error": "disk full"}, "application/json"),
+    (409, "busy", "text/plain; charset=utf-8"), (503, "<h1>down</h1>", "text/html"),
+    (204, "", "application/json"), (200, "not json", "application/json"), (200, [1, 2], "application/json"),
+    (200, [], "application/json"), (201, {"a": 1, "target_node": "x", "alias": "y"}, "application/json"),
+    (200, "5", "application/json"), (200, "null", "application/json"), (200, '"s"', "application/json"),
+    (200, "", "application/json"),
+)
+C75_COMPARED_PULL_REPLIES = (
+    (409, "busy", "application/json"), (500, {"error": "disk full"}, "application/json"),
+    (201, {"a": 1, "target_node": "x", "alias": "y"}, "application/json"),
+)
+
+
+def assert_pull_targets_and_replies_c75(test, extras, tags, extra_pulls, disabled):
+    """The per-engine half of Distribute / PullHf (C75, #55). `tags`: the
+    request fields the CP adds to an accepted reply; `extra_pulls`: fake
+    name → the /models/pull requests the release sends to the stale (`old`)
+    and disabled (`disabled`) targets that Rust refuses."""
+    release, rust = extras["hemlock"]["c75"], extras["rust"]["c75"]
+    test.assertEqual(sorted(release), sorted(rust))
+    print(json.dumps({"c75": {k: [release[k], rust[k]] for k in sorted(release) if k != "agent logs"}},
+                     sort_keys=True, default=show), flush=True)
+    for target, release_status in (("5", 404), ("true", 404), ("[]", 500)):
+        name = f"target {target}"
+        # The release looks 5 and true up as text and throws on [].
+        test.assertEqual(release[name]["status"], release_status, name)
+        if release_status == 404:
+            test.assertEqual(release[name]["body"], {"error": f"no agent for target_node: {target}"}, name)
+        test.assertEqual((rust[name]["status"], rust[name]["body"]),
+                         (400, {"error": "target_node must be a string"}), name)
+    for name, node, reason in (("stale target", "old", "is stale (no heartbeat in the last 90 s)"),
+                               ("disabled target", disabled, "is disabled (set it active to pull models to it)")):
+        test.assertIn(release[name]["status"], (200, 201, 202), name)
+        test.assertEqual(release[name]["body"]["target_node"], node, name)
+        test.assertEqual((rust[name]["status"], rust[name]["body"]),
+                         (404, {"error": f"target_node {node} {reason}"}), name)
+    # Only the release asked the stale and disabled agents to pull.
+    theirs, ours = release["agent logs"]["agent_requests"], rust["agent logs"]["agent_requests"]
+    test.assertEqual(sorted(theirs), sorted(ours))
+    for fake in theirs:
+        pulls = extra_pulls.get(fake, 0)
+        extra = theirs[fake][len(theirs[fake]) - pulls:]
+        test.assertEqual([(e["method"], e["path"]) for e in extra], [("POST", "/models/pull")] * pulls, fake)
+        assert_steps(test, [theirs[fake][:len(theirs[fake]) - pulls]], [ours[fake]], f"{fake} requests")
+    for status, reply, content_type in C75_PULL_REPLIES:
+        if (status, reply, content_type) in C75_COMPARED_PULL_REPLIES:
+            continue
+        name = f"reply {status} {reply!r} {content_type}"
+        theirs, ours = release[name], rust[name]
+        if status >= 300:
+            # Same status and body; the release relabels it application/json.
+            test.assertEqual(theirs["headers"].get("content-type"), "application/json", name)
+            test.assertEqual(ours["headers"].get("content-type"), content_type, name)
+            test.assertEqual((theirs["status"], theirs["body"]), (ours["status"], ours["body"]), name)
+            test.assertEqual(ours["status"], status, name)
+            continue
+        # A 2xx is the agent accepting: wrapped on Rust, nothing overwritten.
+        text = reply if isinstance(reply, str) else json.dumps(reply)
+        try:
+            agent_reply = json.loads(text)
+        except ValueError:
+            agent_reply = text
+        test.assertEqual(ours["status"], 200 if status == 204 else status, name)
+        test.assertEqual(sorted(ours["body"]), sorted(tags + ("agent_reply",)), name)
+        test.assertEqual(ours["body"]["agent_reply"], agent_reply, name)
+        test.assertEqual(ours["body"]["target_node"], "target", name)
+        if isinstance(agent_reply, list):
+            # The release sets each tag on index 0: the last one (source)
+            # overwrites the first element (or becomes it).
+            test.assertEqual((theirs["status"], theirs["body"]),
+                             (status, [ours["body"]["source"]] + agent_reply[1:]), name)
+        elif isinstance(agent_reply, int) or agent_reply is None:
+            # Passed through without any tag: target_node and source lost.
+            test.assertEqual((theirs["status"], theirs["body"]), (status, agent_reply), name)
+        else:
+            # Not JSON, empty (also the 204) or a string: the release's
+            # caught throw, although the agent accepted the pull.
+            test.assertEqual(theirs["status"], 502, name)
+            test.assertTrue(theirs["body"]["error"].startswith("target agent unreachable: "), name)
 
 
 class Distribute(Differential):
     def test_sources_validation_and_agent_replies(self):
-        def scenario(l, _):
+        """Fixed release defect C75 #55 (rust-cp/PARITY.md "Fixed release
+        defects"): the steps it touches are kept out of the compared
+        transcript (`extra["c75"]`) and asserted per engine by
+        assert_pull_targets_and_replies_c75; every other step is compared.
+        v0.9.7 looks a non-string target_node up as text (5, true, [] are
+        404 `no agent for target_node`), forwards to a stale or disabled
+        target, answers 502 `target agent unreachable` to a 2xx reply that
+        is not a JSON object (or overwrites an array's first element), and
+        relabels a non-2xx reply application/json. Rust: 400, 404 with the
+        reason (a draining target is still accepted, on both), the 2xx
+        reply wrapped as {target_node, source, agent_reply}, the agent's
+        own Content-Type."""
+        def scenario(l, extra):
             l.start(WITCHGRID_SHARED_SECRET=SECRET)
             bearer = {"Authorization": f"Bearer {SECRET}"}
             peer, target, old = l.fake("peer"), l.fake("target"), l.fake("old")
             dead = available_port()
             l.names[dead] = "dead"
             steps = []
+            c75 = extra["c75"] = {}
             for node, url, models in (
                 ("peer", peer.url, [{"alias": "m", "path": "/m/m.gguf", "size_mb": 1},
                                     {"alias": "both", "path": "/m/both.gguf", "size_mb": 1}]),
@@ -3607,25 +3812,40 @@ class Distribute(Differential):
                 {"alias": "-a", "target_node": "target"}, {"alias": "", "target_node": "target"},
                 {"alias": "a" * 129, "target_node": "target"}, {"alias": [], "target_node": "target"},
                 {"alias": {}, "target_node": "target"}, {"alias": 5, "target_node": "target"},
-                {"alias": "m", "target_node": "ghost"}, {"alias": "m", "target_node": 5},
-                {"alias": "m", "target_node": True}, {"alias": "m", "target_node": []},
-                {"alias": "m", "target_node": "nourl"},
+                {"alias": "m", "target_node": "ghost"}, {"alias": "m", "target_node": "nourl"},
                 "", "nope", "[1]", "null",
             ):
                 steps.append(l.call("POST", "/models/distribute", body, bearer))
+            for target_node in (5, True, []):
+                c75[f"target {json.dumps(target_node)}"] = l.call(
+                    "POST", "/models/distribute", {"alias": "m", "target_node": target_node}, bearer)
             steps.append(transport_error(
                 l.call("POST", "/models/distribute", {"alias": "m", "target_node": "dead"}, bearer),
                 "target agent unreachable: "))
-            for status, reply in ((409, "busy"), (500, {"error": "disk full"}), (204, ""),
-                                  (200, "not json"), (200, [1, 2]), (201, {"a": 1, "target_node": "x"}),
-                                  (200, "5"), (200, "null"), (200, '"s"'), (200, "")):
-                target.set("/models/pull", status, reply)
-                steps.append(l.call("POST", "/models/distribute", {"alias": "m", "target_node": "target"},
-                                    bearer))
+            for status, reply, content_type in C75_PULL_REPLIES:
+                target.set("/models/pull", status, reply, content_type=content_type)
+                step = l.call("POST", "/models/distribute", {"alias": "m", "target_node": "target"}, bearer)
+                if (status, reply, content_type) in C75_COMPARED_PULL_REPLIES:
+                    steps.append(step)
+                else:
+                    c75[f"reply {status} {reply!r} {content_type}"] = step
             steps.append(l.call("POST", "/models/distribute", {"alias": "m", "target_node": "target"}))
             steps.append(agent_logs(l, peer, target, old))
+            # Stale (old), disabled (peer) and draining (target) targets.
+            old.set("/models/pull", 202, {"transfer_id": "o1"})
+            peer.set("/models/pull", 202, {"transfer_id": "p1"})
+            target.set("/models/pull", 202, {"transfer_id": "t1", "source": "agent"})
+            l.execute("update nodes set state = 'disabled' where node_id = 'peer'")
+            l.execute("update nodes set state = 'draining' where node_id = 'target'")
+            steps.append(l.call("POST", "/models/distribute", {"alias": "m", "target_node": "target"}, bearer))
+            c75["stale target"] = l.call("POST", "/models/distribute", {"alias": "own", "target_node": "old"},
+                                         bearer)
+            c75["disabled target"] = l.call("POST", "/models/distribute", {"alias": "own", "target_node": "peer"},
+                                            bearer)
+            c75["agent logs"] = agent_logs(l, peer, target, old)
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_both(scenario)
+        assert_pull_targets_and_replies_c75(self, extras, ("target_node", "source"), {"peer": 1, "old": 1}, "peer")
 
 
 # A non-200 HF body over the C74 bound (#53): 4095 ASCII bytes, then a
@@ -3940,13 +4160,18 @@ class HfDiscovery(Differential):
 
 class PullHf(Differential):
     def test_validation_aliases_and_agent_replies(self):
-        def scenario(l, _):
+        """Fixed release defect C75 #55, as in Distribute (per engine:
+        assert_pull_targets_and_replies_c75; everything else compared). The
+        stale target `old` and the disabled `off` are registered with the
+        target fake's URL, so the release's extra pulls land there."""
+        def scenario(l, extra):
             curl = FakeCurl(l)
             l.start(WITCHGRID_SHARED_SECRET=SECRET, PATH=curl.path)
             bearer = {"Authorization": f"Bearer {SECRET}"}
             target = l.fake("target")
             dead = available_port()
             l.names[dead] = "dead"
+            c75 = extra["c75"] = {}
             steps = [l.call("POST", "/register", register_body("target", target.url), bearer),
                      l.call("POST", "/register", register_body("dead", f"http://127.0.0.1:{dead}"), bearer),
                      l.call("POST", "/register", register_body("nourl", None), bearer),
@@ -3962,7 +4187,6 @@ class PullHf(Differential):
                 {**ok, "file": "-00001-of-2.gguf"},
                 {**ok, "alias": "Custom.Alias_1"},
                 {**ok, "alias": None},
-                {**ok, "target_node": "old"},
                 {**ok, "extra": True, "source": "ignored"},
                 {"file": "f.gguf", "target_node": "target"}, {"repo": "o/n", "target_node": "target"},
                 {"repo": "o/n", "file": "f.gguf"}, {**ok, "repo": None},
@@ -3971,23 +4195,37 @@ class PullHf(Differential):
                 {**ok, "file": ""}, {**ok, "file": "f" * 257}, {**ok, "file": []}, {**ok, "file": {}},
                 {**ok, "file": "x/.gguf"}, {**ok, "alias": "a/b"}, {**ok, "alias": "a..b"},
                 {**ok, "alias": "-a"}, {**ok, "alias": "a" * 129}, {**ok, "alias": []}, {**ok, "alias": 5},
-                {**ok, "target_node": "ghost"}, {**ok, "target_node": 5}, {**ok, "target_node": True},
-                {**ok, "target_node": []}, {**ok, "target_node": "nourl"},
+                {**ok, "target_node": "ghost"}, {**ok, "target_node": "nourl"},
                 "", "nope", "[1]", "null", "5",
             ):
                 steps.append(l.call("POST", "/models/pull_hf", body, bearer))
+            for target_node in (5, True, []):
+                c75[f"target {json.dumps(target_node)}"] = l.call(
+                    "POST", "/models/pull_hf", {**ok, "target_node": target_node}, bearer)
             steps.append(transport_error(l.call("POST", "/models/pull_hf", {**ok, "target_node": "dead"}, bearer),
                                          "target agent unreachable: "))
-            for status, reply in ((409, "busy"), (500, {"error": "disk full"}), (204, ""), (200, "not json"),
-                                  (200, [1, 2]), (200, []), (201, {"alias": "x", "target_node": "y", "k": 1}),
-                                  (200, "5"), (200, "null"), (200, '"s"')):
-                target.set("/models/pull", status, reply)
-                steps.append(l.call("POST", "/models/pull_hf", ok, bearer))
+            for status, reply, content_type in C75_PULL_REPLIES:
+                target.set("/models/pull", status, reply, content_type=content_type)
+                step = l.call("POST", "/models/pull_hf", ok, bearer)
+                if (status, reply, content_type) in C75_COMPARED_PULL_REPLIES:
+                    steps.append(step)
+                else:
+                    c75[f"reply {status} {reply!r} {content_type}"] = step
             steps.append(l.call("POST", "/models/pull_hf", ok))
             steps.append(agent_logs(l, target))
             steps.append({"curl_argv": curl.argv()})
+            # Stale (old), disabled (off) and draining (target) targets.
+            target.set("/models/pull", 202, {"transfer_id": "t1", "alias": "agent-side"})
+            steps.append(l.call("POST", "/register", register_body("off", target.url), bearer))
+            l.execute("update nodes set state = 'disabled' where node_id = 'off'")
+            l.execute("update nodes set state = 'draining' where node_id = 'target'")
+            steps.append(l.call("POST", "/models/pull_hf", ok, bearer))
+            c75["stale target"] = l.call("POST", "/models/pull_hf", {**ok, "target_node": "old"}, bearer)
+            c75["disabled target"] = l.call("POST", "/models/pull_hf", {**ok, "target_node": "off"}, bearer)
+            c75["agent logs"] = agent_logs(l, target)
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_both(scenario)
+        assert_pull_targets_and_replies_c75(self, extras, ("target_node", "alias", "source"), {"target": 2}, "off")
 
 
 # ── A17: the two GGUF VRAM estimators ────────────────────────────────────

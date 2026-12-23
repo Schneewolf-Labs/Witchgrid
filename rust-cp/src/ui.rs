@@ -540,7 +540,7 @@ pub fn profiles(app: &Arc<App>) -> HResult<Reply> {
 
 /// `GET /ui/capabilities`.
 pub async fn capabilities(app: &Arc<App>) -> HResult<Reply> {
-    let caps = crate::models::aggregated_capabilities(app).await?;
+    let (caps, _) = crate::models::aggregated_capabilities(app).await?;
     html(d::render_capabilities(&caps))
 }
 
@@ -561,7 +561,7 @@ pub fn catalog(app: &Arc<App>) -> HResult<Reply> {
 
 /// `GET /ui/transfers`.
 pub async fn transfers(app: &Arc<App>) -> HResult<Reply> {
-    let merged = crate::models::aggregated_transfers(app).await?;
+    let (merged, _) = crate::models::aggregated_transfers(app).await?;
     html(d::render_transfers(&merged))
 }
 

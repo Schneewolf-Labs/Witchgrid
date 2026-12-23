@@ -3047,6 +3047,75 @@ def status_views(record):
     return out
 
 
+# Fixed release defect C75 (#56; rust-agent/DEVIATIONS.md, rust-cp/PARITY.md
+# "Fixed release defects"): /api/catalog lists only the models of nodes with
+# an agent URL and a current heartbeat. dashboard_fleet's stale `old` holds
+# the only copy of `relic`, so v0.9.7's catalog page shows it (a row whose
+# delete cannot reach the agent) and counts it, and the deploy page offers it
+# as a model to deploy; Rust's pages do not.
+C75_STALE_MODEL = "relic"
+
+
+def c75_stale_model_spots(tree, page):
+    """(parent, child) pairs of `tree` showing C75_STALE_MODEL on `page`:
+    the catalog row (details.proc-item) or the deploy model option."""
+    found = []
+
+    def walk(node):
+        for child in node.children:
+            if isinstance(child, str):
+                continue
+            words = child.text().split()
+            if page == "/catalog" and child.tag == "details" and "proc-item" in child.attrs.get("class", "").split() \
+                    and words[:1] == [C75_STALE_MODEL]:
+                found.append((node, child))
+            elif page == "/deploy" and child.tag == "option" and child.attrs.get(":value") == "m.alias" \
+                    and words[:2] == [C75_STALE_MODEL, "·"]:
+                found.append((node, child))
+            else:
+                walk(child)
+    walk(tree)
+    return found
+
+
+def c75_catalog_count(tree):
+    """The catalog page's "<shown> / <total>" text node: (parent, index)."""
+    out = []
+
+    def walk(node, in_controls):
+        for index, child in enumerate(node.children):
+            if isinstance(child, str):
+                if in_controls and node.tag == "span" and re.fullmatch(r"\d+ / \d+", child):
+                    out.append((node, index))
+                continue
+            walk(child, in_controls or "catalog-controls" in child.attrs.get("class", "").split())
+    walk(tree, False)
+    return out
+
+
+def c75_drop_stale_model(case, records, rendered):
+    """Assert C75 per engine on the /catalog and /deploy page records, then
+    take the release's stale-model row, option and count out of its tree so
+    the rest of each page is compared as before. `rendered`: Alpine ran
+    (the vendored run), so the release must show the model."""
+    for engine in cpp.ENGINES:
+        for record in records[engine]:
+            page = record.get("page")
+            if page not in ("/catalog", "/deploy"):
+                continue
+            spots = c75_stale_model_spots(record["dom"], page)
+            if engine == "rust":
+                case.assertEqual(spots, [], (engine, page))
+                continue
+            case.assertEqual(len(spots), 1 if rendered else 0, (engine, page))
+            for parent, child in spots:
+                parent.children = [c for c in parent.children if c is not child]
+                if page == "/catalog":
+                    (count, index), = c75_catalog_count(record["dom"])
+                    shown, total = (int(n) for n in count.children[index].split(" / "))
+                    count.children[index] = f"{shown - 1} / {total - 1}"
+
+
 def assert_same_on_both(case, records):
     view = {engine: [status_views(r) for r in records[engine]] for engine in cpp.ENGINES}
     sdom.assert_same(case, view, unordered_paths=AGENT_UNORDERED)
@@ -3055,11 +3124,12 @@ def assert_same_on_both(case, records):
 class DashboardBrowser(unittest.TestCase):
     maxDiff = None
 
-    def compare(self, records):
+    def compare(self, records, rendered=True):
         for record in records["hemlock"] + records["rust"]:
             if "page" in record:
                 self.assertEqual(record["left_loopback"], [], record["page"])
                 self.assertIn("GET /assets/dashboard.js", record["cp_paths"], record["page"])
+        c75_drop_stale_model(self, records, rendered)
         assert_same_on_both(self, records)
 
     def test_pages_without_the_cdn_libraries_match(self):
@@ -3070,7 +3140,7 @@ class DashboardBrowser(unittest.TestCase):
         if not CHROME.is_file():
             self.skipTest(f"{CHROME} not installed")
         records = {engine: browse(engine, None) for engine in cpp.ENGINES}
-        self.compare(records)
+        self.compare(records, rendered=False)
         for record in records["hemlock"]:
             if "page" in record:
                 self.assertNotIn("GET /ui/nodes", record["cp_paths"], "nothing polls without htmx")

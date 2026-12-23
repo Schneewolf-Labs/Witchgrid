@@ -35,6 +35,8 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 pub struct Response {
     pub status: u16,
     pub body: String,
+    /// The answer's `Content-Type` (last one wins), if it sent one.
+    pub content_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -438,6 +440,7 @@ struct Head {
     status: u16,
     body_start: usize,
     body: BodyKind,
+    content_type: Option<String>,
 }
 
 /// Incremental [`exchange`] response parser (review r31 #6). `exchange`
@@ -500,6 +503,7 @@ impl ResponseParser {
         Ok(Some(Response {
             status: head.status,
             body: String::from_utf8_lossy(&body).into_owned(),
+            content_type: head.content_type.clone(),
         }))
     }
 }
@@ -519,6 +523,7 @@ fn parse_head(buffer: &[u8], header_end: usize, method: &str) -> Result<Head, St
         .ok_or_else(|| "malformed status line".to_owned())?;
     let mut length = None;
     let mut chunked = false;
+    let mut content_type = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -527,6 +532,8 @@ fn parse_head(buffer: &[u8], header_end: usize, method: &str) -> Result<Head, St
         let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
             length = Some(value.parse::<usize>().map_err(|_| "bad content-length")?);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("transfer-encoding")
             && value.to_ascii_lowercase().contains("chunked")
         {
@@ -549,6 +556,7 @@ fn parse_head(buffer: &[u8], header_end: usize, method: &str) -> Result<Head, St
         status,
         body_start,
         body,
+        content_type,
     })
 }
 
@@ -1259,7 +1267,8 @@ bqtg6MtvYW2Vs38AqtVy9y4HakqDOA==
             ok,
             Ok(Response {
                 status: 200,
-                body: "part".into()
+                body: "part".into(),
+                content_type: None,
             })
         );
         let cut = exchange(tls_close_delimited(false), "GET", &target, &[], None).await;
@@ -1290,7 +1299,18 @@ bqtg6MtvYW2Vs38AqtVy9y4HakqDOA==
             parse_response(full, "GET", false).unwrap(),
             Some(Response {
                 status: 200,
-                body: "[]".into()
+                body: "[]".into(),
+                content_type: None,
+            })
+        );
+        let typed =
+            b"HTTP/1.1 409 Conflict\r\ncontent-type: text/plain\r\nContent-Length: 4\r\n\r\nbusy";
+        assert_eq!(
+            parse_response(typed, "GET", false).unwrap(),
+            Some(Response {
+                status: 409,
+                body: "busy".into(),
+                content_type: Some("text/plain".into()),
             })
         );
         assert_eq!(
@@ -1346,6 +1366,7 @@ bqtg6MtvYW2Vs38AqtVy9y4HakqDOA==
             .ok_or_else(|| "malformed status line".to_owned())?;
         let mut length = None;
         let mut chunked = false;
+        let mut content_type = None;
         for line in lines {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
@@ -1354,6 +1375,8 @@ bqtg6MtvYW2Vs38AqtVy9y4HakqDOA==
             let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
                 length = Some(value.parse::<usize>().map_err(|_| "bad content-length")?);
+            } else if name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(value.to_owned());
             } else if name.eq_ignore_ascii_case("transfer-encoding")
                 && value.to_ascii_lowercase().contains("chunked")
             {
@@ -1388,6 +1411,7 @@ bqtg6MtvYW2Vs38AqtVy9y4HakqDOA==
         Ok(Some(Response {
             status,
             body: String::from_utf8_lossy(&body).into_owned(),
+            content_type,
         }))
     }
 

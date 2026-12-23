@@ -40,8 +40,7 @@ use crate::db::iso_now;
 use crate::hjson::{self, HValue};
 use crate::hrt;
 use crate::http::{Reply, Req};
-use crate::hval::{HResult, Internal, bind};
-use crate::registry::lookup_agent;
+use crate::hval::{HResult, Internal};
 use crate::rpc;
 use crate::settings::setting_get;
 
@@ -838,23 +837,48 @@ pub async fn discover(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     )
 }
 
-/// Tag a 2xx `/models/pull` reply with the request's fields, or pass the
-/// status and body through; a reply that cannot be tagged is the release's
-/// caught throw (`502 target agent unreachable`).
+/// The CP's answer to the target agent's `/models/pull` reply (C75, #55).
+/// A non-2xx reply keeps the agent's status, body and `Content-Type`
+/// (`application/octet-stream` when it sent a body without one). A 2xx
+/// reply is the agent accepting the pull, whatever its body: a JSON object
+/// is passed through with `tags` set on it, as v0.9.7 does; any other body
+/// (not JSON, a string, an array, a number, `null`, empty) is wrapped as
+/// `{<tags>, "agent_reply": <the JSON value, else the text>}` so nothing
+/// the agent said is overwritten. A 204 or 205, which cannot carry the
+/// wrapped body, is answered 200.
 pub fn tag_pull_reply(response: crate::client::Response, tags: Vec<(&str, HValue)>) -> Reply {
     if !rpc::is_2xx(&response) {
-        return Reply::json(response.status, response.body);
+        let content_type = response
+            .content_type
+            .clone()
+            .or_else(|| (!response.body.is_empty()).then(|| "application/octet-stream".to_owned()));
+        let reply = Reply::json(response.status, response.body);
+        return match content_type {
+            Some(value) => reply.header("content-type", value),
+            None => reply,
+        };
     }
-    let tagged = hjson::parse_str(&response.body).and_then(|mut body| {
+    let parsed = hjson::parse_str(&response.body);
+    if let Ok(HValue::Obj(fields)) = parsed {
+        let mut body = HValue::Obj(fields);
         for (key, value) in tags {
-            body.set(key, value)?;
+            // Setting a key on an object cannot fail.
+            let _ = body.set(key, value);
         }
-        Ok(body)
-    });
-    match tagged {
-        Ok(body) => Reply::json(response.status, body.stringify()),
-        Err(e) => target_unreachable(&e),
+        return Reply::json(response.status, body.stringify());
     }
+    let agent_reply = parsed.unwrap_or_else(|_| HValue::Str(response.body.clone()));
+    let mut fields: Vec<(String, HValue)> = tags
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    fields.push(("agent_reply".into(), agent_reply));
+    let status = if matches!(response.status, 204 | 205) {
+        200
+    } else {
+        response.status
+    };
+    Reply::json(status, HValue::Obj(fields).stringify())
 }
 
 pub fn target_unreachable(e: &str) -> Reply {
@@ -868,8 +892,50 @@ pub fn no_target_agent(target: &HValue) -> Reply {
     )
 }
 
-pub fn agent_for(app: &App, node: &HValue) -> HResult<Option<String>> {
-    lookup_agent(&app.db(), &bind(&node.to_serde())?)
+/// The agent URL of a distribute or `pull_hf` target, or the reply that
+/// refuses it (C75, #55). `target_node` must be a string (400). A node that
+/// is unknown or has no agent URL is v0.9.7's 404 `no agent for
+/// target_node`. A stale node (no heartbeat within `stale_node_seconds`,
+/// the window placement and the fan-outs use) or a `disabled` one is also
+/// 404, with the reason. A `draining` node is accepted: draining only stops
+/// new spawns (v0.9.7 `handle_patch_node`), and a pull is not one.
+pub fn pull_target(app: &App, target: &HValue) -> HResult<Result<String, Reply>> {
+    let HValue::Str(node) = target else {
+        return Ok(Err(error(400, "target_node must be a string")));
+    };
+    let stale = app.config.stale_node_seconds;
+    let row: Option<(Sql, Sql, Sql)> = app
+        .db()
+        .query_row(
+            "select agent_url, state, last_seen_at > datetime('now', ?) \
+             from nodes where node_id = ?",
+            (format!("-{stale} seconds"), node),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    let Some((url, state, fresh)) = row else {
+        return Ok(Err(no_target_agent(target)));
+    };
+    if url == Sql::Null {
+        return Ok(Err(no_target_agent(target)));
+    }
+    if fresh != Sql::Integer(1) {
+        return Ok(Err(error(
+            404,
+            &format!("target_node {node} is stale (no heartbeat in the last {stale} s)"),
+        )));
+    }
+    if state == Sql::Text("disabled".into()) {
+        return Ok(Err(error(
+            404,
+            &format!("target_node {node} is disabled (set it active to pull models to it)"),
+        )));
+    }
+    Ok(Ok(crate::hval::concat(&crate::hval::from_sql(url))))
 }
 
 /// `POST /models/pull_hf {repo, file, target_node, alias?}`.
@@ -895,8 +961,9 @@ pub async fn pull_hf(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     if !valid_pull_alias(Some(&alias))? {
         return Ok(error(400, ALIAS_ERROR));
     }
-    let Some(target_url) = agent_for(app, target_node)? else {
-        return Ok(no_target_agent(target_node));
+    let target_url = match pull_target(app, target_node)? {
+        Ok(url) => url,
+        Err(reply) => return Ok(reply),
     };
     let source = HValue::Obj(vec![
         ("kind".into(), HValue::Str("huggingface".into())),
@@ -925,6 +992,83 @@ pub async fn pull_hf(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pull_replies_pass_objects_wrap_the_rest_and_keep_errors_c75() {
+        let reply = |status: u16, body: &str, content_type: Option<&str>| {
+            tag_pull_reply(
+                crate::client::Response {
+                    status,
+                    body: body.into(),
+                    content_type: content_type.map(str::to_owned),
+                },
+                vec![
+                    ("target_node", HValue::Str("t".into())),
+                    ("alias", HValue::Str("a".into())),
+                ],
+            )
+        };
+        let shown = |r: Reply| {
+            let content_type = r
+                .headers
+                .iter()
+                .find(|(k, _)| k == "content-type")
+                .map(|(_, v)| v.clone());
+            (r.status, r.body, content_type)
+        };
+        // A 2xx object: tagged in place, as in v0.9.7.
+        assert_eq!(
+            shown(reply(202, r#"{"transfer_id":"t1","alias":"x"}"#, None)),
+            (
+                202,
+                r#"{"transfer_id":"t1","alias":"a","target_node":"t"}"#.into(),
+                None
+            )
+        );
+        // Any other 2xx body is the agent accepting: wrapped, nothing overwritten.
+        for (status, body, want_status, agent_reply) in [
+            (200, "[1,2]", 200, "[1,2]"),
+            (200, "[]", 200, "[]"),
+            (200, r#""s""#, 200, r#""s""#),
+            (200, "5", 200, "5"),
+            (200, "null", 200, "null"),
+            (200, "not json", 200, r#""not json""#),
+            (201, "", 201, r#""""#),
+            (204, "", 200, r#""""#),
+        ] {
+            assert_eq!(
+                shown(reply(status, body, Some("application/json"))),
+                (
+                    want_status,
+                    format!(r#"{{"target_node":"t","alias":"a","agent_reply":{agent_reply}}}"#),
+                    None
+                ),
+                "{status} {body}"
+            );
+        }
+        // Non-2xx: the agent's status, body and content type.
+        assert_eq!(
+            shown(reply(409, "busy", Some("text/plain; charset=utf-8"))),
+            (409, "busy".into(), Some("text/plain; charset=utf-8".into()))
+        );
+        assert_eq!(
+            shown(reply(
+                500,
+                r#"{"error":"disk full"}"#,
+                Some("application/json")
+            )),
+            (
+                500,
+                r#"{"error":"disk full"}"#.into(),
+                Some("application/json".into())
+            )
+        );
+        assert_eq!(
+            shown(reply(503, "down", None)),
+            (503, "down".into(), Some("application/octet-stream".into()))
+        );
+        assert_eq!(shown(reply(404, "", None)), (404, String::new(), None));
+    }
 
     #[test]
     fn url_encoding_matches_the_release() {
