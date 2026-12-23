@@ -28,6 +28,7 @@ use crate::lora_share;
 use crate::profiles::{fetch_profile_by_name, parse_body};
 use crate::registry::{list_all_agents, lookup_agent, node_is_live};
 use crate::rpc;
+use crate::services::resolve_profile_name;
 
 const MULTI_GPU_OVERHEAD_FRACTION: f64 = 0.10;
 const SHARED_LORA_DEFAULT_MB: f64 = 512.0;
@@ -1385,11 +1386,18 @@ pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             &json!({"error": "profile_name required"}),
         ));
     };
+    // C84 (#33): an alias name previews its target profile, resolved as
+    // /v1/llama and /resolve do; the 404 still names what was asked for.
+    let requested = profile_name;
+    let profile_name = match requested.as_str() {
+        Some(name) => Value::String(resolve_profile_name(&app.db(), name)?),
+        None => requested.clone(),
+    };
     let stored = fetch_profile_by_name(&app.db(), &profile_name)?;
     let Some(mut profile_h) = stored else {
         return Ok(Reply::value(
             404,
-            &json!({"ok": false, "reason": format!("no profile named {}", concat(&profile_name))}),
+            &json!({"ok": false, "reason": format!("no profile named {}", concat(&requested))}),
         ));
     };
     let req_device = opt(&payload, "device")?;
@@ -1427,11 +1435,38 @@ pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         });
     }
     let Some(alias) = opt(&profile, "model_alias")?.cloned() else {
-        return Ok(failed(
-            "profile has no model_alias; placement preview only covers the catalog path. \
-             Spawn will fall back to default_model resolution."
-                .into(),
-        ));
+        // C84 (#33): a default_model-only profile is placed the way POST
+        // /services and auto-spawn place it: `pick_placement` on that path.
+        let Some(default_model) = opt(&profile, "default_model")?.cloned() else {
+            return Ok(failed(format!(
+                "no model resolved for {} (profile has no model_alias and no default_model)",
+                concat(&profile_name)
+            )));
+        };
+        return match pick_placement(app, &default_model, &profile, None)? {
+            Err((_, reason)) => Ok(failed(reason)),
+            Ok(Some(mut pick)) => {
+                pick.model_path = default_model;
+                placed_preview(app, &pick)
+            }
+            Ok(None) => {
+                let parsed =
+                    gguf::read_metadata(Path::new(&concat(&default_model))).map_err(Internal)?;
+                let (context, kv) = gguf::profile_context_and_kv(&profile)?;
+                let needed = gguf::estimate_vram_mb(&parsed, context, &kv)?.total_mb;
+                Ok(Reply::value(
+                    200,
+                    &json!({
+                        "ok": false,
+                        "reason": format!(
+                            "no node has free VRAM to fit the model + KV cache (~{} MB needed)",
+                            needed.trunc() as i64
+                        ),
+                        "est_mb": f64_value(needed),
+                    }),
+                ))
+            }
+        };
     };
     let Some(pick) = pick_placement_via_alias(app, &alias, &profile, None)? else {
         let candidates = nodes_with_alias(&app.db(), &alias)?;
@@ -1483,6 +1518,11 @@ pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             &json!({"ok": false, "reason": reason, "est_mb": est_mb}),
         ));
     };
+    placed_preview(app, &pick)
+}
+
+/// The `ok: true` preview of `pick`, with the free memory it was picked on.
+fn placed_preview(app: &App, pick: &Pick) -> HResult<Reply> {
     let indices = as_list(&pick.gpu_indices)?.clone();
     let cpu_only = indices.is_empty();
     let mut free_total = 0.0;

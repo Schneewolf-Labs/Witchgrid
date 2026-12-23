@@ -1445,6 +1445,29 @@ class Profiles(Differential):
         # The embedded runtime messages are this test's subject: text kept.
         self.run_both(scenario, compare_error_text=True)
 
+    def test_delete_with_live_services_names_each_node_once(self):
+        """Fixed release defect C84 #31 (rust-agent/DEVIATIONS.md;
+        rust-cp/PARITY.md): a profile live twice on one node makes the
+        release's 409 list that node twice ("box, box"); Rust lists each
+        node once. Both keep the 409 and the profile."""
+        def scenario(l, extra):
+            l.start()
+            a = l.fake("a")
+            a.set("/services", 200, [{"id": "s1", "profile": "chat", "port": 18080, "alive": True},
+                                     {"id": "s2", "profile": "chat", "port": 18081, "alive": True},
+                                     {"id": "s3", "profile": "chat", "port": 18082, "alive": False}])
+            steps = [l.call("POST", "/register", register_body("box", a.url)),
+                     l.call("POST", "/api/profiles", {"name": "chat", "profile": {"binary": "llama-server"}}),
+                     l.call("DELETE", "/api/profiles/chat")]
+            mark_split(extra, steps, "C84 #31", release={
+                "status": 409, "headers": C79_JSON,
+                "body": {"error": "profile 'chat' has live services on: box, box. Stop them first."}},
+                rust={"status": 409, "headers": C79_JSON,
+                      "body": {"error": "profile 'chat' has live services on: box. Stop them first."}})
+            steps.append(l.call("GET", "/api/profiles/chat"))
+            return steps
+        self.run_split(scenario)
+
     def test_aliases_and_collisions(self):
         def scenario(l, extra):
             l.start()
@@ -1974,6 +1997,37 @@ def assert_bare_spawns_reach_the_agent_c78(test, extras):
                      {("GET", "/services"), ("POST", "/port_check"), ("POST", "/services")})
 
 
+# C84 (#33): what the release answers a placement preview of these
+# profiles (Preview.test_placement_preview_matrix); Rust's answers are
+# c84_preview's, and `lily` (an alias of `chat`) previews as `chat` does.
+C84_ONLY_CATALOG = {"status": 200, "headers": C79_JSON, "body": {
+    "ok": False, "reason": "profile has no model_alias; placement preview only covers the catalog path. "
+                           "Spawn will fall back to default_model resolution."}}
+C84_PREVIEWS = {
+    "noalias": C84_ONLY_CATALOG, "dflt": C84_ONLY_CATALOG, "gguf": C84_ONLY_CATALOG,
+    "lily": {"status": 404, "headers": C79_JSON, "body": {"ok": False, "reason": "no profile named lily"}},
+}
+
+
+def c84_preview(name):
+    """Rust's preview of the build_fleet default_model profiles (C84 #33):
+    the placement POST /services would make, or its refusal as ok:false."""
+    body = {
+        "noalias": {"ok": False, "reason": "no model resolved for noalias (profile has no model_alias and "
+                                           "no default_model)"},
+        "dflt": {"ok": False, "reason": (
+            "CP cannot read model file at '/fixed/missing.gguf'. This usually means the path exists on the "
+            "agent's box but not on CP's box. Until agent-side model introspection lands, either (a) make "
+            "the model accessible at the same path on CP's box (NFS / bind mount / scp), or (b) pin "
+            "placement explicitly with node_id + gpus + port and skip auto-placement.")},
+        # The tiny GGUF's weights + KV cache at 8192 q8_0, on the first
+        # registered node with room (gpu2's 8000 MB card), as spawn picks.
+        "gguf": {"cpu_only": False, "est_mb": 1600.0003118515015, "free_mb_on_picked_gpus": 8000,
+                 "gpu_indices": [0], "model_path": "<root>/models/tiny.gguf", "node_id": "gpu2", "ok": True},
+    }[name]
+    return {"status": 200, "headers": C79_JSON, "body": body}
+
+
 class Preview(Differential):
     def test_placement_preview_matrix(self):
         bodies = [
@@ -2013,6 +2067,16 @@ class Preview(Differential):
                         "body": {"cpu_only": False, "est_mb": 6600, "free_mb_on_picked_gpus": 20000,
                                  "gpu_indices": [0], "model_path": "/models/m7.gguf", "node_id": "gpu1",
                                  "ok": True}}, rust=c82_error(400, C82_DEVWEIRD))
+                if body == {"profile_name": "chat"}:
+                    chat_preview = answer_of(steps[-1])
+                if isinstance(body, dict) and body.get("profile_name") in C84_PREVIEWS:
+                    # C84 #33: the release previews only model_alias
+                    # profiles and 404s an alias name; Rust places a
+                    # default_model-only profile as spawn does and previews
+                    # an alias as its target.
+                    name = body["profile_name"]
+                    mark_split(extra, steps, "C84 #33", release=C84_PREVIEWS[name],
+                               rust=chat_preview if name == "lily" else c84_preview(name))
             for body, rust_body in bare_previews:
                 steps.append(l.call("POST", "/api/placement_preview", body))
                 mark_split(extra, steps, "C78 #24", release=C78_INTERNAL,
@@ -5635,15 +5699,23 @@ class RcDifferences(Differential):
     def test_diff_11_request_bodies_end_at_the_first_nul(self):
         """Fixed release defect C72 (#50): the two settings bodies cut to
         invalid JSON at the NUL are a 500 in the release and a 400
-        `bad json` in Rust (asserted per engine, the rest compared)."""
+        `bad json` in Rust (asserted per engine, the rest compared). The
+        preview of p1 is a C84 #33 split."""
         def scenario(l, extra):
             l.start()
             steps, extra["c72"] = [], []
             for index, (method, path, body) in enumerate(NUL_BODIES):
                 (extra["c72"] if index in NUL_SETTINGS_C72 else steps).append(l.call(method, path, body))
+                if path == "/api/placement_preview":
+                    # C84 #33: p1 has neither model_alias nor
+                    # default_model; Rust says so, as spawn does.
+                    mark_split(extra, steps, "C84 #33", release=C84_ONLY_CATALOG, rust={
+                        "status": 200, "headers": C79_JSON, "body": {
+                            "ok": False,
+                            "reason": "no model resolved for p1 (profile has no model_alias and no default_model)"}})
             steps += [l.call("GET", "/api/settings"), l.call("GET", "/nodes"), l.call("GET", "/api/profile-aliases")]
             return steps
-        transcripts, extras = self.run_both(scenario)
+        transcripts, extras = self.run_split(scenario)
         self.assertEqual(transcripts["hemlock"][0]["status"], 200)
         self.assertEqual(transcripts["hemlock"][5]["body"], {"jsonrpc": "2.0", "id": 1, "result": {}})
         for theirs, ours in zip(extras["hemlock"]["c72"], extras["rust"]["c72"], strict=True):

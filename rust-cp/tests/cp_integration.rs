@@ -7687,3 +7687,260 @@ async fn explicit_and_node_only_placement_and_pinned_shared_join_c83() {
         (json!([0]), Value::Null)
     );
 }
+
+#[tokio::test]
+async fn profile_delete_names_each_busy_node_once_c84() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let mut fakes = Vec::new();
+    // `box` runs two live `chat` services (and a dead one), `other` one.
+    for (node, listing) in [
+        (
+            "box",
+            json!([{"id": "a", "profile": "chat", "alive": true, "port": 18080},
+                   {"id": "b", "profile": "chat", "alive": true, "port": 18081},
+                   {"id": "c", "profile": "chat", "alive": false, "port": 18082}]),
+        ),
+        (
+            "other",
+            json!([{"id": "d", "profile": "chat", "alive": true, "port": 18080}]),
+        ),
+    ] {
+        let fake = Fake::start().await;
+        fake.set("GET /services", 200, listing.to_string());
+        assert_eq!(register(&cp, node, &fake.url()).await.status, 200);
+        fakes.push(fake);
+    }
+    exec(
+        &cp,
+        "update nodes set registered_at = '2000-01-01' where node_id = 'box'",
+    );
+    create_profile(
+        &cp,
+        "chat",
+        json!({"binary": "llama-server", "default_port": 18080, "model_alias": "m7"}),
+    )
+    .await;
+    let r = call(cp.port, "DELETE", "/api/profiles/chat", &[], "").await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    let error = r.json()["error"].as_str().unwrap().to_owned();
+    let listed = error
+        .strip_prefix("profile 'chat' has live services on: ")
+        .and_then(|rest| rest.strip_suffix(". Stop them first."))
+        .unwrap_or_else(|| panic!("{error}"));
+    let mut nodes: Vec<&str> = listed.split(", ").collect();
+    nodes.sort_unstable();
+    assert_eq!(nodes, ["box", "other"], "{error}");
+    assert_eq!(r.json().as_object().unwrap().len(), 1, "{}", r.body);
+
+    // One node with two live services: listed once.
+    fakes[1].set("GET /services", 200, "[]");
+    let r = call(cp.port, "DELETE", "/api/profiles/chat", &[], "").await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        json!({"error": "profile 'chat' has live services on: box. Stop them first."})
+    );
+    // Nothing live: deleted.
+    fakes[0].set("GET /services", 200, "[]");
+    let r = call(cp.port, "DELETE", "/api/profiles/chat", &[], "").await;
+    assert_eq!(r.status, 204, "{}", r.body);
+}
+
+/// A minimal GGUF v3 header (llama, 32 layers, 32 heads, 8 KV heads, 4096
+/// wide), as cp_parity.py's `write_tiny_gguf`.
+fn tiny_gguf_c84(path: &std::path::Path) {
+    fn s(out: &mut Vec<u8>, text: &str) {
+        out.extend((text.len() as u64).to_le_bytes());
+        out.extend(text.as_bytes());
+    }
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend(0u64.to_le_bytes());
+    out.extend(5u64.to_le_bytes());
+    s(&mut out, "general.architecture");
+    out.extend(8u32.to_le_bytes());
+    s(&mut out, "llama");
+    for (key, value) in [
+        ("llama.block_count", 32u32),
+        ("llama.attention.head_count", 32),
+        ("llama.attention.head_count_kv", 8),
+        ("llama.embedding_length", 4096),
+    ] {
+        s(&mut out, key);
+        out.extend(4u32.to_le_bytes());
+        out.extend(value.to_le_bytes());
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+#[tokio::test]
+async fn preview_resolves_aliases_and_default_model_profiles_c84() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    agent.set("GET /services", 200, "[]");
+    agent.set("/port_check", 200, r#"{"available":true}"#);
+    agent.set("POST /services", 201, r#"{"id":"svc-new","port":18300}"#);
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({"node_id": "box", "hostname": "box", "agent_url": agent.url(),
+                "hardware": {"gpus": [{"index": 0, "total_mb": 24000, "free_mb": 20000}],
+                             "ram_free_mb": 64000},
+                "models": [{"alias": "m7", "path": "/models/m7.gguf", "size_mb": 5000,
+                            "architecture": "llama", "n_layers": 32, "n_heads": 32,
+                            "n_kv_heads": 8, "embedding_length": 4096}]}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let tiny = cp._scratch.0.join("tiny.gguf");
+    tiny_gguf_c84(&tiny);
+    let tiny = tiny.to_str().unwrap().to_owned();
+    let llama = |extra: Value| {
+        let mut p = json!({"binary": "llama-server", "intent": {"gpu_layers": 99},
+                           "context": 8192, "kv_type": "q8_0", "default_port": 18300});
+        p.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        p
+    };
+    for (name, profile) in [
+        ("chat", llama(json!({"model_alias": "m7"}))),
+        ("gguf", llama(json!({"default_model": tiny}))),
+        (
+            "gguf-huge",
+            llama(json!({"default_model": tiny, "context": 100_000_000})),
+        ),
+        (
+            "dflt",
+            llama(json!({"default_model": "/fixed/missing.gguf"})),
+        ),
+        ("noalias", llama(json!({}))),
+    ] {
+        create_profile(&cp, name, profile).await;
+    }
+    let r = call(
+        cp.port,
+        "PUT",
+        "/api/profile-aliases",
+        &[],
+        r#"{"alias_name":"lily","target_profile":"chat"}"#,
+    )
+    .await;
+    assert!(r.status < 300, "{}", r.body);
+    let r = call(
+        cp.port,
+        "PUT",
+        "/api/profile-aliases",
+        &[],
+        r#"{"alias_name":"tinyalias","target_profile":"gguf"}"#,
+    )
+    .await;
+    assert!(r.status < 300, "{}", r.body);
+    let preview = |body: Value| async move { post(cp.port, "/api/placement_preview", &body).await };
+
+    // An alias previews exactly as its target does.
+    for (alias, target) in [("lily", "chat"), ("tinyalias", "gguf")] {
+        let via_alias = preview(json!({"profile_name": alias})).await;
+        let direct = preview(json!({"profile_name": target})).await;
+        assert_eq!(via_alias.status, 200, "{alias}: {}", via_alias.body);
+        assert_eq!(via_alias.json(), direct.json(), "{alias}");
+        assert_eq!(via_alias.json()["ok"], true, "{}", via_alias.body);
+    }
+    // ... including the device override.
+    let v = preview(json!({"profile_name": "lily", "device": "cpu"}))
+        .await
+        .json();
+    assert_eq!(
+        (v["ok"].clone(), v["cpu_only"].clone()),
+        (json!(true), json!(true))
+    );
+    // Unknown names still 404, naming what was asked for.
+    let r = preview(json!({"profile_name": "ghost"})).await;
+    assert_eq!(r.status, 404);
+    assert_eq!(
+        r.json(),
+        json!({"ok": false, "reason": "no profile named ghost"})
+    );
+    // An alias whose target is gone is a 404 too.
+    exec(&cp, "delete from profiles where name = 'chat'");
+    let r = preview(json!({"profile_name": "lily"})).await;
+    assert_eq!(r.status, 404);
+    assert_eq!(
+        r.json(),
+        json!({"ok": false, "reason": "no profile named lily"})
+    );
+
+    // A default_model-only profile is placed as spawn places it.
+    let v = preview(json!({"profile_name": "gguf"})).await.json();
+    assert_eq!(
+        (
+            v["ok"].clone(),
+            v["node_id"].clone(),
+            v["gpu_indices"].clone(),
+            v["cpu_only"].clone(),
+            v["model_path"].clone(),
+            v["free_mb_on_picked_gpus"].as_f64(),
+        ),
+        (
+            json!(true),
+            json!("box"),
+            json!([0]),
+            json!(false),
+            json!(tiny),
+            Some(20000.0)
+        ),
+        "{v}"
+    );
+    let est = v["est_mb"].as_f64().unwrap();
+    assert!(est > 0.0, "{v}");
+    let v = preview(json!({"profile_name": "gguf", "device": "cpu"}))
+        .await
+        .json();
+    assert_eq!(
+        (
+            v["ok"].clone(),
+            v["cpu_only"].clone(),
+            v["gpu_indices"].clone(),
+            v["model_path"].clone()
+        ),
+        (json!(true), json!(true), json!([]), json!(tiny)),
+        "{v}"
+    );
+    // ... and the spawn lands where the preview said.
+    let r = post(cp.port, "/services", &json!({"profile": "gguf"})).await;
+    assert!(r.status < 300, "{}", r.body);
+    let sent: Value = serde_json::from_str(&agent.seen("/services").last().unwrap().1).unwrap();
+    assert_eq!(
+        (sent["gpus"].clone(), sent["model"].clone()),
+        (json!([0]), json!(tiny)),
+        "{sent}"
+    );
+    // Too big for the card: ok:false with the estimate.
+    let v = preview(json!({"profile_name": "gguf-huge"})).await.json();
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["est_mb"].as_f64().unwrap() > 20000.0, "{v}");
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("no node has free VRAM"),
+        "{v}"
+    );
+    // An unreadable default_model: spawn's reason, as ok:false.
+    let spawn = post(cp.port, "/services", &json!({"profile": "dflt"})).await;
+    assert_eq!(spawn.status, 422, "{}", spawn.body);
+    let r = preview(json!({"profile_name": "dflt"})).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.json(),
+        json!({"ok": false, "reason": spawn.json()["error"].clone()})
+    );
+    // Neither model_alias nor default_model.
+    let r = preview(json!({"profile_name": "noalias"})).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.json(),
+        json!({"ok": false, "reason": "no model resolved for noalias (profile has no model_alias \
+                                       and no default_model)"})
+    );
+}

@@ -348,8 +348,13 @@ async fn nodes_running(app: &Arc<App>, name: &str) -> HResult<Vec<String>> {
             let (Ok(profile), Ok(alive)) = (opt(s, "profile"), opt(s, "alive")) else {
                 break;
             };
-            if profile.and_then(Value::as_str) == Some(name) && alive == Some(&Value::Bool(true)) {
-                in_use.push(concat(&node_id));
+            // C84 (#31): each node once, in the order first found.
+            let node = concat(&node_id);
+            if profile.and_then(Value::as_str) == Some(name)
+                && alive == Some(&Value::Bool(true))
+                && !in_use.contains(&node)
+            {
+                in_use.push(node);
             }
         }
     }
