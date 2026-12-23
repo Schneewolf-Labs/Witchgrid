@@ -1045,27 +1045,90 @@ def run_cell(label, **kw):
         return Run(c).scenario(**kw)
 
 
-def step_differences(baseline, other):
+# Intentional fixes (rust-agent/DEVIATIONS.md) where a Rust CP answers a
+# step differently from v0.9.7 on purpose, as cp_parity.py's mark_split:
+# each side's value of `field` is pinned exactly (the release keeps its
+# defect, Rust shows the fix) and every other part of the step is still
+# compared. C82 #25: a spawn reply's `device` follows the `gpus` sent
+# (non-empty => "gpu"); v0.9.7 reads intent.gpu_layers alone and answers
+# "cpu" for chatx (gpus [1]) and image (gpus [0]), which have none. The
+# split holds only when both replies' `gpus` (what the CP sent the agent)
+# are the same non-empty list; otherwise the step is compared whole.
+C82_DEVICE = {"defect": "C82 #25", "request": "POST /services", "field": "device",
+              "release": "cpu", "rust": "gpu"}
+# Steps of the Matrix scenario a Rust CP splits (cells whose CP is Rust).
+MATRIX_SPLITS = {"3.spawn-chatx": C82_DEVICE, "3.spawn-image": C82_DEVICE}
+
+
+def split_body(value):
+    """The JSON object a split pins a field of: a Reply's parsed body or a
+    recorded dict; None for anything else."""
+    if isinstance(value, sem.HttpResponse):
+        return value.json if isinstance(value.json, dict) else None
+    return value if isinstance(value, dict) else None
+
+
+def without_field(value, field):
+    """`value` (a Reply or a dict) with `field` dropped from its JSON body."""
+    if isinstance(value, sem.HttpResponse):
+        out = copy.copy(value)
+        out.json = {k: v for k, v in value.json.items() if k != field}
+        return out
+    return {k: v for k, v in value.items() if k != field}
+
+
+def split_step(key, base, value, mark):
+    """(baseline, other) for comparing the rest of a split step, after
+    checking the pinned pair; raises AssertionError naming the defect when
+    either side is not exactly what the mark expects."""
+    where = f"{key} ({mark['defect']} split)"
+    field = mark["field"]
+    for side, step in (("release", base), ("rust", value)):
+        if isinstance(step, sem.HttpResponse) and not str(step.request).startswith(mark["request"]):
+            raise AssertionError(f"{where}: {side} step is {step.request}, not {mark['request']}")
+    want_body, got_body = split_body(base), split_body(value)
+    if want_body is None or got_body is None:
+        raise AssertionError(f"{where}: no JSON object to split: {base!r} vs {value!r}")
+    gpus = want_body.get("gpus")
+    if not (isinstance(gpus, list) and gpus and got_body.get("gpus") == gpus):
+        return base, value  # no non-empty gpus sent on both sides: compared whole
+    for side, body in (("release", want_body), ("rust", got_body)):
+        got, want = body.get(field, "<absent>"), mark[side]
+        if type(got) is not type(want) or got != want:
+            raise AssertionError(f"{where}: {side} {field} {got!r} != {want!r} (gpus sent {gpus})")
+    return without_field(base, field), without_field(value, field)
+
+
+def step_differences(baseline, other, splits=None):
     """{step label: reason} for every step of `other` not semantically equal
     to the baseline's. sem.assert_parity walks the recorded trees: Reply
     leaves go through sem.assert_semantically_equal (default options: PIDs,
     ports and timestamps left unlabelled by Cell.norm only need the right
     type; error-message text is not compared), every other leaf must have
-    the same type and be == (strict_types: True vs 1 fails as in JSON)."""
+    the same type and be == (strict_types: True vs 1 fails as in JSON).
+    `splits` maps a step label to an intentional-fix mark (C82_DEVICE):
+    that step's pinned field must be exactly the mark's per-side value and
+    the rest of the step is compared as above (split_step)."""
     base = dict(baseline)
+    splits = splits or {}
     failures = {}
     for key, value in other:
         try:
-            sem.assert_parity(base[key], value, path=str(key), strict_types=True)
+            want = base[key]
+            if key in splits:
+                want, value = split_step(key, want, value, splits[key])
+            sem.assert_parity(want, value, path=str(key), strict_types=True)
         except AssertionError as exc:
             failures[key] = str(exc)
     return failures
 
 
-def compare(test, baseline, other, label):
+def compare(test, baseline, other, label, splits=None):
     base = dict(baseline)
     test.assertEqual([k for k, _ in other], [k for k, _ in baseline], f"{label}: step labels")
-    failures = step_differences(baseline, other)
+    if splits:
+        test.assertLessEqual(set(splits), set(base), f"{label}: split steps recorded")
+    failures = step_differences(baseline, other, splits)
     for key, value in other:
         if key in failures:
             print(json.dumps({"cell": label, "step": key, "difference": failures[key].split("\nexpected ")[0],
@@ -1088,7 +1151,8 @@ class Matrix(unittest.TestCase):
         return Matrix.baseline
 
     def check(self, label):
-        compare(self, self.base(), run_cell(label), label)
+        splits = MATRIX_SPLITS if CELLS[label][0] == "rust" else None
+        compare(self, self.base(), run_cell(label), label, splits)
 
     def test_0_baseline_all_v097(self):
         steps = dict(self.base())
@@ -1170,7 +1234,7 @@ class FleetCompareSelfTest(unittest.TestCase):
                 "gpus": [{"index": 1, "total_mb": 12288, "services_mb": 1024}]}
         node.update(change.get("node", {}))
         spawn = {"id": sid, "profile": "chatx", "node_id": "node-a", "pid": change.get("reply_pid", pid), "port": port,
-                 "gpus": [1], "state": "running", "alive": True}
+                 "gpus": [1], "state": "running", "alive": True, "device": "cpu"}
         spawn.update(change.get("spawn", {}))
         for key in change.get("drop", ()):
             del spawn[key]
@@ -1236,6 +1300,48 @@ class FleetCompareSelfTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, r"steps differing"):
                 compare(self, self.baseline(), self.side(**same, status=200), "selftest")
         self.assertIn('"step": "3.spawn-chatx"', report.getvalue())
+
+    def test_c82_device_split_pins_both_sides(self):
+        """MATRIX_SPLITS (C82 #25): with gpus sent, the release side must say
+        "cpu" and the Rust side "gpu", exactly; with the split every other
+        client-visible difference on the step still fails; without it a
+        `device` difference fails like any field."""
+        split = {"3.spawn-chatx": MATRIX_SPLITS["3.spawn-chatx"]}  # the steps side() records
+        same = dict(pid=51234, port=51234, sid="svc-fedcba9876543210", incidental=True)
+        fixed = {"spawn": {"device": "gpu"}}
+        self.assertEqual(step_differences(self.baseline(), self.side(**same, **fixed), split), {})
+        with contextlib.redirect_stdout(io.StringIO()):
+            compare(self, self.baseline(), self.side(**same, **fixed), "selftest", split)
+        no_split = step_differences(self.baseline(), self.side(**same, **fixed))
+        self.assertEqual(list(no_split), ["3.spawn-chatx"])
+        self.assertRegex(no_split["3.spawn-chatx"], r"device: 'cpu' != 'gpu'")
+        cases = {
+            "rust keeps the release defect": ({"spawn": {"device": "cpu"}}, r"C82 #25 split.*rust device 'cpu' != 'gpu'"),
+            "rust device absent": ({"drop": ("device",)}, r"C82 #25 split.*rust device '<absent>' != 'gpu'"),
+            "rust device of another type": ({"spawn": {"device": ["gpu"]}}, r"rust device \['gpu'\] != 'gpu'"),
+            "no gpus sent: compared whole": ({"spawn": {"device": "gpu", "gpus": []}}, r"gpus: 1 items != 0"),
+            "another gpu set": ({"spawn": {"device": "gpu", "gpus": [0]}}, r"gpus.0: 1 != 0"),
+            "status still compared": ({"spawn": {"device": "gpu"}, "status": 200}, r"status 201 != 200"),
+            "alive still compared": ({"spawn": {"device": "gpu", "alive": False}}, r"alive: True != False"),
+            "pid still compared": ({"spawn": {"device": "gpu"}, "reply_pid": 999}, r"'<pid:chatx#1>' .* '<pid>'"),
+            "missing field still fails": ({"spawn": {"device": "gpu"}, "drop": ("state",)}, r"state: missing"),
+        }
+        for label, (change, pattern) in cases.items():
+            with self.subTest(case=label):
+                failures = step_differences(self.baseline(), self.side(**same, **change), split)
+                self.assertEqual(list(failures), ["3.spawn-chatx"])
+                self.assertRegex(failures["3.spawn-chatx"], pattern)
+        # The release side is pinned too: a baseline that already says "gpu"
+        # (the defect gone) fails the split.
+        gpu_base = self.side(pid=4242, port=41234, sid="svc-0123456789abcdef", spawn={"device": "gpu"})
+        failures = step_differences(gpu_base, self.side(**same, **fixed), split)
+        self.assertRegex(failures["3.spawn-chatx"], r"release device 'gpu' != 'cpu'")
+        # Only on POST /services replies.
+        other = self.side(**same, **fixed)
+        other[1] = (other[1][0], Reply("POST /api/profiles", 201, [("Content-Type", "application/json")],
+                                       other[1][1].body, norm=bare_cell().norm))
+        self.assertRegex(step_differences(self.baseline(), other, split)["3.spawn-chatx"],
+                         r"rust step is POST /api/profiles")
 
 
 # ── model distribution between real agents ───────────────────────────────
@@ -1537,12 +1643,16 @@ class V092PeerCp(cpp.Differential):
     step by step with `compare` (CP answers as Replies; the requests the
     fake agent received as parsed JSON, from cp_parity.Fake.log)."""
 
+    # Step 9 is the explicit POST /services (gpus [0], profile without
+    # gpu_layers): C82 #25.
+    splits = {9: C82_DEVICE}
+
     def run_both(self, scenario):
         transcripts = {}
         for engine in cpp.ENGINES:
             with cpp.lab(engine) as instance:
                 transcripts[engine] = list(enumerate(scenario(instance, {})))
-        compare(self, transcripts["hemlock"], transcripts["rust"], "v0.9.2 peer vs CPs")
+        compare(self, transcripts["hemlock"], transcripts["rust"], "v0.9.2 peer vs CPs", self.splits)
 
     def test_v092_register_heartbeat_and_agent_calls(self):
         def scenario(l, _):
