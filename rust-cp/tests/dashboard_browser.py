@@ -2256,6 +2256,16 @@ LIVE_REFRESH_AFTER_PUSH = {
              "/utilities": ["/ui/stats"], "/deploy": ["/ui/services", "/ui/stats"], "/settings": []},
 }
 SSE_WAIT_S = 4.5     # > two 2 s producer ticks
+# The live panels' own `every 30s` poll must not land inside a phase's
+# window (drain → change → sleep → drain), or it reads as a push-triggered
+# refresh (on v0.9.7, /ui/stats on a page that a push refreshes nothing on).
+# Five phases on one page load outlast 30 s on a slow runner, so a phase
+# that could reach the first poll reloads the page first (same convention
+# as the actions: a freshly loaded page, so the 30 s polls never fire
+# inside the measurement). SSE_PHASE_MARGIN_S covers the drains, the DOM
+# capture and the fresh-panel fetches around the sleep.
+SSE_POLL_PERIOD_S = 30
+SSE_PHASE_MARGIN_S = 5
 
 
 def sse_pushes(engine, vendor):
@@ -2268,6 +2278,9 @@ def sse_pushes(engine, vendor):
             tab = Tab(chrome, l, l.root / "downloads")
             records = []
             for index, page in enumerate(PAGES):
+                # Timed from before the navigation: the polls' timers start
+                # later (at htmx init), so this errs toward reloading early.
+                loaded = time.monotonic()
                 tab.goto(page)
                 phases = (
                     ("node registered", f"Node online: late-{index}",
@@ -2284,6 +2297,16 @@ def sse_pushes(engine, vendor):
                      lambda: fleet.gpu.update("gpu-chat", alive=True, state="running")),
                 )
                 for name, toast, change in phases:
+                    if time.monotonic() - loaded + SSE_WAIT_S + SSE_PHASE_MARGIN_S >= SSE_POLL_PERIOD_S:
+                        # Reload before the 30 s poll could fire in this
+                        # phase. goto() waits for the first /events `state`
+                        # frame (dashboard.js's diffToasts baseline) and
+                        # network quiet; the drain below then discards the
+                        # reload's own requests and snapshot, so the
+                        # phase's state event, toast and refreshes all come
+                        # from its change.
+                        loaded = time.monotonic()
+                        tab.goto(page)
                     # Toasts from the previous phase would still be fading out.
                     tab.js("document.getElementById('wg-toasts')?.remove()")
                     tab.drain()
