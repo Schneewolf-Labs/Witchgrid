@@ -56,7 +56,7 @@ Python classes are in `tests/cp_parity.py` unless a file is named. snake_case na
 | Fleet interop (CP × agent, six cells) | Ported | `fleet_interop.py` `Matrix`, `AuthBoot` |
 | v0.9.2 peers | Partial (synthetic; real binaries: B6) | `fleet_interop.py` `V092PeerCp`, `V092PeerAgent` |
 | Real llama-server workload (CPU) | Ported | `real_workload.py` `RealWorkload`, `Adoption`, `MixedFleet` |
-| Fixing reproduced v0.9.7 defects | Partial (C47, C55-C64, C66-C85, C87-C89, C91, C95 fixed; 26 reproduced: 03e3352) | `catalog_placement_ignores_node_models_insertion_order_c89`, `two_instance_cross_node_move_converges_c89`, `Handoff.*`, `LegacySchema.*`, … |
+| Fixing reproduced v0.9.7 defects | Ported (every filed defect #19-#70, #72, #73 fixed: C30, C47, C55-C64, C66-C85, C87-C89, C91, C95, C96; none carried) | `catalog_placement_ignores_node_models_insertion_order_c89`, `two_instance_cross_node_move_converges_c89`, `Handoff.*`, `LegacySchema.*`, … |
 | Readiness wall-clock bounded | Ported (fixed: C70, #45) | `Layout.test_apply_health_wait_is_wall_clock_bounded_on_rust_c70`, `readiness_is_wall_clock_bounded_against_a_hanging_upstream_c70`, `readiness_succeeds_once_health_answers_200` |
 | Bench readiness wall-clock bounded | Ported (fixed: C70, #68 readiness half) | `bench_readiness_is_wall_clock_bounded_against_a_hanging_upstream_c70` |
 | Bench validates before 202, errors are terminal | Ported (fixed: C71, #65) | `bench_refuses_bad_input_before_writing_a_row_c71`, `typed_parameters_are_bounded_c71`, `Bench.test_readiness_timeout_stops_the_service`, `bench_validation_error_paths_and_cleanup`, … |
