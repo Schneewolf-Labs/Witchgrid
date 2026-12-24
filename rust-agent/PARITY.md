@@ -55,6 +55,7 @@ Oracle: v0.9.7 `witchgrid-agent-linux-x86_64`, pinned in `scripts/ci-oracle.sh`.
 | B4 real kernel-6.8 host | Ported | merlin canary 2026-12-23 (PR #74 comment 7985414898) |
 | B4 adoption across a real v0.9.7 → Rust swap | Ported | merlin canary 2026-12-23 (PR #74 comment 7985414898) (qwen-image only; exec-wrapper rows restarted, C42) |
 | B4 agent restart re-adopts running services | Ported | merlin canary 2026-12-23 (PR #74 comment 7985414898) |
+| B4 in-place Rust → Rust upgrade (install-agent.sh, adoption, stop/start, restart) | Ported | merlin upgrade 2026-12-24 (PR #74 comment 8041996940) |
 | B4 stop and start of a real workload | Ported | merlin canary 2026-12-23 (PR #74 comment 7985414898) |
 | B4 rollback to v0.9.7 on hardware (`install-agent.sh --rollback`) | Ported | merlin canary 2026-12-23 (PR #74 comment 7985414898) |
 | B4 reboot or power loss | Missing | none |
