@@ -145,6 +145,19 @@ def exchange(port, method, path, payload=None, *, timeout=8, authorization=None)
 # 18000-18999 (llama defaults, production 18571/18572), 8766 (production agent)
 # and shared_port_base's 20000+ runs stay out of the pool.
 _PORT_POOL = (10000, 18000)
+# The normalizers turn any value equal to a port picked this run into its
+# label, so a picked port must never equal a number the fixtures use for
+# something else (a context size or VRAM MiB like 24576, a GPU's 20000 MiB),
+# or that value gets labelled on one engine's side only.
+# Derived from this file's own source so a fixture added later is covered too.
+_FIXTURE_NUMBERS = frozenset(
+    int(n) for n in re.findall(r"(?<![\w.])(\d{5})(?![\w.])", Path(__file__).read_text()))
+
+
+def fixture_number(port):
+    return port in _FIXTURE_NUMBERS or port % 1024 == 0
+
+
 _PORT_LOCK = threading.Lock()
 _PORTS_GIVEN = set()
 _PORT_CURSOR = [None]
@@ -164,7 +177,7 @@ def available_port():
         for _ in range(high - low):
             port = _PORT_CURSOR[0]
             _PORT_CURSOR[0] = low + (port + 1 - low) % (high - low)
-            if port in _PORTS_GIVEN:
+            if port in _PORTS_GIVEN or fixture_number(port):
                 continue
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
                 try:
@@ -6351,6 +6364,8 @@ def shared_port_base():
     """A run of 20 free loopback ports for the agents' internal servers."""
     while True:
         base = 20000 + secrets.randbelow(35000)
+        if any(fixture_number(port) for port in range(base, base + 20)):
+            continue
         try:
             with contextlib.ExitStack() as held:
                 for port in range(base, base + 20):
