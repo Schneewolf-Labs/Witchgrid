@@ -147,7 +147,25 @@ class CPReconnect(CPTestCase):
             self.assertFalse(worker["canary_leaked"])
             pids = (record["pid"], worker["pid"])
             identities = [stat(pid)[1:] for pid in pids]  # PGID, session and kernel start ticks.
-            row = lab.row(record["id"])
+
+            # Each heartbeat (1 s here) measures VRAM into the service row.
+            # Snapshot only after the first measurement so the row is settled;
+            # vram_json stays in the exact comparison, vram_measured_at is the
+            # heartbeat's timestamp and must only stay set and move forward.
+            def measured_row():
+                current = lab.row(record["id"])
+                return current if current["vram_measured_at"] is not None else None
+
+            def check_measured_at(value, *, not_before):
+                self.assertIsNotNone(value)
+                self.assertRegex(value, r"\A\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\Z")
+                self.assertGreaterEqual(value, not_before)
+
+            def untimed(service_row):
+                return {key: value for key, value in service_row.items() if key != "vram_measured_at"}
+
+            row = deadline(measured_row)
+            check_measured_at(row["vram_measured_at"], not_before="")
 
             def check_continuity():
                 self.assertIsNone(owner.poll())
@@ -162,7 +180,9 @@ class CPReconnect(CPTestCase):
                 response, body = exchange(port, "GET", "/inspect", timeout=2)
                 self.assertEqual((response.status, json.loads(body)), (200, worker))
                 self.assertEqual([stat(pid)[1:] for pid in pids], identities)
-                self.assertEqual(lab.row(record["id"]), row)
+                current = lab.row(record["id"])
+                check_measured_at(current["vram_measured_at"], not_before=row["vram_measured_at"])
+                self.assertEqual(untimed(current), untimed(row))
                 self.assertCountEqual([marker["pid"] for _, marker in lab.markers()], pids)
                 self.assertFalse((lab.root / "work/draining").exists())
 

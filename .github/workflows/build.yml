@@ -618,6 +618,9 @@ jobs:
           # McpSdkClient joined it (run 50915360568); 60 leaves headroom.
           - { suite: cp_parity, artifact: cp_parity, timeout: 60 }
           - { suite: fleet_interop, artifact: fleet_interop, timeout: 45 }
+          # One test each (~12 s, ~5 s) after the rust-agent debug build.
+          - { suite: cp_stop_drain, artifact: cp_stop_drain, timeout: 20 }
+          - { suite: cp_reconnect, artifact: cp_reconnect, timeout: 20 }
           - { suite: dashboard_browser, artifact: dashboard_browser, timeout: 45 }
     env:
       RUST_TOOLCHAIN: 1.94.0     # == rust-version in both Cargo.toml files

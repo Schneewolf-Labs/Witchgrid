@@ -11,6 +11,10 @@
 #   inspect_parity      rust-agent/tests/inspect_parity.py
 #   cp_parity           rust-cp/tests/cp_parity.py
 #   fleet_interop       rust-cp/tests/fleet_interop.py
+#   cp_stop_drain       tests/integration/test_cp_stop_drain.py (the v0.9.7
+#                       CP stopping a draining service on a real Rust agent)
+#   cp_reconnect        tests/integration/test_cp_reconnect.py (the v0.9.7
+#                       CP restarted under a live Rust agent and workload)
 #   dashboard_browser   rust-cp/tests/dashboard_browser.py (needs
 #                       /usr/bin/google-chrome and /usr/bin/firefox; any
 #                       skipped test fails the run)
@@ -156,6 +160,8 @@ case "$suite" in
   inspect_parity) script=rust-agent/tests/inspect_parity.py ;;
   cp_parity) script=rust-cp/tests/cp_parity.py ;;
   fleet_interop) script=rust-cp/tests/fleet_interop.py ;;
+  cp_stop_drain) script=tests/integration/test_cp_stop_drain.py ;;
+  cp_reconnect) script=tests/integration/test_cp_reconnect.py ;;
   dashboard_browser) script=rust-cp/tests/dashboard_browser.py ;;
   *) usage ;;
 esac
@@ -210,7 +216,7 @@ case "$suite" in hemlock_parity*) shards_check ;; esac
 
 # ── 2. debug builds ─────────────────────────────────────────────────────
 case "$suite" in
-  hemlock_parity*|inspect_parity) crates=(rust-agent) ;;
+  hemlock_parity*|inspect_parity|cp_stop_drain|cp_reconnect) crates=(rust-agent) ;;
   cp_parity|dashboard_browser) crates=(rust-cp) ;;
   fleet_interop) crates=(rust-agent rust-cp) ;;
 esac

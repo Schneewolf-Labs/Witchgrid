@@ -2,6 +2,10 @@
 
 Newest first, one line per chunk: C-number (or commit), what, why. History and the full session log (about 4,700 lines) are in git; [03e3352](https://github.com/Schneewolf-Labs/Witchgrid/blob/03e3352/rust-agent/PROGRESS.md) is the last commit that has the log. Status: [PARITY.md](PARITY.md), [rust-cp/PARITY.md](../rust-cp/PARITY.md). Differences: [DEVIATIONS.md](DEVIATIONS.md).
 
+## 2026-12-24
+
+- CI hygiene (Lyra review): new `advisories.yml` runs `cargo deny check advisories` for both crates on PRs and weekly, apart from the build gate; `tests/integration/test_cp_stop_drain.py` and `test_cp_reconnect.py` now run in CI as oracle suites `cp_stop_drain` / `cp_reconnect`. The reconnect snapshot predated heartbeat VRAM storage: it now waits for the first measurement, keeps `vram_json` exact and only requires `vram_measured_at` to stay set and move forward. `check_cp_inventory.py` stays out of CI (its driver needs the pinned hemlockc and is stale): follow-up.
+
 ## 2026-12-23
 
 - B8: true D-state stuck group (`tests/hardware/dstate_stuck_group.py`, opt-in `WITCHGRID_HW_DSTATE=1`, FUSE READ that never answers). Found and fixed: the watchdog's stopped-group escalation waited `KILL_WAIT` (2 s) under the supervisor on every tick, so `GET /services` took up to 1.9 s for up to an hour per unkillable group (v0.9.7: 1 ms); it now re-sends SIGKILL without waiting, like v0.9.7 `finish_stops`.
