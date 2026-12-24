@@ -32,9 +32,9 @@ What an operator sees differently from v0.9.7 with the Rust agent and CP, and wh
 ## Control plane
 
 - **C22, C54**: the stop proxy forwards `grace_s`/`report`; RPC budget max(60 s, grace + 30 s), cap 15 min. Long stops through the CP drain and succeed instead of 502 at 10 s.
-- **C25**: JSON keys are sorted in non-profile bodies and stored JSON columns. Deterministic output; only key order differs.
+- **C25**: JSON keys are sorted in non-profile bodies and stored JSON columns. Deterministic output; only key order differs. Pinned by `c25_json_keys_are_sorted_in_stored_columns_and_bodies` (rust-cp `tests/cp_integration.rs`).
 - **C26, C45, C52**: https agent URLs work; `agent_url` userinfo 400; RPCs connect only to resolved LAN addresses. Odd `agent_url` spellings are refused at register, closing bearer-leak tricks.
-- **C28, C44**: the stop RPC bounds TCP connect; hung agents get the full 60 s deadline (v0.9.7: 20 s). Deadlines match the source's intent; failure against a hung agent is slower.
+- **C28, C44**: the stop RPC bounds TCP connect; hung agents get the full 60 s deadline (v0.9.7: 20 s). Deadlines match the source's intent; failure against a hung agent is slower. Pinned by `c28_stop_rpc_bounds_connect_and_waits_60_s` and `c28_stop_rpc_gives_a_hung_agent_the_full_60_s` (rust-cp `src/services.rs`).
 - **C29**: `curl_auth.cfg` is never written and a stale copy is deleted at boot. The bearer never touches disk.
 - **C31, C32, C43**: SSE and `/events` are chunked; the upstream closes when the client leaves; slow clients get backpressure. No runaway generation or unbounded buffering.
 - **C34, C36, C46**: `/metrics` labels, dashboard slots, `onclick` strings and links are escaped; HF card image hosts are checked strictly. Closes series forgery and dashboard injection.

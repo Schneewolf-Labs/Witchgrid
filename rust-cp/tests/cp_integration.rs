@@ -783,6 +783,60 @@ async fn nodes_survive_malformed_hardware_c81() {
     assert!(r.json()["result"]["isError"] != json!(true), "{}", r.body);
 }
 
+/// C25 (old deviation 2): JSON keys are sorted in non-profile bodies and
+/// stored JSON columns (v0.9.7 keeps insertion order). A heartbeat whose
+/// `hardware` and `runtime` objects arrive with keys out of order is stored
+/// sorted, and `GET /nodes` serves them sorted. The body is sent as raw
+/// text: `json!` would already sort it.
+#[tokio::test]
+async fn c25_json_keys_are_sorted_in_stored_columns_and_bodies() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let body = r#"{"node_id":"z","hostname":"z",
+        "runtime":{"zeta":1,"alpha":{"y":2,"b":3},"mid":[{"q":1,"c":2}]},
+        "hardware":{"ram_total_mb":64,"cpu_cores":8,"gpus":[]}}"#;
+    let r = call(cp.port, "POST", "/register", &[], body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let (hardware, runtime): (String, String) = cp
+        .app
+        .db()
+        .query_row(
+            "select hardware_json, runtime_json from nodes where node_id = 'z'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let sorted_runtime = r#"{"alpha":{"b":3,"y":2},"mid":[{"c":2,"q":1}],"zeta":1}"#;
+    assert_eq!(hardware, r#"{"cpu_cores":8,"gpus":[],"ram_total_mb":64}"#);
+    assert_eq!(runtime, sorted_runtime);
+
+    let r = get(cp.port, "/nodes").await;
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains(sorted_runtime), "{}", r.body);
+    let at = |key: &str| {
+        r.body
+            .find(&format!("\"{key}\":"))
+            .unwrap_or_else(|| panic!("{key}: {}", r.body))
+    };
+    // Members of the node object and of `hardware`, each in sorted order.
+    let node_keys = [
+        "agent_url",
+        "hardware",
+        "hostname",
+        "node_id",
+        "runtime",
+        "state",
+    ];
+    let positions: Vec<usize> = node_keys.iter().map(|k| at(k)).collect();
+    assert!(
+        positions.is_sorted(),
+        "{node_keys:?} {positions:?}: {}",
+        r.body
+    );
+    let positions = [at("cpu_cores"), at("gpus"), at("ram_total_mb")];
+    assert!(positions.is_sorted(), "{}", r.body);
+}
+
 #[tokio::test]
 async fn staleness_gates_live_nodes_and_fanout() {
     let cp = start_cp(AuthConfig::default()).await;

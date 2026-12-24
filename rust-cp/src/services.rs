@@ -791,4 +791,87 @@ mod tests {
         assert!(matches!(tag_entries("{}", &node), Fetched::Failed));
         assert!(matches!(tag_entries("nope", &node), Fetched::Failed));
     }
+
+    /// C28 (old deviation 6; C44): the CP's stop RPC bounds the TCP
+    /// connect, and an agent that accepts but never replies gets the full
+    /// 60 s deadline (v0.9.7: 20 s), with or without a short `grace_s`.
+    #[test]
+    fn c28_stop_rpc_bounds_connect_and_waits_60_s() {
+        let sixty = Duration::from_secs(60);
+        for grace in [None, Some(json!(1.5)), Some(json!("x")), Some(json!(120))] {
+            let t = stop_timeouts(grace.as_ref());
+            assert_eq!(t.connect, sixty, "{grace:?}");
+            assert!(t.connect <= t.total, "{grace:?}");
+        }
+        assert_eq!(client::AGENT_RPC.connect, sixty);
+        assert_eq!(client::AGENT_RPC.total, sixty);
+    }
+
+    /// C28: `POST /services/stop` against a hung agent (accepts, reads the
+    /// request, never answers) gives up at exactly 60 s on the paused
+    /// clock, with the release's 502 shape; an answer at 59 s (past the
+    /// release's 20 s) is still relayed.
+    #[tokio::test(start_paused = true)]
+    async fn c28_stop_rpc_gives_a_hung_agent_the_full_60_s() {
+        use crate::llama::fake_workload::{Act, scripted_workload};
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let config = crate::config::Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_dir: None,
+            stale_node_seconds: 90,
+            measure_min_uptime_s: 45,
+            auth: Default::default(),
+            curl_search_path: None,
+        };
+        let app = App::new(config, db);
+        let stop = |agent: Target| {
+            let app = app.clone();
+            async move {
+                let url = format!("http://{}:{}", agent.host, concat(&agent.port));
+                app.db()
+                    .execute(
+                        "insert or replace into nodes (node_id, hostname, role, hardware_json, \
+                         agent_url, registered_at, last_seen_at) \
+                         values ('box', 'box', 'gpu', '{}', ?, datetime('now'), datetime('now'))",
+                        [url],
+                    )
+                    .unwrap();
+                let body = json!({"id": "svc-1", "node_id": "box"}).to_string();
+                let req = Req {
+                    method: "POST".into(),
+                    path: "/services/stop".into(),
+                    authorization: None,
+                    raw: body.clone().into_bytes(),
+                    headers: Default::default(),
+                    body,
+                };
+                let start = tokio::time::Instant::now();
+                let reply = stop_service(&app, &req).await.unwrap();
+                (start.elapsed(), reply)
+            }
+        };
+
+        let (elapsed, reply) = stop(scripted_workload(vec![Act::Hang]).await).await;
+        assert_eq!(elapsed, Duration::from_secs(60));
+        assert_eq!(reply.status, 502);
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply.body).unwrap(),
+            json!({"error": "agent unreachable: request timed out"})
+        );
+
+        let answer = scripted_workload(vec![
+            Act::Wait(Duration::from_secs(59)),
+            Act::Send(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                  Content-Length: 16\r\n\r\n{\"stopped\":true}",
+            ),
+        ])
+        .await;
+        let (elapsed, reply) = stop(answer).await;
+        assert_eq!(elapsed, Duration::from_secs(59));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.body, r#"{"stopped":true}"#);
+    }
 }
