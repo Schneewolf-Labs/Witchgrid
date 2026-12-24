@@ -79,6 +79,12 @@ standard library only. The tests:
 - `EventsReconnect` (A15): on every page the CP is SIGKILLed while the
   page streams /events and restarted on the same port and DB; the page's
   EventSource retries and reopens, pushes, toasts and polls resume.
+- `EventsLifecycle` (C94, Rust only: v0.9.7 keeps its stream open until
+  the browser tears the page down): with the back/forward cache on, the
+  page closes its /events EventSource on pagehide (the page's own record
+  and CDP: the request ends), the next page opens exactly one, and after
+  history.back() restores the first page from the cache it has exactly
+  one open stream again and raises no toast for the state it missed.
 - `ActionErrors` (A14 part 2): UI actions whose agent, workload, node or
   input fails; writes with their statuses, agent requests, dialogs, state
   and DOM compared.
@@ -441,7 +447,7 @@ class Cdn:
 # ── Chrome over CDP (--remote-debugging-pipe: NUL-separated JSON on fds 3/4) ──
 
 class Chrome:
-    def __init__(self, root, cdn_port):
+    def __init__(self, root, cdn_port, *, bfcache=False):
         self.profile = root / "chrome-profile"
         self.profile.mkdir(mode=0o700)
         to_chrome_r, self.to_chrome = os.pipe()
@@ -469,9 +475,12 @@ class Chrome:
                 # cached pages' streams fill Chrome's six HTTP/1.1 connections
                 # per host and the next page's reads are sent but never go out
                 # (ProtectedReads, bearer /utilities). Each visit must start
-                # with only its own stream open.
+                # with only its own stream open. EventsLifecycle (C94) turns the
+                # cache back on (bfcache=True) to test the page leaving and
+                # coming back from it.
                 "--disable-features=OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,"
-                "DialMediaRouteProvider,NetworkTimeServiceQuerying,BackForwardCache", "about:blank"]
+                "DialMediaRouteProvider,NetworkTimeServiceQuerying" + ("" if bfcache else ",BackForwardCache"),
+                "about:blank"]
         env = {"HOME": str(root / "chrome-home"), "PATH": "/usr/bin:/bin", "LANG": "C", "TMPDIR": str(root),
                "XDG_CONFIG_HOME": str(root / "chrome-home"), "XDG_CACHE_HOME": str(root / "chrome-home")}
         (root / "chrome-home").mkdir(mode=0o700)
@@ -2588,6 +2597,123 @@ def events_restart(engine, vendor):
             cdn.close()
 
 
+# ── /events across navigation and the back/forward cache (C94) ────────────
+
+# Added to the page once dashboard.js has run, so this pagehide listener
+# runs after dashboard.js's: it records what the page's EventSources look
+# like once the page has handled pagehide, in sessionStorage (same origin,
+# same tab: the next page reads it). The pageshow listener keeps whether the
+# document was shown from the back/forward cache, on the window, which a
+# restored document still has.
+PAGEHIDE_PROBE = r"""(() => {
+  sessionStorage.removeItem('wg-pagehide');
+  window.__wgShown = [];
+  window.addEventListener('pagehide', (e) => sessionStorage.setItem('wg-pagehide',
+    JSON.stringify({persisted: e.persisted, sources: window.__wgEventSources()})));
+  window.addEventListener('pageshow', (e) => window.__wgShown.push(e.persisted));
+  return true;
+})()"""
+PAGEHIDE_RECORD = "sessionStorage.getItem('wg-pagehide')"
+BFCACHE_RESTORE_LIMIT_S = 20
+
+
+def event_source_requests(events, port):
+    """requestId → {"ended": method or None} of every /events EventSource
+    request in these CDP events, in the order they were sent."""
+    found = {}
+    for event in events:
+        method, params = event.get("method"), event.get("params", {})
+        if method == "Network.requestWillBeSent" and params.get("type") == "EventSource":
+            parts = urlsplit(params["request"]["url"])
+            if parts.hostname == "127.0.0.1" and parts.port == port and parts.path == "/events":
+                found.setdefault(params["requestId"], {"ended": None})
+        elif method in ("Network.loadingFinished", "Network.loadingFailed"):
+            if params.get("requestId") in found and found[params["requestId"]]["ended"] is None:
+                found[params["requestId"]]["ended"] = method
+    return found
+
+
+def events_lifecycle(vendor):
+    """The Rust CP only (C94). Returns a record of what happened; the test
+    asserts on it."""
+    with cpp.lab("rust") as l:
+        cdn = Cdn(l.root, vendor)
+        chrome = tab = None
+        try:
+            fleet = Fleet(l)
+            chrome = Chrome(l.root, cdn.port, bfcache=True)
+            tab = Tab(chrome, l, l.root / "downloads")
+            seen = []
+            tab.goto("/")
+            seen += tab.drain()
+            first = event_source_requests(seen, l.port)
+            record = {"first_page": {"requests": len(first), "open": [i for i, r in first.items() if r["ended"] is None],
+                                     "sources": json.loads(tab.js(EVENTSOURCES))}}
+            old = record["first_page"]["open"][0] if len(record["first_page"]["open"]) == 1 else None
+            if tab.js(PAGEHIDE_PROBE) is not True:
+                raise AssertionError("pagehide probe not installed")
+            tab.js("document.getElementById('wg-toasts')?.remove()")
+
+            # Away to another dashboard page. CDP reports nothing more about
+            # a document once it enters the back/forward cache, so the old
+            # request's end is not visible here (see the test's docstring);
+            # the old page's own pagehide record is.
+            tab.goto("/catalog")
+            seen += tab.drain()
+            requests = event_source_requests(seen, l.port)
+            record["second_page"] = {
+                "new_requests": [i for i in requests if i not in first],
+                "open": [i for i, r in requests.items() if r["ended"] is None and i not in first],
+                "pagehide": json.loads(tab.js(PAGEHIDE_RECORD) or "null"),
+                "sources": json.loads(tab.js(EVENTSOURCES))}
+
+            # While the first page sits in the cache the chat service fails:
+            # the restored page's first snapshot carries it, and with `prev`
+            # reset it must not toast about it.
+            fleet.gpu.update("gpu-chat", alive=False, state="failed")
+            time.sleep(SSE_WAIT_S)
+            seen += tab.drain()
+            mark = len(seen)
+            tab.js("history.back(), true")
+
+            def back():
+                seen.extend(tab.drain())
+                return any(e.get("method") == "Page.frameNavigated" and not e["params"]["frame"].get("parentId")
+                           for e in seen[mark:])
+            cpp.deadline(back, limit=BFCACHE_RESTORE_LIMIT_S)
+            navigated = [e["params"] for e in seen[mark:] if e.get("method") == "Page.frameNavigated"
+                         and not e["params"]["frame"].get("parentId")][0]
+            not_used = [e["params"].get("notRestoredExplanations") for e in seen[mark:]
+                        if e.get("method") == "Page.backForwardCacheNotUsed"]
+            restored = navigated.get("type") == "BackForwardCacheRestore"
+            record["restore"] = {"restored": restored, "url": urlsplit(navigated["frame"]["url"]).path,
+                                 "not_restored_explanations": not_used}
+            if restored:
+                def streaming():
+                    sources = json.loads(tab.js(EVENTSOURCES))
+                    return len(sources) == 2 and sources[1]["states"] >= 1
+                with contextlib.suppress(AssertionError):
+                    cpp.deadline(streaming, limit=RECONNECT_LIMIT_S)
+                time.sleep(SSE_WAIT_S)
+                seen += tab.drain()
+                after = event_source_requests(seen[mark:], l.port)
+                record["restore"].update({
+                    "shown_persisted": tab.js("JSON.stringify(window.__wgShown || null)"),
+                    "sources": [{k: s[k] for k in ("url", "readyState")} for s in json.loads(tab.js(EVENTSOURCES))],
+                    "new_requests": len(after), "open": [i for i, r in after.items() if r["ended"] is None],
+                    "toasts": json.loads(tab.js(TOASTS))})
+            # Every CDP event about the first page's /events request (diagnostics).
+            record["old_request_events"] = [e.get("method") for e in seen
+                                            if old is not None and e.get("params", {}).get("requestId") == old]
+            record["exceptions"] = [str(e["params"]["exceptionDetails"].get("text"))
+                                    for e in seen if e.get("method") == "Runtime.exceptionThrown"]
+            return record
+        finally:
+            if chrome is not None:
+                chrome.close()
+            cdn.close()
+
+
 # ── Firefox over WebDriver BiDi (A14 part 1) ─────────────────────────────
 #
 # Firefox (/usr/bin/firefox) has no CDP and no --host-resolver-rules. It is
@@ -3959,6 +4085,65 @@ class EventsReconnect(unittest.TestCase):
                     self.assertTrue(phase["toast"], (where, phase["phase"]))
                     self.assertEqual(phase["left_loopback"], [], (where, phase["phase"]))
         assert_same_on_both(self, records)
+
+
+class EventsLifecycle(unittest.TestCase):
+    maxDiff = None
+
+    def test_events_stream_closes_on_pagehide_and_reopens_from_bfcache_rust_only(self):
+        """C94, the Rust CP only (v0.9.7's dashboard.js never closes its
+        EventSource, so its stream outlives the page; an intentional
+        improvement, rust-agent/DEVIATIONS.md). Chrome runs with the
+        back/forward cache on. On / the page streams /events over exactly
+        one request; navigating to /catalog, the page's own pagehide record
+        (taken after dashboard.js's pagehide listener ran) shows its
+        EventSource CLOSED, and /catalog opens exactly one stream. Not
+        asserted over CDP: Chrome sends no Network.loadingFailed for a
+        document that has entered the back/forward cache (observed: the old
+        request's last event stays eventSourceMessageReceived), and the
+        CP's live-stream count (`sse_streams`) has no HTTP route; that the
+        stream is gone shows instead in the page's own record (with
+        v0.9.7's dashboard.js it is still OPEN there) and in the restored
+        page's one new request. history.back(): if Chrome
+        restored / from the back/forward cache (Page.frameNavigated type
+        BackForwardCacheRestore, pageshow persisted), the page has its old
+        EventSource still CLOSED and exactly one new one open and
+        streaming, and the chat service's failure while it was cached
+        raises no toast (the first snapshot after a restore is not diffed).
+        If Chrome did not restore it, that half is skipped with Chrome's
+        reasons."""
+        vendor = require_browser_run(self)
+        record = events_lifecycle(vendor)
+        first = record["first_page"]
+        self.assertEqual(first["requests"], 1, first)
+        self.assertEqual(len(first["open"]), 1, first)
+        self.assertEqual([(s["url"], s["readyState"]) for s in first["sources"]], [("/events", 1)], first)
+        second = record["second_page"]
+        # The old page's stream: closed by the page itself on pagehide
+        # (CLOSED: close() aborted its request), before the page was cached.
+        self.assertIsNotNone(second["pagehide"], second)
+        self.assertEqual([(s["url"], s["readyState"]) for s in second["pagehide"]["sources"]], [("/events", 2)],
+                         second)
+        # The new page: exactly one stream, open.
+        self.assertEqual(len(second["new_requests"]), 1, second)
+        self.assertEqual(len(second["open"]), 1, second)
+        self.assertEqual([(s["url"], s["readyState"]) for s in second["sources"]], [("/events", 1)], second)
+        self.assertEqual(record["exceptions"], [], record)
+        restore = record["restore"]
+        self.assertEqual(restore["url"], "/", restore)
+        with self.subTest("back/forward cache restore"):
+            if not restore["restored"]:
+                self.skipTest("headless Chrome did not restore / from the back/forward cache "
+                              f"(Page.backForwardCacheNotUsed: {restore['not_restored_explanations']!r}); "
+                              "the reopen-after-restore half was not exercised")
+            self.assertTrue(second["pagehide"]["persisted"], second)
+            self.assertEqual(json.loads(restore["shown_persisted"]), [True], restore)
+            # The pre-navigation EventSource stays closed; exactly one new one is open.
+            self.assertEqual(restore["sources"], [{"url": "/events", "readyState": 2},
+                                                  {"url": "/events", "readyState": 1}], restore)
+            self.assertEqual(restore["new_requests"], 1, restore)
+            self.assertEqual(len(restore["open"]), 1, restore)
+            self.assertEqual(restore["toasts"], [], restore)
 
 
 class ActionErrors(unittest.TestCase):

@@ -6,9 +6,10 @@
 //! `scripts/embed_assets.sh` generates from `dashboard/*` and
 //! `assets/logo.svg`; the repository files are embedded here with
 //! `include_bytes!`. They are the v0.9.7 bytes except where C91 (#61, #62)
-//! changed them: node pickers that offer only accepted targets
-//! (`GET /ui/targets`) and live panels with a `wg-refresh` trigger. Both
-//! digests are pinned in the tests. No templating or bearer injection.
+//! and C94 changed them: node pickers that offer only accepted targets
+//! (`GET /ui/targets`), live panels with a `wg-refresh` trigger, and an
+//! `/events` stream closed on `pagehide` (C94). Both digests are pinned in
+//! the tests. No templating or bearer injection.
 //!
 //! Fragments: the renderers below are ports of the release's string
 //! concatenation over Hemlock values ([`HValue`]): `"" + v` spelling
@@ -1755,11 +1756,13 @@ mod tests {
     }
 
     #[test]
-    fn served_assets_match_the_release_bytes_except_c91() {
+    fn served_assets_match_the_release_bytes_except_c91_c94() {
         // SHA-256 of what the v0.9.7 release binary serves on each route
         // and of what this CP serves. They differ only on the pages and
         // script C91 changes (#61 live-only node pickers via /ui/targets,
-        // #62 the panels' `wg-refresh` trigger); cp_parity.py
+        // #62 the panels' `wg-refresh` trigger) and the script C94 changes
+        // (the /events EventSource closed on pagehide, reopened on a
+        // bfcache restore); cp_parity.py
         // `DashboardPages` checks the release side against the oracle.
         let pinned = [
             (
@@ -1810,7 +1813,7 @@ mod tests {
             (
                 "/assets/dashboard.js",
                 "7be50e38db7c706f04d6bef9457abedda454f57a09ad188c8de8c03e96b86f19",
-                "3ee4ceb94e58d04cd3d1ed588c5273fc5b1cf795e35ab8547283d081c02fefcf",
+                "29d2c562997915dd43ebb007b64aa878a5cb0b351a1e716c65fb4edaae46ebb6",
             ),
             (
                 "/assets/logo.svg",

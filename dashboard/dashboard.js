@@ -1051,14 +1051,18 @@ function newProfile() {
 })();
 
 // ── live state stream (SSE) ──────────────────────────────────────────
-// One EventSource per tab consumes /events. On each pushed snapshot we
+// One EventSource per page consumes /events. On each pushed snapshot we
 // (a) refresh this page's htmx live panels immediately and (b) diff against
 // the previous snapshot to raise toasts for the transitions an operator
 // actually wants pushed at them — services going down/failed/recovered and
 // nodes going offline/online. This replaces the old 5s polling cadence; the
 // htmx panels keep a slow 30s fallback timer. EventSource auto-reconnects.
+// The stream is closed on pagehide so it doesn't outlive a navigation (an
+// open EventSource also keeps the page out of the back/forward cache), and
+// reopened on pageshow when the page comes back from that cache.
 (function () {
   let prev = null;   // { services: {id:svc}, nodes: {id:node} } or null (first)
+  let es = null;     // the open EventSource, or null while closed
 
   function refreshLivePanels() {
     if (!window.htmx) return;
@@ -1110,13 +1114,26 @@ function newProfile() {
   }
 
   function connect() {
-    let es;
-    try { es = new EventSource('/events'); } catch (e) { return; }
+    if (es) return;   // one stream per page
+    try { es = new EventSource('/events'); } catch (e) { es = null; return; }
     es.addEventListener('state', (e) => {
       try { onSnapshot(JSON.parse(e.data)); } catch (_) {}
     });
     // No explicit onerror handler needed: EventSource reconnects itself.
   }
+
+  function disconnect() {
+    if (!es) return;
+    es.close();
+    es = null;
+  }
+
+  window.addEventListener('pagehide', disconnect);
+  window.addEventListener('pageshow', (e) => {
+    if (!e.persisted) return;   // a normal load connects below
+    prev = null;                // restored page: no toasts for stale state
+    connect();
+  });
 
   if (document.readyState !== 'loading') connect();
   else document.addEventListener('DOMContentLoaded', connect);
