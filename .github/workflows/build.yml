@@ -591,7 +591,8 @@ jobs:
   # Not here:
   # - rust-cp/tests/real_workload.py needs a real llama.cpp build
   #   (llama-server binary + a GGUF generated with the `gguf` package) and
-  #   minutes of CPU inference per cell; it stays a manual run.
+  #   minutes of CPU inference per cell; it stays a manual run (ported to
+  #   semantic comparison and green).
   # - rust-agent/tests/install_agent_test.py is offline and needs no oracle;
   #   it already runs in the rust-agent job.
   # Not on tag pushes (the release job downloads every artifact of the run).

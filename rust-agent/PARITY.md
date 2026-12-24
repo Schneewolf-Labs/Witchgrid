@@ -28,7 +28,7 @@ Oracle: v0.9.7 `witchgrid-agent-linux-x86_64`, pinned in `scripts/ci-oracle.sh`.
 | Settings, log tail, `/port_check` | Ported | `SettingsLogsRelease`, `SettingsDispatchRelease`, `SettingsHandoffRelease`, `ServiceLogRelease`, `ServiceLogDispatchRelease`, `PortCheckRelease` |
 | Stop and durable intent | Ported | `StopIntentRelease`, `StopDispatchRelease`, `StopStuckGroupRelease`, `LongGraceRelease` |
 | Boot orphan adoption, history pruning, watchdog | Ported | `BootOrphanRelease`, `HistoryPruneRelease`, `ReconcilePolicyRelease`, `EngineRestartRelease` |
-| Engine `llama-server` (intent argv, mmproj, tensor split) | Ported | `EngineLaunchRelease`, `EngineCapabilityVariantsRelease`, `EngineHandoffRelease`, `../rust-cp/tests/real_workload.py` `RealWorkload` (CPU only) |
+| Engine `llama-server` (intent argv, mmproj, tensor split) | Ported | `EngineLaunchRelease`, `EngineCapabilityVariantsRelease`, `EngineHandoffRelease`, `../rust-cp/tests/real_workload.py` `RealWorkload` (CPU only; semantic, green, manual) |
 | Engine `sd-server` | Ported | `EngineLaunchRelease`, `BootOrphanRelease`, `../rust-cp/tests/cp_parity.py` `SdReadiness` (fake sd-server; real one: B3) |
 | Engine `whisper-server` and `piper` launch | Missing | `EngineLaunchRelease` (refused exactly as v0.9.7 refuses; C12) |
 | Engine `local` | Ported | `LocalLaunchEnvRelease`, `TakeoverRelease` |

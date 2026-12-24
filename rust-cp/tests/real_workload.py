@@ -7,9 +7,12 @@ into each agent's private `~/.witchgrid/llama-server/<tag>/build/bin` with
 `current` pointing at it, the release's source-build layout) serving a
 tiny deterministic llama GGUF generated offline by gen_tiny_llama.py with
 the installed `gguf` package. Every Rust-containing cell is compared to
-the all-v0.9.7 cell after fleet_interop's normalization; the core
-assertion is that the real child's argv and environment, read from
-/proc/<pid>/cmdline and environ, are equal.
+the all-v0.9.7 cell SEMANTICALLY (fleet_interop.compare: HTTP answers via
+rust-agent/tests/semantic_http.py, other step values == after
+normalization; run ids masked, measured startup times only checked to be
+finite numbers >= 0, the /v1/llama Content-Type compared by media type,
+C80); the core assertion is that the real child's argv and environment,
+read from /proc/<pid>/cmdline and environ, are equal.
 
 Classes (each compares every cell to its baseline step by step):
   RealWorkload  the end-to-end scenario on the 4 single-node cells.
@@ -89,7 +92,7 @@ def _load(name, path):
 
 
 fi = _load("fleet_interop", HERE / "fleet_interop.py")
-cpp, agp = fi.cpp, fi.agp
+cpp, agp, sem = fi.cpp, fi.agp, fi.sem
 must, wait = fi.must, fi.wait
 
 CELLS = {
@@ -315,6 +318,11 @@ def shape(value):
     return type(value).__name__
 
 
+def media_type(content_type):
+    """The media type of a Content-Type, lower-cased, parameters dropped."""
+    return sem.normalize_content_type(content_type).split(";", 1)[0] if content_type else content_type
+
+
 def sse_events(data):
     """Split an SSE body into its `data:` payloads, asserting the framing."""
     text = data.decode("utf-8")
@@ -340,6 +348,17 @@ class RealRun(fi.Run):
     def remember(self):
         self.workload_pids.update(self.node.workload_pids())
         self.node.remember_logs()
+
+    def layout_norm(self, value):
+        """Reply normalizer for layout answers (/api/layout, plan, apply):
+        Cell.norm, then cp_parity.scrub (run ids anywhere in a string, e.g.
+        an apply's `note`; embedded timestamps; durations), then
+        measured_times. Applied at receipt: cp_parity.scrub passes a Reply
+        through untouched."""
+        return measured_times(self.c.scrubbed(value))
+
+    def layout_call(self, method, path, body=None, **kw):
+        return self.c.call(method, path, body, norm=self.layout_norm, **kw)
 
     # 1. register, catalog, capabilities.
     def boot(self):
@@ -428,7 +447,16 @@ class RealRun(fi.Run):
         reply = json.loads(data)
         text = reply["choices"][0]["message"]["content"]
         must(isinstance(text, str) and text, f"empty completion: {reply}")
-        return {"status": status, "content-type": headers.get("content-type"), "shape": shape(reply),
+        content_type = headers.get("content-type")
+        if via_cp:
+            # Media type only, parameters dropped (rust-agent/DEVIATIONS.md
+            # C80; the /v1/llama relay itself is C77): v0.9.7 forces
+            # `application/json`, the Rust CP relays llama-server's own
+            # `application/json; charset=utf-8`. Direct answers come from the
+            # same llama-server on both sides and stay exact.
+            must(sem.is_json_type(content_type), f"completion {name} via CP: Content-Type {content_type!r}")
+            content_type = media_type(content_type)
+        return {"status": status, "content-type": content_type, "shape": shape(reply),
                 "text": text, "finish_reason": reply["choices"][0].get("finish_reason"),
                 "model": reply.get("model"), "system_fingerprint": reply.get("system_fingerprint"),
                 "completion_tokens": reply.get("usage", {}).get("completion_tokens")}
@@ -594,12 +622,12 @@ def run_cell(label):
     with real_cell(label) as c:
         steps, observed = RealRun(c).scenario()
     observed["wall_s"] = round(time.monotonic() - started, 1)
-    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True), flush=True)
+    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True, default=fi.describe), flush=True)
     # The core assertion's inputs, printed for the record.
-    print(json.dumps({"cell": label, "child": {k: v for k, v in steps if k.startswith("3.")}}, sort_keys=True),
-          flush=True)
+    print(json.dumps({"cell": label, "child": {k: v for k, v in steps if k.startswith("3.")}}, sort_keys=True,
+                     default=fi.describe), flush=True)
     if os.environ.get("WITCHGRID_REAL_WORKLOAD_DUMP"):
-        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True), flush=True)
+        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True, default=fi.describe), flush=True)
     return steps, observed
 
 
@@ -659,14 +687,27 @@ RUN_KEYS = ("n", "op", "profile", "node_id", "gpus", "port", "ok", "error", "res
 BAD_FLAG = "--witchgrid-no-such-flag"
 
 
-def measured_times(value):
+MEASURED_TIMES = ("est_s", "expected_s")
+
+
+def measured_times(value, key=None):
     """Startup estimates come from the measured time to healthy of the
-    last start (wall clock); the defaults (30 s, 0) are integers."""
+    last start (wall clock) and vary between two runs of the same binaries,
+    so their values are not compared: each must be present (the key stays,
+    so the key sets are still compared) and a finite number >= 0 on its
+    own side; the value becomes "<timing>". The one exception is not a
+    timing: `expected_s: -1` is the "stopped, does not come back" sentinel
+    of a removal's downtime entry (cp/layout.hml, rust-cp/src/layout.rs),
+    kept and compared exactly."""
     if isinstance(value, dict):
-        return {k: "<measured>" if k in ("est_s", "expected_s") and isinstance(v, float) and not v.is_integer()
-                else measured_times(v) for k, v in value.items()}
+        return {k: measured_times(v, k) for k, v in value.items()}
     if isinstance(value, list):
         return [measured_times(v) for v in value]
+    if key == "expected_s" and type(value) in (int, float) and value == -1:
+        return value
+    if key in MEASURED_TIMES:
+        must(sem.number(value) and value >= 0, f"{key} is not a finite number >= 0: {value!r}")
+        return "<timing>"
     return value
 
 
@@ -689,7 +730,7 @@ class LayoutRun(RealRun):
         self.record("L0.create-chat", c.call("POST", "/api/profiles", {"name": "chat",
                                                                        "profile": self.profiles["chat"]}))
         self.fingerprint()
-        self.record("L0.layout", cpp.scrub(c.call("GET", "/api/layout")))
+        self.record("L0.layout", self.layout_call("GET", "/api/layout"))
         self.ids = {}
 
     def fingerprint(self):
@@ -709,7 +750,7 @@ class LayoutRun(RealRun):
             vram = [dict(r) for r in db.execute("select key, node_id, gpus_json from profile_vram order by key")]
         self.record(f"{tag}.layout-runs", runs)
         self.record(f"{tag}.profile-vram", c.norm(vram))
-        self.record(f"{tag}.layout", measured_times(cpp.scrub(c.call("GET", "/api/layout"))))
+        self.record(f"{tag}.layout", self.layout_call("GET", "/api/layout"))
         # What the CP asked the agent for: the agent's rows, with the
         # profile it inlined in each spawn. Superseded stopped rows are
         # pruned on the agent's own schedule (v0.9.7 keeps one while its
@@ -729,22 +770,26 @@ class LayoutRun(RealRun):
         self.record(f"{tag}.services", self.view(self.services()))
 
     def plan(self, tag, body):
-        reply = self.c.call("POST", "/api/layout/plan", body)
-        self.record(f"{tag}.plan", measured_times(cpp.scrub(reply)))
+        reply = self.layout_call("POST", "/api/layout/plan", body)
+        self.record(f"{tag}.plan", reply)
         return reply
 
     def apply(self, tag, body, *, expect):
         c = self.c
-        reply = c.call("POST", "/api/layout/apply", dict(body, confirm=True, wait_s=1, health_timeout_s=30),
-                       timeout=150)
-        must(reply["status"] in (200, 202, 409), f"{tag} apply: {reply}")
-        run_id = reply["body"].get("run_id") if isinstance(reply["body"], dict) else None
+        # Read raw once for the run id to poll, then recorded normalized
+        # (run id masked everywhere, including the `note` text).
+        raw = c.call("POST", "/api/layout/apply", dict(body, confirm=True, wait_s=1, health_timeout_s=30),
+                     timeout=150, norm=lambda value: value)
+        must(raw["status"] in (200, 202, 409), f"{tag} apply: {raw!r}")
+        run_id = raw["body"].get("run_id") if isinstance(raw["body"], dict) else None
+        reply = fi.Reply(raw.request, raw.status, raw.headers, raw.body, reason=raw.reason, norm=self.layout_norm)
         if run_id is None:  # a no-op answers at once
-            self.record(f"{tag}.apply", cpp.scrub(reply))
-            must(reply["body"].get("status") == expect, f"{tag}: {reply}")
+            self.record(f"{tag}.apply", reply)
+            must(reply["body"].get("status") == expect, f"{tag}: {reply!r}")
             return reply["body"]
+        must(run_id not in json.dumps(reply["body"]), f"{tag}: run id not masked: {reply!r}")
         reply["body"] = {k: v for k, v in reply["body"].items() if k in ("status", "note", "ok")}
-        self.record(f"{tag}.apply", cpp.scrub(reply))
+        self.record(f"{tag}.apply", reply)
         last = []
 
         def finished():
@@ -766,7 +811,9 @@ class LayoutRun(RealRun):
                          "plan": run.get("plan")})
         # An exited child's pid appears only inside agent error text.
         record = json.loads(re.sub(r"\bpid \d+", "pid <pid>", json.dumps(record)))
-        self.record(f"{tag}.run", measured_times(cpp.scrub(record)))
+        record = measured_times(cpp.scrub(record))
+        must(run_id not in json.dumps(record), f"{tag}: run id not masked in the run record")
+        self.record(f"{tag}.run", record)
         return run
 
     def serving(self, tag):
@@ -856,9 +903,9 @@ def run_layout_cell(label):
     with fi.cell(label, cells=CELLS, cell_class=RealCell, prefix="witchgrid-layout") as c:
         steps, observed = LayoutRun(c).scenario()
     observed["wall_s"] = round(time.monotonic() - started, 1)
-    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True), flush=True)
+    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True, default=fi.describe), flush=True)
     if os.environ.get("WITCHGRID_REAL_WORKLOAD_DUMP"):
-        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True), flush=True)
+        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True, default=fi.describe), flush=True)
     return steps, observed
 
 
@@ -1103,12 +1150,12 @@ class AdoptRun(RealRun):
         nodes = self.nodes()
         self.record("A2.nodes-gpus", c.norm([n["hardware"].get("gpus") for n in nodes]))
         ui = self.html("/ui/nodes")
-        must("<pid:foreign-1>" in ui["html"], f"/ui/nodes lacks the unmanaged process: {ui['html'][-2000:]}")
-        ui["html"] = fi.AGENT_LABEL.sub("agent <build></span>", fi.DRIFT_BADGE.sub("", ui["html"]))
+        must("<pid:foreign-1>" in ui.text, f"/ui/nodes lacks the unmanaged process: {ui.text[-2000:]}")
+        ui.text = fi.AGENT_LABEL.sub("agent <build></span>", fi.DRIFT_BADGE.sub("", ui.text))
         # Sparkline paths plot the host's own CPU/RAM samples: live values.
-        ui["html"] = SPARK_PATH.sub(r'\1<live>"', ui["html"])
+        ui.text = SPARK_PATH.sub(r'\1<live>"', ui.text)
         self.record("A2.ui-nodes", ui)
-        self.record("A2.layout", cpp.scrub(c.call("GET", "/api/layout")))
+        self.record("A2.layout", self.layout_call("GET", "/api/layout"))
         self.record("A2.cp-services", self.view(self.services()))
         reply = c.call("POST", "/unmanaged/kill", {"node_id": "node-a", "pid": pid})
         self.record("A2.kill", reply)
@@ -1213,9 +1260,9 @@ def run_adopt_cell(label):
     with fi.cell(label, cells=CELLS, cell_class=AdoptCell, prefix="witchgrid-adopt") as c:
         steps, observed = AdoptRun(c).scenario()
     observed["wall_s"] = round(time.monotonic() - started, 1)
-    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True), flush=True)
+    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True, default=fi.describe), flush=True)
     if os.environ.get("WITCHGRID_REAL_WORKLOAD_DUMP"):
-        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True), flush=True)
+        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True, default=fi.describe), flush=True)
     return steps, observed
 
 
@@ -1264,7 +1311,9 @@ class Adoption(unittest.TestCase):
         same_agent = [lbl for lbl, (_, (e,)) in CELLS.items() if e == engine and lbl != label]
         for other in same_agent:
             if other in Adoption.results:
-                self.assertEqual(a4, Adoption.results[other][1]["A4"], f"A4 differs between {label} and {other}")
+                # `resolve` is a Reply: compared semantically, the rest ==.
+                sem.assert_parity(Adoption.results[other][1]["A4"], a4, path=f"A4 {other} vs {label}",
+                                  strict_types=True)
         self.assertIn(observed["nvidia-smi"], ("ok", "skipped"))
         return steps, observed
 
@@ -1345,11 +1394,11 @@ class MixedRun(RealRun):
         ui = self.html("/ui/nodes")
         # One Rust agent: v0.9.7 badges it as drift, the Rust CP compares
         # it with its own version and does not (C88, #70).
-        badges = len(fi.DRIFT_BADGE.findall(ui["html"]))
+        badges = len(fi.DRIFT_BADGE.findall(ui.text))
         self.record("M1.ui-drift-badges-as-expected-per-cp-c88",
                     badges == (1 if self.c.cp_engine == "hemlock" else 0))
-        ui["html"] = fi.AGENT_LABEL.sub("agent <build></span>", fi.DRIFT_BADGE.sub("", ui["html"]))
-        ui["html"] = SPARK_PATH.sub(r'\1<live>"', ui["html"])
+        ui.text = fi.AGENT_LABEL.sub("agent <build></span>", fi.DRIFT_BADGE.sub("", ui.text))
+        ui.text = SPARK_PATH.sub(r'\1<live>"', ui.text)
         self.record("M1.ui-nodes", ui)
 
     def define_profiles(self):
@@ -1432,7 +1481,7 @@ class MixedRun(RealRun):
         self.record("M5.service-keys", {n: sorted({k for e in services if e.get("node_id") == n for k in e})
                                         for n in fi.NODES})
         self.record("M5.nodes", self.node_view())
-        self.record("M5.layout", cpp.scrub(self.c.call("GET", "/api/layout")))
+        self.record("M5.layout", self.layout_call("GET", "/api/layout"))
 
     def logs(self):
         c = self.c
@@ -1478,9 +1527,9 @@ def run_mixed_cell(label):
     with fi.cell(label, cells=MIXED_CELLS, cell_class=MixedCell, prefix="witchgrid-mixed") as c:
         steps, observed = MixedRun(c).scenario()
     observed["wall_s"] = round(time.monotonic() - started, 1)
-    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True), flush=True)
+    print(json.dumps({"cell": label, "observed": observed}, sort_keys=True, default=fi.describe), flush=True)
     if os.environ.get("WITCHGRID_REAL_WORKLOAD_DUMP"):
-        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True), flush=True)
+        print(json.dumps({"cell": label, "steps": steps}, sort_keys=True, default=fi.describe), flush=True)
     return steps, observed
 
 
