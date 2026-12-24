@@ -218,32 +218,61 @@ QUIET_LIMIT_S = 30
 
 
 class NetworkQuiet:
-    """In-flight CP requests of one page, fed from its browser's events."""
+    """In-flight CP requests of one page, fed from its browser's events.
+
+    A document replaced by a navigation (Chrome: its loaderId, retired when
+    the main frame commits the next one, Page.frameNavigated) no longer
+    reaches the DOM, so its requests stop counting at that commit, and any
+    it still sends later are not counted. Chrome reports no loadingFinished
+    or loadingFailed for an XHR the old document sent while the navigation
+    was under way and that the commit then aborted: a 5 s /ui/transfers
+    poll on /catalog that fires as the next scenario navigates (its
+    requestWillBeSent 0.1 ms after the Document's, before the commit) would
+    otherwise stay "in flight" for good (C93)."""
 
     def __init__(self, port):
         self.port, self.inflight, self.last = port, {}, time.monotonic()
+        self.loader, self.retired = None, set()
 
-    def started(self, ident, url, *, document=False):
+    def started(self, ident, url, *, document=False, loader=None):
         if document:
             # A navigation or reload: what the previous document still had
             # in flight no longer reaches the DOM.
             self.inflight.clear()
+        elif loader is not None and loader in self.retired:
+            return
         parts = urlsplit(url)
         if parts.hostname == "127.0.0.1" and parts.port == self.port and parts.path != "/events":
-            self.inflight[ident] = url
             self.last = time.monotonic()
+            # (url, first start, loader): a redirect reuses the id, keeping its age.
+            self.inflight[ident] = (url, self.inflight.get(ident, (url, self.last))[1], loader)
 
     def ended(self, ident):
         if self.inflight.pop(ident, None) is not None:
+            self.last = time.monotonic()
+
+    def committed(self, loader):
+        """The main frame now shows the document `loader` loaded: the one
+        it replaced is retired, with whatever it still had in flight."""
+        if self.loader is not None and loader != self.loader:
+            self.retired.add(self.loader)
+        self.loader = loader
+        stale = [i for i, (_, _, owner) in self.inflight.items() if owner is not None and owner in self.retired]
+        for ident in stale:
+            del self.inflight[ident]
+        if stale:
             self.last = time.monotonic()
 
     def feed_cdp(self, events):
         for event in events:
             method, params = event.get("method"), event.get("params", {})
             if method == "Network.requestWillBeSent" and params.get("type") != "EventSource":
-                self.started(params["requestId"], params["request"]["url"], document=params.get("type") == "Document")
+                self.started(params["requestId"], params["request"]["url"], document=params.get("type") == "Document",
+                             loader=params.get("loaderId"))
             elif method in ("Network.loadingFinished", "Network.loadingFailed"):
                 self.ended(params.get("requestId"))
+            elif method == "Page.frameNavigated" and not params.get("frame", {}).get("parentId"):
+                self.committed(params["frame"].get("loaderId"))
 
     def feed_bidi(self, events):
         for event in events:
@@ -262,7 +291,8 @@ class NetworkQuiet:
             if not self.inflight and now - self.last >= QUIET_S:
                 return
             if now > expires:
-                raise AssertionError(f"CP requests still in flight {limit} s on: {sorted(self.inflight.values())}")
+                pending = sorted(f"{url} ({now - since:.1f} s)" for url, since, _ in self.inflight.values())
+                raise AssertionError(f"CP requests still in flight {limit} s on: {pending}")
             time.sleep(0.05)
 
 
@@ -1931,9 +1961,24 @@ def interactions(engine, vendor):
 # like the happy-path scenarios. Compared as there, plus the HTTP status of
 # every CP write the page made.
 
-def error_fleet(l):
+def held_dead_port():
+    """A loopback socket bound but never listen()ed: connections to its port
+    are refused deterministically, and nothing else can bind the port while
+    it is held. No SO_REUSEADDR, so no other socket can share the bind."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def error_fleet(l, ghost):
+    """`ghost`: the held_dead_port() socket the ghost node's URL points at;
+    the caller closes it once the test is over."""
     f = Fleet(l)
-    dead = cpp.available_port()
+    dead = ghost.getsockname()[1]
     l.names[dead] = "dead"
     f.check(l.call("POST", "/register", cpp.register_body(
         "ghost", f"http://127.0.0.1:{dead}", agent_version="0.9.7", auto_restart=False,
@@ -2087,27 +2132,32 @@ def write_statuses(l, events):
 
 
 def error_interactions(engine, vendor):
-    with cpp.lab(engine) as l:
-        cdn = Cdn(l.root, vendor)
-        chrome = None
-        try:
-            fleet = error_fleet(l)
-            chrome = Chrome(l.root, cdn.port)
-            downloads = l.root / "downloads"
-            tab = Tab(chrome, l, downloads)
-            records = []
-            for page, scenario in ERROR_SCENARIOS:
-                record, _, _ = run_scenario(tab, fleet, page, scenario, downloads, statuses=True)
-                record.pop("exercised")
-                record["dialogs"] = [dict(d, message=TRANSPORT_ERROR.sub(r"\1<transport error>", d["message"]))
-                                     for d in record["dialogs"]]
-                records.append(record)
-            records.append({"cdn_requests": sorted(set(cdn.server.seen))})
-            return records
-        finally:
-            if chrome is not None:
-                chrome.close()
-            cdn.close()
+    # The ghost port is held for the whole test, CP shutdown included.
+    ghost = held_dead_port()
+    try:
+        with cpp.lab(engine) as l:
+            cdn = Cdn(l.root, vendor)
+            chrome = None
+            try:
+                fleet = error_fleet(l, ghost)
+                chrome = Chrome(l.root, cdn.port)
+                downloads = l.root / "downloads"
+                tab = Tab(chrome, l, downloads)
+                records = []
+                for page, scenario in ERROR_SCENARIOS:
+                    record, _, _ = run_scenario(tab, fleet, page, scenario, downloads, statuses=True)
+                    record.pop("exercised")
+                    record["dialogs"] = [dict(d, message=TRANSPORT_ERROR.sub(r"\1<transport error>", d["message"]))
+                                         for d in record["dialogs"]]
+                    records.append(record)
+                records.append({"cdn_requests": sorted(set(cdn.server.seen))})
+                return records
+            finally:
+                if chrome is not None:
+                    chrome.close()
+                cdn.close()
+    finally:
+        ghost.close()
 
 
 # ── polling: stay past the 30 s period ────────────────────────────────────

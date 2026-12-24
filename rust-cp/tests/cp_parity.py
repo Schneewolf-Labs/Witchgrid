@@ -325,13 +325,21 @@ class FakeHandler(BaseHTTPRequestHandler):
         pass
 
 
+class FakeServer(ThreadingHTTPServer):
+    """Every fake agent/workload lives in this one process: the default
+    listen backlog (5) can leave a CP's connections queued behind a slow
+    fake past the harness's waits. request_queue_size is read by
+    server_activate() inside __init__, so it must be a class attribute."""
+    request_queue_size = 128
+    daemon_threads = True
+
+
 class Fake:
     """A fake agent or workload HTTP server with settable routes."""
 
     def __init__(self, name, tls=None, port=0):
         self.name = name
-        self.server = ThreadingHTTPServer(("127.0.0.1", port), FakeHandler)
-        self.server.daemon_threads = True
+        self.server = FakeServer(("127.0.0.1", port), FakeHandler)
         self.server.lock = threading.Lock()
         self.server.routes = {}
         self.server.seen = []
