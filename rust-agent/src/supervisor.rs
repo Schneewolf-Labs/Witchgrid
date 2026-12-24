@@ -1309,7 +1309,11 @@ impl Supervisor {
                         row.id, row.pid
                     );
                 }
-                if force_gone(managed).unwrap_or(false) {
+                // Like v0.9.7, signal without waiting: this runs under the
+                // supervisor on every tick, and a group that cannot empty
+                // (a member in D state) would hold it for KILL_WAIT each
+                // time. A group that does exit is observed gone next tick.
+                if kill_now(managed).unwrap_or(false) {
                     self.managed.remove(&row.id);
                     self.db.forget_identity(&row.id)?;
                 }
@@ -1540,4 +1544,10 @@ fn observe_group(managed: &mut Managed) -> io::Result<Observed> {
 fn force_gone(managed: &mut Managed) -> io::Result<bool> {
     managed.group.signal(libc::SIGKILL)?;
     process::wait_gone(&managed.group, &mut managed.child, KILL_WAIT)
+}
+
+/// SIGKILL the group and report whether it is already empty, without waiting.
+fn kill_now(managed: &mut Managed) -> io::Result<bool> {
+    managed.group.signal(libc::SIGKILL)?;
+    process::wait_gone(&managed.group, &mut managed.child, Duration::ZERO)
 }

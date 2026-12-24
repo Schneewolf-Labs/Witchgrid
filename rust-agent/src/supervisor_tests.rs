@@ -1730,6 +1730,8 @@ fn watchdog_escalates_lingering_stopped_groups_on_ticks_not_at_boot() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(exited(&due_fd));
+    // The escalation does not wait for the group; the next tick sees it gone.
+    agent.reconcile().unwrap();
     assert!(!agent.managed.contains_key(id(&due)));
     assert!(agent.db.identity(id(&due)).unwrap().is_none());
     assert!(!exited(&recent_fd));
@@ -1743,6 +1745,106 @@ fn watchdog_escalates_lingering_stopped_groups_on_ticks_not_at_boot() {
         .map(|row| row.state)
         .collect();
     assert_eq!(states, ["stopped", "stopped"]);
+}
+
+/// A stopped group SIGKILL cannot empty: the leader forks a keeper that
+/// forks a child which exits at once, then the keeper leaves the group and
+/// never reaps it, so the zombie keeps the group present (the unprivileged
+/// stand-in for a member in uninterruptible sleep, as in
+/// tests/fake_zombie_group.py). The keeper ignores SIGTERM and writes its
+/// PID to `keeper`.
+const UNKILLABLE_GROUP: &str = r#"
+import os, signal
+from pathlib import Path
+signal.alarm(30)
+if os.fork() == 0:
+    if os.fork() == 0:
+        os._exit(0)
+    os.setpgid(0, 0)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    Path("keeper.tmp").write_text(str(os.getpid()))
+    Path("keeper.tmp").rename("keeper")
+    while True:
+        signal.pause()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+while True:
+    signal.pause()
+"#;
+
+/// Each tick's escalation of a group that cannot empty re-sends SIGKILL
+/// without waiting for it: the tick holds the supervisor, and a KILL_WAIT
+/// there stalls every request for ~2 s per tick for up to an hour
+/// (B8, tests/hardware/dstate_stuck_group.py, with a real D-state member).
+#[test]
+fn escalating_an_unkillable_stopped_group_never_waits_under_the_supervisor() {
+    let mut lab = Lab::new();
+    let script = lab.root.join("unkillable.py");
+    crate::test_exe::write_executable(
+        &script,
+        format!("#!/usr/bin/python3 -I\n{UNKILLABLE_GROUP}"),
+    );
+    let decl = json!({
+        "name": "service", "argv": [script], "cwd": lab.root.join("service"), "port": PORT,
+        "env": {"HOME": lab.root.join("home"), "DEVICE": "unkillable"}, "health_path": "/fixture",
+    });
+    let path = lab.root.join("declarations/service.json");
+    fs::write(&path, decl.to_string()).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    let service = lab.service("service", PORT, &[]);
+    let leader = watch(service["pid"].as_i64().unwrap() as i32);
+    let keeper: i32 = String::from_utf8(wait_file(&lab.root.join("service/keeper")))
+        .unwrap()
+        .parse()
+        .unwrap();
+    /// SIGKILLs the keeper (releasing the zombie) when dropped, even on panic.
+    struct Keeper(std::os::fd::OwnedFd);
+    impl Drop for Keeper {
+        fn drop(&mut self) {
+            use std::os::fd::AsRawFd;
+            // SAFETY: a pidfd for the fixture's own keeper process.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    self.0.as_raw_fd(),
+                    libc::SIGKILL,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+    let release = Keeper(watch(keeper));
+    let agent = lab.agent();
+    agent
+        .db
+        .0
+        .execute(
+            "update services set state = 'stopped', stopped_at = datetime('now', '-20 seconds') where id = ?",
+            [id(&service)],
+        )
+        .unwrap();
+    agent.reconcile().unwrap(); // the boot pass never escalates
+    for _ in 0..2 {
+        let started = Instant::now();
+        agent.reconcile().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "escalation held the supervisor for {:?}",
+            started.elapsed()
+        );
+    }
+    wait_exited(&leader, "leader");
+    // SIGKILLed but still present: the group, its managed entry and identity stay.
+    assert!(agent.managed.contains_key(id(&service)));
+    assert!(agent.db.identity(id(&service)).unwrap().is_some());
+    drop(release);
+    let until = Instant::now() + Duration::from_secs(5);
+    while agent.managed.contains_key(id(&service)) {
+        assert!(Instant::now() < until, "group never observed gone");
+        std::thread::sleep(Duration::from_millis(50));
+        agent.reconcile().unwrap();
+    }
+    assert!(agent.db.identity(id(&service)).unwrap().is_none());
 }
 
 /// v0.9.7 defers a reconcile tick while `SHARE_LOCK` is held so a respawn
