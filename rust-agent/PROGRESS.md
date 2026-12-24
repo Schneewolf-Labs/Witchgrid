@@ -4,6 +4,7 @@ Newest first, one line per chunk: C-number (or commit), what, why. History and t
 
 ## 2026-12-23
 
+- C92: `/ui/transfers` and `/ui/capabilities` fan out with the 3 s / 6 s dashboard budget (`models::Budget`), API routes keep 60 s, so one slow agent no longer holds a polled fragment for a minute.
 - C91: dashboard offers only nodes the CP accepts as spawn/pull targets (`GET /ui/targets`, #61) and refreshes live panels on pushes and after actions via a `wg-refresh` trigger (#62), so stale/disabled/URL-less nodes aren't offered and panels don't lag 30 s.
 - C90: PROGRESS, both PARITY checklists and DEVIATIONS trimmed to changelog / checklist / operator list, to make the parity-and-better bar readable.
 - C89: unpinned catalog placement by first registration, two-instance cross-node layout move converges (#70), so placement is reproducible and moves finish.

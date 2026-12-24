@@ -4,7 +4,9 @@
 //! `aggregated_transfers`, `handle_list_transfers`).
 //!
 //! The two fan-outs ask every agent in `list_all_agents` order with
-//! `cp_get` (60 s). The release asks one agent at a time; Rust asks them
+//! `cp_get` (60 s) for the API routes; the `/ui/capabilities` and
+//! `/ui/transfers` fragments use the 3 s / 6 s dashboard budget instead
+//! (C92, [`Budget`]), so one slow agent cannot hold a polled fragment. The release asks one agent at a time; Rust asks them
 //! concurrently and merges in the same order (observed difference 5).
 //! A failed, non-2xx or unparsable answer drops that node from the body,
 //! as in the release; Rust also names it in an `x-witchgrid-unreachable`
@@ -24,16 +26,43 @@ use crate::registry::list_all_agents;
 use crate::rpc;
 use crate::settings::sql_value;
 
-/// `cp_get(<agent><suffix>)` on every fresh agent, concurrently; the
-/// results come back in `list_all_agents` order. `None`: the agent could
-/// not be asked or answered non-2xx.
-async fn fan_out(app: &Arc<App>, suffix: &str) -> HResult<Vec<(Value, Option<String>)>> {
+/// How long a fan-out waits for each agent (C92).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Budget {
+    /// `cp_get` (60 s): the API routes (`GET /api/transfers`,
+    /// `GET /api/capabilities`).
+    Api,
+    /// `cp_get_fast` (3 s connect, 6 s total): polled dashboard fragments.
+    /// v0.9.7 used `cp_get` for `/ui/transfers` and `/ui/capabilities`.
+    Dashboard,
+}
+
+impl Budget {
+    pub fn timeouts(self) -> crate::client::Timeouts {
+        match self {
+            Budget::Api => crate::client::AGENT_RPC,
+            Budget::Dashboard => crate::client::FAST,
+        }
+    }
+}
+
+/// The budget [`list_transfers`] and [`list_capabilities`] fan out with.
+pub const API_BUDGET: Budget = Budget::Api;
+
+/// A `GET <agent><suffix>` on every fresh agent within `budget`,
+/// concurrently; the results come back in `list_all_agents` order. `None`:
+/// the agent could not be asked, timed out or answered non-2xx.
+async fn fan_out(
+    app: &Arc<App>,
+    suffix: &str,
+    budget: Budget,
+) -> HResult<Vec<(Value, Option<String>)>> {
     let agents = list_all_agents(&app.db(), app.config.stale_node_seconds)?;
     let mut tasks = tokio::task::JoinSet::new();
     for (index, (_, url)) in agents.iter().enumerate() {
         let app = Arc::clone(app);
         let url = format!("{url}{suffix}");
-        tasks.spawn(async move { (index, rpc::get(&app, &url).await) });
+        tasks.spawn(async move { (index, rpc::get_with(&app, &url, budget.timeouts()).await) });
     }
     let mut bodies: Vec<Option<String>> = vec![None; agents.len()];
     while let Some(joined) = tasks.join_next().await {
@@ -85,10 +114,13 @@ fn with_unreachable(reply: Reply, failed: &[Value]) -> Reply {
 
 /// `aggregated_capabilities`: `{node_id: <agent /capabilities>}`, and the
 /// nodes left out (no answer, non-2xx or not JSON).
-pub async fn aggregated_capabilities(app: &Arc<App>) -> HResult<(HValue, Vec<Value>)> {
+pub async fn aggregated_capabilities(
+    app: &Arc<App>,
+    budget: Budget,
+) -> HResult<(HValue, Vec<Value>)> {
     let mut out = HValue::Obj(Vec::new());
     let mut failed = Vec::new();
-    for (node, body) in fan_out(app, "/capabilities").await? {
+    for (node, body) in fan_out(app, "/capabilities", budget).await? {
         match body.and_then(|b| hjson::parse_str(&b).ok()) {
             Some(parsed) => out
                 .set(&crate::hval::concat(&node), parsed)
@@ -103,7 +135,7 @@ pub async fn aggregated_capabilities(app: &Arc<App>) -> HResult<(HValue, Vec<Val
 /// (the dashboard iterates its keys as nodes, so the failed nodes go in the
 /// header, not in a sibling key).
 pub async fn list_capabilities(app: &Arc<App>) -> HResult<Reply> {
-    let (out, failed) = aggregated_capabilities(app).await?;
+    let (out, failed) = aggregated_capabilities(app, API_BUDGET).await?;
     let reply = Reply::json(200, out.stringify()).header("content-type", "application/json");
     Ok(with_unreachable(reply, &failed))
 }
@@ -126,11 +158,15 @@ pub fn merge_transfers(merged: &mut Vec<Item>, node_id: &HValue, body: &str) -> 
     true
 }
 
-/// `aggregated_transfers`, and the nodes whose answer was not used.
-pub async fn aggregated_transfers(app: &Arc<App>) -> HResult<(Vec<Item>, Vec<Value>)> {
+/// `aggregated_transfers`, and the nodes whose answer was not used (a
+/// timeout within `budget` counts as no answer).
+pub async fn aggregated_transfers(
+    app: &Arc<App>,
+    budget: Budget,
+) -> HResult<(Vec<Item>, Vec<Value>)> {
     let mut merged = Vec::new();
     let mut failed = Vec::new();
-    for (node, body) in fan_out(app, "/models/transfers").await? {
+    for (node, body) in fan_out(app, "/models/transfers", budget).await? {
         let merged_ok = body
             .is_some_and(|body| merge_transfers(&mut merged, &HValue::from_serde(&node), &body));
         if !merged_ok {
@@ -159,7 +195,7 @@ pub fn stringify_transfers(merged: Vec<Item>) -> HResult<String> {
 /// `GET /api/transfers`: v0.9.7's bare array (clients iterate it), failed
 /// nodes in the header.
 pub async fn list_transfers(app: &Arc<App>) -> HResult<Reply> {
-    let (merged, failed) = aggregated_transfers(app).await?;
+    let (merged, failed) = aggregated_transfers(app, API_BUDGET).await?;
     Ok(with_unreachable(
         Reply::json(200, stringify_transfers(merged)?),
         &failed,
@@ -362,6 +398,18 @@ pub async fn distribute(app: &Arc<App>, req: &Req) -> HResult<Reply> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn api_routes_keep_the_long_budget_and_fragments_the_fast_one_c92() {
+        use super::{API_BUDGET, Budget};
+        use crate::client::{AGENT_RPC, FAST};
+        assert_eq!(API_BUDGET, Budget::Api);
+        assert_eq!(API_BUDGET.timeouts().total, AGENT_RPC.total);
+        assert_eq!(API_BUDGET.timeouts().connect, AGENT_RPC.connect);
+        assert_eq!(crate::ui::FAN_OUT_BUDGET, Budget::Dashboard);
+        assert_eq!(Budget::Dashboard.timeouts().total, FAST.total);
+        assert_eq!(Budget::Dashboard.timeouts().connect, FAST.connect);
+    }
+
     use super::*;
     use serde_json::json;
 

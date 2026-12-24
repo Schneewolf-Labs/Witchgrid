@@ -34,6 +34,11 @@ use crate::metrics::hemlock_stored;
 use crate::registry::{extract_host, list_all_agents};
 use crate::rpc;
 
+/// The budget the `/ui/capabilities` and `/ui/transfers` fan-outs use
+/// (C92): `cp_get_fast`, like `/ui/services`; v0.9.7 used `cp_get` (60 s).
+/// A slow or silent agent drops out of the fragment as an unreachable one.
+pub const FAN_OUT_BUDGET: crate::models::Budget = crate::models::Budget::Dashboard;
+
 /// `SAMPLE_HISTORY_POINTS`.
 const SAMPLE_HISTORY_POINTS: i64 = 60;
 
@@ -540,7 +545,7 @@ pub fn profiles(app: &Arc<App>) -> HResult<Reply> {
 
 /// `GET /ui/capabilities`.
 pub async fn capabilities(app: &Arc<App>) -> HResult<Reply> {
-    let (caps, _) = crate::models::aggregated_capabilities(app).await?;
+    let (caps, _) = crate::models::aggregated_capabilities(app, FAN_OUT_BUDGET).await?;
     html(d::render_capabilities(&caps))
 }
 
@@ -568,7 +573,7 @@ pub fn catalog(app: &Arc<App>) -> HResult<Reply> {
 
 /// `GET /ui/transfers`.
 pub async fn transfers(app: &Arc<App>) -> HResult<Reply> {
-    let (merged, _) = crate::models::aggregated_transfers(app).await?;
+    let (merged, _) = crate::models::aggregated_transfers(app, FAN_OUT_BUDGET).await?;
     html(d::render_transfers(&merged))
 }
 

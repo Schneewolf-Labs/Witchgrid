@@ -3665,6 +3665,77 @@ async fn catalog_capabilities_and_transfers_fan_out() {
 }
 
 #[tokio::test]
+async fn dashboard_transfers_fragment_uses_the_fast_budget_c92() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let good = agent_with_models(&cp, "good", json!([])).await;
+    good.set(
+        "/models/transfers",
+        200,
+        r#"[{"id":"g1","alias":"healthy-row"}]"#,
+    );
+    // Accepts the connection, then never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_url = format!("http://{}", silent.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+    assert_eq!(register(&cp, "silent", &silent_url).await.status, 200);
+    // Answers after 20 s.
+    let slow = agent_with_models(&cp, "slow", json!([])).await;
+    slow.set(
+        "/models/transfers",
+        200,
+        r#"[{"id":"s1","alias":"slow-row"}]"#,
+    );
+    slow.delay("GET /models/transfers", Duration::from_secs(20));
+
+    let started = Instant::now();
+    let r = get(cp.port, "/ui/transfers").await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(8), "took {took:?}");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.headers["content-type"].starts_with("text/html"));
+    assert!(r.body.contains("healthy-row"), "{}", r.body);
+    assert!(!r.body.contains("slow-row"), "{}", r.body);
+    // /ui/capabilities fans out with the same budget.
+    good.set("/capabilities", 200, r#"{"llama-server":{}}"#);
+    let started = Instant::now();
+    let r = get(cp.port, "/ui/capabilities").await;
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // The API route keeps cp_get (60 s): an agent answering after 7 s,
+    // past the 6 s dashboard budget, is still merged there.
+    slow.delay("GET /models/transfers", Duration::from_secs(7));
+    silent_drop_out(&cp).await;
+    let (api, ui) = tokio::join!(
+        get(cp.port, "/api/transfers"),
+        get(cp.port, "/ui/transfers")
+    );
+    assert_eq!(api.status, 200, "{}", api.body);
+    assert_eq!(
+        api.json(),
+        json!([{"id": "g1", "alias": "healthy-row", "node_id": "good"},
+               {"id": "s1", "alias": "slow-row", "node_id": "slow"}])
+    );
+    assert_eq!(ui.status, 200, "{}", ui.body);
+    assert!(ui.body.contains("healthy-row"), "{}", ui.body);
+    assert!(!ui.body.contains("slow-row"), "{}", ui.body);
+}
+
+/// Take the silent agent out of the fan-out (stale heartbeat) so the API
+/// call above is bounded by the slow agent, not by the 60 s budget.
+async fn silent_drop_out(cp: &Cp) {
+    exec(
+        cp,
+        "update nodes set last_seen_at = datetime('now', '-1 hour') where node_id = 'silent'",
+    );
+}
+
+#[tokio::test]
 async fn fan_outs_name_failed_nodes_and_keep_valid_transfers_c75() {
     let cp = start_cp(AuthConfig::default()).await;
     let good = agent_with_models(&cp, "good", json!([])).await;

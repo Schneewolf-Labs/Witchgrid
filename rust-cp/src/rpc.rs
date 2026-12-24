@@ -77,7 +77,12 @@ pub async fn put_json(app: &App, url: &str, data: &HValue) -> Result<client::Res
     send_json(app, "PUT", url, data).await
 }
 
-async fn get_with(app: &App, url: &str, timeouts: Timeouts) -> Result<client::Response, String> {
+/// `GET` with the bearer within `timeouts`.
+pub async fn get_with(
+    app: &App,
+    url: &str,
+    timeouts: Timeouts,
+) -> Result<client::Response, String> {
     let auth = bearer(app);
     let headers: Vec<(&str, &str)> = auth
         .as_deref()
