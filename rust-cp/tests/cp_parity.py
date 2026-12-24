@@ -262,10 +262,25 @@ def deadline(check, *, limit=15):
     raise AssertionError(f"deadline exceeded for {check}, last error: {failure}")
 
 
+# normalize() labels any value equal to a port picked this run, so a picked
+# port must never equal a number the fixtures use for something else (VRAM
+# MiB, a context size), or that value gets labelled on one CP's side only.
+# Derived from this file's own source so a fixture added later is covered too.
+_FIXTURE_NUMBERS = frozenset(
+    int(n) for n in re.findall(r"(?<![\w.])(\d{5})(?![\w.])", Path(__file__).read_text()))
+
+
+def fixture_number(port):
+    return port in _FIXTURE_NUMBERS or port % 1024 == 0
+
+
 def available_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        if not fixture_number(port):
+            return port
 
 
 def exchange(port, method, path, body=None, headers=None, *, timeout=20):
