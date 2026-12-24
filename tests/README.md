@@ -108,6 +108,19 @@ BASE_GGUF=… LORA_A=… LORA_B=… LLAMA_SERVER=… CP_PORT=8865 AGENT_PORT=886
   bash tests/gpu/run_shared_lora_gpu.sh
 ```
 
+### Real Hugging Face pull (Rust agent vs v0.9.7)
+
+`tests/hardware/run_hf_pull_live.sh` (**opt-in**, network, not in CI; skips
+unless `WITCHGRID_LIVE_HF=1`): each agent in its own `mktemp -d` HOME/data/model
+dir pulls `ggml-org/tiny-llamas` `stories15M-q4_0.gguf` through
+`POST /models/pull` with the real `hf` CLI (no token), then checks sha256 + size
+against the HF API, `/models/transfers`, `/models`, and Rust == v0.9.7
+semantically. Refuses a temp parent that is or overlaps the real home.
+
+```bash
+WITCHGRID_LIVE_HF=1 WITCHGRID_ORACLE_DIR=/tmp/wg-c91-oracle bash tests/hardware/run_hf_pull_live.sh
+```
+
 ### Declarative layout + measured VRAM
 
 `tests/layout_test.hml` (unit) drives the pure planner (`cp/layout.hml`) and

@@ -20,7 +20,7 @@ Oracle: v0.9.7 `witchgrid-agent-linux-x86_64`, pinned in `scripts/ci-oracle.sh`.
 | Scan dirs and model delete | Ported | `ScanDirsRelease`, `ModelDeleteRelease` |
 | Pulls: http peers, blob serving, transfers list | Ported | `PullValidationRelease`, `PeerPullRelease`, `PeerDiesRelease`, `TransferHandoffRelease`, `../rust-cp/tests/fleet_interop.py` `ModelDistribute` |
 | Pulls: https peers | Ported | `HttpsPeerPullRelease` (loopback throwaway certs only: B9) |
-| Pulls: Hugging Face (`hf` CLI) | Ported | `HfPullRelease` (fake `hf`; real HF not run: B5) |
+| Pulls: Hugging Face (`hf` CLI) | Ported | `HfPullRelease` (fake `hf`), `../tests/hardware/run_hf_pull_live.sh` (real HF: B5) |
 | Local declarations and `/local-services` | Ported | `LocalDeclarationRelease`, `LocalServicesDispatchRelease` |
 | Service create and listing | Ported | `ServiceCreateListRelease`, `ServicesDispatchRelease` |
 | Local launch (argv, env, cwd, CUDA visibility) | Ported | `LocalLaunchEnvRelease`, `StartupReadinessRelease` |
@@ -58,7 +58,7 @@ Oracle: v0.9.7 `witchgrid-agent-linux-x86_64`, pinned in `scripts/ci-oracle.sh`.
 | B4 stop and start of a real workload | Ported | merlin canary 2026-12-23 (PR #74 comment 7985414898) |
 | B4 rollback to v0.9.7 on hardware (`install-agent.sh --rollback`) | Ported | merlin canary 2026-12-23 (PR #74 comment 7985414898) |
 | B4 reboot or power loss | Missing | none |
-| B5 real Hugging Face pull | Missing | none |
+| B5 real Hugging Face pull | Ported | `../tests/hardware/run_hf_pull_live.sh` (opt-in `WITCHGRID_LIVE_HF=1`; 2026-12-23: `ggml-org/tiny-llamas` `stories15M-q4_0.gguf`, sha256 and Rust == v0.9.7) |
 | B6 real v0.9.2 binaries and legacy installs | Missing | none (no v0.9.2 artifact exists) |
 | B8 true D-state stuck group | Missing | none (`StopStuckGroupRelease` uses a zombie stand-in) |
 | B9 https peers beyond loopback throwaway certs | Missing | none |
