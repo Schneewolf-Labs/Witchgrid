@@ -4,6 +4,7 @@ Newest first, one line per chunk: C-number (or commit), what, why. History and t
 
 ## 2026-12-23
 
+- C95 (#20): `/nodes` adds `up` (live by the CP's heartbeat rule) next to the administrative `state`.
 - C94: the dashboard closes its /events EventSource on pagehide and reopens it on a bfcache restore.
 - C93: oracle harness: fake-agent listen backlog 128, ghost port held by a bound non-listening socket, NetworkQuiet names in-flight requests and their age and retires requests aborted by a navigation, so the dashboard flake is fixed and the ghost node is deterministically unreachable.
 - C92: `/ui/transfers` and `/ui/capabilities` fan out with the 3 s / 6 s dashboard budget (`models::Budget`), API routes keep 60 s, so one slow agent no longer holds a polled fragment for a minute.

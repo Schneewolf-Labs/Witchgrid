@@ -26,6 +26,7 @@ HTML fragments and other text bodies compare as normalized text.
 
 import contextlib
 import copy
+import datetime
 import hashlib
 import http.client
 import importlib.util
@@ -104,6 +105,15 @@ sem = _load_semantic_http()
 SEMANTIC = {"volatile": {}}
 # The fan-out reads whose failed nodes Rust names in a header (C75, #54).
 C75_MARKED = ("/api/capabilities", "/api/transfers")
+# The members of a v0.9.7 GET /nodes entry (and MCP list_nodes): Rust adds
+# `up` to exactly these (C95, #20; Lab.take_up).
+NODE_ENTRY = frozenset({"node_id", "hostname", "role", "hardware", "agent_url", "registered_at", "last_seen_at",
+                        "state", "runtime", "auto_restart", "agent_version", "local_services"})
+# The CP's default WITCHGRID_STALE_NODE_SECONDS.
+DEFAULT_STALE_S = 90
+# Seconds either side of the stale boundary where Lab.take_up accepts
+# either `up` (the CP's clock reads `now` a moment before or after ours).
+UP_SLACK_S = 3
 
 
 class Step(dict):
@@ -398,6 +408,9 @@ class Lab:
         self.version = RELEASE_VERSION if engine == "hemlock" else RUST_CP_VERSION
         # The x-witchgrid-unreachable header of the last C75_MARKED read.
         self.last_unreachable = None
+        # node_id -> `up` of the node entries Rust last listed (Lab.take_up).
+        self.last_up = {}
+        self.stale_s = DEFAULT_STALE_S
         for name in ("home", "data", "cwd"):
             (root / name).mkdir(mode=0o700, exist_ok=True)
         if engine == "hemlock":
@@ -426,6 +439,7 @@ class Lab:
             "WITCHGRID_CP_HOST": "127.0.0.1", "WITCHGRID_CP_PORT": str(self.port),
         }
         environment.update(env)
+        self.stale_s = int(environment.get("WITCHGRID_STALE_NODE_SECONDS", DEFAULT_STALE_S))
         self.log = self.root / f"{self.engine}-{self.port}.log"
         with self.log.open("wb") as log:
             self.proc = subprocess.Popen([self.binary], env=environment, cwd=self.root / "cwd",
@@ -470,6 +484,7 @@ class Lab:
         if isinstance(value, Step):
             return value.remap(self.normalize)
         if isinstance(value, dict):
+            value = self.take_up(value)
             out = {k: self.normalize(v) for k, v in value.items()}
             if self.is_version_report(value):
                 out["version"] = self.own_version(value["version"], "a version report")
@@ -511,6 +526,41 @@ class Lab:
             set(value) == {"status", "version"} and value.get("status") == "ok"
             or "auth_enabled" in value and "stale_node_seconds" in value
             or set(value) == {"name", "version"} and value.get("name") == "witchgrid-cp")
+
+    def take_up(self, value):
+        """Fixed release defect C95 (#20; rust-agent/DEVIATIONS.md): Rust's
+        GET /nodes entries (so MCP list_nodes too) carry `up`, whether the
+        node heartbeated within the stale window, next to the unchanged
+        administrative `state`; the release's carry no liveness. The release
+        must never send it. On Rust it must be a boolean that agrees with
+        the entry's own raw `last_seen_at` by the CP's SQL rule (within
+        UP_SLACK_S of the boundary either value passes); it is recorded in `last_up` for the
+        tests that assert it, and `value` is returned without it, so every
+        other member still compares. Already normalized entries
+        (`last_seen_at` masked) pass through."""
+        if not isinstance(value, dict) or set(value) - {"up"} != NODE_ENTRY:
+            return value
+        if self.engine == "hemlock":
+            assert "up" not in value, f"the release sent `up` in a node entry: {value}"
+            return value
+        seen = value["last_seen_at"]
+        if "up" not in value:
+            assert seen == "<ts>", f"Rust node entry without `up`: {value}"
+            return value
+        up = value["up"]
+        assert type(up) is bool, f"`up` is not a boolean: {value}"
+        # SQLite's `last_seen_at > datetime('now', '-N seconds')`: text
+        # compares as text, anything else (NULL, numbers) is never greater.
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+        def cutoff(seconds):
+            return (now - datetime.timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S")
+        if not isinstance(seen, str) or seen <= cutoff(self.stale_s + UP_SLACK_S):
+            assert up is False, f"`up` true for last_seen_at {seen!r} (window {self.stale_s} s): {value}"
+        elif seen > cutoff(self.stale_s - UP_SLACK_S):
+            assert up is True, f"`up` false for last_seen_at {seen!r} (window {self.stale_s} s): {value}"
+        self.last_up[value["node_id"]] = up
+        return {k: v for k, v in value.items() if k != "up"}
 
     def mask_build_info(self, text):
         """`text` with each witchgrid_build_info version asserted to be this
@@ -1017,7 +1067,12 @@ class Registry(Differential):
         self.run_split(scenario)
 
     def test_stale_nodes_stay_listed_with_operator_state(self):
-        def scenario(l, _):
+        """Both list every node with its persisted operator `state`. Fixed
+        release defect C95 (#20, handoff defect 2): Rust adds `up` (heartbeat
+        within the window) per node, taken off and checked by Lab.take_up;
+        here pinned per node: a stale node stays "active" but is not up, a
+        disabled one that heartbeats is up."""
+        def scenario(l, extra):
             l.start()
             agent = l.fake("agent")
             agent.set("/services", 200, [{"id": "s", "profile": "p", "alive": True, "port": 1}])
@@ -1025,11 +1080,15 @@ class Registry(Differential):
             l.execute("update nodes set last_seen_at = datetime('now', '-91 seconds') where node_id = 'old'")
             l.execute("update nodes set state = 'disabled' where node_id = 'off'")
             order_registrations(l, "off", "old", "fresh")
+            l.last_up = {}
             steps.append(l.call("GET", "/nodes"))
+            extra["up"] = dict(l.last_up)
             steps.append(l.call("GET", "/services"))
             steps.append(l.call("GET", "/resolve/p"))
             return steps
-        self.run_both(scenario)
+        _, extras = self.run_both(scenario)
+        self.assertEqual(extras["hemlock"]["up"], {})
+        self.assertEqual(extras["rust"]["up"], {"fresh": True, "old": False, "off": True})
 
 
     def test_malformed_hardware_keeps_heartbeats_and_listing_on_rust_c81(self):

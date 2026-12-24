@@ -826,6 +826,94 @@ async fn staleness_gates_live_nodes_and_fanout() {
     assert_eq!(listed.as_array().unwrap().len(), 3);
 }
 
+/// `(state, up)` of one node in `GET /nodes`.
+async fn node_state_and_up(cp: &Cp, node: &str) -> (Value, Value) {
+    let listed = get(cp.port, "/nodes").await.json();
+    let n = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["node_id"] == node)
+        .unwrap_or_else(|| panic!("{node} not in /nodes: {listed}"))
+        .clone();
+    (n["state"].clone(), n["up"].clone())
+}
+
+#[tokio::test]
+async fn nodes_report_liveness_next_to_operator_state_c95() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    register(&cp, "n1", &agent.url()).await;
+    register(&cp, "n1", &agent.url()).await; // a heartbeat
+    assert_eq!(
+        node_state_and_up(&cp, "n1").await,
+        (json!("active"), json!(true))
+    );
+    // Past the 90 s heartbeat window: still administratively active, not up
+    // (v0.9.7 shows only `"state": "active"` here).
+    exec(
+        &cp,
+        "update nodes set last_seen_at = datetime('now', '-91 seconds') where node_id = 'n1'",
+    );
+    assert_eq!(
+        node_state_and_up(&cp, "n1").await,
+        (json!("active"), json!(false))
+    );
+    // A heartbeat brings it back up.
+    register(&cp, "n1", &agent.url()).await;
+    assert_eq!(
+        node_state_and_up(&cp, "n1").await,
+        (json!("active"), json!(true))
+    );
+
+    // Disabled but heartbeating: the two fields are independent.
+    register(&cp, "off", &agent.url()).await;
+    let r = call(
+        cp.port,
+        "PATCH",
+        "/api/nodes/off",
+        &[],
+        r#"{"state":"disabled"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    register(&cp, "off", &agent.url()).await;
+    assert_eq!(
+        node_state_and_up(&cp, "off").await,
+        (json!("disabled"), json!(true))
+    );
+
+    // MCP list_nodes wraps the same handler.
+    let (is_error, text) = tool(cp.port, &[], "list_nodes", json!({})).await;
+    assert_ne!(is_error, json!(true), "{text}");
+    let via_mcp: Value = serde_json::from_str(&text).unwrap();
+    let mut ups: Vec<String> = via_mcp
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| format!("{} {} {}", n["node_id"], n["state"], n["up"]))
+        .collect();
+    ups.sort();
+    assert_eq!(ups, [r#""n1" "active" true"#, r#""off" "disabled" true"#]);
+
+    // The same rule as the SSE snapshot's `up`.
+    exec(
+        &cp,
+        "update nodes set last_seen_at = datetime('now', '-91 seconds') where node_id = 'n1'",
+    );
+    let state = get(cp.port, "/api/state").await.json();
+    let sse_up: Vec<(Value, Value)> = state["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["node_id"].clone(), n["up"].clone()))
+        .collect();
+    for (id, up) in sse_up {
+        let (_, nodes_up) = node_state_and_up(&cp, id.as_str().unwrap()).await;
+        assert_eq!(nodes_up, up, "/nodes and /api/state disagree on {id}");
+    }
+}
+
 #[tokio::test]
 async fn services_fanout_keeps_cached_rows_tagged_stale() {
     let cp = start_cp(AuthConfig::default()).await;

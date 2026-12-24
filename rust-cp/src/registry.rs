@@ -671,16 +671,35 @@ fn service_on_gpu(e: &Value, key: Option<&str>) -> HResult<Option<(Value, i64)>>
     Ok(Some((Value::Object(svc), mb)))
 }
 
+/// The CP's heartbeat liveness rule as a SQL expression over `nodes`: a
+/// heartbeat within the stale window, bound as `?` to
+/// [`stale_window`]`(stale_node_seconds)`. The SSE snapshot's `up` and
+/// `GET /nodes`' `up` (C95, #20) both use it; true or false/NULL.
+pub const HEARTBEAT_LIVE_SQL: &str = "last_seen_at > datetime('now', ?)";
+
+/// The `datetime('now', ?)` modifier for [`HEARTBEAT_LIVE_SQL`].
+pub fn stale_window(stale_seconds: i64) -> String {
+    format!("-{stale_seconds} seconds")
+}
+
+/// `GET /nodes` (and MCP `list_nodes`). C95 (#20): each node also carries
+/// `up`, whether its heartbeat is within the stale window
+/// ([`HEARTBEAT_LIVE_SQL`]), next to the administrative `state`, which is
+/// unchanged; v0.9.7 lists a node that stopped heartbeating long ago as
+/// plain `"active"`.
 pub fn list_nodes(app: &Arc<App>) -> HResult<Reply> {
     let db = app.db();
-    let mut statement = db.prepare(
+    let mut statement = db.prepare(&format!(
         "select node_id, hostname, role, hardware_json, agent_url, \
          registered_at, last_seen_at, state, runtime_json, auto_restart, agent_version, \
-         local_services_json, service_vram_json, gpu_usage_json \
-         from nodes order by registered_at desc",
-    )?;
+         local_services_json, service_vram_json, gpu_usage_json, \
+         ({HEARTBEAT_LIVE_SQL}) as up \
+         from nodes order by registered_at desc"
+    ))?;
     let rows: Vec<Vec<Sql>> = statement
-        .query_map([], |row| (0..14).map(|i| row.get::<_, Sql>(i)).collect())?
+        .query_map([stale_window(app.config.stale_node_seconds)], |row| {
+            (0..15).map(|i| row.get::<_, Sql>(i)).collect()
+        })?
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for row in rows {
@@ -725,6 +744,7 @@ pub fn list_nodes(app: &Arc<App>) -> HResult<Reply> {
         node.insert("registered_at".into(), cell(5));
         node.insert("last_seen_at".into(), cell(6));
         node.insert("state".into(), state);
+        node.insert("up".into(), Value::Bool(matches!(row[14], Sql::Integer(1))));
         node.insert("runtime".into(), runtime);
         node.insert("auto_restart".into(), auto_restart);
         node.insert("agent_version".into(), cell(10));

@@ -117,14 +117,16 @@ pub async fn snapshot(app: &Arc<App>) -> HResult<HValue> {
 
 /// Every node in table order with `up` (heartbeat within the window).
 fn node_rows(db: &rusqlite::Connection, stale_seconds: i64) -> HResult<Vec<HValue>> {
-    let mut statement =
-        db.prepare("select node_id, role, (last_seen_at > datetime('now', ?)) as up from nodes")?;
+    let mut statement = db.prepare(&format!(
+        "select node_id, role, ({}) as up from nodes",
+        crate::registry::HEARTBEAT_LIVE_SQL
+    ))?;
     let rows: Vec<(
         rusqlite::types::Value,
         rusqlite::types::Value,
         rusqlite::types::Value,
     )> = statement
-        .query_map([format!("-{stale_seconds} seconds")], |r| {
+        .query_map([crate::registry::stale_window(stale_seconds)], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<Result<_, _>>()?;
