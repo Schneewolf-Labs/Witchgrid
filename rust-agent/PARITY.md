@@ -19,7 +19,7 @@ Oracle: v0.9.7 `witchgrid-agent-linux-x86_64`, pinned in `scripts/ci-oracle.sh`.
 | Model catalog, capabilities, rescan | Ported | `CatalogRelease`, `CapabilitiesRelease`, `CatalogRegistrationRelease` |
 | Scan dirs and model delete | Ported | `ScanDirsRelease`, `ModelDeleteRelease` |
 | Pulls: http peers, blob serving, transfers list | Ported | `PullValidationRelease`, `PeerPullRelease`, `PeerDiesRelease`, `TransferHandoffRelease`, `../rust-cp/tests/fleet_interop.py` `ModelDistribute` |
-| Pulls: https peers | Ported | `HttpsPeerPullRelease` (loopback throwaway certs only: B9) |
+| Pulls: https peers | Ported | `HttpsPeerPullRelease` (loopback), `../tests/hardware/https_ca_chain.py` (root → intermediate → leaf on a non-loopback IP and DNS name: B9) |
 | Pulls: Hugging Face (`hf` CLI) | Ported | `HfPullRelease` (fake `hf`), `../tests/hardware/run_hf_pull_live.sh` (real HF: B5) |
 | Local declarations and `/local-services` | Ported | `LocalDeclarationRelease`, `LocalServicesDispatchRelease` |
 | Service create and listing | Ported | `ServiceCreateListRelease`, `ServicesDispatchRelease` |
@@ -61,4 +61,4 @@ Oracle: v0.9.7 `witchgrid-agent-linux-x86_64`, pinned in `scripts/ci-oracle.sh`.
 | B5 real Hugging Face pull | Ported | `../tests/hardware/run_hf_pull_live.sh` (opt-in `WITCHGRID_LIVE_HF=1`; 2026-12-23: `ggml-org/tiny-llamas` `stories15M-q4_0.gguf`, sha256 and Rust == v0.9.7) |
 | B6 real v0.9.2 binaries and legacy installs | Missing | none (no v0.9.2 artifact exists) |
 | B8 true D-state stuck group | Missing | none (`StopStuckGroupRelease` uses a zombie stand-in) |
-| B9 https peers beyond loopback throwaway certs | Missing | none |
+| B9 https peers beyond loopback throwaway certs | Partial | `../tests/hardware/https_ca_chain.py` (opt-in `WITCHGRID_HW_HTTPS=1`; 2026-12-23: private root → intermediate → leaf on 192.168.122.1 and `wg-b9.test`, root-only bundle; untrusted root, SAN mismatch, expired leaf, missing intermediate fail closed on Rust and v0.9.7; agent and CP. Not covered: system trust store and public CAs, revocation, a second host) |

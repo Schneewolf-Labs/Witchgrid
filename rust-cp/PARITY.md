@@ -27,7 +27,7 @@ Python classes are in `tests/cp_parity.py` unless a file is named. snake_case na
 | Auto-spawn (catalog, pinned, local, shared join) and readiness | Ported | `LlamaProxy.test_auto_spawn_branches_and_readiness`, `LlamaProxy.test_concurrent_cold_start_spawns_once` |
 | Inference auth tier | Ported (C73) | `LlamaProxy.test_inference_auth_tier`, `llama_proxy_inference_auth_tier` |
 | Routing through an agent outage | Ported | `AgentOutage.test_routing_while_the_agent_is_down_hung_stale_and_back` |
-| https agent URLs | Ported (loopback certs only: B9) | `AgentTransport.test_https_agent_with_a_trusted_certificate` |
+| https agent URLs | Ported (private CA chain on a non-loopback IP and DNS name; public CA, second host: B9 Partial) | `AgentTransport.test_https_agent_with_a_trusted_certificate`, `../tests/hardware/https_ca_chain.py` (opt-in `WITCHGRID_HW_HTTPS=1`) |
 | Shared LoRA join placement (`find_shared_join`) | Ported | `LlamaProxy.test_auto_spawn_branches_and_readiness`, `Layout.test_document_shapes_shared_servers_and_stopping_processes` |
 | Layout planner | Ported (C66) | `layout::tests::*`, `the_instance_already_in_place_is_current_not_the_first_listed`, `cross_node_move_to_a_later_node_converges`, `Layout.test_document_and_plan_golden_cases`, … |
 | Layout apply, runs, rollback | Ported (C66-C69) | `Layout.test_apply_cross_node_move_converges_on_rust_c66`, `layout_apply_refuses_bad_wait_s_and_health_timeout_before_starting`, `layout_runs_left_running_are_failed_at_startup_c68`, `Layout.test_apply_rolls_back_when_health_never_comes`, … |
