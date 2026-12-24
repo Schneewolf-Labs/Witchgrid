@@ -1,4 +1,4 @@
-use super::{SCHEMA, clock, normalize};
+use super::{SCHEMA, clock, normalize, without_versions};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{fs, io, path::Path};
@@ -337,7 +337,8 @@ fn listing_lingering_matches_pinned_source() {
     for name in cases().as_object().unwrap().keys() {
         let case = &observations[name];
         let actual = normalize(run_case(Path::new(case["path"].as_str().unwrap()), name));
-        assert_eq!(actual, normalize(case["observation"].clone()), "{name}");
+        let (actual, source) = without_versions(actual, normalize(case["observation"].clone()));
+        assert_eq!(actual, source, "{name}");
     }
 }
 

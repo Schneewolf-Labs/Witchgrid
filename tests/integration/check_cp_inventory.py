@@ -49,13 +49,23 @@ class InventoryCP(CPTestCase):
         # separately in the private CP database, including absent fields.
         db = self.root / "data/witchgrid.db"
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-            rows = conn.execute("SELECT node_id, role, hardware_json FROM nodes").fetchall()
+            rows = conn.execute("SELECT node_id, role, hardware_json, service_vram_json, gpu_usage_json"
+                                " FROM nodes").fetchall()
         self.assertEqual(len(rows), 1)
-        node_id, role, raw = rows[0]
+        node_id, role, raw, service_vram, gpu_usage = rows[0]
         self.assertEqual((node_id, role), (NODE, expected["role"]))
         hardware = expected["hardware"]
         self.check_json(json.loads(raw), hardware)
-        gpus = [{"used_mb": gpu["total_mb"] - gpu["free_mb"]} | gpu for gpu in hardware["gpus"]]
+        # The agent reports service_vram and gpu_usage arrays on every
+        # register, as v0.9.7 does. This fixture runs no service.
+        self.check_json(json.loads(service_vram), [])
+        self.assertIsInstance(json.loads(gpu_usage), list)
+        # v0.9.7 cp.hml gpus_with_usage: with gpu_usage stored, /nodes adds the
+        # services holding VRAM on each GPU, their sum and the rest of used_mb.
+        gpus = []
+        for gpu in hardware["gpus"]:
+            view = {"used_mb": gpu["total_mb"] - gpu["free_mb"]} | gpu
+            gpus.append(view | {"services": [], "services_mb": 0, "other_mb": max(view["used_mb"], 0)})
         self.check_json(node["hardware"], hardware | {"gpus": gpus})
 
     def prepare_preview(self, declarations):

@@ -1,4 +1,4 @@
-use super::{SCHEMA, clock, normalize};
+use super::{SCHEMA, clock, normalize, without_versions};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io, path::Path};
@@ -201,6 +201,7 @@ fn listing_shared_matches_pinned_source() {
         let source = normalize(case["observation"].clone());
         check(name, &actual);
         check(name, &source);
+        let (actual, source) = without_versions(actual, source);
         assert_eq!(actual, source, "{name}");
     }
 }

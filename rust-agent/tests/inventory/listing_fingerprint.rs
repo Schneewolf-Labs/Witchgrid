@@ -188,13 +188,13 @@ fn listing_fingerprint_matches_pinned_source() {
     );
     for name in fingerprint_cases().as_object().unwrap().keys() {
         let case = &observations[name];
-        assert_eq!(
+        let (actual, source) = without_versions(
             normalize(run_fingerprint(
                 Path::new(case["path"].as_str().unwrap()),
-                name
+                name,
             )),
             normalize(case["observation"].clone()),
-            "{name}"
         );
+        assert_eq!(actual, source, "{name}");
     }
 }

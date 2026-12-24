@@ -248,6 +248,19 @@ fn listing_storage_samples() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Since the RUSTSEC-2026-0459 upgrade (14df087) the Rust agent runs the SQLite
+/// bundled by libsqlite3-sys, while the pinned Hemlock source dlopens the
+/// system library, so the two `sqlite_version()` values differ by design. Each
+/// is checked against its own engine (the drivers check the source one against
+/// Python's `sqlite3.sqlite_version`) and removed before the exact comparison.
+fn without_versions(mut actual: Value, mut source: Value) -> (Value, Value) {
+    let rust = actual.as_object_mut().unwrap().remove("version");
+    assert_eq!(rust, Some(json!(rusqlite::version())));
+    let pinned = source.as_object_mut().unwrap().remove("version");
+    assert!(pinned.as_ref().is_some_and(Value::is_string), "{pinned:?}");
+    (actual, source)
+}
+
 #[test]
 #[ignore = "replay supplies separate private SQLite files and pinned Hemlock listing observations"]
 fn listing_storage_matches_pinned_source() {
@@ -259,6 +272,7 @@ fn listing_storage_matches_pinned_source() {
         let source = normalize(case["observation"].clone());
         check(name, &actual);
         check(name, &source);
+        let (actual, source) = without_versions(actual, source);
         assert_eq!(actual, source, "{name}");
     }
 }

@@ -621,6 +621,9 @@ jobs:
           # One test each (~12 s, ~5 s) after the rust-agent debug build.
           - { suite: cp_stop_drain, artifact: cp_stop_drain, timeout: 20 }
           - { suite: cp_reconnect, artifact: cp_reconnect, timeout: 20 }
+          # Every rust-agent/tests/run_*_source.py (52 runs, ~2.5 min locally)
+          # after the Hemlock v2.16.0 build and the rust-agent test builds.
+          - { suite: source_regressions, artifact: source_regressions, timeout: 30 }
           - { suite: dashboard_browser, artifact: dashboard_browser, timeout: 45 }
     env:
       RUST_TOOLCHAIN: 1.94.0     # == rust-version in both Cargo.toml files
@@ -647,6 +650,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libev4 libuv1 libcap2 libsqlite3-0
+
+      - name: Hemlock build deps (source_regressions only)
+        # ci-oracle.sh builds Hemlock v2.16.0 (git-verified commit) to compile
+        # the pinned v0.9.7 source; the same -dev packages as the Hemlock
+        # build job above.
+        if: ${{ matrix.suite == 'source_regressions' }}
+        run: sudo apt-get install -y libffi-dev libssl-dev libwebsockets-dev zlib1g-dev
 
       - name: Shard coverage
         run: scripts/ci-oracle.sh shards-check

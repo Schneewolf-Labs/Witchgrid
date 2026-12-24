@@ -162,6 +162,8 @@ def main():
                 assert observation["error"] is None
                 ids = [row["id"] for row in observation["listing"]]
                 assert ids == (["first", "linger", "failed", "later", "trailing"] if name == "success" else [])
+            # The pinned source dlopens the system SQLite, the one Python links.
+            assert observation["version"] == sqlite3.sqlite_version, (name, observation["version"])
             observations[name] = {"path": str(rust), "observation": observation}
         subprocess.run([rust_test, "--ignored", "--exact", "--nocapture",
                         "listing_storage::listing_storage_matches_pinned_source"],

@@ -3,7 +3,9 @@
 import argparse
 import hashlib
 import json
+import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -12,8 +14,24 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 REVISION = "bf54c615694463ba42e10b794ae2649388003ecb"
+# Hemlock v2.16.0, the release that built the v0.9.7 binaries.
+HEMLOCK_COMMIT = "c139c6c186002dbcd40616a5e24e729c6679e30c"
+# The pinned local build of HEMLOCK_COMMIT (every run_*_source.py checks
+# hemlockc and libhemlock_runtime.a against these).
 COMPILER_SHA256 = "68123ac01687d14e2bae20123c1d3f4f24269b1b7c59ff446a6d5d055deef884"
 RUNTIME_SHA256 = "b7797f9e60c88891aface160c3a492007b1f7fda9aa990e55c586ee3e305d929"
+# Both binaries embed absolute build paths, so building the same commit in
+# another directory gives other digests. `scripts/ci-oracle.sh
+# source_regressions` (CI) builds HEMLOCK_COMMIT itself from a clean,
+# git-verified checkout and passes its own build's digests here as
+# "<commit>:<hemlockc sha256>:<libhemlock_runtime.a sha256>". The scripts'
+# header and stdlib source pins apply unchanged either way.
+SOURCE_BUILD = os.environ.get("WITCHGRID_HEMLOCK_SOURCE_BUILD")
+if SOURCE_BUILD is not None:
+    _build = re.fullmatch(r"([0-9a-f]{40}):([0-9a-f]{64}):([0-9a-f]{64})", SOURCE_BUILD)
+    if _build is None or _build[1] != HEMLOCK_COMMIT:
+        raise SystemExit(f"WITCHGRID_HEMLOCK_SOURCE_BUILD must name a build of Hemlock {HEMLOCK_COMMIT}")
+    COMPILER_SHA256, RUNTIME_SHA256 = _build[2], _build[3]
 SOURCE_SHA256 = {
     "agent/hardware.hml": "0dc021a8c74e4880b54f5410fe066ca7100aa0807567a8738191c5af28092b7e",
     "agent/agent.hml": "9829bfc70762d80028c7058e40f23cec16def12938eb68578b05b8a6de858410",
@@ -956,10 +974,16 @@ def check_rust_posts(test_bin, scratch, env, sequences):
             data.mkdir()
             result = subprocess.run(
                 [test_bin, "--ignored", "--exact", test],
+                # Config::from_env requires both URLs (as v0.9.7 does). These
+                # tests post to their own fixture CP, so the values are inert:
+                # the discard port, never contacted, and no agent listener.
                 cwd=scratch, env={**env, "WITCHGRID_DATA_DIR": str(data),
                                   "WITCHGRID_LOCAL_SERVICES": str(declarations),
                                   "WITCHGRID_NODE_ID": "inventory-fixture",
-                                  "WITCHGRID_HEARTBEAT_SECONDS": "1"},
+                                  "WITCHGRID_HEARTBEAT_SECONDS": "1",
+                                  "WITCHGRID_CP_URL": "http://127.0.0.1:9",
+                                  "WITCHGRID_AGENT_URL": "http://127.0.0.1:9",
+                                  "WITCHGRID_AGENT_PORT": "0"},
                 input=json.dumps(samples), text=True, capture_output=True,
                 start_new_session=True, timeout=15,
             )
