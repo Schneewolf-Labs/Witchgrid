@@ -1193,8 +1193,12 @@ impl Supervisor {
     /// Rows Rust cannot supervise (whisper/piper and other unknown
     /// profiles) are left as they are and keep their port reserved.
     pub fn reconcile(&mut self) -> Result<()> {
+        // Every tick runs under the supervisor: signal without waiting for
+        // KILL_WAIT, or a group that cannot empty (a member in D state)
+        // would hold it for ~2 s per tick. A group still present keeps its
+        // port reserved and is re-checked next tick.
         self.rollback
-            .retain_mut(|(_, managed)| !force_gone(managed).unwrap_or(false));
+            .retain_mut(|(_, managed)| !kill_now(managed).unwrap_or(false));
         let auto_restart = self.db.auto_restart()?;
         let escalate = std::mem::replace(&mut self.ticking, true);
         let mut rows = self.db.rows()?;
@@ -1235,7 +1239,10 @@ impl Supervisor {
                         live_ports.insert(row.port);
                         continue;
                     };
-                    if !force_gone(managed).unwrap_or(false) {
+                    // Not waited for (see the rollback pass above): the
+                    // port stays reserved until a tick sees the group empty,
+                    // and that tick handles the row as dead.
+                    if !kill_now(managed).unwrap_or(false) {
                         live_ports.insert(row.port);
                         continue;
                     }

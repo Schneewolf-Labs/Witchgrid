@@ -1771,17 +1771,32 @@ while True:
     signal.pause()
 "#;
 
-/// Each tick's escalation of a group that cannot empty re-sends SIGKILL
-/// without waiting for it: the tick holds the supervisor, and a KILL_WAIT
-/// there stalls every request for ~2 s per tick for up to an hour
-/// (B8, tests/hardware/dstate_stuck_group.py, with a real D-state member).
-#[test]
-fn escalating_an_unkillable_stopped_group_never_waits_under_the_supervisor() {
-    let mut lab = Lab::new();
+/// SIGKILLs the keeper (releasing the zombie) when dropped, even on panic.
+struct Keeper(std::os::fd::OwnedFd);
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a pidfd for the fixture's own keeper process.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                libc::SIGKILL,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+/// Start `service` on PORT running `UNKILLABLE_GROUP` (after `prelude`);
+/// returns the row, a pidfd for its leader and the keeper's release.
+fn unkillable_service(lab: &mut Lab, prelude: &str) -> (Value, std::os::fd::OwnedFd, Keeper) {
     let script = lab.root.join("unkillable.py");
     crate::test_exe::write_executable(
         &script,
-        format!("#!/usr/bin/python3 -I\n{UNKILLABLE_GROUP}"),
+        format!("#!/usr/bin/python3 -I\n{prelude}{UNKILLABLE_GROUP}"),
     );
     let decl = json!({
         "name": "service", "argv": [script], "cwd": lab.root.join("service"), "port": PORT,
@@ -1796,24 +1811,45 @@ fn escalating_an_unkillable_stopped_group_never_waits_under_the_supervisor() {
         .unwrap()
         .parse()
         .unwrap();
-    /// SIGKILLs the keeper (releasing the zombie) when dropped, even on panic.
-    struct Keeper(std::os::fd::OwnedFd);
-    impl Drop for Keeper {
-        fn drop(&mut self) {
-            use std::os::fd::AsRawFd;
-            // SAFETY: a pidfd for the fixture's own keeper process.
-            unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    self.0.as_raw_fd(),
-                    libc::SIGKILL,
-                    0,
-                    0,
-                );
-            }
-        }
-    }
     let release = Keeper(watch(keeper));
+    (service, leader, release)
+}
+
+/// SIGKILL one process through its pidfd.
+fn kill_watched(fd: &std::os::fd::OwnedFd) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a pidfd for a fixture process this test started.
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGKILL,
+            0,
+            0,
+        )
+    };
+    assert_eq!(sent, 0, "pidfd_send_signal: {}", io::Error::last_os_error());
+}
+
+/// Assert one reconcile tick does not wait out KILL_WAIT.
+fn quick_tick(agent: &mut Supervisor, what: &str) {
+    let started = Instant::now();
+    agent.reconcile().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{what} held the supervisor for {:?}",
+        started.elapsed()
+    );
+}
+
+/// Each tick's escalation of a group that cannot empty re-sends SIGKILL
+/// without waiting for it: the tick holds the supervisor, and a KILL_WAIT
+/// there stalls every request for ~2 s per tick for up to an hour
+/// (B8, tests/hardware/dstate_stuck_group.py, with a real D-state member).
+#[test]
+fn escalating_an_unkillable_stopped_group_never_waits_under_the_supervisor() {
+    let mut lab = Lab::new();
+    let (service, leader, release) = unkillable_service(&mut lab, "");
     let agent = lab.agent();
     agent
         .db
@@ -1845,6 +1881,112 @@ fn escalating_an_unkillable_stopped_group_never_waits_under_the_supervisor() {
         agent.reconcile().unwrap();
     }
     assert!(agent.db.identity(id(&service)).unwrap().is_none());
+}
+
+/// On its second launch (the watchdog's respawn) the fixture is an ordinary
+/// long-running leader that records its PID in `respawned`.
+const RESPAWN_PLAIN: &str = r#"
+import os, signal
+from pathlib import Path
+if Path("ran").exists():
+    signal.alarm(30)
+    Path("respawned.tmp").write_text(str(os.getpid()))
+    Path("respawned.tmp").rename("respawned")
+    while True:
+        signal.pause()
+Path("ran").write_text("")
+"#;
+
+/// A running row whose leader died while its group cannot empty (a member
+/// in D state) is SIGKILLed on each tick without waiting: the tick holds the
+/// supervisor. The port stays reserved while the group lingers; the tick
+/// that sees it empty respawns the row.
+#[test]
+fn a_lingering_running_group_is_killed_without_waiting_and_respawned_once_empty() {
+    let mut lab = Lab::new();
+    let (service, leader, release) = unkillable_service(&mut lab, RESPAWN_PLAIN);
+    let respawned = lab.root.join("service/respawned");
+    let agent = lab.agent();
+    kill_watched(&leader);
+    wait_exited(&leader, "leader");
+    for _ in 0..3 {
+        quick_tick(agent, "a lingering running group");
+    }
+    // Still present: no respawn onto the held port, the row stays running.
+    let list = agent.list().unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], service["id"]);
+    assert_eq!(list[0]["state"], "running");
+    assert!(agent.managed.contains_key(id(&service)));
+    assert!(!respawned.exists());
+    drop(release);
+    let until = Instant::now() + Duration::from_secs(5);
+    while agent
+        .db
+        .row(id(&service))
+        .unwrap()
+        .is_some_and(|row| row.state == "running")
+    {
+        assert!(
+            Instant::now() < until,
+            "lingering group never observed gone"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        agent.reconcile().unwrap();
+    }
+    assert!(!agent.managed.contains_key(id(&service)));
+    let list = agent.list().unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_ne!(list[0]["id"], service["id"]);
+    assert_eq!(list[0]["port"], PORT);
+    assert_eq!(list[0]["state"], "running");
+    let new = agent
+        .db
+        .row(list[0]["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(new.restarts, 1);
+    let pid: i64 = String::from_utf8(wait_file(&respawned))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(list[0]["pid"], pid);
+}
+
+/// A rolled-back launch whose group cannot empty is re-signaled on each
+/// tick without waiting, keeps its port refused meanwhile, and is dropped
+/// on the first tick that sees the group empty.
+#[test]
+fn an_unkillable_rollback_group_never_waits_under_the_supervisor() {
+    let mut lab = Lab::new();
+    let (service, leader, release) = unkillable_service(&mut lab, "");
+    let agent = lab.agent();
+    // Model a launch whose publication failed with its group still present.
+    let managed = agent.managed.remove(id(&service)).unwrap();
+    agent.rollback.push((PORT, managed));
+    agent
+        .db
+        .0
+        .execute("delete from services where id = ?", [id(&service)])
+        .unwrap();
+    for _ in 0..3 {
+        quick_tick(agent, "a lingering rollback group");
+    }
+    wait_exited(&leader, "leader");
+    assert_eq!(agent.rollback.len(), 1);
+    let refused = agent.start(start("service", PORT, &[])).unwrap_err();
+    assert!(
+        refused.message.contains("awaiting rollback"),
+        "{}",
+        refused.message
+    );
+    drop(release);
+    let until = Instant::now() + Duration::from_secs(5);
+    while !agent.rollback.is_empty() {
+        assert!(Instant::now() < until, "rollback group never observed gone");
+        std::thread::sleep(Duration::from_millis(50));
+        agent.reconcile().unwrap();
+    }
 }
 
 /// v0.9.7 defers a reconcile tick while `SHARE_LOCK` is held so a respawn
