@@ -5595,6 +5595,43 @@ fn stamped(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// Waits for the backup loop to go quiet after a settings change and returns
+/// the stamped backups in `dir`. A pass that read the old settings before
+/// the change can still be in flight (on a slow runner one takes hundreds of
+/// milliseconds), so a fixed sleep can sample mid-pass: after its write and
+/// before its prune or stamp. Quiet here means neither the stamped listing
+/// nor `db_backup_last_path` has changed for `QUIET`, many tick periods,
+/// and the newest stamped file is the one `db_backup_last_path` names: the
+/// file appears when `VACUUM INTO` starts, and on a loaded runner the
+/// vacuum alone can outlast `QUIET`, so an unchanged listing alone could
+/// still be mid-pass.
+async fn settle(cp: &Cp, dir: &std::path::Path) -> Vec<String> {
+    const QUIET: Duration = Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let snapshot = || (stamped(dir), setting(cp, "db_backup_last_path"));
+    let stamped_newest = |(real, last_path): &(Vec<String>, String)| {
+        real.iter()
+            .max_by_key(|n| backup::stamp_of(n))
+            .is_none_or(|newest| *last_path == format!("{}/{newest}", dir.display()))
+    };
+    let mut last = snapshot();
+    let mut since = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = snapshot();
+        if now != last {
+            last = now;
+            since = Instant::now();
+        } else if since.elapsed() >= QUIET && stamped_newest(&last) {
+            return last.0;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "backup loop did not go quiet for {QUIET:?} within 10s; last state {last:?}"
+        );
+    }
+}
+
 /// The loop writes stamped backups and prunes them to `db_backup_keep`;
 /// C87 (#69): foreign `witchgrid.db.bak.*` names are neither pruned nor
 /// counted, and unparsable settings no longer end the loop.
@@ -5649,13 +5686,13 @@ async fn backup_loop_writes_stamps_prunes_and_survives_bad_settings_c87() {
         real.len() == 2 && !real.contains(&"witchgrid.db.bak.1000000000000".to_owned())
     })
     .await;
-    // Pause (interval 0) so the directory holds still while it is checked.
+    // Pause (interval 0) so the directory holds still while it is checked;
+    // a pass already under way finishes (write, stamp, prune) first.
     exec(
         &cp,
         "update cp_settings set value = '0' where key = 'db_backup_interval_min'",
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let real = stamped(&dir);
+    let real = settle(&cp, &dir).await;
     assert_eq!(real.len(), 2, "{real:?}");
     for name in foreign {
         assert!(dir.join(name).exists(), "{name}");
@@ -5683,15 +5720,22 @@ async fn backup_loop_writes_stamps_prunes_and_survives_bad_settings_c87() {
         "update cp_settings set value = '1' where key = 'db_backup_interval_min'",
     );
 
-    // An unsafe directory is refused without writing or stamping.
+    // An unsafe directory is refused without writing or stamping. A pass
+    // that read the old (safe) directory before the change may still be
+    // writing there and would stamp `db_backup_last_path` when it finishes,
+    // so let it finish before clearing the stamp.
     let unsafe_dir = cp._scratch.0.join("x y");
     exec(
         &cp,
         &format!(
-            "update cp_settings set value = '{}' where key = 'db_backup_dir';
-             update cp_settings set value = '' where key = 'db_backup_last_path';",
+            "update cp_settings set value = '{}' where key = 'db_backup_dir'",
             unsafe_dir.display()
         ),
+    );
+    settle(&cp, &dir).await;
+    exec(
+        &cp,
+        "update cp_settings set value = '' where key = 'db_backup_last_path'",
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!unsafe_dir.exists());
@@ -5716,8 +5760,9 @@ async fn backup_loop_writes_stamps_prunes_and_survives_bad_settings_c87() {
         "update cp_settings set value = 'soon' where key = 'db_backup_interval_min';
          update cp_settings set value = '3' where key = 'db_backup_keep';",
     );
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let paused = stamped(&dir);
+    // A pass that read interval 1 before the change finishes (and prunes to
+    // the new keep 3); after that nothing more is written.
+    let paused = settle(&cp, &dir).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(stamped(&dir), paused);
     assert!(!task.is_finished());
