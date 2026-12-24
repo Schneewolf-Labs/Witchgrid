@@ -80,6 +80,7 @@ What an operator sees differently from v0.9.7 with the Rust agent and CP, and wh
 - **C92**: the `/ui/transfers` (and `/ui/capabilities`) dashboard fragments ask agents with the 3 s / 6 s dashboard budget (`cp_get_fast`); v0.9.7 used `cp_get` (60 s). A slow or silent agent drops out of the fragment like an unreachable one instead of stalling the page; `GET /api/transfers` and `/api/capabilities` keep 60 s.
 - **C94**: the dashboard closes its `/events` EventSource on `pagehide` and reopens it on a back/forward-cache restore (v0.9.7 never closes it); the first snapshot after a restore raises no toasts. A left page's stream no longer lingers.
 - **C95** (#20): `GET /nodes` (and MCP `list_nodes`) adds a boolean `up` per node, true when it heartbeated within `WITCHGRID_STALE_NODE_SECONDS` (the rule behind the `/events` snapshot's `up`); `state` stays the administrative active/disabled/draining. A node that stopped heartbeating no longer looks like a plain `"active"`.
+- **C96** (#73): workloads never inherit an agent descriptor >= 3 on Linux or macOS: the launch hook marks all of them close-on-exec (`close_range`, else an `fcntl` sweep to the `RLIMIT_NOFILE` soft limit, capped at 65536). v0.9.7 leaked non-CLOEXEC probe pipes into concurrent spawns, stalling the heartbeat until the workload exited.
 
 ## Old "rust-cp difference N" numbers
 

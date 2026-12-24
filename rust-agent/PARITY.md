@@ -24,6 +24,7 @@ Oracle: v0.9.7 `witchgrid-agent-linux-x86_64`, pinned in `scripts/ci-oracle.sh`.
 | Local declarations and `/local-services` | Ported | `LocalDeclarationRelease`, `LocalServicesDispatchRelease` |
 | Service create and listing | Ported | `ServiceCreateListRelease`, `ServicesDispatchRelease` |
 | Local launch (argv, env, cwd, CUDA visibility) | Ported | `LocalLaunchEnvRelease`, `StartupReadinessRelease` |
+| Workloads inherit no agent fd >= 3 (#73; Linux, macOS) | Ported (C96) | `workload_never_inherits_agent_descriptors`, `sweep_fallback_never_inherits_agent_descriptors`, `sweep_bound_is_the_soft_nofile_limit_capped` |
 | Settings, log tail, `/port_check` | Ported | `SettingsLogsRelease`, `SettingsDispatchRelease`, `SettingsHandoffRelease`, `ServiceLogRelease`, `ServiceLogDispatchRelease`, `PortCheckRelease` |
 | Stop and durable intent | Ported | `StopIntentRelease`, `StopDispatchRelease`, `StopStuckGroupRelease`, `LongGraceRelease` |
 | Boot orphan adoption, history pruning, watchdog | Ported | `BootOrphanRelease`, `HistoryPruneRelease`, `ReconcilePolicyRelease`, `EngineRestartRelease` |
