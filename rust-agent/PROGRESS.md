@@ -4,6 +4,7 @@ Newest first, one line per chunk: C-number (or commit), what, why. History and t
 
 ## 2026-12-23
 
+- B8: true D-state stuck group (`tests/hardware/dstate_stuck_group.py`, opt-in `WITCHGRID_HW_DSTATE=1`, FUSE READ that never answers). Found and fixed: the watchdog's stopped-group escalation waited `KILL_WAIT` (2 s) under the supervisor on every tick, so `GET /services` took up to 1.9 s for up to an hour per unkillable group (v0.9.7: 1 ms); it now re-sends SIGKILL without waiting, like v0.9.7 `finish_stops`.
 - B5: real Hugging Face pull (`tests/hardware/run_hf_pull_live.sh`, opt-in `WITCHGRID_LIVE_HF=1`): Rust and v0.9.7 each pull `ggml-org/tiny-llamas` `stories15M-q4_0.gguf` with the real `hf` in a temp HOME; sha256/size match HF and `/models/pull`, `/models/transfers` and `/models` agree semantically. No Rust change needed.
 - C95 (#20): `/nodes` adds `up` (live by the CP's heartbeat rule) next to the administrative `state`.
 - C94: the dashboard closes its /events EventSource on pagehide and reopens it on a bfcache restore.
