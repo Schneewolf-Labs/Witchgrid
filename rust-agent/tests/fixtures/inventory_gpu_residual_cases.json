@@ -1,0 +1,232 @@
+[
+  {
+    "name": "null_gpu_list",
+    "gpus": null,
+    "services": [
+      {"0": 2147483647},
+      {"0": 1}
+    ],
+    "source": {
+      "gpus": [],
+      "types": []
+    }
+  },
+  {
+    "name": "empty_gpu_list",
+    "gpus": [],
+    "services": [],
+    "source": {
+      "gpus": [],
+      "types": []
+    }
+  },
+  {
+    "name": "explicit_fallback_zero_and_duplicate_gpu_indices",
+    "gpus": [
+      {"index": 10, "total_mb": 100, "free_mb": 99, "used_mb": 80, "name": "explicit"},
+      {"index": 2, "total_mb": 100, "free_mb": 40, "name": "fallback"},
+      {"index": 10, "total_mb": 200, "free_mb": 0, "used_mb": 0},
+      {"index": 0, "total_mb": 100, "free_mb": 90, "used_mb": null},
+      {"index": -1, "total_mb": 100, "free_mb": 99}
+    ],
+    "services": [
+      {"10": 30, "2": 10, "0": 20, "-1": 0, "999": 2147483647},
+      null,
+      {},
+      {"10": 5, "2": -5}
+    ],
+    "source": {
+      "gpus": [
+        {"index": 10, "name": "explicit", "total_mb": 100, "used_mb": 80, "free_mb": 99, "services_mb": 35, "other_mb": 45},
+        {"index": 2, "name": "fallback", "total_mb": 100, "used_mb": 60, "free_mb": 40, "services_mb": 5, "other_mb": 55},
+        {"index": 10, "name": null, "total_mb": 200, "used_mb": 0, "free_mb": 0, "services_mb": 35, "other_mb": 0},
+        {"index": 0, "name": null, "total_mb": 100, "used_mb": 10, "free_mb": 90, "services_mb": 20, "other_mb": 0},
+        {"index": -1, "name": null, "total_mb": 100, "used_mb": 1, "free_mb": 99, "services_mb": 0, "other_mb": 1}
+      ],
+      "types": [["i32", "i32", "i32"], ["i32", "i32", "i32"], ["i32", "i32", "i32"], ["i32", "i32", "i32"], ["i32", "i32", "i32"]]
+    }
+  },
+  {
+    "name": "no_services_and_negative_used",
+    "gpus": [
+      {"index": 1, "total_mb": 10, "free_mb": 20},
+      {"index": 2, "total_mb": 0, "free_mb": 0, "used_mb": 0}
+    ],
+    "services": [],
+    "source": {
+      "gpus": [
+        {"index": 1, "name": null, "total_mb": 10, "used_mb": -10, "free_mb": 20, "services_mb": 0, "other_mb": 0},
+        {"index": 2, "name": null, "total_mb": 0, "used_mb": 0, "free_mb": 0, "services_mb": 0, "other_mb": 0}
+      ],
+      "types": [["i32", "i32", "i32"], ["i32", "i32", "i32"]]
+    }
+  },
+  {
+    "name": "signed_sum_and_clamp",
+    "gpus": [
+      {"index": 0, "total_mb": 100, "free_mb": 50},
+      {"index": 1, "total_mb": 100, "free_mb": 70},
+      {"index": 2, "total_mb": 10, "free_mb": 10}
+    ],
+    "services": [
+      {"0": -10, "1": 40, "2": 3},
+      {"0": -1, "1": 1, "2": -3}
+    ],
+    "source": {
+      "gpus": [
+        {"index": 0, "name": null, "total_mb": 100, "used_mb": 50, "free_mb": 50, "services_mb": -11, "other_mb": 61},
+        {"index": 1, "name": null, "total_mb": 100, "used_mb": 30, "free_mb": 70, "services_mb": 41, "other_mb": 0},
+        {"index": 2, "name": null, "total_mb": 10, "used_mb": 0, "free_mb": 10, "services_mb": 0, "other_mb": 0}
+      ],
+      "types": [["i32", "i32", "i32"], ["i32", "i32", "i32"], ["i32", "i32", "i32"]]
+    }
+  },
+  {
+    "name": "explicit_used_skips_overflowing_fallback",
+    "gpus": [
+      {"index": 0, "total_mb": 2147483647, "free_mb": -1, "used_mb": 0},
+      {"index": 1, "total_mb": -2147483648, "free_mb": 1, "used_mb": 6}
+    ],
+    "services": [],
+    "source": {
+      "gpus": [
+        {"index": 0, "name": null, "total_mb": 2147483647, "used_mb": 0, "free_mb": -1, "services_mb": 0, "other_mb": 0},
+        {"index": 1, "name": null, "total_mb": -2147483648, "used_mb": 6, "free_mb": 1, "services_mb": 0, "other_mb": 6}
+      ],
+      "types": [["i32", "i32", "i32"], ["i32", "i32", "i32"]]
+    }
+  },
+  {
+    "name": "positive_service_intermediate_overflow",
+    "gpus": [
+      {"index": 0, "total_mb": 100, "free_mb": 20},
+      {"index": 2, "total_mb": 2147483647, "free_mb": -1}
+    ],
+    "services": [
+      {"2": 2147483647},
+      {"2": 1},
+      {"2": -1}
+    ],
+    "overflow": {"gpu_row": 1, "kind": "ServiceSum", "service_row": 1},
+    "source": {"error": "[line 27] Integer overflow: i32 addition", "completed": 1}
+  },
+  {
+    "name": "positive_service_cancellation_first",
+    "gpus": [
+      {"index": 2, "total_mb": 2147483647, "free_mb": 0}
+    ],
+    "services": [
+      {"2": 2147483647},
+      {"2": -1},
+      {"2": 1}
+    ],
+    "source": {
+      "gpus": [
+        {"index": 2, "name": null, "total_mb": 2147483647, "used_mb": 2147483647, "free_mb": 0, "services_mb": 2147483647, "other_mb": 0}
+      ],
+      "types": [["i32", "i32", "i32"]]
+    }
+  },
+  {
+    "name": "negative_service_intermediate_overflow",
+    "gpus": [
+      {"index": 0, "total_mb": -2147483648, "free_mb": 0, "used_mb": -2147483648}
+    ],
+    "services": [
+      {"0": -2147483648},
+      {"0": -1},
+      {"0": 1}
+    ],
+    "overflow": {"gpu_row": 0, "kind": "ServiceSum", "service_row": 1},
+    "source": {"error": "[line 27] Integer overflow: i32 addition", "completed": 0}
+  },
+  {
+    "name": "negative_service_cancellation_first",
+    "gpus": [
+      {"index": 0, "total_mb": -2147483648, "free_mb": 0}
+    ],
+    "services": [
+      {"0": -2147483648},
+      {"0": 1},
+      {"0": -1}
+    ],
+    "source": {
+      "gpus": [
+        {"index": 0, "name": null, "total_mb": -2147483648, "used_mb": -2147483648, "free_mb": 0, "services_mb": -2147483648, "other_mb": 0}
+      ],
+      "types": [["i32", "i32", "i32"]]
+    }
+  },
+  {
+    "name": "positive_fallback_overflow",
+    "gpus": [
+      {"index": 0, "total_mb": 2147483647, "free_mb": -1}
+    ],
+    "services": [],
+    "overflow": {"gpu_row": 0, "kind": "UsedFallback"},
+    "source": {"error": "[line 28] Integer overflow: i32 subtraction", "completed": 0}
+  },
+  {
+    "name": "negative_fallback_overflow",
+    "gpus": [
+      {"index": 0, "total_mb": -2147483648, "free_mb": 1, "used_mb": null}
+    ],
+    "services": [],
+    "overflow": {"gpu_row": 0, "kind": "UsedFallback"},
+    "source": {"error": "[line 28] Integer overflow: i32 subtraction", "completed": 0}
+  },
+  {
+    "name": "positive_residual_overflow",
+    "gpus": [
+      {"index": 0, "total_mb": 2147483647, "free_mb": 0, "used_mb": 2147483647}
+    ],
+    "services": [
+      {"0": -1}
+    ],
+    "overflow": {"gpu_row": 0, "kind": "Residual"},
+    "source": {"error": "[line 29] Integer overflow: i32 subtraction", "completed": 0}
+  },
+  {
+    "name": "negative_residual_overflow_before_clamp",
+    "gpus": [
+      {"index": 0, "total_mb": -2147483648, "free_mb": 0}
+    ],
+    "services": [
+      {"0": 1}
+    ],
+    "overflow": {"gpu_row": 0, "kind": "Residual"},
+    "source": {"error": "[line 29] Integer overflow: i32 subtraction", "completed": 0}
+  },
+  {
+    "name": "gpu_outer_order_first_failure",
+    "gpus": [
+      {"index": 5, "total_mb": 2147483647, "free_mb": -1},
+      {"index": 0, "total_mb": 100, "free_mb": 20}
+    ],
+    "services": [
+      {"0": 2147483647},
+      {"0": 1}
+    ],
+    "overflow": {"gpu_row": 0, "kind": "UsedFallback"},
+    "source": {"error": "[line 28] Integer overflow: i32 subtraction", "completed": 0}
+  },
+  {
+    "name": "signed_residual_limits",
+    "gpus": [
+      {"index": 0, "total_mb": 2147483647, "free_mb": 0},
+      {"index": 1, "total_mb": -2147483648, "free_mb": 0},
+      {"index": 2, "total_mb": 0, "free_mb": 0, "used_mb": -1}
+    ],
+    "services": [
+      {"2": -2147483648}
+    ],
+    "source": {
+      "gpus": [
+        {"index": 0, "name": null, "total_mb": 2147483647, "used_mb": 2147483647, "free_mb": 0, "services_mb": 0, "other_mb": 2147483647},
+        {"index": 1, "name": null, "total_mb": -2147483648, "used_mb": -2147483648, "free_mb": 0, "services_mb": 0, "other_mb": 0},
+        {"index": 2, "name": null, "total_mb": 0, "used_mb": -1, "free_mb": 0, "services_mb": -2147483648, "other_mb": 2147483647}
+      ],
+      "types": [["i32", "i32", "i32"], ["i32", "i32", "i32"], ["i32", "i32", "i32"]]
+    }
+  }
+]

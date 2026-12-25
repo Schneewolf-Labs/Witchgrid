@@ -1,0 +1,297 @@
+[
+  {
+    "name": "null-role",
+    "row": {"share_role": null, "share_key": "quote'key", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"null-role\"}"},
+    "parsed": {"share_group": "group-one", "marker": "null-role"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": false,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": true,
+    "alive_error": false,
+    "missing_table": true,
+    "expected": {
+      "view": null,
+      "error": null,
+      "trace": [
+      ]
+    }
+  },
+  {
+    "name": "no-server",
+    "row": {"share_role": "member", "share_key": "missing", "profile_json": null},
+    "parsed": null,
+    "adapters": [],
+    "adapter_error": false,
+    "alive": true,
+    "alias": null,
+    "alias_error": false,
+    "alive_error": false,
+    "missing_table": false,
+    "expected": {
+      "view": {"role": "member", "group": null, "key": "missing", "server_id": null, "server_port": null, "server_alive": false, "adapters": [], "alias": null},
+      "error": null,
+      "trace": [
+        ["parse", null],
+        ["adapters", null],
+        ["alias", null]
+      ]
+    }
+  },
+  {
+    "name": "null-key",
+    "row": {"share_role": "member", "share_key": null, "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"null-key\"}"},
+    "parsed": {"share_group": "group-one", "marker": "null-key"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": false,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": false,
+    "alive_error": false,
+    "missing_table": false,
+    "expected": {
+      "view": {"role": "member", "group": "group-one", "key": null, "server_id": null, "server_port": null, "server_alive": false, "adapters": ["/adapters/b", "/adapters/a", "/adapters/b"], "alias": "model-alias"},
+      "error": null,
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"null-key\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "null-key"}],
+        ["alias", {"share_group": "group-one", "marker": "null-key"}]
+      ]
+    }
+  },
+  {
+    "name": "quoted-live",
+    "row": {"share_role": "member", "share_key": "quote'key", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"quoted-live\"}"},
+    "parsed": {"share_group": "group-one", "marker": "quoted-live"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": false,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": false,
+    "alive_error": false,
+    "missing_table": false,
+    "expected": {
+      "view": {"role": "member", "group": "group-one", "key": "quote'key", "server_id": "quoted-new", "server_port": 8022, "server_alive": true, "adapters": ["/adapters/b", "/adapters/a", "/adapters/b"], "alias": "model-alias"},
+      "error": null,
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"quoted-live\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "quoted-live"}],
+        ["alive", 22],
+        ["alias", {"share_group": "group-one", "marker": "quoted-live"}]
+      ]
+    }
+  },
+  {
+    "name": "quoted-dead",
+    "row": {"share_role": "member", "share_key": "quote'key", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"quoted-dead\"}"},
+    "parsed": {"share_group": "group-one", "marker": "quoted-dead"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": false,
+    "alive": false,
+    "alias": "model-alias",
+    "alias_error": false,
+    "alive_error": false,
+    "missing_table": false,
+    "expected": {
+      "view": {"role": "member", "group": "group-one", "key": "quote'key", "server_id": "quoted-new", "server_port": 8022, "server_alive": false, "adapters": ["/adapters/b", "/adapters/a", "/adapters/b"], "alias": "model-alias"},
+      "error": null,
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"quoted-dead\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "quoted-dead"}],
+        ["alive", 22],
+        ["alias", {"share_group": "group-one", "marker": "quoted-dead"}]
+      ]
+    }
+  },
+  {
+    "name": "mismatched-key",
+    "row": {"share_role": "member", "share_key": "quote'keyx", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"mismatched-key\"}"},
+    "parsed": {"share_group": "group-one", "marker": "mismatched-key"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": false,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": false,
+    "alive_error": false,
+    "missing_table": false,
+    "expected": {
+      "view": {"role": "member", "group": "group-one", "key": "quote'keyx", "server_id": null, "server_port": null, "server_alive": false, "adapters": ["/adapters/b", "/adapters/a", "/adapters/b"], "alias": "model-alias"},
+      "error": null,
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"mismatched-key\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "mismatched-key"}],
+        ["alias", {"share_group": "group-one", "marker": "mismatched-key"}]
+      ]
+    }
+  },
+  {
+    "name": "failed-newest",
+    "row": {"share_role": "member", "share_key": "failed-key", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"failed-newest\"}"},
+    "parsed": {"share_group": "group-one", "marker": "failed-newest"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": false,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": false,
+    "alive_error": true,
+    "missing_table": false,
+    "expected": {
+      "view": {"role": "member", "group": "group-one", "key": "failed-key", "server_id": "new-failed", "server_port": 8012, "server_alive": false, "adapters": ["/adapters/b", "/adapters/a", "/adapters/b"], "alias": "model-alias"},
+      "error": null,
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"failed-newest\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "failed-newest"}],
+        ["alias", {"share_group": "group-one", "marker": "failed-newest"}]
+      ]
+    }
+  },
+  {
+    "name": "excluded-only",
+    "row": {"share_role": "member", "share_key": "excluded", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"excluded-only\"}"},
+    "parsed": {"share_group": "group-one", "marker": "excluded-only"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": false,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": false,
+    "alive_error": false,
+    "missing_table": false,
+    "expected": {
+      "view": {"role": "member", "group": "group-one", "key": "excluded", "server_id": null, "server_port": null, "server_alive": false, "adapters": ["/adapters/b", "/adapters/a", "/adapters/b"], "alias": "model-alias"},
+      "error": null,
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"excluded-only\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "excluded-only"}],
+        ["alias", {"share_group": "group-one", "marker": "excluded-only"}]
+      ]
+    }
+  },
+  {
+    "name": "partial-adapters",
+    "row": {"share_role": "member", "share_key": "quote'key", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"partial-adapters\"}"},
+    "parsed": {"share_group": "group-one", "marker": "partial-adapters"},
+    "adapters": [{"path": "/before"}, null, {"path": "/after"}],
+    "adapter_error": false,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": false,
+    "alive_error": false,
+    "missing_table": false,
+    "expected": {
+      "view": {"role": "member", "group": "group-one", "key": "quote'key", "server_id": "quoted-new", "server_port": 8022, "server_alive": true, "adapters": ["/before"], "alias": "model-alias"},
+      "error": null,
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"partial-adapters\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "partial-adapters"}],
+        ["alive", 22],
+        ["alias", {"share_group": "group-one", "marker": "partial-adapters"}]
+      ]
+    }
+  },
+  {
+    "name": "adapter-refusal",
+    "row": {"share_role": "member", "share_key": "quote'key", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"adapter-refusal\"}"},
+    "parsed": {"share_group": "group-one", "marker": "adapter-refusal"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": true,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": false,
+    "alive_error": false,
+    "missing_table": false,
+    "expected": {
+      "view": {"role": "member", "group": "group-one", "key": "quote'key", "server_id": "quoted-new", "server_port": 8022, "server_alive": true, "adapters": [], "alias": "model-alias"},
+      "error": null,
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"adapter-refusal\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "adapter-refusal"}],
+        ["alive", 22],
+        ["alias", {"share_group": "group-one", "marker": "adapter-refusal"}]
+      ]
+    }
+  },
+  {
+    "name": "alias-refusal",
+    "row": {"share_role": "member", "share_key": "quote'key", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"alias-refusal\"}"},
+    "parsed": {"share_group": "group-one", "marker": "alias-refusal"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": false,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": true,
+    "alive_error": false,
+    "missing_table": false,
+    "expected": {
+      "view": null,
+      "error": "alias refusal",
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"alias-refusal\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "alias-refusal"}],
+        ["alive", 22],
+        ["alias", {"share_group": "group-one", "marker": "alias-refusal"}]
+      ]
+    }
+  },
+  {
+    "name": "other-role",
+    "row": {"share_role": "Server", "share_key": "quote'key", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"other-role\"}"},
+    "parsed": {"share_group": "group-one", "marker": "other-role"},
+    "adapters": [],
+    "adapter_error": false,
+    "alive": true,
+    "alias": null,
+    "alias_error": false,
+    "alive_error": false,
+    "missing_table": false,
+    "expected": {
+      "view": {"role": "member", "group": "group-one", "key": "quote'key", "server_id": "quoted-new", "server_port": 8022, "server_alive": true, "adapters": [], "alias": null},
+      "error": null,
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"other-role\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "other-role"}],
+        ["alive", 22],
+        ["alias", {"share_group": "group-one", "marker": "other-role"}]
+      ]
+    }
+  },
+  {
+    "name": "liveness-refusal",
+    "row": {"share_role": "member", "share_key": "quote'key", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"liveness-refusal\"}"},
+    "parsed": {"share_group": "group-one", "marker": "liveness-refusal"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": false,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": false,
+    "alive_error": true,
+    "missing_table": false,
+    "expected": {
+      "view": null,
+      "error": "liveness refusal",
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"liveness-refusal\"}"],
+        ["adapters", {"share_group": "group-one", "marker": "liveness-refusal"}],
+        ["alive", 22]
+      ]
+    }
+  },
+  {
+    "name": "sql-refusal",
+    "row": {"share_role": "member", "share_key": "quote'key", "profile_json": "{\"share_group\":\"group-one\",\"marker\":\"sql-refusal\"}"},
+    "parsed": {"share_group": "group-one", "marker": "sql-refusal"},
+    "adapters": [{"path": "/adapters/b"}, {"path": "/adapters/a"}, {"path": "/adapters/b"}],
+    "adapter_error": false,
+    "alive": true,
+    "alias": "model-alias",
+    "alias_error": false,
+    "alive_error": false,
+    "missing_table": true,
+    "expected": {
+      "view": null,
+      "error": "sql refusal",
+      "trace": [
+        ["parse", "{\"share_group\":\"group-one\",\"marker\":\"sql-refusal\"}"]
+      ]
+    }
+  }
+]

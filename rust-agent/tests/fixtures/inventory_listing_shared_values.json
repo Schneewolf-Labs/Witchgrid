@@ -1,0 +1,138 @@
+{
+  "server-up": {
+    "role": "server",
+    "group": "group",
+    "key": "key",
+    "adapters": [
+      "/lora/b",
+      "/lora/a"
+    ],
+    "slots": 4,
+    "ctx_per_slot": 4096,
+    "context": 16384,
+    "cache_ram_off": true,
+    "members": [
+      {
+        "profile": "second",
+        "port": 9002
+      },
+      {
+        "profile": "first",
+        "port": 9001
+      }
+    ],
+    "slots_in_use": 3,
+    "ctx_per_slot_in_use": 2048
+  },
+  "linger-up": {
+    "role": "member",
+    "group": "group",
+    "key": "key",
+    "server_id": "server-up",
+    "server_port": 8001,
+    "server_alive": true,
+    "adapters": [
+      "/lora/a",
+      "/lora/b"
+    ],
+    "alias": "member-model"
+  },
+  "linger-down": {
+    "role": "member",
+    "group": null,
+    "key": "key",
+    "server_id": null,
+    "server_port": null,
+    "server_alive": false,
+    "adapters": [],
+    "alias": null
+  },
+  "linger-server": {
+    "role": "server",
+    "group": null,
+    "key": null,
+    "adapters": [],
+    "slots": null,
+    "ctx_per_slot": null,
+    "context": null,
+    "cache_ram_off": null,
+    "members": [],
+    "slots_in_use": 0,
+    "ctx_per_slot_in_use": 0
+  },
+  "member-up": {
+    "role": "member",
+    "group": "group",
+    "key": "key",
+    "server_id": "server-up",
+    "server_port": 8001,
+    "server_alive": true,
+    "adapters": [
+      "/lora/a",
+      "/lora/b"
+    ],
+    "alias": "member-model"
+  },
+  "member-down": {
+    "role": "member",
+    "group": null,
+    "key": "key",
+    "server_id": null,
+    "server_port": null,
+    "server_alive": false,
+    "adapters": [],
+    "alias": null
+  },
+  "foreign-up": {
+    "role": "member",
+    "group": "group",
+    "key": "key",
+    "server_id": "server-up",
+    "server_port": 8001,
+    "server_alive": true,
+    "adapters": [
+      "/lora/a",
+      "/lora/b"
+    ],
+    "alias": "member-model"
+  },
+  "foreign-down": {
+    "role": "member",
+    "group": null,
+    "key": "key",
+    "server_id": null,
+    "server_port": null,
+    "server_alive": false,
+    "adapters": [],
+    "alias": null
+  },
+  "server-down": {
+    "role": "server",
+    "group": null,
+    "key": null,
+    "adapters": [],
+    "slots": null,
+    "ctx_per_slot": null,
+    "context": null,
+    "cache_ram_off": null,
+    "members": [],
+    "slots_in_use": 0,
+    "ctx_per_slot_in_use": 0
+  },
+  "null-member": null,
+  "null-down": null,
+  "later": {
+    "role": "member",
+    "group": "group",
+    "key": "key",
+    "server_id": "server-up",
+    "server_port": 8001,
+    "server_alive": true,
+    "adapters": [
+      "/lora/a",
+      "/lora/b"
+    ],
+    "alias": "member-model"
+  },
+  "trailing": null
+}

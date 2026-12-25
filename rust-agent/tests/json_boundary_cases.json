@@ -1,0 +1,40 @@
+[
+  {
+    "name": "trailing_comma",
+    "request_json": "{\"profile_name\":\"trailing_comma\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",}}",
+    "hemlock": {"status": 500},
+    "rust": {"status": 400}
+  },
+  {
+    "name": "lone_high_surrogate",
+    "request_json": "{\"profile_name\":\"lone_high_surrogate\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"value\":\"\\uD800\"}}}",
+    "hemlock": {"status": 500},
+    "rust": {"status": 422}
+  },
+  {
+    "name": "lone_low_surrogate",
+    "request_json": "{\"profile_name\":\"lone_low_surrogate\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"value\":\"\\uDC00\"}}}",
+    "hemlock": {"status": 500},
+    "rust": {"status": 422}
+  },
+  {
+    "name": "top_level_binary64_overflow",
+    "request_json": "1e309",
+    "hemlock": {"status": 500},
+    "rust": {"status": 400}
+  },
+  {
+    "name": "binary64_underflow",
+    "request_json": "{\"profile_name\":\"binary64_underflow\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[1e-400,-1e-400]}}}",
+    "hemlock": {
+      "status": 201,
+      "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[0,-0]}}",
+      "profile_fp": {"hemlock": "e3092d43f7cb37da"}
+    },
+    "rust": {
+      "status": 201,
+      "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[0,-0]}}",
+      "profile_fp": {"rust": "e3092d43f7cb37da"}
+    }
+  }
+]

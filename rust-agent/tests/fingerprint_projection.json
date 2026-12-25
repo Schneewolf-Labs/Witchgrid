@@ -1,0 +1,37 @@
+{
+  "projection": [
+    {
+      "name": "baseline",
+      "profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\"}",
+      "canonical_input": "{\"binary\":\"local\",\"local_service\":\"fake\"}",
+      "input_profile_fp": "08761aa9ec0effa8",
+      "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\"}",
+      "canonical_persisted": "{\"binary\":\"local\",\"local_service\":\"fake\"}",
+      "expected_profile_fp": "08761aa9ec0effa8"
+    },
+    {
+      "name": "omissions_and_metadata",
+      "profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{},\"extra_flags\":[],\"context\":null,\"default_model\":null,\"kv_type\":null,\"lora\":null,\"model_alias\":null,\"share_group\":null,\"pin\":{\"node_id\":\"offline-fixture\",\"gpus\":[]},\"default_port\":31337,\"description\":\"Café fixture\",\"vram_mb\":0,\"__name\":\"ignored\",\"__version\":7}",
+      "canonical_input": "{\"binary\":\"local\",\"local_service\":\"fake\"}",
+      "input_profile_fp": "08761aa9ec0effa8",
+      "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{},\"extra_flags\":[],\"context\":null,\"default_model\":null,\"kv_type\":null,\"lora\":null,\"model_alias\":null,\"share_group\":null,\"pin\":{\"node_id\":\"offline-fixture\",\"gpus\":[]},\"default_port\":31337,\"description\":\"Café fixture\",\"vram_mb\":0,\"__name\":\"ignored\",\"__version\":7}",
+      "canonical_persisted": "{\"binary\":\"local\",\"local_service\":\"fake\"}",
+      "expected_profile_fp": "08761aa9ec0effa8"
+    },
+    {
+      "name": "all_shaping_fields",
+      "profile_json": "{\"share_group\":\"fixture-group\",\"model_alias\":\"fixture-alias\",\"local_service\":\"fake\",\"lora\":[{\"scale\":1,\"path\":\"fixture-adapter\"}],\"kv_type\":\"f16\",\"intent\":{\"z_null\":null,\"empty_object\":{},\"empty_array\":[],\"nested\":{\"enabled\":false}},\"extra_flags\":[\"--second\",\"--first\"],\"default_model\":\"fixture-model\",\"context\":2048,\"binary\":\"local\"}",
+      "canonical_input": "{\"binary\":\"local\",\"context\":2048,\"default_model\":\"fixture-model\",\"extra_flags\":[\"--second\",\"--first\"],\"intent\":{\"empty_array\":[],\"empty_object\":{},\"nested\":{\"enabled\":false},\"z_null\":null},\"kv_type\":\"f16\",\"local_service\":\"fake\",\"lora\":[{\"path\":\"fixture-adapter\",\"scale\":1}],\"model_alias\":\"fixture-alias\",\"share_group\":\"fixture-group\"}",
+      "input_profile_fp": "61c58c5383e7f63f",
+      "stored_profile_json": "{\"share_group\":\"fixture-group\",\"model_alias\":\"fixture-alias\",\"local_service\":\"fake\",\"lora\":[{\"scale\":1,\"path\":\"fixture-adapter\"}],\"kv_type\":\"f16\",\"intent\":{\"z_null\":null,\"empty_object\":{},\"empty_array\":[],\"nested\":{\"enabled\":false}},\"extra_flags\":[\"--second\",\"--first\"],\"default_model\":\"fixture-model\",\"context\":2048,\"binary\":\"local\"}",
+      "canonical_persisted": "{\"binary\":\"local\",\"context\":2048,\"default_model\":\"fixture-model\",\"extra_flags\":[\"--second\",\"--first\"],\"intent\":{\"empty_array\":[],\"empty_object\":{},\"nested\":{\"enabled\":false},\"z_null\":null},\"kv_type\":\"f16\",\"local_service\":\"fake\",\"lora\":[{\"path\":\"fixture-adapter\",\"scale\":1}],\"model_alias\":\"fixture-alias\",\"share_group\":\"fixture-group\"}",
+      "expected_profile_fp": "61c58c5383e7f63f"
+    }
+  ],
+  "keys_shadow": {
+    "name": "keys_shadows_method",
+    "profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"nested\":{\"keys\":\"fixture\"}}}",
+    "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"nested\":{\"keys\":\"fixture\"}}}",
+    "rust_profile_fp": "753301634c15da41"
+  }
+}

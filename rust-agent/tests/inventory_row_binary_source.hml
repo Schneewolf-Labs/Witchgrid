@@ -1,0 +1,8 @@
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+// PINNED ROW BINARY
+
+let sample = parse(getenv("ORACLE_SAMPLE"));
+let binary = row_binary(sample?.profile_json);
+print(stringify({binary: binary, type: typeof(binary)}));

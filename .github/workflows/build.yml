@@ -311,6 +311,393 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # macOS arm64 build + lint + tests of the Rust agent. Not packaged or
+  # released; runtime behaviour on a Mac (ps/lsof/proc_pidinfo backend,
+  # Metal probe) is exercised only by these tests.
+  rust-agent-macos:
+    name: rust-agent (macos-arm64)
+    runs-on: macos-15          # macos-14 image retired by GitHub
+    env:
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-agent/Cargo.toml
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: rust-agent
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        # rusqlite builds its bundled SQLite (3.55.0) with the runner's C compiler.
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          uname -m
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: launchd plist test
+        run: python3 -I tests/launchd_plist_test.py -v
+
+  # ── Rust agent prototype (rust-agent/) ──────────────────────────────
+  # Independent of the Hemlock build above. Lints and tests with exactly the
+  # MSRV toolchain (Cargo.toml rust-version), builds the reproducible Linux
+  # x86-64 package, enforces the glibc 2.35 floor (same reason as the 22.04
+  # pin above) and uploads the tarball + SHA256SUMS as a workflow artifact.
+  # Not attached to GitHub releases: the `release` job downloads every
+  # artifact of the run, so the upload is skipped on tag pushes to keep the
+  # Hemlock release asset set unchanged until shipping the Rust agent is
+  # decided.
+  rust-agent:
+    name: rust-agent (linux-x86_64)
+    runs-on: ubuntu-22.04
+    env:
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-agent/Cargo.toml
+      CARGO_DENY_VERSION: 0.21.0 # newest cargo-deny that builds on 1.94
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: rust-agent
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        # No SQLite package: rusqlite's `bundled` feature compiles SQLite
+        # 3.55.0 into the binary (see rust-agent/DEPENDENCIES.md). gcc builds
+        # it and the fake engines; shellcheck lints the packaging scripts.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" Cargo.toml \
+            || { echo "::error::RUST_TOOLCHAIN does not match Cargo.toml rust-version"; exit 1; }
+
+      - name: Kernel
+        # Linux >= 6.9 has pidfd process-group signals (preferred mode).
+        # Older kernels (this runner ships 6.8) make the preflight select the
+        # verified kill(-pgid) fallback, so `cargo test` exercises that mode.
+        run: |
+          uname -r
+          if [ "$(printf '%s\n' 6.9 "$(uname -r | cut -d- -f1)" | sort -V | head -n1)" != 6.9 ]; then
+            echo "::notice::kernel $(uname -r) < 6.9: tests run the verified kill(-pgid) fallback"
+          fi
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: cargo test (forced kill(-pgid) fallback)
+        # Covers the fallback mode whatever the runner kernel is
+        # (debug/test builds only; see rust-agent/README.md Requirements).
+        env:
+          WITCHGRID_RUST_FORCE_PGID_FALLBACK: '1'
+        run: cargo test --locked --bin witchgrid-rust-agent
+
+      - name: Install script + launchd plist tests
+        run: |
+          python3 -I tests/install_agent_test.py -v
+          python3 -I tests/launchd_plist_test.py -v
+
+      - name: Script lint + unit verification
+        run: |
+          for s in scripts/*.sh; do bash -n "$s"; done
+          shellcheck scripts/*.sh
+          python3 -I -m py_compile scripts/gen-dependencies.py tests/install_agent_test.py tests/launchd_plist_test.py
+          scripts/verify-units.sh
+
+      - name: Dependency + license review
+        run: |
+          python3 -I scripts/gen-dependencies.py --check
+          cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+          cargo deny --locked check licenses bans sources
+
+      - name: Package
+        run: scripts/package.sh "$GITHUB_WORKSPACE/dist-rust"
+
+      - name: glibc floor + runtime deps
+        run: |
+          x=$(mktemp -d)
+          tar -C "$x" -xzf "$GITHUB_WORKSPACE"/dist-rust/witchgrid-rust-agent-*-linux-x86_64.tar.gz
+          scripts/check-glibc-floor.sh "$x"/*/bin/*
+          ldd "$x"/*/bin/witchgrid-rust-agent
+          (cd "$x"/*/ && sha256sum -c SHA256SUMS)
+
+      - name: Reproducibility (second build from a copied tree)
+        # Two more clean builds must match each other and the uploaded package.
+        run: |
+          set -o pipefail
+          scripts/check-reproducible.sh | tee "$RUNNER_TEMP/repro.txt"
+          grep -qxF "$(cat "$GITHUB_WORKSPACE/dist-rust/SHA256SUMS")" "$RUNNER_TEMP/repro.txt"
+
+      - name: Upload package
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: witchgrid-rust-agent-linux-x86_64
+          path: dist-rust/*
+          if-no-files-found: error
+
+  # ── Rust control plane (rust-cp/) ───────────────────────────────────
+  # Mirrors the rust-agent jobs: lints and tests with exactly the MSRV
+  # toolchain, builds the reproducible Linux x86-64 package (the binary
+  # embeds ../dashboard and ../assets), enforces the glibc 2.35 floor and
+  # uploads the tarball + SHA256SUMS as a workflow artifact. Not attached to
+  # GitHub releases (upload skipped on tag pushes), like the Rust agent.
+  # The differential suites against the pinned v0.9.7 release (cp_parity,
+  # fleet_interop, dashboard_browser) run in the `oracle` job below.
+  rust-cp-macos:
+    name: rust-cp (macos-arm64)
+    runs-on: macos-15          # macos-14 image retired by GitHub
+    env:
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-cp/Cargo.toml
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: rust-cp
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        # rusqlite builds its bundled SQLite (3.55.0) with the runner's C compiler.
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          uname -m
+          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" Cargo.toml \
+            || { echo "::error::RUST_TOOLCHAIN does not match Cargo.toml rust-version"; exit 1; }
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo build
+        run: cargo build --locked
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+  rust-cp:
+    name: rust-cp (linux-x86_64)
+    runs-on: ubuntu-22.04
+    env:
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-cp/Cargo.toml
+      CARGO_DENY_VERSION: 0.21.0 # newest cargo-deny that builds on 1.94
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: rust-cp
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        # No SQLite package: rusqlite's `bundled` feature compiles SQLite
+        # 3.55.0 into the binary with gcc (see rust-cp/DEPENDENCIES.md).
+        # shellcheck lints the packaging scripts.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" Cargo.toml \
+            || { echo "::error::RUST_TOOLCHAIN does not match Cargo.toml rust-version"; exit 1; }
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: Script lint + unit verification
+        run: |
+          for s in scripts/*.sh packaging/*.sh; do bash -n "$s"; done
+          shellcheck scripts/*.sh packaging/*.sh
+          python3 -I -m py_compile scripts/gen-dependencies.py tests/cp_parity.py
+          scripts/verify-units.sh
+
+      - name: Dependency + license review
+        run: |
+          python3 -I scripts/gen-dependencies.py --check
+          cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+          cargo deny --locked check licenses bans sources
+
+      - name: Package
+        run: scripts/package.sh "$GITHUB_WORKSPACE/dist-rust-cp"
+
+      - name: glibc floor + runtime deps
+        run: |
+          x=$(mktemp -d)
+          tar -C "$x" -xzf "$GITHUB_WORKSPACE"/dist-rust-cp/witchgrid-rust-cp-*-linux-x86_64.tar.gz
+          scripts/check-glibc-floor.sh "$x"/*/bin/*
+          ldd "$x"/*/bin/witchgrid-rust-cp
+          (cd "$x"/*/ && sha256sum -c SHA256SUMS)
+
+      - name: Reproducibility (second build from a copied tree)
+        # Two more clean builds must match each other and the uploaded package.
+        run: |
+          set -o pipefail
+          scripts/check-reproducible.sh | tee "$RUNNER_TEMP/repro.txt"
+          grep -qxF "$(cat "$GITHUB_WORKSPACE/dist-rust-cp/SHA256SUMS")" "$RUNNER_TEMP/repro.txt"
+
+      - name: Upload package
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: witchgrid-rust-cp-linux-x86_64
+          path: dist-rust-cp/*
+          if-no-files-found: error
+
+  # ── v0.9.7 oracle differential suites ───────────────────────────────
+  # Each suite runs the PUBLIC v0.9.7 release binaries (agent, cp, inspect;
+  # downloaded with `gh` and checked against SHA-256 pins in
+  # scripts/ci-oracle.sh before anything runs) next to debug builds of the
+  # Rust crates and compares them; see the script header. hemlock_parity.py
+  # is sharded by class (SHARDS in the script; `shards-check` fails if a
+  # TestCase class is in no shard or in two, or if this matrix does not list
+  # every shard). The runner kernel (6.8) makes the Rust agent use the
+  # verified kill(-pgid) fallback; the script logs the mode.
+  # cp_parity also runs McpSdkClient: its job builds a throwaway Python 3.12
+  # venv with the official `mcp` SDK (mcp==1.27.2 and every transitive dep
+  # hash-pinned in rust-cp/tests/mcp-sdk-requirements.txt, wheels only) and
+  # passes it as WITCHGRID_MCP_CLIENT_PYTHON to that suite only.
+  # Not here:
+  # - rust-cp/tests/real_workload.py needs a real llama.cpp build
+  #   (llama-server binary + a GGUF generated with the `gguf` package) and
+  #   minutes of CPU inference per cell; it stays a manual run (ported to
+  #   semantic comparison and green).
+  # - rust-agent/tests/install_agent_test.py is offline and needs no oracle;
+  #   it already runs in the rust-agent job.
+  # Not on tag pushes (the release job downloads every artifact of the run).
+  oracle:
+    name: oracle (${{ matrix.suite }})
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The whole hemlock_parity.py takes ~55 min serially locally, so a
+          # shard is estimated at ~15 min (split by test count, not timed);
+          # 45 min leaves room for a slow runner.
+          - { suite: 'hemlock_parity:1', artifact: hemlock_parity-1, timeout: 45 }
+          - { suite: 'hemlock_parity:2', artifact: hemlock_parity-2, timeout: 45 }
+          - { suite: 'hemlock_parity:3', artifact: hemlock_parity-3, timeout: 45 }
+          - { suite: 'hemlock_parity:4', artifact: hemlock_parity-4, timeout: 45 }
+          - { suite: inspect_parity, artifact: inspect_parity, timeout: 20 }
+          # cp_parity took 39.5 min green and was cancelled at 40 min once
+          # McpSdkClient joined it (run 50915360568); 60 leaves headroom.
+          - { suite: cp_parity, artifact: cp_parity, timeout: 60 }
+          - { suite: fleet_interop, artifact: fleet_interop, timeout: 45 }
+          # One test each (~12 s, ~5 s) after the rust-agent debug build.
+          - { suite: cp_stop_drain, artifact: cp_stop_drain, timeout: 20 }
+          - { suite: cp_reconnect, artifact: cp_reconnect, timeout: 20 }
+          # Every rust-agent/tests/run_*_source.py (52 runs, ~2.5 min locally)
+          # after the Hemlock v2.16.0 build and the rust-agent test builds.
+          - { suite: source_regressions, artifact: source_regressions, timeout: 30 }
+          - { suite: dashboard_browser, artifact: dashboard_browser, timeout: 45 }
+    env:
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in both Cargo.toml files
+      CARGO_TERM_COLOR: always
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Release tags: cp_parity checks its legacy-schema fixture
+          # against each tag's cp/cp.hml.
+          fetch-depth: 0
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Install v0.9.7 oracle runtime libraries
+        # The pinned release agent and CP link libev.so.4, libuv.so.1 and
+        # libcap.so.2 (ldd), and dlopen libsqlite3.so.0 at startup. The
+        # ubuntu-22.04 image lacks libev4, so without this every Hemlock
+        # oracle start exits 127 before a single assertion runs.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libev4 libuv1 libcap2 libsqlite3-0
+
+      - name: Hemlock build deps (source_regressions only)
+        # ci-oracle.sh builds Hemlock v2.16.0 (git-verified commit) to compile
+        # the pinned v0.9.7 source; the same -dev packages as the Hemlock
+        # build job above.
+        if: ${{ matrix.suite == 'source_regressions' }}
+        run: sudo apt-get install -y libffi-dev libssl-dev libwebsockets-dev zlib1g-dev
+
+      - name: Shard coverage
+        run: scripts/ci-oracle.sh shards-check
+
+      - name: Python 3.12 for the MCP SDK venv (cp_parity only)
+        if: ${{ matrix.suite == 'cp_parity' }}
+        id: mcp-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          # Leave PATH alone: the suites run /usr/bin/python3.
+          update-environment: false
+
+      - name: Install the pinned MCP SDK (cp_parity only)
+        if: ${{ matrix.suite == 'cp_parity' }}
+        env:
+          SETUP_PYTHON: ${{ steps.mcp-python.outputs.python-path }}
+        run: |
+          venv="$RUNNER_TEMP/mcp-sdk-venv"
+          "$SETUP_PYTHON" -m venv "$venv"
+          "$venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary=:all: -r rust-cp/tests/mcp-sdk-requirements.txt
+          "$venv/bin/python" -m pip check
+          "$venv/bin/python" -I -c 'import importlib.metadata as m; print("mcp", m.version("mcp"))'
+          echo "WITCHGRID_MCP_CLIENT_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Oracle suite
+        env:
+          WITCHGRID_ORACLE_LOG_DIR: ${{ runner.temp }}/oracle-logs
+          SUITE: ${{ matrix.suite }}
+        run: scripts/ci-oracle.sh "$SUITE"
+
+      - name: Upload suite log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-log-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/oracle-logs/
+          if-no-files-found: warn
+
   release:
     name: release
     needs: build

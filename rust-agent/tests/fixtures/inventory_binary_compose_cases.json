@@ -1,0 +1,5845 @@
+[
+  {
+    "name": "mixed-membership-and-lingering",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [
+      {
+        "row": {
+          "id": "skipped-7001",
+          "profile": "skip-7001",
+          "pid": 7001,
+          "port": 19999,
+          "state": "running",
+          "gpus_json": "{malformed skipped gpu",
+          "uptime_s": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "skipped",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "skipped-7002",
+          "profile": "skip-7002",
+          "pid": 7002,
+          "port": 19999,
+          "state": "stopped",
+          "gpus_json": "{malformed skipped gpu",
+          "uptime_s": null,
+          "profile_json": "malformed skipped profile",
+          "since_s": null
+        },
+        "profile_fp": "skipped",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": false,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "skipped-1",
+          "profile": "skip-1",
+          "pid": 1,
+          "port": 19999,
+          "state": "running",
+          "gpus_json": "{malformed skipped gpu",
+          "uptime_s": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "skipped",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "skipped-0",
+          "profile": "skip-0",
+          "pid": 0,
+          "port": 19999,
+          "state": "running",
+          "gpus_json": "{malformed skipped gpu",
+          "uptime_s": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "skipped",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"binary\": [1]}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha",
+          "since_s": null
+        },
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "\u00e9toile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "skipped-7001",
+          "profile": "skip-7001",
+          "pid": 7001,
+          "port": 19999,
+          "state": "running",
+          "gpus_json": "{malformed skipped gpu",
+          "uptime_s": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "skipped",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-middle",
+          "profile": "wan",
+          "port": 18090,
+          "pid": 4133,
+          "state": "stopped",
+          "gpus_json": "malformed",
+          "uptime_s": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": 3600
+        },
+        "profile_fp": "",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "skipped--7",
+          "profile": "skip--7",
+          "pid": -7,
+          "port": 19999,
+          "state": "stopped",
+          "gpus_json": "{malformed skipped gpu",
+          "uptime_s": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3600
+        },
+        "profile_fp": "skipped",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-duplicate-pid",
+          "profile": "later",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "later-fp",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-9100",
+          "profile": "profile-9100",
+          "pid": 9100,
+          "port": 18000,
+          "state": "failed",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-9100",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-8888",
+          "profile": "profile-8888",
+          "pid": 8888,
+          "port": 18000,
+          "state": "dead",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-8888",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-7002",
+          "profile": "profile-7002",
+          "pid": 7002,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-7002",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-9100",
+          "profile": "profile-9100",
+          "pid": 9100,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-9100",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-9100",
+          "profile": "profile-9100",
+          "pid": 9100,
+          "port": 18000,
+          "state": "Running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-9100",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      }
+    ],
+    "gpus": [
+      {
+        "index": 2,
+        "name": "NVIDIA RTX 4090",
+        "total_mb": 24576,
+        "free_mb": 11264,
+        "vendor": "nvidia",
+        "uuid": "GPU-fixture-2"
+      },
+      {
+        "index": 0,
+        "name": "NVIDIA RTX 3090",
+        "total_mb": 24576,
+        "free_mb": 17408,
+        "vendor": "nvidia",
+        "uuid": "GPU-fixture-0",
+        "used_mb": 7168
+      }
+    ],
+    "source": {
+      "measurement": {
+        "measured_at": "2026-12-18T19:58:02Z",
+        "gpus": [
+          {
+            "index": 2,
+            "name": "NVIDIA RTX 4090",
+            "total_mb": 24576,
+            "used_mb": 13312,
+            "free_mb": 11264,
+            "services_mb": 13312,
+            "other_mb": 0
+          },
+          {
+            "index": 0,
+            "name": "NVIDIA RTX 3090",
+            "total_mb": 24576,
+            "used_mb": 7168,
+            "free_mb": 17408,
+            "services_mb": 6144,
+            "other_mb": 1024
+          }
+        ],
+        "services": [
+          {
+            "id": "svc-zeta",
+            "profile": "vision",
+            "port": 18093,
+            "pid": 4912,
+            "state": "running",
+            "gpus": [
+              2,
+              0
+            ],
+            "vram_mb": {
+              "2": 4608,
+              "0": 1024
+            },
+            "vram_total_mb": 5632,
+            "uptime_s": 170,
+            "profile_fp": "ab12cd34"
+          },
+          {
+            "id": "svc-alpha",
+            "profile": "shared-engine",
+            "port": 18080,
+            "pid": 4810,
+            "state": "running",
+            "gpus": [
+              0,
+              2
+            ],
+            "vram_mb": {
+              "0": 5120,
+              "2": 8192
+            },
+            "vram_total_mb": 13312,
+            "uptime_s": 390,
+            "profile_fp": "ef56ab78",
+            "members": [
+              {
+                "profile": "zeta-lora",
+                "fp": "11223344"
+              },
+              {
+                "profile": "alpha-lora",
+                "fp": "aabbccdd"
+              },
+              {
+                "profile": "\u00e9toile",
+                "fp": ""
+              }
+            ]
+          },
+          {
+            "id": "svc-middle",
+            "profile": "wan",
+            "port": 18090,
+            "pid": 4133,
+            "state": "stopping",
+            "gpus": [],
+            "vram_mb": {
+              "2": 512
+            },
+            "vram_total_mb": 512,
+            "uptime_s": null,
+            "profile_fp": ""
+          },
+          {
+            "id": "svc-duplicate-pid",
+            "profile": "later",
+            "port": 18093,
+            "pid": 4912,
+            "state": "running",
+            "gpus": [
+              2,
+              0
+            ],
+            "vram_mb": {},
+            "vram_total_mb": 0,
+            "uptime_s": 170,
+            "profile_fp": "later-fp"
+          }
+        ],
+        "other": [
+          {
+            "pid": 9100,
+            "gpu_index": 0,
+            "used_mb": 1024
+          },
+          {
+            "pid": 8888,
+            "gpu_index": -1,
+            "used_mb": 0
+          },
+          {
+            "pid": 7001,
+            "gpu_index": 0,
+            "used_mb": 13
+          },
+          {
+            "pid": 7002,
+            "gpu_index": 2,
+            "used_mb": 14
+          },
+          {
+            "pid": 4912,
+            "gpu_index": -1,
+            "used_mb": 9
+          },
+          {
+            "pid": 7001,
+            "gpu_index": 0,
+            "used_mb": 13
+          },
+          {
+            "pid": 0,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": -7,
+            "gpu_index": 0,
+            "used_mb": 11
+          },
+          {
+            "pid": 1,
+            "gpu_index": 2,
+            "used_mb": 12
+          }
+        ]
+      },
+      "calls": [
+        [
+          2,
+          "get_pid"
+        ],
+        [
+          2,
+          "row_binary",
+          "malformed skipped profile"
+        ],
+        [
+          2,
+          "process_alive",
+          7002
+        ],
+        [
+          7,
+          "get_pid"
+        ],
+        [
+          7,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          7,
+          "group_alive",
+          4133
+        ]
+      ],
+      "lookups": [
+        {
+          "query_index": 2,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 7,
+          "binary": "local",
+          "type": "string"
+        }
+      ]
+    },
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": 1024
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 0,
+        "used_mb": 2560
+      },
+      {
+        "pid": 4133,
+        "gpu_index": 2,
+        "used_mb": 256
+      },
+      {
+        "pid": 9211,
+        "gpu_index": 2,
+        "used_mb": 2048
+      },
+      {
+        "pid": 4920,
+        "gpu_index": 2,
+        "used_mb": 1024
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 0,
+        "used_mb": 2560
+      },
+      {
+        "pid": 4133,
+        "gpu_index": 2,
+        "used_mb": 256
+      },
+      {
+        "pid": 9100,
+        "gpu_index": 0,
+        "used_mb": 1024
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 512
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 2,
+        "used_mb": 4096
+      },
+      {
+        "pid": 9211,
+        "gpu_index": 2,
+        "used_mb": 512
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 512
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 2,
+        "used_mb": 4096
+      },
+      {
+        "pid": 8888,
+        "gpu_index": -1,
+        "used_mb": 0
+      },
+      {
+        "pid": 7001,
+        "gpu_index": 0,
+        "used_mb": 13
+      },
+      {
+        "pid": 7002,
+        "gpu_index": 2,
+        "used_mb": 14
+      },
+      {
+        "pid": 4912,
+        "gpu_index": -1,
+        "used_mb": 9
+      },
+      {
+        "pid": 7001,
+        "gpu_index": 0,
+        "used_mb": 13
+      },
+      {
+        "pid": 0,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": -7,
+        "gpu_index": 0,
+        "used_mb": 11
+      },
+      {
+        "pid": 1,
+        "gpu_index": 2,
+        "used_mb": 12
+      }
+    ],
+    "agent_pid": 7001,
+    "table": {
+      "4920": {
+        "ppid": 4810,
+        "pgrp": 4912
+      },
+      "9211": {
+        "ppid": 4920,
+        "pgrp": 9999
+      },
+      "9100": {
+        "ppid": 1,
+        "pgrp": 7002
+      },
+      "8888": {
+        "ppid": 4912,
+        "pgrp": 8888
+      }
+    },
+    "rust_refusal": null
+  },
+  {
+    "name": "decision-short-circuits-and-boundaries",
+    "measured_at": "matrix-time",
+    "services": [
+      {
+        "row": {
+          "id": "svc-20",
+          "profile": "profile-20",
+          "pid": 20,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-20",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-21",
+          "profile": "profile-21",
+          "pid": 21,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-21",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-22",
+          "profile": "profile-22",
+          "pid": 22,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": 3600
+        },
+        "profile_fp": "fp-22",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-23",
+          "profile": "profile-23",
+          "pid": 23,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": -2147483648
+        },
+        "profile_fp": "fp-23",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-24",
+          "profile": "profile-24",
+          "pid": 24,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": null,
+          "since_s": null
+        },
+        "profile_fp": "fp-24",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": false,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-25",
+          "profile": "profile-25",
+          "pid": 25,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\":null}",
+          "since_s": null
+        },
+        "profile_fp": "fp-25",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": false
+        }
+      },
+      {
+        "row": {
+          "id": "svc-26",
+          "profile": "profile-26",
+          "pid": 26,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "malformed",
+          "since_s": null
+        },
+        "profile_fp": "fp-26",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-1",
+          "profile": "profile-1",
+          "pid": 1,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-1",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-0",
+          "profile": "profile-0",
+          "pid": 0,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-0",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc--7",
+          "profile": "profile--7",
+          "pid": -7,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp--7",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-99",
+          "profile": "profile-99",
+          "pid": 99,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-99",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-27",
+          "profile": "profile-27",
+          "pid": 27,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 2147483647
+        },
+        "profile_fp": "fp-27",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-28",
+          "profile": "profile-28",
+          "pid": 28,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-28",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-29",
+          "profile": "profile-29",
+          "pid": 29,
+          "port": 18000,
+          "state": "dead",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-29",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-30",
+          "profile": "profile-30",
+          "pid": 30,
+          "port": 18000,
+          "state": "failed",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-30",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-31",
+          "profile": "profile-31",
+          "pid": 31,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-31",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-32",
+          "profile": "profile-32",
+          "pid": 32,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "Member",
+          "profile_json": "{\"binary\": \"Local\"}",
+          "since_s": null
+        },
+        "profile_fp": "fp-32",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-33",
+          "profile": "profile-33",
+          "pid": 33,
+          "port": 18000,
+          "state": "starting",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-33",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-34",
+          "profile": "profile-34",
+          "pid": 34,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-34",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 26,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 24,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": -1,
+        "used_mb": 1
+      },
+      {
+        "pid": 23,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 20,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 21,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 1,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 0,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": -7,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 99,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 27,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 28,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 29,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 30,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 31,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 32,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 33,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 34,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 44,
+        "gpu_index": 0,
+        "used_mb": 10
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "name": "fake",
+        "total_mb": 1000,
+        "free_mb": 900,
+        "used_mb": 100
+      }
+    ],
+    "agent_pid": 99,
+    "table": {
+      "44": {
+        "ppid": 34,
+        "pgrp": 26
+      }
+    },
+    "source": {
+      "measurement": {
+        "measured_at": "matrix-time",
+        "gpus": [
+          {
+            "index": 0,
+            "name": "fake",
+            "total_mb": 1000,
+            "used_mb": 100,
+            "free_mb": 900,
+            "services_mb": 60,
+            "other_mb": 40
+          }
+        ],
+        "services": [
+          {
+            "id": "svc-20",
+            "profile": "profile-20",
+            "port": 18000,
+            "pid": 20,
+            "state": "running",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-20"
+          },
+          {
+            "id": "svc-22",
+            "profile": "profile-22",
+            "port": 18000,
+            "pid": 22,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-22"
+          },
+          {
+            "id": "svc-26",
+            "profile": "profile-26",
+            "port": 18000,
+            "pid": 26,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 20
+            },
+            "vram_total_mb": 20,
+            "uptime_s": null,
+            "profile_fp": "fp-26"
+          },
+          {
+            "id": "svc-32",
+            "profile": "profile-32",
+            "port": 18000,
+            "pid": 32,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-32"
+          },
+          {
+            "id": "svc-34",
+            "profile": "profile-34",
+            "port": 18000,
+            "pid": 34,
+            "state": "running",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-34"
+          }
+        ],
+        "other": [
+          {
+            "pid": 25,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 24,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 22,
+            "gpu_index": -1,
+            "used_mb": 1
+          },
+          {
+            "pid": 23,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 21,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 1,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 0,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": -7,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 99,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 27,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 28,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 29,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 30,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 31,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 33,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 25,
+            "gpu_index": 0,
+            "used_mb": 10
+          }
+        ]
+      },
+      "calls": [
+        [
+          2,
+          "get_pid"
+        ],
+        [
+          2,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          2,
+          "group_alive",
+          22
+        ],
+        [
+          3,
+          "get_pid"
+        ],
+        [
+          3,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          3,
+          "group_alive",
+          23
+        ],
+        [
+          4,
+          "get_pid"
+        ],
+        [
+          4,
+          "row_binary",
+          null
+        ],
+        [
+          4,
+          "process_alive",
+          24
+        ],
+        [
+          5,
+          "get_pid"
+        ],
+        [
+          5,
+          "row_binary",
+          "{\"binary\":null}"
+        ],
+        [
+          5,
+          "process_alive",
+          25
+        ],
+        [
+          5,
+          "service_healthy",
+          25,
+          "llama-server"
+        ],
+        [
+          6,
+          "get_pid"
+        ],
+        [
+          6,
+          "row_binary",
+          "malformed"
+        ],
+        [
+          6,
+          "process_alive",
+          26
+        ],
+        [
+          6,
+          "service_healthy",
+          26,
+          "llama-server"
+        ],
+        [
+          10,
+          "get_pid"
+        ],
+        [
+          12,
+          "get_pid"
+        ],
+        [
+          12,
+          "row_binary",
+          "{\"binary\": \"Local\"}"
+        ],
+        [
+          12,
+          "process_alive",
+          32
+        ],
+        [
+          12,
+          "service_healthy",
+          32,
+          "Local"
+        ]
+      ],
+      "lookups": [
+        {
+          "query_index": 2,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 3,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 4,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 5,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 6,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 12,
+          "binary": "Local",
+          "type": "string"
+        }
+      ]
+    },
+    "rust_refusal": null
+  },
+  {
+    "name": "health-flip-changes-claim-owner-and-other",
+    "measured_at": "matrix-time",
+    "services": [
+      {
+        "row": {
+          "id": "svc-20",
+          "profile": "profile-20",
+          "pid": 20,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-20",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-21",
+          "profile": "profile-21",
+          "pid": 21,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-21",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-22",
+          "profile": "profile-22",
+          "pid": 22,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": 3600
+        },
+        "profile_fp": "fp-22",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-23",
+          "profile": "profile-23",
+          "pid": 23,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": -2147483648
+        },
+        "profile_fp": "fp-23",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-24",
+          "profile": "profile-24",
+          "pid": 24,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": null,
+          "since_s": null
+        },
+        "profile_fp": "fp-24",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": false,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-25",
+          "profile": "profile-25",
+          "pid": 25,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\":null}",
+          "since_s": null
+        },
+        "profile_fp": "fp-25",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": false
+        }
+      },
+      {
+        "row": {
+          "id": "svc-26",
+          "profile": "profile-26",
+          "pid": 26,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "malformed",
+          "since_s": null
+        },
+        "profile_fp": "fp-26",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": false
+        }
+      },
+      {
+        "row": {
+          "id": "svc-1",
+          "profile": "profile-1",
+          "pid": 1,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-1",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-0",
+          "profile": "profile-0",
+          "pid": 0,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-0",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc--7",
+          "profile": "profile--7",
+          "pid": -7,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp--7",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-99",
+          "profile": "profile-99",
+          "pid": 99,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-99",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-27",
+          "profile": "profile-27",
+          "pid": 27,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 2147483647
+        },
+        "profile_fp": "fp-27",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-28",
+          "profile": "profile-28",
+          "pid": 28,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-28",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-29",
+          "profile": "profile-29",
+          "pid": 29,
+          "port": 18000,
+          "state": "dead",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-29",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-30",
+          "profile": "profile-30",
+          "pid": 30,
+          "port": 18000,
+          "state": "failed",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-30",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-31",
+          "profile": "profile-31",
+          "pid": 31,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-31",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-32",
+          "profile": "profile-32",
+          "pid": 32,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "Member",
+          "profile_json": "{\"binary\": \"Local\"}",
+          "since_s": null
+        },
+        "profile_fp": "fp-32",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-33",
+          "profile": "profile-33",
+          "pid": 33,
+          "port": 18000,
+          "state": "starting",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-33",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-34",
+          "profile": "profile-34",
+          "pid": 34,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-34",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 26,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 24,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": -1,
+        "used_mb": 1
+      },
+      {
+        "pid": 23,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 20,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 21,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 1,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 0,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": -7,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 99,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 27,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 28,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 29,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 30,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 31,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 32,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 33,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 34,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 44,
+        "gpu_index": 0,
+        "used_mb": 10
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "name": "fake",
+        "total_mb": 1000,
+        "free_mb": 900,
+        "used_mb": 100
+      }
+    ],
+    "agent_pid": 99,
+    "table": {
+      "44": {
+        "ppid": 34,
+        "pgrp": 26
+      }
+    },
+    "source": {
+      "measurement": {
+        "measured_at": "matrix-time",
+        "gpus": [
+          {
+            "index": 0,
+            "name": "fake",
+            "total_mb": 1000,
+            "used_mb": 100,
+            "free_mb": 900,
+            "services_mb": 50,
+            "other_mb": 50
+          }
+        ],
+        "services": [
+          {
+            "id": "svc-20",
+            "profile": "profile-20",
+            "port": 18000,
+            "pid": 20,
+            "state": "running",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-20"
+          },
+          {
+            "id": "svc-22",
+            "profile": "profile-22",
+            "port": 18000,
+            "pid": 22,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-22"
+          },
+          {
+            "id": "svc-32",
+            "profile": "profile-32",
+            "port": 18000,
+            "pid": 32,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-32"
+          },
+          {
+            "id": "svc-34",
+            "profile": "profile-34",
+            "port": 18000,
+            "pid": 34,
+            "state": "running",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 20
+            },
+            "vram_total_mb": 20,
+            "uptime_s": null,
+            "profile_fp": "fp-34"
+          }
+        ],
+        "other": [
+          {
+            "pid": 25,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 26,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 24,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 22,
+            "gpu_index": -1,
+            "used_mb": 1
+          },
+          {
+            "pid": 23,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 21,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 1,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 0,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": -7,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 99,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 27,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 28,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 29,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 30,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 31,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 33,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 25,
+            "gpu_index": 0,
+            "used_mb": 10
+          }
+        ]
+      },
+      "calls": [
+        [
+          2,
+          "get_pid"
+        ],
+        [
+          2,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          2,
+          "group_alive",
+          22
+        ],
+        [
+          3,
+          "get_pid"
+        ],
+        [
+          3,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          3,
+          "group_alive",
+          23
+        ],
+        [
+          4,
+          "get_pid"
+        ],
+        [
+          4,
+          "row_binary",
+          null
+        ],
+        [
+          4,
+          "process_alive",
+          24
+        ],
+        [
+          5,
+          "get_pid"
+        ],
+        [
+          5,
+          "row_binary",
+          "{\"binary\":null}"
+        ],
+        [
+          5,
+          "process_alive",
+          25
+        ],
+        [
+          5,
+          "service_healthy",
+          25,
+          "llama-server"
+        ],
+        [
+          6,
+          "get_pid"
+        ],
+        [
+          6,
+          "row_binary",
+          "malformed"
+        ],
+        [
+          6,
+          "process_alive",
+          26
+        ],
+        [
+          6,
+          "service_healthy",
+          26,
+          "llama-server"
+        ],
+        [
+          10,
+          "get_pid"
+        ],
+        [
+          12,
+          "get_pid"
+        ],
+        [
+          12,
+          "row_binary",
+          "{\"binary\": \"Local\"}"
+        ],
+        [
+          12,
+          "process_alive",
+          32
+        ],
+        [
+          12,
+          "service_healthy",
+          32,
+          "Local"
+        ]
+      ],
+      "lookups": [
+        {
+          "query_index": 2,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 3,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 4,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 5,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 6,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 12,
+          "binary": "Local",
+          "type": "string"
+        }
+      ]
+    },
+    "rust_refusal": null
+  },
+  {
+    "name": "query-index-retained-through-lingering-exclusions",
+    "measured_at": "error-time",
+    "services": [
+      {
+        "row": {
+          "id": "svc-80",
+          "profile": "profile-80",
+          "pid": 80,
+          "port": 18000,
+          "state": "failed",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-80",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-1",
+          "profile": "profile-1",
+          "pid": 1,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-1",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-81",
+          "profile": "profile-81",
+          "pid": 81,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-81",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-82",
+          "profile": "profile-82",
+          "pid": 82,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-82",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-83",
+          "profile": "profile-83",
+          "pid": 83,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": null
+        },
+        "profile_fp": "fp-83",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 83,
+        "gpu_index": 0,
+        "used_mb": 2147483647
+      },
+      {
+        "pid": 83,
+        "gpu_index": 0,
+        "used_mb": 1
+      }
+    ],
+    "gpus": null,
+    "agent_pid": 99,
+    "table": {},
+    "source": {
+      "measurement": {
+        "error": "[line 175] Integer overflow: i32 addition",
+        "phase": "accumulation",
+        "service_index": 2,
+        "app_index": 1,
+        "gpu_index": 0,
+        "services_completed": 0
+      },
+      "calls": [
+        [
+          2,
+          "get_pid"
+        ],
+        [
+          2,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          2,
+          "group_alive",
+          83
+        ]
+      ],
+      "lookups": [
+        {
+          "query_index": 2,
+          "binary": "local",
+          "type": "string"
+        }
+      ]
+    },
+    "rust_refusal": null
+  },
+  {
+    "name": "all-empty",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [],
+    "gpus": [],
+    "source": {
+      "measurement": {
+        "measured_at": "2026-12-18T19:58:02Z",
+        "gpus": [],
+        "services": [],
+        "other": []
+      },
+      "calls": [],
+      "lookups": []
+    },
+    "apps": [],
+    "agent_pid": 7001,
+    "table": {},
+    "rust_refusal": null
+  },
+  {
+    "name": "all-candidates-excluded",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-10",
+          "profile": "profile-10",
+          "pid": 10,
+          "port": 18000,
+          "state": "dead",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-10",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-11",
+          "profile": "profile-11",
+          "pid": 11,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-11",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-12",
+          "profile": "profile-12",
+          "pid": 12,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-12",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      }
+    ],
+    "gpus": [],
+    "source": {
+      "measurement": {
+        "measured_at": "2026-12-18T19:58:02Z",
+        "gpus": [],
+        "services": [],
+        "other": [
+          {
+            "pid": 10,
+            "gpu_index": 0,
+            "used_mb": 9
+          },
+          {
+            "pid": 11,
+            "gpu_index": 0,
+            "used_mb": 8
+          },
+          {
+            "pid": 10,
+            "gpu_index": 0,
+            "used_mb": 9
+          }
+        ]
+      },
+      "calls": [],
+      "lookups": []
+    },
+    "apps": [
+      {
+        "pid": 10,
+        "gpu_index": 0,
+        "used_mb": 9
+      },
+      {
+        "pid": 11,
+        "gpu_index": 0,
+        "used_mb": 8
+      },
+      {
+        "pid": 10,
+        "gpu_index": 0,
+        "used_mb": 9
+      }
+    ],
+    "agent_pid": 7001,
+    "table": {},
+    "rust_refusal": null
+  },
+  {
+    "name": "reached-number-after-prior-rows",
+    "measured_at": "matrix-time",
+    "services": [
+      {
+        "row": {
+          "id": "svc-20",
+          "profile": "profile-20",
+          "pid": 20,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-20",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-21",
+          "profile": "profile-21",
+          "pid": 21,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-21",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-22",
+          "profile": "profile-22",
+          "pid": 22,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": 3600
+        },
+        "profile_fp": "fp-22",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-23",
+          "profile": "profile-23",
+          "pid": 23,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": -2147483648
+        },
+        "profile_fp": "fp-23",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-24",
+          "profile": "profile-24",
+          "pid": 24,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": null,
+          "since_s": null
+        },
+        "profile_fp": "fp-24",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": false,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-25",
+          "profile": "profile-25",
+          "pid": 25,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\":null}",
+          "since_s": null
+        },
+        "profile_fp": "fp-25",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": false
+        }
+      },
+      {
+        "row": {
+          "id": "svc-26",
+          "profile": "profile-26",
+          "pid": 26,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": 7}",
+          "since_s": null
+        },
+        "profile_fp": "fp-26",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-1",
+          "profile": "profile-1",
+          "pid": 1,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-1",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-0",
+          "profile": "profile-0",
+          "pid": 0,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-0",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc--7",
+          "profile": "profile--7",
+          "pid": -7,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp--7",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-99",
+          "profile": "profile-99",
+          "pid": 99,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-99",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-27",
+          "profile": "profile-27",
+          "pid": 27,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 2147483647
+        },
+        "profile_fp": "fp-27",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-28",
+          "profile": "profile-28",
+          "pid": 28,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-28",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-29",
+          "profile": "profile-29",
+          "pid": 29,
+          "port": 18000,
+          "state": "dead",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-29",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-30",
+          "profile": "profile-30",
+          "pid": 30,
+          "port": 18000,
+          "state": "failed",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-30",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-31",
+          "profile": "profile-31",
+          "pid": 31,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-31",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-32",
+          "profile": "profile-32",
+          "pid": 32,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "Member",
+          "profile_json": "{\"binary\":8}",
+          "since_s": null
+        },
+        "profile_fp": "fp-32",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-33",
+          "profile": "profile-33",
+          "pid": 33,
+          "port": 18000,
+          "state": "starting",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-33",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-34",
+          "profile": "profile-34",
+          "pid": 34,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-34",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 26,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 24,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": -1,
+        "used_mb": 1
+      },
+      {
+        "pid": 23,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 20,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 21,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 1,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 0,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": -7,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 99,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 27,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 28,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 29,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 30,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 31,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 32,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 33,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 34,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 44,
+        "gpu_index": 0,
+        "used_mb": 10
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "name": "fake",
+        "total_mb": 1000,
+        "free_mb": 900,
+        "used_mb": 100
+      }
+    ],
+    "agent_pid": 99,
+    "table": {
+      "44": {
+        "ppid": 34,
+        "pgrp": 26
+      }
+    },
+    "source": {
+      "measurement": {
+        "measured_at": "matrix-time",
+        "gpus": [
+          {
+            "index": 0,
+            "name": "fake",
+            "total_mb": 1000,
+            "used_mb": 100,
+            "free_mb": 900,
+            "services_mb": 60,
+            "other_mb": 40
+          }
+        ],
+        "services": [
+          {
+            "id": "svc-20",
+            "profile": "profile-20",
+            "port": 18000,
+            "pid": 20,
+            "state": "running",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-20"
+          },
+          {
+            "id": "svc-22",
+            "profile": "profile-22",
+            "port": 18000,
+            "pid": 22,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-22"
+          },
+          {
+            "id": "svc-26",
+            "profile": "profile-26",
+            "port": 18000,
+            "pid": 26,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 20
+            },
+            "vram_total_mb": 20,
+            "uptime_s": null,
+            "profile_fp": "fp-26"
+          },
+          {
+            "id": "svc-32",
+            "profile": "profile-32",
+            "port": 18000,
+            "pid": 32,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-32"
+          },
+          {
+            "id": "svc-34",
+            "profile": "profile-34",
+            "port": 18000,
+            "pid": 34,
+            "state": "running",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-34"
+          }
+        ],
+        "other": [
+          {
+            "pid": 25,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 24,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 22,
+            "gpu_index": -1,
+            "used_mb": 1
+          },
+          {
+            "pid": 23,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 21,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 1,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 0,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": -7,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 99,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 27,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 28,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 29,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 30,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 31,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 33,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 25,
+            "gpu_index": 0,
+            "used_mb": 10
+          }
+        ]
+      },
+      "calls": [
+        [
+          2,
+          "get_pid"
+        ],
+        [
+          2,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          2,
+          "group_alive",
+          22
+        ],
+        [
+          3,
+          "get_pid"
+        ],
+        [
+          3,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          3,
+          "group_alive",
+          23
+        ],
+        [
+          4,
+          "get_pid"
+        ],
+        [
+          4,
+          "row_binary",
+          null
+        ],
+        [
+          4,
+          "process_alive",
+          24
+        ],
+        [
+          5,
+          "get_pid"
+        ],
+        [
+          5,
+          "row_binary",
+          "{\"binary\":null}"
+        ],
+        [
+          5,
+          "process_alive",
+          25
+        ],
+        [
+          5,
+          "service_healthy",
+          25,
+          "llama-server"
+        ],
+        [
+          6,
+          "get_pid"
+        ],
+        [
+          6,
+          "row_binary",
+          "{\"binary\": 7}"
+        ],
+        [
+          6,
+          "process_alive",
+          26
+        ],
+        [
+          6,
+          "service_healthy",
+          26,
+          "7"
+        ],
+        [
+          10,
+          "get_pid"
+        ],
+        [
+          12,
+          "get_pid"
+        ],
+        [
+          12,
+          "row_binary",
+          "{\"binary\":8}"
+        ],
+        [
+          12,
+          "process_alive",
+          32
+        ],
+        [
+          12,
+          "service_healthy",
+          32,
+          "8"
+        ]
+      ],
+      "lookups": [
+        {
+          "query_index": 2,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 3,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 4,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 5,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 6,
+          "binary": 7,
+          "type": "i32"
+        },
+        {
+          "query_index": 12,
+          "binary": 8,
+          "type": "i32"
+        }
+      ]
+    },
+    "rust_refusal": 6
+  },
+  {
+    "name": "reached-boolean-after-prior-rows",
+    "measured_at": "matrix-time",
+    "services": [
+      {
+        "row": {
+          "id": "svc-20",
+          "profile": "profile-20",
+          "pid": 20,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-20",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-21",
+          "profile": "profile-21",
+          "pid": 21,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-21",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-22",
+          "profile": "profile-22",
+          "pid": 22,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": 3600
+        },
+        "profile_fp": "fp-22",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-23",
+          "profile": "profile-23",
+          "pid": 23,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": -2147483648
+        },
+        "profile_fp": "fp-23",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-24",
+          "profile": "profile-24",
+          "pid": 24,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": null,
+          "since_s": null
+        },
+        "profile_fp": "fp-24",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": false,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-25",
+          "profile": "profile-25",
+          "pid": 25,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\":null}",
+          "since_s": null
+        },
+        "profile_fp": "fp-25",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": false
+        }
+      },
+      {
+        "row": {
+          "id": "svc-26",
+          "profile": "profile-26",
+          "pid": 26,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": false}",
+          "since_s": null
+        },
+        "profile_fp": "fp-26",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-1",
+          "profile": "profile-1",
+          "pid": 1,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-1",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-0",
+          "profile": "profile-0",
+          "pid": 0,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-0",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc--7",
+          "profile": "profile--7",
+          "pid": -7,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp--7",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-99",
+          "profile": "profile-99",
+          "pid": 99,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-99",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-27",
+          "profile": "profile-27",
+          "pid": 27,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 2147483647
+        },
+        "profile_fp": "fp-27",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-28",
+          "profile": "profile-28",
+          "pid": 28,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-28",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-29",
+          "profile": "profile-29",
+          "pid": 29,
+          "port": 18000,
+          "state": "dead",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-29",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-30",
+          "profile": "profile-30",
+          "pid": 30,
+          "port": 18000,
+          "state": "failed",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-30",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-31",
+          "profile": "profile-31",
+          "pid": 31,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-31",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-32",
+          "profile": "profile-32",
+          "pid": 32,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "Member",
+          "profile_json": "{\"binary\":8}",
+          "since_s": null
+        },
+        "profile_fp": "fp-32",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-33",
+          "profile": "profile-33",
+          "pid": 33,
+          "port": 18000,
+          "state": "starting",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-33",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-34",
+          "profile": "profile-34",
+          "pid": 34,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-34",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 26,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 24,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": -1,
+        "used_mb": 1
+      },
+      {
+        "pid": 23,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 20,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 21,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 1,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 0,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": -7,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 99,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 27,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 28,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 29,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 30,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 31,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 32,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 33,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 34,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 44,
+        "gpu_index": 0,
+        "used_mb": 10
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "name": "fake",
+        "total_mb": 1000,
+        "free_mb": 900,
+        "used_mb": 100
+      }
+    ],
+    "agent_pid": 99,
+    "table": {
+      "44": {
+        "ppid": 34,
+        "pgrp": 26
+      }
+    },
+    "source": {
+      "measurement": {
+        "measured_at": "matrix-time",
+        "gpus": [
+          {
+            "index": 0,
+            "name": "fake",
+            "total_mb": 1000,
+            "used_mb": 100,
+            "free_mb": 900,
+            "services_mb": 60,
+            "other_mb": 40
+          }
+        ],
+        "services": [
+          {
+            "id": "svc-20",
+            "profile": "profile-20",
+            "port": 18000,
+            "pid": 20,
+            "state": "running",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-20"
+          },
+          {
+            "id": "svc-22",
+            "profile": "profile-22",
+            "port": 18000,
+            "pid": 22,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-22"
+          },
+          {
+            "id": "svc-26",
+            "profile": "profile-26",
+            "port": 18000,
+            "pid": 26,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 20
+            },
+            "vram_total_mb": 20,
+            "uptime_s": null,
+            "profile_fp": "fp-26"
+          },
+          {
+            "id": "svc-32",
+            "profile": "profile-32",
+            "port": 18000,
+            "pid": 32,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-32"
+          },
+          {
+            "id": "svc-34",
+            "profile": "profile-34",
+            "port": 18000,
+            "pid": 34,
+            "state": "running",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 10
+            },
+            "vram_total_mb": 10,
+            "uptime_s": null,
+            "profile_fp": "fp-34"
+          }
+        ],
+        "other": [
+          {
+            "pid": 25,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 24,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 22,
+            "gpu_index": -1,
+            "used_mb": 1
+          },
+          {
+            "pid": 23,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 21,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 1,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 0,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": -7,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 99,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 27,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 28,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 29,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 30,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 31,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 33,
+            "gpu_index": 0,
+            "used_mb": 10
+          },
+          {
+            "pid": 25,
+            "gpu_index": 0,
+            "used_mb": 10
+          }
+        ]
+      },
+      "calls": [
+        [
+          2,
+          "get_pid"
+        ],
+        [
+          2,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          2,
+          "group_alive",
+          22
+        ],
+        [
+          3,
+          "get_pid"
+        ],
+        [
+          3,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          3,
+          "group_alive",
+          23
+        ],
+        [
+          4,
+          "get_pid"
+        ],
+        [
+          4,
+          "row_binary",
+          null
+        ],
+        [
+          4,
+          "process_alive",
+          24
+        ],
+        [
+          5,
+          "get_pid"
+        ],
+        [
+          5,
+          "row_binary",
+          "{\"binary\":null}"
+        ],
+        [
+          5,
+          "process_alive",
+          25
+        ],
+        [
+          5,
+          "service_healthy",
+          25,
+          "llama-server"
+        ],
+        [
+          6,
+          "get_pid"
+        ],
+        [
+          6,
+          "row_binary",
+          "{\"binary\": false}"
+        ],
+        [
+          6,
+          "process_alive",
+          26
+        ],
+        [
+          6,
+          "service_healthy",
+          26,
+          "false"
+        ],
+        [
+          10,
+          "get_pid"
+        ],
+        [
+          12,
+          "get_pid"
+        ],
+        [
+          12,
+          "row_binary",
+          "{\"binary\":8}"
+        ],
+        [
+          12,
+          "process_alive",
+          32
+        ],
+        [
+          12,
+          "service_healthy",
+          32,
+          "8"
+        ]
+      ],
+      "lookups": [
+        {
+          "query_index": 2,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 3,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 4,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 5,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 6,
+          "binary": false,
+          "type": "bool"
+        },
+        {
+          "query_index": 12,
+          "binary": 8,
+          "type": "i32"
+        }
+      ]
+    },
+    "rust_refusal": 6
+  },
+  {
+    "name": "reached-array-after-prior-rows",
+    "measured_at": "matrix-time",
+    "services": [
+      {
+        "row": {
+          "id": "svc-20",
+          "profile": "profile-20",
+          "pid": 20,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-20",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-21",
+          "profile": "profile-21",
+          "pid": 21,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-21",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-22",
+          "profile": "profile-22",
+          "pid": 22,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": 3600
+        },
+        "profile_fp": "fp-22",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-23",
+          "profile": "profile-23",
+          "pid": 23,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": -2147483648
+        },
+        "profile_fp": "fp-23",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-24",
+          "profile": "profile-24",
+          "pid": 24,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": null,
+          "since_s": null
+        },
+        "profile_fp": "fp-24",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": false,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-25",
+          "profile": "profile-25",
+          "pid": 25,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\":null}",
+          "since_s": null
+        },
+        "profile_fp": "fp-25",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": false
+        }
+      },
+      {
+        "row": {
+          "id": "svc-26",
+          "profile": "profile-26",
+          "pid": 26,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": []}",
+          "since_s": null
+        },
+        "profile_fp": "fp-26",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-1",
+          "profile": "profile-1",
+          "pid": 1,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-1",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-0",
+          "profile": "profile-0",
+          "pid": 0,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-0",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc--7",
+          "profile": "profile--7",
+          "pid": -7,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp--7",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-99",
+          "profile": "profile-99",
+          "pid": 99,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-99",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-27",
+          "profile": "profile-27",
+          "pid": 27,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 2147483647
+        },
+        "profile_fp": "fp-27",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-28",
+          "profile": "profile-28",
+          "pid": 28,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-28",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-29",
+          "profile": "profile-29",
+          "pid": 29,
+          "port": 18000,
+          "state": "dead",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-29",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-30",
+          "profile": "profile-30",
+          "pid": 30,
+          "port": 18000,
+          "state": "failed",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-30",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-31",
+          "profile": "profile-31",
+          "pid": 31,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-31",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-32",
+          "profile": "profile-32",
+          "pid": 32,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "Member",
+          "profile_json": "{\"binary\":8}",
+          "since_s": null
+        },
+        "profile_fp": "fp-32",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-33",
+          "profile": "profile-33",
+          "pid": 33,
+          "port": 18000,
+          "state": "starting",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-33",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-34",
+          "profile": "profile-34",
+          "pid": 34,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-34",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 26,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 24,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": -1,
+        "used_mb": 1
+      },
+      {
+        "pid": 23,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 20,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 21,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 1,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 0,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": -7,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 99,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 27,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 28,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 29,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 30,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 31,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 32,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 33,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 34,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 44,
+        "gpu_index": 0,
+        "used_mb": 10
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "name": "fake",
+        "total_mb": 1000,
+        "free_mb": 900,
+        "used_mb": 100
+      }
+    ],
+    "agent_pid": 99,
+    "table": {
+      "44": {
+        "ppid": 34,
+        "pgrp": 26
+      }
+    },
+    "source": {
+      "measurement": {
+        "error": "Cannot convert array to string",
+        "phase": "decision",
+        "service_index": 6,
+        "services_completed": 2
+      },
+      "calls": [
+        [
+          2,
+          "get_pid"
+        ],
+        [
+          2,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          2,
+          "group_alive",
+          22
+        ],
+        [
+          3,
+          "get_pid"
+        ],
+        [
+          3,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          3,
+          "group_alive",
+          23
+        ],
+        [
+          4,
+          "get_pid"
+        ],
+        [
+          4,
+          "row_binary",
+          null
+        ],
+        [
+          4,
+          "process_alive",
+          24
+        ],
+        [
+          5,
+          "get_pid"
+        ],
+        [
+          5,
+          "row_binary",
+          "{\"binary\":null}"
+        ],
+        [
+          5,
+          "process_alive",
+          25
+        ],
+        [
+          5,
+          "service_healthy",
+          25,
+          "llama-server"
+        ],
+        [
+          6,
+          "get_pid"
+        ],
+        [
+          6,
+          "row_binary",
+          "{\"binary\": []}"
+        ],
+        [
+          6,
+          "process_alive",
+          26
+        ]
+      ],
+      "lookups": [
+        {
+          "query_index": 2,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 3,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 4,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 5,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 6,
+          "binary": [],
+          "type": "array"
+        }
+      ]
+    },
+    "rust_refusal": 6
+  },
+  {
+    "name": "reached-object-after-prior-rows",
+    "measured_at": "matrix-time",
+    "services": [
+      {
+        "row": {
+          "id": "svc-20",
+          "profile": "profile-20",
+          "pid": 20,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-20",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-21",
+          "profile": "profile-21",
+          "pid": 21,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-21",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-22",
+          "profile": "profile-22",
+          "pid": 22,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": 3600
+        },
+        "profile_fp": "fp-22",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-23",
+          "profile": "profile-23",
+          "pid": 23,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": \"local\"}",
+          "since_s": -2147483648
+        },
+        "profile_fp": "fp-23",
+        "members": [],
+        "dependencies": {
+          "group_alive": false,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-24",
+          "profile": "profile-24",
+          "pid": 24,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": null,
+          "since_s": null
+        },
+        "profile_fp": "fp-24",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": false,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-25",
+          "profile": "profile-25",
+          "pid": 25,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\":null}",
+          "since_s": null
+        },
+        "profile_fp": "fp-25",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": false
+        }
+      },
+      {
+        "row": {
+          "id": "svc-26",
+          "profile": "profile-26",
+          "pid": 26,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": {\"x\": 1}}",
+          "since_s": null
+        },
+        "profile_fp": "fp-26",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-1",
+          "profile": "profile-1",
+          "pid": 1,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-1",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-0",
+          "profile": "profile-0",
+          "pid": 0,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-0",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc--7",
+          "profile": "profile--7",
+          "pid": -7,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp--7",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-99",
+          "profile": "profile-99",
+          "pid": 99,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-99",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-27",
+          "profile": "profile-27",
+          "pid": 27,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 2147483647
+        },
+        "profile_fp": "fp-27",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-28",
+          "profile": "profile-28",
+          "pid": 28,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-28",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-29",
+          "profile": "profile-29",
+          "pid": 29,
+          "port": 18000,
+          "state": "dead",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-29",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-30",
+          "profile": "profile-30",
+          "pid": 30,
+          "port": 18000,
+          "state": "failed",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-30",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-31",
+          "profile": "profile-31",
+          "pid": 31,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-31",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-32",
+          "profile": "profile-32",
+          "pid": 32,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "Member",
+          "profile_json": "{\"binary\":8}",
+          "since_s": null
+        },
+        "profile_fp": "fp-32",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-33",
+          "profile": "profile-33",
+          "pid": 33,
+          "port": 18000,
+          "state": "starting",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-33",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-34",
+          "profile": "profile-34",
+          "pid": 34,
+          "port": 18000,
+          "state": "running",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-34",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 26,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 24,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 22,
+        "gpu_index": -1,
+        "used_mb": 1
+      },
+      {
+        "pid": 23,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 20,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 21,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 1,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 0,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": -7,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 99,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 27,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 28,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 29,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 30,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 31,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 32,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 33,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 34,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 25,
+        "gpu_index": 0,
+        "used_mb": 10
+      },
+      {
+        "pid": 44,
+        "gpu_index": 0,
+        "used_mb": 10
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "name": "fake",
+        "total_mb": 1000,
+        "free_mb": 900,
+        "used_mb": 100
+      }
+    ],
+    "agent_pid": 99,
+    "table": {
+      "44": {
+        "ppid": 34,
+        "pgrp": 26
+      }
+    },
+    "source": {
+      "measurement": {
+        "error": "Cannot convert object to string",
+        "phase": "decision",
+        "service_index": 6,
+        "services_completed": 2
+      },
+      "calls": [
+        [
+          2,
+          "get_pid"
+        ],
+        [
+          2,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          2,
+          "group_alive",
+          22
+        ],
+        [
+          3,
+          "get_pid"
+        ],
+        [
+          3,
+          "row_binary",
+          "{\"binary\": \"local\"}"
+        ],
+        [
+          3,
+          "group_alive",
+          23
+        ],
+        [
+          4,
+          "get_pid"
+        ],
+        [
+          4,
+          "row_binary",
+          null
+        ],
+        [
+          4,
+          "process_alive",
+          24
+        ],
+        [
+          5,
+          "get_pid"
+        ],
+        [
+          5,
+          "row_binary",
+          "{\"binary\":null}"
+        ],
+        [
+          5,
+          "process_alive",
+          25
+        ],
+        [
+          5,
+          "service_healthy",
+          25,
+          "llama-server"
+        ],
+        [
+          6,
+          "get_pid"
+        ],
+        [
+          6,
+          "row_binary",
+          "{\"binary\": {\"x\": 1}}"
+        ],
+        [
+          6,
+          "process_alive",
+          26
+        ]
+      ],
+      "lookups": [
+        {
+          "query_index": 2,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 3,
+          "binary": "local",
+          "type": "string"
+        },
+        {
+          "query_index": 4,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 5,
+          "binary": "llama-server",
+          "type": "string"
+        },
+        {
+          "query_index": 6,
+          "binary": {
+            "x": 1
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "rust_refusal": 6
+  },
+  {
+    "name": "refusal-retains-query-index-after-filter-and-guards",
+    "measured_at": "error-time",
+    "services": [
+      {
+        "row": {
+          "id": "svc-80",
+          "profile": "profile-80",
+          "pid": 80,
+          "port": 18000,
+          "state": "failed",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-80",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-1",
+          "profile": "profile-1",
+          "pid": 1,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-1",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-81",
+          "profile": "profile-81",
+          "pid": 81,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": 3601
+        },
+        "profile_fp": "fp-81",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-82",
+          "profile": "profile-82",
+          "pid": 82,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": "member",
+          "profile_json": "{\"binary\": [1]}",
+          "since_s": null
+        },
+        "profile_fp": "fp-82",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      },
+      {
+        "row": {
+          "id": "svc-83",
+          "profile": "profile-83",
+          "pid": 83,
+          "port": 18000,
+          "state": "stopped",
+          "gpus_json": "[0]",
+          "uptime_s": null,
+          "share_role": null,
+          "profile_json": "{\"binary\":false}",
+          "since_s": null
+        },
+        "profile_fp": "fp-83",
+        "members": [],
+        "dependencies": {
+          "group_alive": true,
+          "process_alive": true,
+          "service_healthy": true
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 83,
+        "gpu_index": 0,
+        "used_mb": 2147483647
+      }
+    ],
+    "gpus": null,
+    "agent_pid": 99,
+    "table": {},
+    "source": {
+      "measurement": {
+        "measured_at": "error-time",
+        "gpus": [],
+        "services": [
+          {
+            "id": "svc-83",
+            "profile": "profile-83",
+            "port": 18000,
+            "pid": 83,
+            "state": "stopping",
+            "gpus": [
+              0
+            ],
+            "vram_mb": {
+              "0": 2147483647
+            },
+            "vram_total_mb": 2147483647,
+            "uptime_s": null,
+            "profile_fp": "fp-83"
+          }
+        ],
+        "other": []
+      },
+      "calls": [
+        [
+          2,
+          "get_pid"
+        ],
+        [
+          2,
+          "row_binary",
+          "{\"binary\":false}"
+        ],
+        [
+          2,
+          "process_alive",
+          83
+        ],
+        [
+          2,
+          "service_healthy",
+          83,
+          "false"
+        ]
+      ],
+      "lookups": [
+        {
+          "query_index": 2,
+          "binary": false,
+          "type": "bool"
+        }
+      ]
+    },
+    "rust_refusal": 2
+  }
+]

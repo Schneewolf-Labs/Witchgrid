@@ -1,0 +1,4992 @@
+[
+ {
+  "name": "ps-command-llama-llama-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "llama-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-command-llama-sd-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "sd-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-arg-llama--port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": "18080"
+   }
+  }
+ },
+ {
+  "name": "ps-arg-llama--listen-port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--listen-port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-llama-m",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "-m",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": "/Users/me/m/a.gguf"
+   }
+  }
+ },
+ {
+  "name": "ps-arg-llama--host",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--host",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": "0.0.0.0"
+   }
+  }
+ },
+ {
+  "name": "ps-command-spaces-llama-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "llama-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/My Models/llama-server  --port  18081 -m\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-command-spaces-sd-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "sd-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/My Models/llama-server  --port  18081 -m\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-arg-spaces--port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/My Models/llama-server  --port  18081 -m\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": ""
+   }
+  }
+ },
+ {
+  "name": "ps-arg-spaces--listen-port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--listen-port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/My Models/llama-server  --port  18081 -m\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-spaces-m",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "-m",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/My Models/llama-server  --port  18081 -m\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-spaces--host",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--host",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/Users/me/My Models/llama-server  --port  18081 -m\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-command-paren-llama-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "llama-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "(llama-server)\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-command-paren-sd-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "sd-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "(llama-server)\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-arg-paren--port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "(llama-server)\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-paren--listen-port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--listen-port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "(llama-server)\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-paren-m",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "-m",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "(llama-server)\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-paren--host",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--host",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "(llama-server)\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-command-sd-llama-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "llama-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/opt/sd/sd-server --listen-port 7860 -m x.safetensors\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-command-sd-sd-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "sd-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/opt/sd/sd-server --listen-port 7860 -m x.safetensors\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-arg-sd--port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/opt/sd/sd-server --listen-port 7860 -m x.safetensors\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-sd--listen-port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--listen-port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/opt/sd/sd-server --listen-port 7860 -m x.safetensors\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": "7860"
+   }
+  }
+ },
+ {
+  "name": "ps-arg-sd-m",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "-m",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/opt/sd/sd-server --listen-port 7860 -m x.safetensors\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": "x.safetensors"
+   }
+  }
+ },
+ {
+  "name": "ps-arg-sd--host",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--host",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "/opt/sd/sd-server --listen-port 7860 -m x.safetensors\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-command-empty-llama-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "llama-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-command-empty-sd-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "sd-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-arg-empty--port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-empty--listen-port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--listen-port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-empty-m",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "-m",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-empty--host",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--host",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-command-blank-llama-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "llama-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-command-blank-sd-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "sd-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-arg-blank--port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-blank--listen-port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--listen-port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-blank-m",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "-m",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-blank--host",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--host",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-command-garbage-llama-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "llama-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\u0001\u0002 ~~ \t\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-command-garbage-sd-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "sd-server",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\u0001\u0002 ~~ \t\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-arg-garbage--port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\u0001\u0002 ~~ \t\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-garbage--listen-port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--listen-port",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\u0001\u0002 ~~ \t\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-garbage-m",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "-m",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\u0001\u0002 ~~ \t\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-garbage--host",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--host",
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\u0001\u0002 ~~ \t\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-command-exit1-llama-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "llama-server",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-command-exit1-sd-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "sd-server",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-arg-exit1--port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--port",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-exit1--listen-port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--listen-port",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-exit1-m",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "-m",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-exit1--host",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--host",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-command-exit1-text-llama-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "llama-server",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-command-exit1-text-sd-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "sd-server",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-arg-exit1-text--port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--port",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-exit1-text--listen-port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--listen-port",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-exit1-text-m",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "-m",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-exit1-text--host",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--host",
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": "/Users/me/.witchgrid/llama-server/current/llama-server -m /Users/me/m/a.gguf --port 18080 --host 0.0.0.0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-command-missing-llama-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "llama-server",
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-command-missing-sd-server",
+  "binary": "services",
+  "query": {
+   "op": "proc_runs_binary",
+   "pid": 4242,
+   "arg": "sd-server",
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-arg-missing--port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--port",
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-missing--listen-port",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--listen-port",
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-missing-m",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "-m",
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-arg-missing--host",
+  "binary": "services",
+  "query": {
+   "op": "read_arg_after",
+   "pid": 4242,
+   "arg": "--host",
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "command=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "ps-uid-501",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "  501\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-uid-0",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "0\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-uid-other",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "502\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-uid-hex",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "0x1f5\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-uid-octal",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "0765\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-uid-float",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "501.9\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-uid-neg",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "-1\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-uid-two",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "501 502\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-uid-word",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "nobody\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-uid-empty",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-uid-exit1",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": "501\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-uid-missing",
+  "binary": "services",
+  "query": {
+   "op": "is_our_uid",
+   "pid": 4242,
+   "uid": 501,
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "uid=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-state-sleep",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "Ss\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-state-run",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "R+\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-state-uninterruptible",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "U\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-state-idle",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "I\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-state-zombie",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "Z\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-state-zombie-fg",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "Z+\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-state-stopped",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "T\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-state-stopped-fg",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": " T+\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-state-traced",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "t\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-state-lead-space",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "  S\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-state-empty",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-state-blank",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-state-garbage",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 0,
+     "output": "?\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "ps-state-exit1",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {
+    "ps": {
+     "exit_code": 1,
+     "output": "Z\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "ps-state-missing",
+  "binary": "services",
+  "query": {
+   "op": "process_alive",
+   "pid": 4242,
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "ps",
+     "-o",
+     "state=",
+     "-p",
+     "4242"
+    ]
+   ],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "metal-m3pro",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": [
+     {
+      "index": 0,
+      "name": "Apple M3 Pro",
+      "total_mb": 24330,
+      "free_mb": 13200,
+      "uuid": "metal-0"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "metal-m1-crlf-tabs",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\r\n\tChipset Model: Apple M1\t\r\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": [
+     {
+      "index": 0,
+      "name": "Apple M1",
+      "total_mb": 24330,
+      "free_mb": 13200,
+      "uuid": "metal-0"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "metal-intel-mac",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Intel UHD Graphics 630:\n\n      Chipset Model: Intel UHD Graphics 630\n      VRAM (Dynamic, Max): 1536 MB\n\n    AMD Radeon Pro 5500M:\n\n      Chipset Model: AMD Radeon Pro 5500M\n      VRAM (Total): 8 GB\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "metal-discrete-amd",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Radeon Pro 580X:\n\n      Chipset Model: Radeon Pro 580X\n      Type: GPU\n      Bus: PCIe\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "metal-amd-then-apple",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "      Chipset Model: AMD Radeon RX 6800 XT\n      Chipset Model: Apple M2 Max\n      Chipset Model: Apple M2 Ultra\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": [
+     {
+      "index": 0,
+      "name": "Apple M2 Max",
+      "total_mb": 24330,
+      "free_mb": 13200,
+      "uuid": "metal-0"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "metal-apple-no-space",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Chipset Model: Apple\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "metal-lowercase",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "chipset model: Apple M1\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "metal-empty",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "metal-garbage",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "\u0000\u0001garbage: Apple M1\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "metal-exit1",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 1,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "metal-missing",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 36864,
+   "free": 20000,
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "metal-ram-16383-9999",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 16383,
+   "free": 9999,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": [
+     {
+      "index": 0,
+      "name": "Apple M3 Pro",
+      "total_mb": 10812,
+      "free_mb": 6599,
+      "uuid": "metal-0"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "metal-ram-8192-9000",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 8192,
+   "free": 9000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": [
+     {
+      "index": 0,
+      "name": "Apple M3 Pro",
+      "total_mb": 5406,
+      "free_mb": 5406,
+      "uuid": "metal-0"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "metal-ram-0-0",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 0,
+   "free": 0,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": [
+     {
+      "index": 0,
+      "name": "Apple M3 Pro",
+      "total_mb": 0,
+      "free_mb": 0,
+      "uuid": "metal-0"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "metal-ram-1-1",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 1,
+   "free": 1,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": [
+     {
+      "index": 0,
+      "name": "Apple M3 Pro",
+      "total_mb": 0,
+      "free_mb": 0,
+      "uuid": "metal-0"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "metal-ram-196608-180000",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus_metal",
+   "total": 196608,
+   "free": 180000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": [
+     {
+      "index": 0,
+      "name": "Apple M3 Pro",
+      "total_mb": 129761,
+      "free_mb": 118800,
+      "uuid": "metal-0"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "gpus-apple-silicon",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus",
+   "total": 32768,
+   "free": 12000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "nvidia-smi",
+     "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu",
+     "--format=csv,noheader,nounits"
+    ],
+    [
+     "rocm-smi",
+     "--showmeminfo",
+     "vram",
+     "--showproductname",
+     "--showpower",
+     "--showtemp",
+     "--json"
+    ],
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": {
+     "nvidia": [],
+     "amd": [],
+     "gpus": [
+      {
+       "index": 0,
+       "name": "Apple M3 Pro",
+       "total_mb": 21626,
+       "free_mb": 7920,
+       "uuid": "metal-0"
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "gpus-intel-mac",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus",
+   "total": 32768,
+   "free": 12000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Intel UHD Graphics 630:\n\n      Chipset Model: Intel UHD Graphics 630\n      VRAM (Dynamic, Max): 1536 MB\n\n    AMD Radeon Pro 5500M:\n\n      Chipset Model: AMD Radeon Pro 5500M\n      VRAM (Total): 8 GB\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "nvidia-smi",
+     "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu",
+     "--format=csv,noheader,nounits"
+    ],
+    [
+     "rocm-smi",
+     "--showmeminfo",
+     "vram",
+     "--showproductname",
+     "--showpower",
+     "--showtemp",
+     "--json"
+    ],
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": {
+     "nvidia": [],
+     "amd": [],
+     "gpus": []
+    }
+   }
+  }
+ },
+ {
+  "name": "gpus-discrete-amd-mac",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus",
+   "total": 32768,
+   "free": 12000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Radeon Pro 580X:\n\n      Chipset Model: Radeon Pro 580X\n      Type: GPU\n      Bus: PCIe\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "nvidia-smi",
+     "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu",
+     "--format=csv,noheader,nounits"
+    ],
+    [
+     "rocm-smi",
+     "--showmeminfo",
+     "vram",
+     "--showproductname",
+     "--showpower",
+     "--showtemp",
+     "--json"
+    ],
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": {
+     "nvidia": [],
+     "amd": [],
+     "gpus": []
+    }
+   }
+  }
+ },
+ {
+  "name": "gpus-no-system-profiler",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus",
+   "total": 32768,
+   "free": 12000,
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "nvidia-smi",
+     "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu",
+     "--format=csv,noheader,nounits"
+    ],
+    [
+     "rocm-smi",
+     "--showmeminfo",
+     "vram",
+     "--showproductname",
+     "--showpower",
+     "--showtemp",
+     "--json"
+    ],
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": {
+     "nvidia": [],
+     "amd": [],
+     "gpus": []
+    }
+   }
+  }
+ },
+ {
+  "name": "gpus-system-profiler-fails",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus",
+   "total": 32768,
+   "free": 12000,
+   "exec": {
+    "system_profiler": {
+     "exit_code": 1,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "nvidia-smi",
+     "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu",
+     "--format=csv,noheader,nounits"
+    ],
+    [
+     "rocm-smi",
+     "--showmeminfo",
+     "vram",
+     "--showproductname",
+     "--showpower",
+     "--showtemp",
+     "--json"
+    ],
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": {
+     "nvidia": [],
+     "amd": [],
+     "gpus": []
+    }
+   }
+  }
+ },
+ {
+  "name": "gpus-vendor-tools-fail",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus",
+   "total": 32768,
+   "free": 12000,
+   "exec": {
+    "nvidia-smi": {
+     "exit_code": 1,
+     "output": "NVIDIA-SMI has failed"
+    },
+    "rocm-smi": {
+     "exit_code": 1,
+     "output": ""
+    },
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "nvidia-smi",
+     "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu",
+     "--format=csv,noheader,nounits"
+    ],
+    [
+     "rocm-smi",
+     "--showmeminfo",
+     "vram",
+     "--showproductname",
+     "--showpower",
+     "--showtemp",
+     "--json"
+    ],
+    [
+     "system_profiler",
+     "SPDisplaysDataType"
+    ]
+   ],
+   "result": {
+    "value": {
+     "nvidia": [],
+     "amd": [],
+     "gpus": [
+      {
+       "index": 0,
+       "name": "Apple M3 Pro",
+       "total_mb": 21626,
+       "free_mb": 7920,
+       "uuid": "metal-0"
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "gpus-nvidia-present",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus",
+   "total": 32768,
+   "free": 12000,
+   "exec": {
+    "nvidia-smi": {
+     "exit_code": 0,
+     "output": "0, NVIDIA GeForce RTX 4090, 24564, 20000, GPU-aaaa, 35.5, 450.0, 41\n"
+    },
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "nvidia-smi",
+     "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu",
+     "--format=csv,noheader,nounits"
+    ],
+    [
+     "rocm-smi",
+     "--showmeminfo",
+     "vram",
+     "--showproductname",
+     "--showpower",
+     "--showtemp",
+     "--json"
+    ]
+   ],
+   "result": {
+    "value": {
+     "nvidia": [
+      {
+       "index": 0,
+       "name": "NVIDIA GeForce RTX 4090",
+       "total_mb": 24564,
+       "free_mb": 20000,
+       "used_mb": 4564,
+       "uuid": "GPU-aaaa",
+       "power_draw_w": 35.5,
+       "power_limit_w": 450,
+       "temp_c": 41
+      }
+     ],
+     "amd": [],
+     "gpus": [
+      {
+       "index": 0,
+       "name": "NVIDIA GeForce RTX 4090",
+       "total_mb": 24564,
+       "free_mb": 20000,
+       "used_mb": 4564,
+       "uuid": "GPU-aaaa",
+       "power_draw_w": 35.5,
+       "power_limit_w": 450,
+       "temp_c": 41
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "gpus-rocm-present",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_gpus",
+   "total": 32768,
+   "free": 12000,
+   "exec": {
+    "rocm-smi": {
+     "exit_code": 0,
+     "output": "{\"card0\": {\"Card series\": \"Navi 21\", \"VRAM Total Memory (B)\": \"17163091968\", \"VRAM Total Used Memory (B)\": \"1073741824\"}}"
+    },
+    "system_profiler": {
+     "exit_code": 0,
+     "output": "Graphics/Displays:\n\n    Apple M3 Pro:\n\n      Chipset Model: Apple M3 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 18\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 3\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "nvidia-smi",
+     "--query-gpu=index,name,memory.total,memory.free,uuid,power.draw,power.limit,temperature.gpu",
+     "--format=csv,noheader,nounits"
+    ],
+    [
+     "rocm-smi",
+     "--showmeminfo",
+     "vram",
+     "--showproductname",
+     "--showpower",
+     "--showtemp",
+     "--json"
+    ]
+   ],
+   "result": {
+    "value": {
+     "nvidia": [],
+     "amd": [
+      {
+       "index": 0,
+       "name": "Navi 21",
+       "total_mb": 16368,
+       "free_mb": 15344,
+       "uuid": "card0",
+       "power_draw_w": null,
+       "power_limit_w": null,
+       "temp_c": null
+      }
+     ],
+     "gpus": [
+      {
+       "index": 0,
+       "name": "Navi 21",
+       "total_mb": 16368,
+       "free_mb": 15344,
+       "uuid": "card0",
+       "power_draw_w": null,
+       "power_limit_w": null,
+       "temp_c": null
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "df-bsd-df-rejects-B1",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_disk",
+   "path": "models",
+   "exec": {
+    "df": {
+     "exit_code": 1,
+     "output": "df: invalid option -- B\nusage: df [--libxo] [-b | -g | -H | -h | -k | -m | -P] [-acIilnY] [-,] [-T type] [-t type]\n          [file | filesystem ...]\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "df",
+     "-B1",
+     "models"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "df-gnu-coreutils-df",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_disk",
+   "path": "models",
+   "exec": {
+    "df": {
+     "exit_code": 0,
+     "output": "Filesystem      1B-blocks         Used     Available Use% Mounted on\n/dev/disk3s5 994662584320 512000000000 470000000000  53% /System/Volumes/Data\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "df",
+     "-B1",
+     "models"
+    ]
+   ],
+   "result": {
+    "value": {
+     "path": "models",
+     "role": "canonical",
+     "total_mb": 948584,
+     "free_mb": 448226
+    }
+   }
+  }
+ },
+ {
+  "name": "df-wrapped",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_disk",
+   "path": "models",
+   "exec": {
+    "df": {
+     "exit_code": 0,
+     "output": "Filesystem 1B-blocks Used Available Use% Mounted on\nmap auto_home\n 1000000000 1 524288000 1% /System/Volumes/Data/home\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "df",
+     "-B1",
+     "models"
+    ]
+   ],
+   "result": {
+    "error": "Cannot parse '1%' as integer"
+   }
+  }
+ },
+ {
+  "name": "df-header-only",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_disk",
+   "path": "models",
+   "exec": {
+    "df": {
+     "exit_code": 0,
+     "output": "Filesystem 1B-blocks Used Available Use% Mounted on\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "df",
+     "-B1",
+     "models"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "df-empty",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_disk",
+   "path": "models",
+   "exec": {
+    "df": {
+     "exit_code": 0,
+     "output": ""
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "df",
+     "-B1",
+     "models"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "df-garbage",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_disk",
+   "path": "models",
+   "exec": {
+    "df": {
+     "exit_code": 0,
+     "output": "hello\nworld wide web of things\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "df",
+     "-B1",
+     "models"
+    ]
+   ],
+   "result": {
+    "error": "Cannot parse 'wide' as number"
+   }
+  }
+ },
+ {
+  "name": "df-malformed-number",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_disk",
+   "path": "models",
+   "exec": {
+    "df": {
+     "exit_code": 0,
+     "output": "Filesystem 1B-blocks Used Available Use% Mounted on\n/dev/x lots 0 1 1% /\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [
+    [
+     "df",
+     "-B1",
+     "models"
+    ]
+   ],
+   "result": {
+    "error": "Cannot parse 'lots' as integer"
+   }
+  }
+ },
+ {
+  "name": "df-missing",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_disk",
+   "path": "models",
+   "exec": {}
+  },
+  "source": {
+   "calls": [
+    [
+     "df",
+     "-B1",
+     "models"
+    ]
+   ],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "df-missing-path",
+  "binary": "hardware",
+  "query": {
+   "op": "probe_disk",
+   "path": "absent-dir",
+   "exec": {
+    "df": {
+     "exit_code": 0,
+     "output": "Filesystem      1B-blocks         Used     Available Use% Mounted on\n/dev/disk3s5 994662584320 512000000000 470000000000  53% /System/Volumes/Data\n"
+    }
+   }
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-macos-arm64-gpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "arm64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-macos-arm64-cpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "arm64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-darwin-arm64-gpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "arm64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "macos-arm64"
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-darwin-arm64-cpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "arm64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "macos-arm64"
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-macos-x86_64-gpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-macos-x86_64-cpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-darwin-x86_64-gpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-darwin-x86_64-cpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-linux-x86_64-gpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "ubuntu-vulkan-x64"
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-linux-x86_64-cpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "ubuntu-x64"
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-linux-aarch64-gpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "aarch64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-linux-aarch64-cpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "aarch64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-windows-x86_64-gpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "windows",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-llama-windows-x86_64-cpu",
+  "binary": "llama",
+  "query": {
+   "op": "detect",
+   "platform": "windows",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-macos-arm64-gpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "arm64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-macos-arm64-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "arm64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-darwin-arm64-gpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "arm64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "macos-arm64"
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-darwin-arm64-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "arm64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "macos-arm64"
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-macos-x86_64-gpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-macos-x86_64-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-darwin-x86_64-gpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-darwin-x86_64-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-linux-x86_64-gpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "vulkan"
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-linux-x86_64-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "cpu"
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-linux-aarch64-gpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "aarch64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-linux-aarch64-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "aarch64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-windows-x86_64-gpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "windows",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-sd-windows-x86_64-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "detect",
+   "platform": "windows",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-macos-arm64-gpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "arm64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-macos-arm64-cpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "arm64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-darwin-arm64-gpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "arm64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "macos-arm64"
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-darwin-arm64-cpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "arm64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "macos-arm64"
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-macos-x86_64-gpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-macos-x86_64-cpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-darwin-x86_64-gpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-darwin-x86_64-cpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-linux-x86_64-gpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "cuda"
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-linux-x86_64-cpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "cpu"
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-linux-aarch64-gpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "aarch64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-linux-aarch64-cpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "aarch64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-windows-x86_64-gpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "windows",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-whisper-windows-x86_64-cpu",
+  "binary": "whisper",
+  "query": {
+   "op": "detect",
+   "platform": "windows",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-macos-arm64-gpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "arm64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-macos-arm64-cpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "arm64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-darwin-arm64-gpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "arm64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "macos-arm64"
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-darwin-arm64-cpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "arm64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "macos-arm64"
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-macos-x86_64-gpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-macos-x86_64-cpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "macos",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-darwin-x86_64-gpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-darwin-x86_64-cpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "darwin",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-linux-x86_64-gpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "cpu"
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-linux-x86_64-cpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "cpu"
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-linux-aarch64-gpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "aarch64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-linux-aarch64-cpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "linux",
+   "arch": "aarch64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-windows-x86_64-gpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "windows",
+   "arch": "x86_64",
+   "role": "gpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "flavor-piper-windows-x86_64-cpu",
+  "binary": "piper",
+  "query": {
+   "op": "detect",
+   "platform": "windows",
+   "arch": "x86_64",
+   "role": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": null
+   }
+  }
+ },
+ {
+  "name": "cmake-llama-metal",
+  "binary": "llama",
+  "query": {
+   "op": "cmake",
+   "backend": "metal"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "cmake-llama-vulkan",
+  "binary": "llama",
+  "query": {
+   "op": "cmake",
+   "backend": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": [
+     "-DGGML_VULKAN=ON"
+    ]
+   }
+  }
+ },
+ {
+  "name": "cmake-llama-cpu",
+  "binary": "llama",
+  "query": {
+   "op": "cmake",
+   "backend": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "cmake-sd-metal",
+  "binary": "sd",
+  "query": {
+   "op": "cmake",
+   "backend": "metal"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "cmake-sd-vulkan",
+  "binary": "sd",
+  "query": {
+   "op": "cmake",
+   "backend": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": [
+     "-DSD_VULKAN=ON"
+    ]
+   }
+  }
+ },
+ {
+  "name": "cmake-sd-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "cmake",
+   "backend": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "cmake-whisper-metal",
+  "binary": "whisper",
+  "query": {
+   "op": "cmake",
+   "backend": "metal"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": [
+     "-DGGML_METAL=1",
+     "-DWHISPER_COREML=1"
+    ]
+   }
+  }
+ },
+ {
+  "name": "cmake-whisper-vulkan",
+  "binary": "whisper",
+  "query": {
+   "op": "cmake",
+   "backend": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": [
+     "-DGGML_VULKAN=1"
+    ]
+   }
+  }
+ },
+ {
+  "name": "cmake-whisper-cpu",
+  "binary": "whisper",
+  "query": {
+   "op": "cmake",
+   "backend": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": []
+   }
+  }
+ },
+ {
+  "name": "pick-macos-arm64",
+  "binary": "common",
+  "query": {
+   "op": "pick",
+   "flavor": "macos-arm64"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "metal"
+   }
+  }
+ },
+ {
+  "name": "pick-cuda",
+  "binary": "common",
+  "query": {
+   "op": "pick",
+   "flavor": "cuda"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "cuda"
+   }
+  }
+ },
+ {
+  "name": "pick-vulkan",
+  "binary": "common",
+  "query": {
+   "op": "pick",
+   "flavor": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "vulkan"
+   }
+  }
+ },
+ {
+  "name": "pick-cpu",
+  "binary": "common",
+  "query": {
+   "op": "pick",
+   "flavor": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": "cpu"
+   }
+  }
+ },
+ {
+  "name": "asset-0-macos-arm64",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-602-0665a7f-bin-Darwin-macOS-15.1-arm64.zip",
+   "flavor": "macos-arm64"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "asset-0-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-602-0665a7f-bin-Darwin-macOS-15.1-arm64.zip",
+   "flavor": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-0-vulkan",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-602-0665a7f-bin-Darwin-macOS-15.1-arm64.zip",
+   "flavor": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-1-macos-arm64",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-602-0665a7f-bin-Darwin-macOS-15.1-arm64.tar.gz",
+   "flavor": "macos-arm64"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-1-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-602-0665a7f-bin-Darwin-macOS-15.1-arm64.tar.gz",
+   "flavor": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-1-vulkan",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-602-0665a7f-bin-Darwin-macOS-15.1-arm64.tar.gz",
+   "flavor": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-2-macos-arm64",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-Darwin-macOS-x86_64.zip",
+   "flavor": "macos-arm64"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-2-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-Darwin-macOS-x86_64.zip",
+   "flavor": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-2-vulkan",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-Darwin-macOS-x86_64.zip",
+   "flavor": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-3-macos-arm64",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-Linux-Ubuntu-24.04-x86_64.zip",
+   "flavor": "macos-arm64"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-3-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-Linux-Ubuntu-24.04-x86_64.zip",
+   "flavor": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "asset-3-vulkan",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-Linux-Ubuntu-24.04-x86_64.zip",
+   "flavor": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-4-macos-arm64",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+   "flavor": "macos-arm64"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-4-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+   "flavor": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-4-vulkan",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+   "flavor": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "asset-5-macos-arm64",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-win-arm64.zip",
+   "flavor": "macos-arm64"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-5-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-win-arm64.zip",
+   "flavor": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-5-vulkan",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-master-bin-win-arm64.zip",
+   "flavor": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-6-macos-arm64",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-bin-Darwin-macOS-15.1-arm64-vulkan.zip",
+   "flavor": "macos-arm64"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": true
+   }
+  }
+ },
+ {
+  "name": "asset-6-cpu",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-bin-Darwin-macOS-15.1-arm64-vulkan.zip",
+   "flavor": "cpu"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ },
+ {
+  "name": "asset-6-vulkan",
+  "binary": "sd",
+  "query": {
+   "op": "asset",
+   "name": "sd-bin-Darwin-macOS-15.1-arm64-vulkan.zip",
+   "flavor": "vulkan"
+  },
+  "source": {
+   "calls": [],
+   "result": {
+    "value": false
+   }
+  }
+ }
+]

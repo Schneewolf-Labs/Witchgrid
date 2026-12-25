@@ -1,0 +1,7 @@
+{
+  "success": "",
+  "lookup-refusal": "update services set profile_json = '{\"binary\":42}', gpus_json = '[7]', vram_json = '{\"2\":2147483647,\"0\":1,\"1\":-1}' where id = 'linger'",
+  "shared-refusal": "update services set profile_json = '{\"binary\":42}', gpus_json = '[7]', vram_json = '{\"7\":3}' where id = 'linger'",
+  "first-refusal": "update services set profile_json = '{\"binary\":false}', gpus_json = '[7]', vram_json = '{\"2\":2147483647,\"0\":1,\"1\":-1}' where id = 'local-ok'",
+  "empty": "delete from services where state != 'dead'"
+}

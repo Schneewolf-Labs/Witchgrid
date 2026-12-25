@@ -1,0 +1,126 @@
+[
+  {
+    "name": "ordered-rows-known-pids-and-repeated-gpus",
+    "gpus": [{"uuid": "GPU-A", "index": 5}, {"uuid": "GPU-B", "index": 2}, {"uuid": "GPU-A", "index": 7}],
+    "known_pids": [42, 8, 42],
+    "query": {"exit_code": 0, "output": "\n short,skip,bad\n\t321, /opt/worker α , 512 , GPU-B \r\n42,known,1,GPU-A\n9,server,0,GPU-A,extra\n010,known,[N/A],GPU-B\n321,/opt/worker α,10,GPU-A\n42,known,bad,GPU-B\n321,/opt/worker α,512,GPU-B"},
+    "metadata": {
+      "321": {"ports": [9001, 8000], "cmdline": "worker --port 8010", "owner": {"exit_code": 0, "output": " alice 1001\n"}},
+      "9": {"ports": [8123, 9001], "cmdline": "server --port=8123 --port 9002", "owner": {"exit_code": 0, "output": "root 0"}},
+      "42": {"cmdline": "ignored --port=09"}
+    },
+    "source": {"procs": [
+      {"pid": 321, "process_name": "/opt/worker α", "vram_mb": 512, "gpu_index": 2, "owner_name": "alice", "owner_uid": 1001, "ports": [9001, 8000, 8010], "cmdline": "worker --port 8010"},
+      {"pid": 9, "process_name": "server", "vram_mb": 0, "gpu_index": 7, "owner_name": "root", "owner_uid": 0, "ports": [8123, 9001], "cmdline": "server --port=8123 --port 9002"},
+      {"pid": 321, "process_name": "/opt/worker α", "vram_mb": 10, "gpu_index": 7, "owner_name": "alice", "owner_uid": 1001, "ports": [9001, 8000, 8010], "cmdline": "worker --port 8010"},
+      {"pid": 321, "process_name": "/opt/worker α", "vram_mb": 512, "gpu_index": 2, "owner_name": "alice", "owner_uid": 1001, "ports": [9001, 8000, 8010], "cmdline": "worker --port 8010"}
+    ]}
+  },
+  {
+    "name": "metadata-fallbacks-and-first-digit-port",
+    "gpus": [null, {"index": 4}, {"uuid": null, "index": 1}],
+    "known_pids": [],
+    "query": {"exit_code": 0, "output": "10,unknown,1,GPU-X\n11,server,2,GPU-X\n12,python,3,GPU-X\n13,   ,4,\n14,worker,5,GPU-X\n"},
+    "metadata": {
+      "11": {"cmdline": "server --port bad --port=8080 --port=8888", "owner": {"exit_code": 0, "output": "bob bad"}},
+      "12": {"cmdline": "python --port 0 --port=9000", "ports": [81], "owner": {"exit_code": 1, "output": "ignore 999"}},
+      "13": {"cmdline": "job --port  123 --port=010", "owner": {"exit_code": 0, "output": "short"}},
+      "14": {"cmdline": "worker --port=-1 --port", "ports": [88, 77], "owner": {"exit_code": 0, "output": "guest  123"}}
+    },
+    "source": {"procs": [
+      {"pid": 10, "process_name": "unknown", "vram_mb": 1, "gpu_index": -1, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": ""},
+      {"pid": 11, "process_name": "server", "vram_mb": 2, "gpu_index": -1, "owner_name": "bob", "owner_uid": -1, "ports": [8080], "cmdline": "server --port bad --port=8080 --port=8888"},
+      {"pid": 12, "process_name": "python", "vram_mb": 3, "gpu_index": -1, "owner_name": "", "owner_uid": -1, "ports": [81], "cmdline": "python --port 0 --port=9000"},
+      {"pid": 13, "process_name": "", "vram_mb": 4, "gpu_index": -1, "owner_name": "", "owner_uid": -1, "ports": [8], "cmdline": "job --port  123 --port=010"},
+      {"pid": 14, "process_name": "worker", "vram_mb": 5, "gpu_index": -1, "owner_name": "guest", "owner_uid": -1, "ports": [88, 77], "cmdline": "worker --port=-1 --port"}
+    ]}
+  },
+  {
+    "name": "direct-number-conversion-and-uuid-lookup",
+    "gpus": [{"uuid": "", "index": 0}, {"uuid": "GPU-A", "index": 7}],
+    "known_pids": [16],
+    "query": {"exit_code": 0, "output": "0x10,managed,bad,GPU-A\n+7,x,010,GPU-a\n0,y,-2,\n3.9,z,1e2,GPU-A\n"},
+    "metadata": {},
+    "source": {"procs": [
+      {"pid": 7, "process_name": "x", "vram_mb": 8, "gpu_index": -1, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": ""},
+      {"pid": 0, "process_name": "y", "vram_mb": -2, "gpu_index": 0, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": ""},
+      {"pid": 3, "process_name": "z", "vram_mb": 100, "gpu_index": 7, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": ""}
+    ]}
+  },
+  {
+    "name": "empty-gpus",
+    "gpus": [], "known_pids": [], "metadata": {},
+    "query": {"exit_code": 0, "output": "bad,pid,1,GPU-A"},
+    "source": {"procs": []}
+  },
+  {
+    "name": "missing-query",
+    "gpus": [{"uuid": "GPU-A", "index": 7}], "known_pids": [], "metadata": {},
+    "query": null,
+    "source": {"procs": []}
+  },
+  {
+    "name": "failed-query",
+    "gpus": [{"uuid": "GPU-A", "index": 7}], "known_pids": [], "metadata": {},
+    "query": {"exit_code": 9, "output": "42,first,1,GPU-A\nbad,pid,2,GPU-A"},
+    "source": {"procs": []}
+  },
+  {
+    "name": "empty-output",
+    "gpus": [{"uuid": "GPU-A", "index": 7}], "known_pids": [], "metadata": {},
+    "query": {"exit_code": 0, "output": ""},
+    "source": {"procs": []}
+  },
+  {
+    "name": "malformed-pid-discards-batch",
+    "gpus": [{"uuid": "GPU-A", "index": 7}], "known_pids": [10], "metadata": {},
+    "query": {"exit_code": 0, "output": "1,first,1,GPU-A\n\nbad,pid,[N/A],GPU-A"},
+    "source": {"error": "Cannot parse 'bad' as integer"},
+    "rust_error": [3, "Pid", "InvalidNumber"]
+  },
+  {
+    "name": "pid-range-before-memory",
+    "gpus": [{"uuid": "GPU-A", "index": 7}], "known_pids": [], "metadata": {},
+    "query": {"exit_code": 0, "output": "2147483648,pid,bad,GPU-A"},
+    "source": {"error": "Value 2147483648 out of range for i32"},
+    "rust_error": [1, "Pid", "OutOfRange"]
+  },
+  {
+    "name": "memory-before-uuid-lookup",
+    "gpus": [{"uuid": "has", "index": 1}], "known_pids": [42], "metadata": {},
+    "query": {"exit_code": 0, "output": "42,known,bad,GPU-A\n23,x,[N/A],GPU-A"},
+    "source": {"error": "Cannot parse '[N/A]' as integer"},
+    "rust_error": [2, "VramMb", "InvalidNumber"]
+  },
+  {
+    "name": "memory-overflow-discards-batch",
+    "gpus": [{"uuid": "GPU-A", "index": 7}], "known_pids": [], "metadata": {},
+    "query": {"exit_code": 0, "output": "1,first,1,GPU-A\n2,next,2147483648,GPU-A\n3,later,bad,GPU-A"},
+    "source": {"error": "Value 2147483648 out of range for i32"},
+    "rust_error": [2, "VramMb", "OutOfRange"]
+  },
+  {
+    "name": "shadowed-lookup-after-known-pid",
+    "gpus": [{"uuid": "has", "index": 3}], "known_pids": [42],
+    "query": {"exit_code": 0, "output": "42,known,2,GPU-A\n4,other,1,GPU-X"},
+    "metadata": {"4": {"cmdline": "x --port 08"}},
+    "source": {"error": "Cannot call non-function value (type: i32)"},
+    "rust_error": [2, "GpuIndex", "ShadowedHas"]
+  },
+  {
+    "name": "invalid-octal-port",
+    "gpus": [{"uuid": "GPU-A", "index": 7}], "known_pids": [],
+    "query": {"exit_code": 0, "output": "1,first,1,GPU-A\n42,server,2,GPU-A"},
+    "metadata": {"42": {"cmdline": "server --port=09 --port 8080"}},
+    "source": {"error": "Cannot parse '09' as integer"},
+    "rust_error": [2, "CommandPort", "InvalidNumber"]
+  },
+  {
+    "name": "port-overflow",
+    "gpus": [{"uuid": "GPU-A", "index": 7}], "known_pids": [],
+    "query": {"exit_code": 0, "output": "42,server,2,GPU-A"},
+    "metadata": {"42": {"cmdline": "server --port 2147483648"}},
+    "source": {"error": "Value 2147483648 out of range for i32"},
+    "rust_error": [1, "CommandPort", "OutOfRange"]
+  }
+]

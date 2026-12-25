@@ -1,0 +1,94 @@
+{
+  "accepted": [
+    {
+      "name": "subnormal_rounding",
+      "request_json": "{\"profile_name\":\"subnormal_rounding\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[2.4703282292062327e-324,-2.4703282292062327e-324,2.4703282292062328e-324,-2.4703282292062328e-324]}}}",
+      "hemlock": {
+        "status": 201,
+        "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[0,-0,4.94065645841247e-324,-4.94065645841247e-324]}}",
+        "profile_fp": {
+          "hemlock": "1bd249d28e1b1cc3",
+          "rust": "1bd249d28e1b1cc3"
+        }
+      },
+      "rust": {
+        "status": 201,
+        "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[0,-0,4.94065645841247e-324,-4.94065645841247e-324]}}",
+        "profile_fp": {
+          "hemlock": "1bd249d28e1b1cc3",
+          "rust": "1bd249d28e1b1cc3"
+        }
+      }
+    },
+    {
+      "name": "signed_zero_forms",
+      "request_json": "{\"profile_name\":\"signed_zero_forms\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[0,-0,0.0,-0.0,0e+300,-0e+300]}}}",
+      "hemlock": {
+        "status": 201,
+        "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[0,0,0,-0,0,-0]}}",
+        "profile_fp": {
+          "hemlock": "cffed72e9ac2a064",
+          "rust": "cffed72e9ac2a064"
+        }
+      },
+      "rust": {
+        "status": 201,
+        "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[0,0,0,-0,0,-0]}}",
+        "profile_fp": {
+          "hemlock": "cffed72e9ac2a064",
+          "rust": "cffed72e9ac2a064"
+        }
+      }
+    },
+    {
+      "name": "max_finite",
+      "request_json": "{\"profile_name\":\"max_finite\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[1.7976931348623157e308,-1.7976931348623157e308]}}}",
+      "hemlock": {
+        "status": 201,
+        "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[1.7976931348623157e+308,-1.7976931348623157e+308]}}",
+        "profile_fp": {
+          "hemlock": "0f246f15ca2d15dd",
+          "rust": "0f246f15ca2d15dd"
+        }
+      },
+      "rust": {
+        "status": 201,
+        "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[1.7976931348623157e+308,-1.7976931348623157e+308]}}",
+        "profile_fp": {
+          "hemlock": "0f246f15ca2d15dd",
+          "rust": "0f246f15ca2d15dd"
+        }
+      }
+    }
+  ],
+  "overflow": [
+    {
+      "name": "positive_overflow",
+      "request_json": "{\"profile_name\":\"positive_overflow\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[{\"value\":1e309}]}}}",
+      "hemlock": {
+        "status": 400,
+        "error_body": "{\"error\":\"JSON stringify error: serialize() cannot represent NaN or Infinity in JSON\"}",
+        "process_markers": 2
+      },
+      "rust": {
+        "status": 422,
+        "error_body": "Failed to deserialize the JSON body into the target type: profile: profile number out of range at line 1 column 125",
+        "process_markers": 0
+      }
+    },
+    {
+      "name": "negative_overflow",
+      "request_json": "{\"profile_name\":\"negative_overflow\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"values\":[{\"value\":-1e309}]}}}",
+      "hemlock": {
+        "status": 400,
+        "error_body": "{\"error\":\"JSON stringify error: serialize() cannot represent NaN or Infinity in JSON\"}",
+        "process_markers": 2
+      },
+      "rust": {
+        "status": 422,
+        "error_body": "Failed to deserialize the JSON body into the target type: profile: profile number out of range at line 1 column 126",
+        "process_markers": 0
+      }
+    }
+  ]
+}

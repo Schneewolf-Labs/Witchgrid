@@ -1,0 +1,255 @@
+[
+  {
+    "name": "ordinary",
+    "pid": 42,
+    "script": "printf ' alice 1001\\n'\n",
+    "source": {
+      "name_bytes": [
+        97,
+        108,
+        105,
+        99,
+        101
+      ],
+      "uid": 1001
+    }
+  },
+  {
+    "name": "root",
+    "pid": 1,
+    "script": "printf 'root 0\\n'\n",
+    "source": {
+      "name_bytes": [
+        114,
+        111,
+        111,
+        116
+      ],
+      "uid": 0
+    }
+  },
+  {
+    "name": "unicode",
+    "pid": 2147483647,
+    "script": "printf 'éloïse 23 extra\\n'\n",
+    "source": {
+      "name_bytes": [
+        195,
+        169,
+        108,
+        111,
+        195,
+        175,
+        115,
+        101
+      ],
+      "uid": 23
+    }
+  },
+  {
+    "name": "zero_pid",
+    "pid": 0,
+    "script": "printf 'unknown -1\\n'\n",
+    "source": {
+      "name_bytes": [
+        117,
+        110,
+        107,
+        110,
+        111,
+        119,
+        110
+      ],
+      "uid": -1
+    }
+  },
+  {
+    "name": "negative_pid",
+    "pid": -2147483648,
+    "script": "printf 'guest 0x2a\\n'\n",
+    "source": {
+      "name_bytes": [
+        103,
+        117,
+        101,
+        115,
+        116
+      ],
+      "uid": 42
+    }
+  },
+  {
+    "name": "octal",
+    "pid": 7,
+    "script": "printf 'bob 010\\n'\n",
+    "source": {
+      "name_bytes": [
+        98,
+        111,
+        98
+      ],
+      "uid": 8
+    }
+  },
+  {
+    "name": "float",
+    "pid": 8,
+    "script": "printf 'bob 12.75\\n'\n",
+    "source": {
+      "name_bytes": [
+        98,
+        111,
+        98
+      ],
+      "uid": 12
+    }
+  },
+  {
+    "name": "empty",
+    "pid": 9,
+    "script": "exit 0\n",
+    "source": {
+      "name_bytes": [],
+      "uid": -1
+    }
+  },
+  {
+    "name": "whitespace",
+    "pid": 10,
+    "script": "printf ' \\t\\r\\n'\n",
+    "source": {
+      "name_bytes": [],
+      "uid": -1
+    }
+  },
+  {
+    "name": "short",
+    "pid": 11,
+    "script": "printf 'solo\\n'\n",
+    "source": {
+      "name_bytes": [],
+      "uid": -1
+    }
+  },
+  {
+    "name": "malformed_uid",
+    "pid": 12,
+    "script": "printf 'bob invalid\\n'\n",
+    "source": {
+      "name_bytes": [
+        98,
+        111,
+        98
+      ],
+      "uid": -1
+    }
+  },
+  {
+    "name": "double_space",
+    "pid": 13,
+    "script": "printf 'bob  99\\n'\n",
+    "source": {
+      "name_bytes": [
+        98,
+        111,
+        98
+      ],
+      "uid": -1
+    }
+  },
+  {
+    "name": "tab_separator",
+    "pid": 14,
+    "script": "printf 'bob\\t99\\n'\n",
+    "source": {
+      "name_bytes": [],
+      "uid": -1
+    }
+  },
+  {
+    "name": "uid_overflow",
+    "pid": 15,
+    "script": "printf 'bob 2147483648\\n'\n",
+    "source": {
+      "name_bytes": [
+        98,
+        111,
+        98
+      ],
+      "uid": -1
+    }
+  },
+  {
+    "name": "failed",
+    "pid": 16,
+    "script": "printf 'ignored 99\\n'\nprintf 'private error\\n' >&2\nexit 7\n",
+    "source": {
+      "name_bytes": [],
+      "uid": -1
+    }
+  },
+  {
+    "name": "missing",
+    "pid": 17,
+    "script": null,
+    "source": {
+      "name_bytes": [],
+      "uid": -1
+    }
+  },
+  {
+    "name": "exact_limit",
+    "pid": 18,
+    "script": "printf 'bob 42'\nprintf '%65530s' ''\n",
+    "source": {
+      "name_bytes": [
+        98,
+        111,
+        98
+      ],
+      "uid": 42
+    }
+  },
+  {
+    "name": "over_limit",
+    "pid": 19,
+    "script": "printf 'bob 42'\nprintf '%65531s' ''\n",
+    "source": {
+      "name_bytes": [
+        98,
+        111,
+        98
+      ],
+      "uid": 42
+    },
+    "rust_error": "StdoutLimit"
+  },
+  {
+    "name": "deadline",
+    "pid": 20,
+    "script": "printf 'bob 42'\nexec 1>&-\nexec /bin/sleep 3\n",
+    "source": {
+      "name_bytes": [
+        98,
+        111,
+        98
+      ],
+      "uid": 42
+    },
+    "rust_error": "Deadline"
+  },
+  {
+    "name": "invalid_utf8",
+    "pid": 21,
+    "script": "printf 'b\\377b 42\\n'\n",
+    "source": {
+      "name_bytes": [
+        98,
+        255,
+        98
+      ],
+      "uid": 42
+    },
+    "rust_error": "InvalidUtf8"
+  }
+]

@@ -1,0 +1,50 @@
+name: advisories
+
+# RustSec advisory check for the Rust replacement crates (rust-agent/,
+# rust-cp/). It lives apart from build.yml because `cargo deny check
+# advisories` fetches the advisory database at run time: a newly published
+# advisory can turn it red with no change in this repo, and that failure
+# must be visible on its own, not mixed into the build gate. The build.yml
+# rust-agent / rust-cp jobs keep `check licenses bans sources`, which only
+# read the repo. The weekly run catches advisories published against an
+# unchanged Cargo.lock.
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '17 6 * * 1'   # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny-advisories:
+    name: advisories (${{ matrix.crate }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [rust-agent, rust-cp]
+    env:
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in both Cargo.toml files
+      CARGO_DENY_VERSION: 0.21.0 # same pin as build.yml; newest that builds on 1.94
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Install cargo-deny ${{ env.CARGO_DENY_VERSION }}
+        run: cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+
+      - name: cargo deny check advisories
+        run: cargo deny --locked check advisories

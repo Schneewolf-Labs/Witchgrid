@@ -1,0 +1,87 @@
+[
+  {
+    "name": "ordered",
+    "exit_code": 0,
+    "stdout": " 7, NVIDIA Fixture A , 24576, 18432, GPU-alpha , 83.25, 250.5, 48 \r\n2, NVIDIA Fixture B, 8192, 512, GPU-beta, 15.75, 120.5, 35",
+    "source": {"gpus": [
+      {"index": 7, "name": "NVIDIA Fixture A", "total_mb": 24576, "free_mb": 18432, "used_mb": 6144, "uuid": "GPU-alpha", "power_draw_w": 83.25, "power_limit_w": 250.5, "temp_c": 48},
+      {"index": 2, "name": "NVIDIA Fixture B", "total_mb": 8192, "free_mb": 512, "used_mb": 7680, "uuid": "GPU-beta", "power_draw_w": 15.75, "power_limit_w": 120.5, "temp_c": 35}
+    ]}
+  },
+  {
+    "name": "optional-and-short-rows",
+    "exit_code": 0,
+    "stdout": "\nshort,row\n1, missing, 100, 80, GPU-missing\n2, six columns, 100, 80, GPU-six, ignored\n3, no temperature, 100, 80, GPU-seven, [N/A], 45.5\n4, no power, 100, 80, GPU-na, , [N/A], [N/A]\n5, blank temperature, 100, 80, GPU-blank, 2.5, , , ignored\n0, four, invalid, invalid\n",
+    "source": {"gpus": [
+      {"index": 1, "name": "missing", "total_mb": 100, "free_mb": 80, "used_mb": 20, "uuid": "GPU-missing", "power_draw_w": null, "power_limit_w": null, "temp_c": null},
+      {"index": 2, "name": "six columns", "total_mb": 100, "free_mb": 80, "used_mb": 20, "uuid": "GPU-six", "power_draw_w": null, "power_limit_w": null, "temp_c": null},
+      {"index": 3, "name": "no temperature", "total_mb": 100, "free_mb": 80, "used_mb": 20, "uuid": "GPU-seven", "power_draw_w": null, "power_limit_w": 45.5, "temp_c": null},
+      {"index": 4, "name": "no power", "total_mb": 100, "free_mb": 80, "used_mb": 20, "uuid": "GPU-na", "power_draw_w": null, "power_limit_w": null, "temp_c": null},
+      {"index": 5, "name": "blank temperature", "total_mb": 100, "free_mb": 80, "used_mb": 20, "uuid": "GPU-blank", "power_draw_w": 2.5, "power_limit_w": null, "temp_c": null}
+    ]}
+  },
+  {
+    "name": "missing-command",
+    "exit_code": null,
+    "stdout": "7, fixture, 100, 80, GPU-fixture\n",
+    "source": {"gpus":[]}
+  },
+  {
+    "name": "nonzero-exit",
+    "exit_code": 9,
+    "stdout": "7, fixture, 100, 80, GPU-fixture\n",
+    "source": {"gpus":[]}
+  },
+  {
+    "name": "empty-stdout",
+    "exit_code": 0,
+    "stdout": "",
+    "source": {"gpus":[]}
+  },
+  {
+    "name": "malformed-total",
+    "exit_code": 0,
+    "stdout": "7, fixture, 100, 80, GPU-good\n8, fixture, bad, 10, GPU-bad\n",
+    "rust_error": [2,"TotalMb","InvalidNumber"],
+    "source": {"error":"Cannot parse 'bad' as integer"}
+  },
+  {
+    "name": "malformed-power",
+    "exit_code": 0,
+    "stdout": "7, fixture, 100, 80, GPU-fixture, nope, 10.5\n",
+    "rust_error": [1,"PowerDrawW","InvalidNumber"],
+    "source": {"error":"Cannot parse 'nope' as number"}
+  },
+  {
+    "name": "i32-overflow",
+    "exit_code": 0,
+    "stdout": "2147483648, fixture, 100, 80, GPU-fixture\n",
+    "rust_error": [1,"Index","OutOfRange"],
+    "source": {"error":"Value 2147483648 out of range for i32"}
+  },
+  {
+    "name": "padded-integer",
+    "exit_code": 0,
+    "stdout": "010, fixture, 100, 80, GPU-fixture\n",
+    "rust_error": [1,"Index","UnsupportedNumberFormat"],
+    "source": {"gpus": [
+      {"index": 8, "name": "fixture", "total_mb": 100, "free_mb": 80, "used_mb": 20, "uuid": "GPU-fixture", "power_draw_w": null, "power_limit_w": null, "temp_c": null}
+    ]}
+  },
+  {
+    "name": "fractional-temperature",
+    "exit_code": 0,
+    "stdout": "7, fixture, 100, 80, GPU-fixture, , , 45.8\n",
+    "rust_error": [1,"TempC","UnsupportedNumberFormat"],
+    "source": {"gpus": [
+      {"index": 7, "name": "fixture", "total_mb": 100, "free_mb": 80, "used_mb": 20, "uuid": "GPU-fixture", "power_draw_w": null, "power_limit_w": null, "temp_c": 45}
+    ]}
+  },
+  {
+    "name": "used-overflow",
+    "exit_code": 0,
+    "stdout": "7, fixture, 2147483647, -1, GPU-fixture\n",
+    "rust_error": [1,"UsedMb","OutOfRange"],
+    "source": {"error": "[line 72] Integer overflow: i32 subtraction"}
+  }
+]

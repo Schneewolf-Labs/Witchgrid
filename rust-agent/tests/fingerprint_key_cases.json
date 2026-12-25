@@ -1,0 +1,44 @@
+[
+  {
+    "name": "duplicate_profile_key",
+    "request_json": "{\"profile_name\":\"duplicate_profile_key\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"z\":\"first\",\"a\":true,\"z\":\"last\"}}}",
+    "hemlock": {
+      "status": 201,
+      "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"z\":\"first\",\"a\":true,\"z\":\"last\"}}",
+      "profile_fp": {"hemlock": "f02d5320fdc16df0", "rust": "f02d5320fdc16df0"},
+      "rust_before_fix_fp": "1f79e389128ee69c"
+    },
+    "rust": {"status": 422},
+    "rust_before_fix": {
+      "status": 201,
+      "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"a\":true,\"z\":\"last\"}}",
+      "profile_fp": {"hemlock": "1f79e389128ee69c", "rust": "1f79e389128ee69c"}
+    }
+  },
+  {
+    "name": "escaped_nul_key_collision",
+    "request_json": "{\"profile_name\":\"escaped_nul_key_collision\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"tag\":\"plain\",\"tag\\u0000tail\":\"escaped\"}}}",
+    "hemlock": {
+      "status": 201,
+      "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"tag\":\"plain\",\"tag\":\"escaped\"}}",
+      "profile_fp": {"hemlock": "dcfcb38cde6ee9b1", "rust": "dcfcb38cde6ee9b1"},
+      "rust_before_fix_fp": "8608a501b988b157"
+    },
+    "rust": {"status": 422},
+    "rust_before_fix": {
+      "status": 201,
+      "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\",\"intent\":{\"tag\":\"plain\",\"tag\\u0000tail\":\"escaped\"}}",
+      "profile_fp": {"hemlock": "dcfcb38cde6ee9b1", "rust": "923d75d6f8bab646"}
+    }
+  },
+  {
+    "name": "duplicate_envelope_key",
+    "request_json": "{\"profile_name\":\"duplicate_envelope_key\",\"profile_name\":\"second_name\",\"profile\":{\"binary\":\"local\",\"local_service\":\"fake\"}}",
+    "hemlock": {
+      "status": 201,
+      "stored_profile_json": "{\"binary\":\"local\",\"local_service\":\"fake\"}",
+      "profile_fp": {"hemlock": "08761aa9ec0effa8", "rust": "08761aa9ec0effa8"}
+    },
+    "rust": {"status": 422}
+  }
+]

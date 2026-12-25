@@ -1,0 +1,64 @@
+[
+  {
+    "name": "ipv4-ipv6-wildcard-shared-and-repeated",
+    "query": {"exit_code": 0, "output": "LISTEN   0  128  127.0.0.1:9001  0.0.0.0:* users:((\"a\",pid=42,fd=3),(\"b\",pid=7,fd=5),(\"a\",pid=42,fd=4))\nLISTEN 0 128 [::]:80 [::]:* users:((\"a\",pid=42,fd=6))\nLISTEN 0 128 *:9001 *:* pid=42 pid=7\nLISTEN 0 128 [2001:db8::1]:443 [::]:* pid=7 pid=42\nLISTEN 0 128 0.0.0.0:80 0.0.0.0:* pid=42"},
+    "source": {"ports": {"42": [9001, 80, 443], "7": [9001, 443]}}
+  },
+  {
+    "name": "pid-strings-and-digit-prefixes",
+    "query": {"exit_code": 0, "output": "LISTEN 0 1 *:22 pid=007,pid=7abc pid=0 pid=9999999999999999999999999 pid=09\nLISTEN 0 1 *:23 pid=007pid=8 pid=pid=9\n"},
+    "source": {"ports": {"007": [22, 23], "7": [22], "0": [22], "9999999999999999999999999": [22], "09": [22], "8": [23], "9": [23]}}
+  },
+  {
+    "name": "redacted-missing-and-nondigit-pids",
+    "query": {"exit_code": 0, "output": "LISTEN 0 1 *:80 *:*\nLISTEN 0 1 [::]:443 [::]:* users:((\"hidden\",fd=3))\nLISTEN 0 1 *:8080 pid=,pid=? pid= 123 pid=-1 PID=7 pid=４ pid=\n"},
+    "source": {"ports": {}}
+  },
+  {
+    "name": "literal-spaces-trim-and-fourth-token",
+    "query": {"exit_code": 0, "output": "LISTEN\t0\t1\t*:11\tpid=1\nLISTEN\t0 1 *:12 *:* pid=2\n  LISTEN \t  0    1  \t[::1]:13\t    *:999 pid=3\r\nLISTEN 0 1 *:14\tpeer pid=4\nLISTEN 0 1 *:15\u00a0 pid=5\nLISTEN 0 1 *:16\r pid=6"},
+    "source": {"ports": {"3": [13], "6": [16]}}
+  },
+  {
+    "name": "substring-state-and-whole-line-pid-scan",
+    "query": {"exit_code": 0, "output": "ESTAB 0 1 *:10 pid=1\nlisten 0 1 *:11 pid=2\nNOTLISTENING 0 1 *:12 ppid=3\npid=4 0 1 *:13 LISTEN xpid=5\nLISTEN pid=6 1 :14"},
+    "source": {"ports": {"3": [12], "4": [13], "5": [13], "6": [14]}}
+  },
+  {
+    "name": "skip-short-missing-colon-and-invalid-suffixes",
+    "query": {"exit_code": 0, "output": "\nLISTEN pid=1 :80\nLISTEN 0 1 80 *:88 pid=2\nLISTEN 0 1 [::]: pid=3\nLISTEN 0 1 *:http pid=4\nLISTEN 0 1 *:8x pid=5\nLISTEN 0 1 *:-9 pid=6\nLISTEN 0 1 *:+80 pid=7\nLISTEN 0 1 *:８ pid=8\nLISTEN 0 1 *:81 pid=9\n"},
+    "source": {"ports": {"9": [81]}}
+  },
+  {
+    "name": "i32-ports-octal-and-duplicates-by-value",
+    "query": {"exit_code": 0, "output": "LISTEN 0 1 *:010 pid=1\nLISTEN 0 1 *:0 pid=1\nLISTEN 0 1 *:8 pid=1 pid=2\nLISTEN 0 1 *:65536 pid=1\n"},
+    "source": {"ports": {"1": [8, 0, 65536], "2": [8]}}
+  },
+  {
+    "name": "unavailable-command",
+    "query": null,
+    "source": {"ports": {}}
+  },
+  {
+    "name": "nonzero-ignores-output",
+    "query": {"exit_code": 9, "output": "LISTEN 0 1 *:80 pid=1\nLISTEN 0 1 *:09 pid=2\n"},
+    "source": {"ports": {}}
+  },
+  {
+    "name": "empty-output",
+    "query": {"exit_code": 0, "output": ""},
+    "source": {"ports": {}}
+  },
+  {
+    "name": "bad-octal-before-pid-scan-discards-batch",
+    "query": {"exit_code": 0, "output": "LISTEN 0 1 *:80 pid=1\n\nLISTEN 0 1 *:09 *:*\nLISTEN 0 1 *:81 pid=2"},
+    "source": {"error": "Cannot parse '09' as integer"},
+    "rust_error": [3, "InvalidOctal"]
+  },
+  {
+    "name": "port-overflow-discards-batch",
+    "query": {"exit_code": 0, "output": "LISTEN 0 1 *:80 pid=1\nLISTEN 0 1 [::]:2147483648 pid=2\n"},
+    "source": {"error": "Value 2147483648 out of range for i32"},
+    "rust_error": [2, "OutOfRange"]
+  }
+]

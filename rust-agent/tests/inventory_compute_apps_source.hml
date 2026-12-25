@@ -1,0 +1,11 @@
+// Compile beside the unmodified v0.9.7 hardware.hml with a private PATH.
+import { probe_compute_apps } from "./hardware";
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+let gpus = parse(getenv("ORACLE_GPUS"));
+try {
+	print(stringify({apps: probe_compute_apps(gpus)}));
+} catch (e) {
+	print(stringify({error: e}));
+}

@@ -1,0 +1,59 @@
+[
+  {
+    "name": "signed-decimal-directories",
+    "gpus": [{"uuid": "A", "index": 2}],
+    "known_pids": [8],
+    "query": {
+      "exit_code": 0,
+      "output": "-2147483648,min,1,A\n010,known,bad,A\n17,short\n-0x2a,negative,2,A\n-0,zero,3,A\n+042,octal,4,A\n2147483647,max,5,A\n-42,again,6,A"
+    },
+    "ss": {"exit_code": 0, "output": "LISTEN 0 1 *:80 pid=34\nLISTEN 0 1 *:90 pid=034"},
+    "metadata": {
+      "-2147483648": {"input": [109, 105, 110, 0], "owner": null},
+      "8": {"input": [255, 0], "owner": null},
+      "17": {"input": [255, 0], "owner": null},
+      "-42": {"input": [110, 101, 103, 0], "owner": {"exit_code": 0, "output": "alice 9"}},
+      "0": {"input": [122, 101, 114, 111, 0], "owner": null},
+      "34": {"input": [111, 99, 116, 0], "owner": null},
+      "2147483647": {"input": [109, 97, 120, 0], "leading_spaces": 65532, "owner": null}
+    },
+    "selected": [-2147483648, -42, 0, 34, 2147483647],
+    "source_owners": [-2147483648, -42, 0, 34, 2147483647, -42],
+    "rust_owners": [-2147483648, -42, 0, 34, 2147483647],
+    "rows": [
+      {"pid": -2147483648, "process_name": "min", "vram_mb": 1, "gpu_index": 2, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": "min"},
+      {"pid": -42, "process_name": "negative", "vram_mb": 2, "gpu_index": 2, "owner_name": "alice", "owner_uid": 9, "ports": [], "cmdline": "neg"},
+      {"pid": 0, "process_name": "zero", "vram_mb": 3, "gpu_index": 2, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": "zero"},
+      {"pid": 34, "process_name": "octal", "vram_mb": 4, "gpu_index": 2, "owner_name": "", "owner_uid": -1, "ports": [80], "cmdline": "oct"},
+      {"pid": 2147483647, "process_name": "max", "vram_mb": 5, "gpu_index": 2, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": "max"},
+      {"pid": -42, "process_name": "again", "vram_mb": 6, "gpu_index": 2, "owner_name": "alice", "owner_uid": 9, "ports": [], "cmdline": "neg"}
+    ]
+  },
+  {
+    "name": "pid-directory-disappears-before-read",
+    "gpus": [{"uuid": "A", "index": 0}],
+    "known_pids": [],
+    "query": {
+      "exit_code": 0,
+      "output": "11,first,1,A\n12,gone,2,A\n13,no-file,3,A\n14,no-pid,4,A\n15,directory,5,A"
+    },
+    "ss": {"exit_code": 0, "output": "LISTEN 0 1 *:5000 pid=12"},
+    "metadata": {
+      "11": {"input": [111, 107, 0], "owner": {"exit_code": 0, "output": "one 1"}},
+      "12": {"input": [115, 116, 97, 108, 101, 0], "owner": {"exit_code": 0, "output": "two 2"}},
+      "13": {"input": null, "owner": null},
+      "15": {"directory": true, "input": null, "owner": null}
+    },
+    "vanish_after_owner": [11, 12],
+    "selected": [11, 12, 13, 14, 15],
+    "source_owners": [11, 12, 13, 14, 15],
+    "rust_owners": [11, 12, 13, 14, 15],
+    "rows": [
+      {"pid": 11, "process_name": "first", "vram_mb": 1, "gpu_index": 0, "owner_name": "one", "owner_uid": 1, "ports": [], "cmdline": "ok"},
+      {"pid": 12, "process_name": "gone", "vram_mb": 2, "gpu_index": 0, "owner_name": "two", "owner_uid": 2, "ports": [5000], "cmdline": ""},
+      {"pid": 13, "process_name": "no-file", "vram_mb": 3, "gpu_index": 0, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": ""},
+      {"pid": 14, "process_name": "no-pid", "vram_mb": 4, "gpu_index": 0, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": ""},
+      {"pid": 15, "process_name": "directory", "vram_mb": 5, "gpu_index": 0, "owner_name": "", "owner_uid": -1, "ports": [], "cmdline": ""}
+    ]
+  }
+]

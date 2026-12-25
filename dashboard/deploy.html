@@ -40,7 +40,7 @@
       </button>
     </div>
 
-    <div hx-get="/ui/stats" hx-trigger="load, every 30s" class="stats-wrap">
+    <div hx-get="/ui/stats" hx-trigger="load, every 30s, wg-refresh" class="stats-wrap">
       <div class="stats">
         <div class="stat"><p class="stat-label">loading</p><p class="stat-value">·</p></div>
       </div>
@@ -144,7 +144,7 @@
     <section>
       <h2>Services</h2>
       <p class="meta note">Live services across the fleet — updates live.</p>
-      <div hx-get="/ui/services" hx-trigger="load, every 30s">loading…</div>
+      <div hx-get="/ui/services" hx-trigger="load, every 30s, wg-refresh">loading…</div>
     </section>
   </main>
   <footer style="text-align:center; padding:1.5rem; font-size:0.82rem; color:var(--fg-dim)">
@@ -174,7 +174,7 @@
               fetch('/api/profiles').then(r => r.json()),
             ]);
             this.catalog = c;
-            this.nodes = n.filter(x => (x.state || 'active') !== 'disabled');
+            wgLiveTargets(n.filter(x => (x.state || 'active') !== 'disabled'), 'spawn', (v) => { this.nodes = v; });
             this.profiles = p;
           } catch (e) { this.msg = 'load failed: ' + e; this.msgError = true; }
         },
@@ -254,7 +254,7 @@
                 + (d.device ? ' (' + d.device.toUpperCase() + ')' : '');
               this.msg = 'spawned ' + where + ' — loading model…';
               const panel = document.querySelector('[hx-get="/ui/services"]');
-              if (panel && window.htmx) window.htmx.trigger(panel, 'load');
+              if (panel && window.htmx) wgRefreshPanel(panel);
               this.busy = false;
               const prof = this.profile;
               if (window.wgPollReady) {

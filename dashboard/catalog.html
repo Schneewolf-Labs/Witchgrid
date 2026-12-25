@@ -40,7 +40,7 @@
       </button>
     </div>
 
-    <div hx-get="/ui/stats" hx-trigger="load, every 30s" class="stats-wrap">
+    <div hx-get="/ui/stats" hx-trigger="load, every 30s, wg-refresh" class="stats-wrap">
       <div class="stats">
         <div class="stat"><p class="stat-label">loading</p><p class="stat-value">·</p></div>
       </div>
@@ -352,7 +352,7 @@
         async init() {
           try {
             const r = await fetch('/nodes');
-            this.nodes = (await r.json()).filter(n => (n.state || 'active') !== 'disabled');
+            wgLiveTargets((await r.json()).filter(n => (n.state || 'active') !== 'disabled'), 'pull', (v) => { this.nodes = v; });
           } catch (e) { /* nodes optional for search */ }
           try {
             const rc = await fetch('/api/config');
@@ -503,7 +503,7 @@
     // each model expands to its metadata and a copy-to-node control.
     function catalogBrowser() {
       return {
-        models: [], nodes: [], profiles: {}, q: '', sortBy: 'alias', archFilter: '', loading: true,
+        models: [], nodes: [], targets: [], profiles: {}, q: '', sortBy: 'alias', archFilter: '', loading: true,
         copyTo: {}, msg: {}, spawnSel: {}, spawnMsg: {}, modelCards: {},
         async init() {
           await this.load();
@@ -513,7 +513,7 @@
           try {
             const [rc, rn, rp] = await Promise.all([fetch('/api/catalog'), fetch('/nodes'), fetch('/api/profiles')]);
             if (rc.ok) this.models = await rc.json();
-            if (rn.ok) this.nodes = await rn.json();
+            if (rn.ok) { this.nodes = await rn.json(); wgLiveTargets(this.nodes, 'pull', (v) => { this.targets = v; }); }
             if (rp.ok) this.profiles = await rp.json();
           } catch (e) { /* keep last good data */ }
           this.loading = false;
@@ -572,7 +572,7 @@
         },
         copyTargets(m) {
           const have = new Set((m.on_nodes || []).map(o => o.node_id));
-          return this.nodes.map(n => n.node_id).filter(id => !have.has(id));
+          return this.targets.map(n => n.node_id).filter(id => !have.has(id));
         },
         async distribute(m) {
           const target = this.copyTo[m.alias];

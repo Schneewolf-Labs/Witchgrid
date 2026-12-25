@@ -1,0 +1,444 @@
+[
+  {
+    "name": "mixed-ordinary-shared-stopping",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "per": {
+          "2": 2048,
+          "0": 1024
+        },
+        "total": 3072,
+        "profile_fp": "ab12cd34",
+        "members": []
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"model\": \"shared-engine\"}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha"
+        },
+        "per": {
+          "0": 5120,
+          "2": 8192
+        },
+        "total": 13312,
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "étoile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ]
+      },
+      {
+        "row": {
+          "id": "svc-middle",
+          "profile": "wan",
+          "port": 18090,
+          "pid": 4133,
+          "state": "stopped",
+          "gpus_json": "malformed",
+          "uptime_s": null,
+          "profile_json": "{\"model\": \"wan\"}"
+        },
+        "per": {
+          "2": 512
+        },
+        "total": 512,
+        "profile_fp": "",
+        "members": []
+      }
+    ],
+    "gpus": [
+      {
+        "gpu": {
+          "index": 2,
+          "name": "NVIDIA RTX 4090",
+          "total_mb": 24576,
+          "free_mb": 11264,
+          "vendor": "nvidia",
+          "uuid": "GPU-fixture-2"
+        },
+        "residual": {
+          "used_mb": 13312,
+          "services_mb": 10752,
+          "other_mb": 2560
+        }
+      },
+      {
+        "gpu": {
+          "index": 0,
+          "name": "NVIDIA RTX 3090",
+          "total_mb": 24576,
+          "free_mb": 17408,
+          "vendor": "nvidia",
+          "uuid": "GPU-fixture-0"
+        },
+        "residual": {
+          "used_mb": 7168,
+          "services_mb": 6144,
+          "other_mb": 1024
+        }
+      }
+    ],
+    "other": [
+      {
+        "pid": 9211,
+        "gpu_index": 2,
+        "used_mb": 2048
+      },
+      {
+        "pid": 9100,
+        "gpu_index": 0,
+        "used_mb": 1024
+      },
+      {
+        "pid": 9211,
+        "gpu_index": 2,
+        "used_mb": 512
+      },
+      {
+        "pid": 8888,
+        "gpu_index": -1,
+        "used_mb": 0
+      }
+    ],
+    "source": {
+      "measured_at": "2026-12-18T19:58:02Z",
+      "services": [
+        {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "uptime_s": 170,
+          "gpus": [
+            2,
+            0
+          ],
+          "vram_mb": {
+            "2": 2048,
+            "0": 1024
+          },
+          "vram_total_mb": 3072,
+          "profile_fp": "ab12cd34"
+        },
+        {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "uptime_s": 390,
+          "gpus": [
+            0,
+            2
+          ],
+          "vram_mb": {
+            "0": 5120,
+            "2": 8192
+          },
+          "vram_total_mb": 13312,
+          "profile_fp": "ef56ab78",
+          "members": [
+            {
+              "profile": "zeta-lora",
+              "fp": "11223344"
+            },
+            {
+              "profile": "alpha-lora",
+              "fp": "aabbccdd"
+            },
+            {
+              "profile": "étoile",
+              "fp": ""
+            }
+          ]
+        },
+        {
+          "id": "svc-middle",
+          "profile": "wan",
+          "port": 18090,
+          "pid": 4133,
+          "state": "stopping",
+          "uptime_s": null,
+          "gpus": [],
+          "vram_mb": {
+            "2": 512
+          },
+          "vram_total_mb": 512,
+          "profile_fp": ""
+        }
+      ],
+      "gpus": [
+        {
+          "index": 2,
+          "name": "NVIDIA RTX 4090",
+          "total_mb": 24576,
+          "free_mb": 11264,
+          "used_mb": 13312,
+          "services_mb": 10752,
+          "other_mb": 2560
+        },
+        {
+          "index": 0,
+          "name": "NVIDIA RTX 3090",
+          "total_mb": 24576,
+          "free_mb": 17408,
+          "used_mb": 7168,
+          "services_mb": 6144,
+          "other_mb": 1024
+        }
+      ],
+      "other": [
+        {
+          "pid": 9211,
+          "gpu_index": 2,
+          "used_mb": 2048
+        },
+        {
+          "pid": 9100,
+          "gpu_index": 0,
+          "used_mb": 1024
+        },
+        {
+          "pid": 9211,
+          "gpu_index": 2,
+          "used_mb": 512
+        },
+        {
+          "pid": 8888,
+          "gpu_index": -1,
+          "used_mb": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "empty-member-server-and-ordinary-no-gpus",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-empty",
+          "profile": "shared-idle",
+          "port": 18081,
+          "pid": 3100,
+          "state": "running",
+          "gpus_json": "null",
+          "uptime_s": 1,
+          "profile_json": "{\"model\": \"shared-idle\"}",
+          "share_role": "server",
+          "share_key": "share-svc-empty"
+        },
+        "per": {},
+        "total": 0,
+        "profile_fp": "33445566",
+        "members": []
+      },
+      {
+        "row": {
+          "id": "svc-idle",
+          "profile": "cpu",
+          "port": 18082,
+          "pid": 3044,
+          "state": "running",
+          "gpus_json": null,
+          "uptime_s": 42,
+          "profile_json": "{\"model\": \"cpu\"}"
+        },
+        "per": {},
+        "total": 0,
+        "profile_fp": "99887766",
+        "members": []
+      }
+    ],
+    "gpus": [],
+    "other": [],
+    "source": {
+      "measured_at": "2026-12-18T19:58:02Z",
+      "services": [
+        {
+          "id": "svc-empty",
+          "profile": "shared-idle",
+          "port": 18081,
+          "pid": 3100,
+          "state": "running",
+          "uptime_s": 1,
+          "gpus": [],
+          "vram_mb": {},
+          "vram_total_mb": 0,
+          "profile_fp": "33445566",
+          "members": []
+        },
+        {
+          "id": "svc-idle",
+          "profile": "cpu",
+          "port": 18082,
+          "pid": 3044,
+          "state": "running",
+          "uptime_s": 42,
+          "gpus": [],
+          "vram_mb": {},
+          "vram_total_mb": 0,
+          "profile_fp": "99887766"
+        }
+      ],
+      "gpus": [],
+      "other": []
+    }
+  },
+  {
+    "name": "gpus-without-services",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [],
+    "gpus": [
+      {
+        "gpu": {
+          "index": 5,
+          "name": null,
+          "total_mb": 8192,
+          "free_mb": 4096,
+          "vendor": "nvidia",
+          "uuid": "GPU-fixture-5"
+        },
+        "residual": {
+          "used_mb": 4096,
+          "services_mb": 0,
+          "other_mb": 4096
+        }
+      },
+      {
+        "gpu": {
+          "index": 1,
+          "name": "GPU second",
+          "total_mb": 16384,
+          "free_mb": 16384,
+          "vendor": "nvidia",
+          "uuid": "GPU-fixture-1"
+        },
+        "residual": {
+          "used_mb": 0,
+          "services_mb": 0,
+          "other_mb": 0
+        }
+      }
+    ],
+    "other": [
+      {
+        "pid": 7777,
+        "gpu_index": 5,
+        "used_mb": 4096
+      }
+    ],
+    "source": {
+      "measured_at": "2026-12-18T19:58:02Z",
+      "services": [],
+      "gpus": [
+        {
+          "index": 5,
+          "name": null,
+          "total_mb": 8192,
+          "free_mb": 4096,
+          "used_mb": 4096,
+          "services_mb": 0,
+          "other_mb": 4096
+        },
+        {
+          "index": 1,
+          "name": "GPU second",
+          "total_mb": 16384,
+          "free_mb": 16384,
+          "used_mb": 0,
+          "services_mb": 0,
+          "other_mb": 0
+        }
+      ],
+      "other": [
+        {
+          "pid": 7777,
+          "gpu_index": 5,
+          "used_mb": 4096
+        }
+      ]
+    }
+  },
+  {
+    "name": "unclaimed-only-null-gpus",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [],
+    "gpus": null,
+    "other": [
+      {
+        "pid": 9191,
+        "gpu_index": -1,
+        "used_mb": 0
+      },
+      {
+        "pid": 8181,
+        "gpu_index": -1,
+        "used_mb": 0
+      }
+    ],
+    "source": {
+      "measured_at": "2026-12-18T19:58:02Z",
+      "services": [],
+      "gpus": [],
+      "other": [
+        {
+          "pid": 9191,
+          "gpu_index": -1,
+          "used_mb": 0
+        },
+        {
+          "pid": 8181,
+          "gpu_index": -1,
+          "used_mb": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "all-empty",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [],
+    "gpus": [],
+    "other": [],
+    "source": {
+      "measured_at": "2026-12-18T19:58:02Z",
+      "services": [],
+      "gpus": [],
+      "other": []
+    }
+  }
+]

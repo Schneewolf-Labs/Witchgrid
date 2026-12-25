@@ -1,0 +1,23 @@
+// The extracted function sees only the injected result, even for a missing command.
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+let query = parse(getenv("ORACLE_QUERY"));
+let calls = [];
+fn exec_argv(argv) {
+	calls.push(argv);
+	if (query == null) { throw "missing command"; }
+	return query;
+}
+
+// PINNED FUNCTION
+
+fn observe() {
+	try {
+		return { ports: listening_ports_by_pid() };
+	} catch (e) {
+		return { error: e };
+	}
+}
+let result = observe();
+print(stringify({ calls: calls, result: result }));

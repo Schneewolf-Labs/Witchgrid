@@ -1,0 +1,41 @@
+# Witchgrid agent — systemd SYSTEM unit (Rust agent, Linux x86-64).
+#
+# Install: copy to /etc/systemd/system/witchgrid-agent.service, set User/Group,
+# create the env file, then `systemctl daemon-reload && systemctl enable --now
+# witchgrid-agent`. Binary: `install-agent.sh --prefix /usr/local`.
+[Unit]
+Description=Witchgrid node agent
+Documentation=https://github.com/Schneewolf-Labs/Witchgrid
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Edit: the account that owns the model dirs and the agent's state.
+User=witchgrid
+Group=witchgrid
+# KEY=VALUE lines (WITCHGRID_CP_URL, WITCHGRID_AGENT_URL, WITCHGRID_NODE_ID,
+# WITCHGRID_DATA_DIR, WITCHGRID_LOCAL_SERVICES, ...). Not a shell script.
+EnvironmentFile=/etc/witchgrid/agent.env
+ExecStart=/usr/local/bin/witchgrid-agent
+WorkingDirectory=~
+
+# Zero-downtime agent restarts. Inference services run in their own sessions
+# but stay in this unit's cgroup; the default KillMode=control-group would kill
+# them on every stop/restart/upgrade. KillMode=process signals only the agent,
+# so the restarted agent re-adopts the still-running services. (A full
+# shutdown still stops them: systemd kills leftovers when it tears the cgroup
+# down at reboot.) "Found left-over process" warnings on start are expected.
+KillMode=process
+# The agent is the main PID and its own session/process-group leader here,
+# which the Rust start-up preflight requires.
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=witchgrid-agent
+
+[Install]
+WantedBy=multi-user.target

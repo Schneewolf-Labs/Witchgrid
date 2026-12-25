@@ -1,0 +1,34 @@
+import { parse, stringify } from "@stdlib/json";
+import { getenv } from "@stdlib/env";
+
+let sample = parse(getenv("ORACLE_SAMPLE"));
+let row = sample.row;
+let entry = sample.entry;
+let db = "fixture-db";
+let query_keys = [];
+let fingerprint_inputs = [];
+
+// Inject rows at the query boundary. Selection and ordering are supplied.
+fn query(database, sql, args) {
+    if (database != db || args.length != 1 || args[0] != row.share_key) {
+        throw "unexpected member query arguments";
+    }
+    query_keys.push(args[0]);
+    let rows = [];
+    for (member in sample.members) {
+        rows.push({profile: member.profile, profile_json: member.profile_json});
+    }
+    return rows;
+}
+
+// Inject successful results at the existing fingerprint boundary. Check call
+// order and input identity without parsing or hashing the profile JSON.
+fn row_profile_fp(profile_json): string {
+    let member = sample.members[fingerprint_inputs.length];
+    if (member.profile_json != profile_json) { throw "unexpected fingerprint input"; }
+    fingerprint_inputs.push(profile_json);
+    return member.fp;
+}
+
+// PINNED MEMBER EXTENSION
+print(stringify({entry: entry, query_keys: query_keys, fingerprint_inputs: fingerprint_inputs}));

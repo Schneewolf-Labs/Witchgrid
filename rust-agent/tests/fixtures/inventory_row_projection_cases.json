@@ -1,0 +1,519 @@
+[
+  {
+    "name": "running-multi-gpu",
+    "row": {
+      "id": "svc-running-multi-gpu",
+      "profile": "profile/running-multi-gpu",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "[2, 0, 2]",
+      "uptime_s": 123
+    },
+    "per": {
+      "2": 300,
+      "0": 100,
+      "7": 0
+    },
+    "total": 400,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-running-multi-gpu",
+      "profile": "profile/running-multi-gpu",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": [
+        2,
+        0,
+        2
+      ],
+      "vram_mb": {
+        "2": 300,
+        "0": 100,
+        "7": 0
+      },
+      "vram_total_mb": 400,
+      "uptime_s": 123,
+      "profile_fp": "supplied-fingerprint"
+    }
+  },
+  {
+    "name": "stopped-lingering",
+    "row": {
+      "id": "svc-stopped-lingering",
+      "profile": "profile/stopped-lingering",
+      "pid": 23456,
+      "port": 65535,
+      "state": "stopped",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "[1]",
+      "uptime_s": 9876543210
+    },
+    "per": {
+      "1": 1024
+    },
+    "total": 1024,
+    "profile_fp": "unchanged:opaque",
+    "source": {
+      "id": "svc-stopped-lingering",
+      "profile": "profile/stopped-lingering",
+      "pid": 23456,
+      "port": 65535,
+      "state": "stopping",
+      "gpus": [
+        1
+      ],
+      "vram_mb": {
+        "1": 1024
+      },
+      "vram_total_mb": 1024,
+      "uptime_s": 9876543210,
+      "profile_fp": "unchanged:opaque"
+    }
+  },
+  {
+    "name": "missing-gpu-and-uptime",
+    "row": {
+      "id": "svc-missing-gpu-and-uptime",
+      "profile": "profile/missing-gpu-and-uptime",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "",
+    "source": {
+      "id": "svc-missing-gpu-and-uptime",
+      "profile": "profile/missing-gpu-and-uptime",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": [],
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": null,
+      "profile_fp": ""
+    }
+  },
+  {
+    "name": "sql-null",
+    "row": {
+      "id": "svc-sql-null",
+      "profile": "profile/sql-null",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": null,
+      "uptime_s": null
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "",
+    "source": {
+      "id": "svc-sql-null",
+      "profile": "profile/sql-null",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": [],
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": null,
+      "profile_fp": ""
+    }
+  },
+  {
+    "name": "empty-text",
+    "row": {
+      "id": "svc-empty-text",
+      "profile": "profile/empty-text",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "",
+      "uptime_s": 0
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-empty-text",
+      "profile": "profile/empty-text",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": [],
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": 0,
+      "profile_fp": "supplied-fingerprint"
+    }
+  },
+  {
+    "name": "malformed-text",
+    "row": {
+      "id": "svc-malformed-text",
+      "profile": "profile/malformed-text",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "not json",
+      "uptime_s": 123
+    },
+    "per": {
+      "0": -10,
+      "3": 5
+    },
+    "total": -5,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-malformed-text",
+      "profile": "profile/malformed-text",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": [],
+      "vram_mb": {
+        "0": -10,
+        "3": 5
+      },
+      "vram_total_mb": -5,
+      "uptime_s": 123,
+      "profile_fp": "supplied-fingerprint"
+    }
+  },
+  {
+    "name": "truncated-array",
+    "row": {
+      "id": "svc-truncated-array",
+      "profile": "profile/truncated-array",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "[1,",
+      "uptime_s": 123
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-truncated-array",
+      "profile": "profile/truncated-array",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": [],
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": 123,
+      "profile_fp": "supplied-fingerprint"
+    }
+  },
+  {
+    "name": "json-null",
+    "row": {
+      "id": "svc-json-null",
+      "profile": "profile/json-null",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": " null ",
+      "uptime_s": 123
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-json-null",
+      "profile": "profile/json-null",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": [],
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": 123,
+      "profile_fp": "supplied-fingerprint"
+    }
+  },
+  {
+    "name": "empty-array",
+    "row": {
+      "id": "svc-empty-array",
+      "profile": "profile/empty-array",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "[]",
+      "uptime_s": 123
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-empty-array",
+      "profile": "profile/empty-array",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": [],
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": 123,
+      "profile_fp": "supplied-fingerprint"
+    }
+  },
+  {
+    "name": "signed-array",
+    "row": {
+      "id": "svc-signed-array",
+      "profile": "profile/signed-array",
+      "pid": 2147483647,
+      "port": 1,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": " [ -1, 0, 2147483647 ] ",
+      "uptime_s": -12
+    },
+    "per": {
+      "0": 2147483647
+    },
+    "total": 2147483647,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-signed-array",
+      "profile": "profile/signed-array",
+      "pid": 2147483647,
+      "port": 1,
+      "state": "running",
+      "gpus": [
+        -1,
+        0,
+        2147483647
+      ],
+      "vram_mb": {
+        "0": 2147483647
+      },
+      "vram_total_mb": 2147483647,
+      "uptime_s": -12,
+      "profile_fp": "supplied-fingerprint"
+    }
+  },
+  {
+    "name": "false-value",
+    "row": {
+      "id": "svc-false-value",
+      "profile": "profile/false-value",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "false",
+      "uptime_s": 123
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-false-value",
+      "profile": "profile/false-value",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": false,
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": 123,
+      "profile_fp": "supplied-fingerprint"
+    }
+  },
+  {
+    "name": "zero-value",
+    "row": {
+      "id": "svc-zero-value",
+      "profile": "profile/zero-value",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "0",
+      "uptime_s": 123
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-zero-value",
+      "profile": "profile/zero-value",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": 0,
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": 123,
+      "profile_fp": "supplied-fingerprint"
+    }
+  },
+  {
+    "name": "string-value",
+    "row": {
+      "id": "svc-string-value",
+      "profile": "profile/string-value",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "\"gpu 0\"",
+      "uptime_s": 123
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "✓ supplied",
+    "source": {
+      "id": "svc-string-value",
+      "profile": "profile/string-value",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": "gpu 0",
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": 123,
+      "profile_fp": "✓ supplied"
+    }
+  },
+  {
+    "name": "empty-string-value",
+    "row": {
+      "id": "svc-empty-string-value",
+      "profile": "profile/empty-string-value",
+      "pid": 9876,
+      "port": 9000,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "\"\"",
+      "uptime_s": 123
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "✓ supplied",
+    "source": {
+      "id": "svc-empty-string-value",
+      "profile": "profile/empty-string-value",
+      "pid": 9876,
+      "port": 9000,
+      "state": "running",
+      "gpus": "",
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": 123,
+      "profile_fp": "✓ supplied"
+    }
+  },
+  {
+    "name": "object-value",
+    "row": {
+      "id": "svc-object-value",
+      "profile": "profile/object-value",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "{\"placement\":[2,1],\"enabled\":false,\"other\":null}",
+      "uptime_s": 123
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-object-value",
+      "profile": "profile/object-value",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": {
+        "placement": [
+          2,
+          1
+        ],
+        "enabled": false,
+        "other": null
+      },
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": 123,
+      "profile_fp": "supplied-fingerprint"
+    }
+  },
+  {
+    "name": "empty-object",
+    "row": {
+      "id": "svc-empty-object",
+      "profile": "profile/empty-object",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "profile_json": "opaque-profile-input",
+      "since_s": 17,
+      "share_role": null,
+      "gpus_json": "{}",
+      "uptime_s": 123
+    },
+    "per": {},
+    "total": 0,
+    "profile_fp": "supplied-fingerprint",
+    "source": {
+      "id": "svc-empty-object",
+      "profile": "profile/empty-object",
+      "pid": 4321,
+      "port": 8080,
+      "state": "running",
+      "gpus": {},
+      "vram_mb": {},
+      "vram_total_mb": 0,
+      "uptime_s": 123,
+      "profile_fp": "supplied-fingerprint"
+    }
+  }
+]

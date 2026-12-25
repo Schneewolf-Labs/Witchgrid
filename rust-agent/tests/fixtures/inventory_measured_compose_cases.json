@@ -1,0 +1,2153 @@
+[
+  {
+    "name": "mixed-ordinary-shared-stopping",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 1,
+          "app_indices": [
+            0,
+            4,
+            8,
+            11
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"model\": \"shared-engine\"}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha"
+        },
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "étoile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ],
+        "claim": {
+          "service_index": 3,
+          "app_indices": [
+            1,
+            5,
+            9,
+            12
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-middle",
+          "profile": "wan",
+          "port": 18090,
+          "pid": 4133,
+          "state": "stopped",
+          "gpus_json": "malformed",
+          "uptime_s": null,
+          "profile_json": "{\"model\": \"wan\"}"
+        },
+        "profile_fp": "",
+        "members": [],
+        "claim": {
+          "service_index": 5,
+          "app_indices": [
+            2,
+            6
+          ]
+        }
+      }
+    ],
+    "gpus": [
+      {
+        "index": 2,
+        "name": "NVIDIA RTX 4090",
+        "total_mb": 24576,
+        "free_mb": 11264,
+        "vendor": "nvidia",
+        "uuid": "GPU-fixture-2"
+      },
+      {
+        "index": 0,
+        "name": "NVIDIA RTX 3090",
+        "total_mb": 24576,
+        "free_mb": 17408,
+        "vendor": "nvidia",
+        "uuid": "GPU-fixture-0",
+        "used_mb": 7168
+      }
+    ],
+    "other": [
+      {
+        "pid": 9211,
+        "gpu_index": 2,
+        "used_mb": 2048
+      },
+      {
+        "pid": 9100,
+        "gpu_index": 0,
+        "used_mb": 1024
+      },
+      {
+        "pid": 9211,
+        "gpu_index": 2,
+        "used_mb": 512
+      },
+      {
+        "pid": 8888,
+        "gpu_index": -1,
+        "used_mb": 0
+      }
+    ],
+    "source": {
+      "measured_at": "2026-12-18T19:58:02Z",
+      "services": [
+        {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "uptime_s": 170,
+          "gpus": [
+            2,
+            0
+          ],
+          "vram_mb": {
+            "2": 2048,
+            "0": 1024
+          },
+          "vram_total_mb": 3072,
+          "profile_fp": "ab12cd34"
+        },
+        {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "uptime_s": 390,
+          "gpus": [
+            0,
+            2
+          ],
+          "vram_mb": {
+            "0": 5120,
+            "2": 8192
+          },
+          "vram_total_mb": 13312,
+          "profile_fp": "ef56ab78",
+          "members": [
+            {
+              "profile": "zeta-lora",
+              "fp": "11223344"
+            },
+            {
+              "profile": "alpha-lora",
+              "fp": "aabbccdd"
+            },
+            {
+              "profile": "étoile",
+              "fp": ""
+            }
+          ]
+        },
+        {
+          "id": "svc-middle",
+          "profile": "wan",
+          "port": 18090,
+          "pid": 4133,
+          "state": "stopping",
+          "uptime_s": null,
+          "gpus": [],
+          "vram_mb": {
+            "2": 512
+          },
+          "vram_total_mb": 512,
+          "profile_fp": ""
+        }
+      ],
+      "gpus": [
+        {
+          "index": 2,
+          "name": "NVIDIA RTX 4090",
+          "total_mb": 24576,
+          "free_mb": 11264,
+          "used_mb": 13312,
+          "services_mb": 10752,
+          "other_mb": 2560
+        },
+        {
+          "index": 0,
+          "name": "NVIDIA RTX 3090",
+          "total_mb": 24576,
+          "free_mb": 17408,
+          "used_mb": 7168,
+          "services_mb": 6144,
+          "other_mb": 1024
+        }
+      ],
+      "other": [
+        {
+          "pid": 9211,
+          "gpu_index": 2,
+          "used_mb": 2048
+        },
+        {
+          "pid": 9100,
+          "gpu_index": 0,
+          "used_mb": 1024
+        },
+        {
+          "pid": 9211,
+          "gpu_index": 2,
+          "used_mb": 512
+        },
+        {
+          "pid": 8888,
+          "gpu_index": -1,
+          "used_mb": 0
+        }
+      ]
+    },
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": 1024
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 0,
+        "used_mb": 2560
+      },
+      {
+        "pid": 4133,
+        "gpu_index": 2,
+        "used_mb": 256
+      },
+      {
+        "pid": 9211,
+        "gpu_index": 2,
+        "used_mb": 2048
+      },
+      {
+        "pid": 4920,
+        "gpu_index": 2,
+        "used_mb": 1024
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 0,
+        "used_mb": 2560
+      },
+      {
+        "pid": 4133,
+        "gpu_index": 2,
+        "used_mb": 256
+      },
+      {
+        "pid": 9100,
+        "gpu_index": 0,
+        "used_mb": 1024
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 512
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 2,
+        "used_mb": 4096
+      },
+      {
+        "pid": 9211,
+        "gpu_index": 2,
+        "used_mb": 512
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 512
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 2,
+        "used_mb": 4096
+      },
+      {
+        "pid": 8888,
+        "gpu_index": -1,
+        "used_mb": 0
+      }
+    ]
+  },
+  {
+    "name": "empty-member-server-and-ordinary-no-gpus",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-empty",
+          "profile": "shared-idle",
+          "port": 18081,
+          "pid": 3100,
+          "state": "running",
+          "gpus_json": "null",
+          "uptime_s": 1,
+          "profile_json": "{\"model\": \"shared-idle\"}",
+          "share_role": "server",
+          "share_key": "share-svc-empty"
+        },
+        "profile_fp": "33445566",
+        "members": [],
+        "claim": {
+          "service_index": 1,
+          "app_indices": []
+        }
+      },
+      {
+        "row": {
+          "id": "svc-idle",
+          "profile": "cpu",
+          "port": 18082,
+          "pid": 3044,
+          "state": "running",
+          "gpus_json": null,
+          "uptime_s": 42,
+          "profile_json": "{\"model\": \"cpu\"}"
+        },
+        "profile_fp": "99887766",
+        "members": [],
+        "claim": {
+          "service_index": 3,
+          "app_indices": []
+        }
+      }
+    ],
+    "gpus": [],
+    "other": [],
+    "source": {
+      "measured_at": "2026-12-18T19:58:02Z",
+      "services": [
+        {
+          "id": "svc-empty",
+          "profile": "shared-idle",
+          "port": 18081,
+          "pid": 3100,
+          "state": "running",
+          "uptime_s": 1,
+          "gpus": [],
+          "vram_mb": {},
+          "vram_total_mb": 0,
+          "profile_fp": "33445566",
+          "members": []
+        },
+        {
+          "id": "svc-idle",
+          "profile": "cpu",
+          "port": 18082,
+          "pid": 3044,
+          "state": "running",
+          "uptime_s": 42,
+          "gpus": [],
+          "vram_mb": {},
+          "vram_total_mb": 0,
+          "profile_fp": "99887766"
+        }
+      ],
+      "gpus": [],
+      "other": []
+    },
+    "apps": []
+  },
+  {
+    "name": "gpus-without-services",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [],
+    "gpus": [
+      {
+        "index": 5,
+        "name": null,
+        "total_mb": 8192,
+        "free_mb": 4096,
+        "vendor": "nvidia",
+        "uuid": "GPU-fixture-5"
+      },
+      {
+        "index": 1,
+        "name": "GPU second",
+        "total_mb": 16384,
+        "free_mb": 16384,
+        "vendor": "nvidia",
+        "uuid": "GPU-fixture-1",
+        "used_mb": 0
+      }
+    ],
+    "other": [
+      {
+        "pid": 7777,
+        "gpu_index": 5,
+        "used_mb": 4096
+      }
+    ],
+    "source": {
+      "measured_at": "2026-12-18T19:58:02Z",
+      "services": [],
+      "gpus": [
+        {
+          "index": 5,
+          "name": null,
+          "total_mb": 8192,
+          "free_mb": 4096,
+          "used_mb": 4096,
+          "services_mb": 0,
+          "other_mb": 4096
+        },
+        {
+          "index": 1,
+          "name": "GPU second",
+          "total_mb": 16384,
+          "free_mb": 16384,
+          "used_mb": 0,
+          "services_mb": 0,
+          "other_mb": 0
+        }
+      ],
+      "other": [
+        {
+          "pid": 7777,
+          "gpu_index": 5,
+          "used_mb": 4096
+        }
+      ]
+    },
+    "apps": [
+      {
+        "pid": 7777,
+        "gpu_index": 5,
+        "used_mb": 4096
+      }
+    ]
+  },
+  {
+    "name": "unclaimed-only-null-gpus",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [],
+    "gpus": null,
+    "other": [
+      {
+        "pid": 9191,
+        "gpu_index": -1,
+        "used_mb": 0
+      },
+      {
+        "pid": 8181,
+        "gpu_index": -1,
+        "used_mb": 0
+      }
+    ],
+    "source": {
+      "measured_at": "2026-12-18T19:58:02Z",
+      "services": [],
+      "gpus": [],
+      "other": [
+        {
+          "pid": 9191,
+          "gpu_index": -1,
+          "used_mb": 0
+        },
+        {
+          "pid": 8181,
+          "gpu_index": -1,
+          "used_mb": 0
+        }
+      ]
+    },
+    "apps": [
+      {
+        "pid": 9191,
+        "gpu_index": -1,
+        "used_mb": 0
+      },
+      {
+        "pid": 8181,
+        "gpu_index": -1,
+        "used_mb": 0
+      }
+    ]
+  },
+  {
+    "name": "all-empty",
+    "measured_at": "2026-12-18T19:58:02Z",
+    "services": [],
+    "gpus": [],
+    "other": [],
+    "source": {
+      "measured_at": "2026-12-18T19:58:02Z",
+      "services": [],
+      "gpus": [],
+      "other": []
+    },
+    "apps": []
+  },
+  {
+    "name": "null_gpus_preserve_services_even_when_cross_service_sum_would_overflow",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 20,
+          "app_indices": [
+            0
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"model\": \"shared-engine\"}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha"
+        },
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "étoile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ],
+        "claim": {
+          "service_index": 18,
+          "app_indices": [
+            1
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 2147483647
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 0,
+        "used_mb": 1
+      }
+    ],
+    "gpus": null,
+    "other": [],
+    "source": {
+      "measured_at": "2026-12-18T20:00:00Z",
+      "services": [
+        {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "uptime_s": 170,
+          "gpus": [
+            2,
+            0
+          ],
+          "vram_mb": {
+            "0": 2147483647
+          },
+          "vram_total_mb": 2147483647,
+          "profile_fp": "ab12cd34"
+        },
+        {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "uptime_s": 390,
+          "gpus": [
+            0,
+            2
+          ],
+          "vram_mb": {
+            "0": 1
+          },
+          "vram_total_mb": 1,
+          "profile_fp": "ef56ab78",
+          "members": [
+            {
+              "profile": "zeta-lora",
+              "fp": "11223344"
+            },
+            {
+              "profile": "alpha-lora",
+              "fp": "aabbccdd"
+            },
+            {
+              "profile": "étoile",
+              "fp": ""
+            }
+          ]
+        }
+      ],
+      "gpus": [],
+      "other": []
+    }
+  },
+  {
+    "name": "service_maps_not_service_totals_feed_gpu_rows",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 20,
+          "app_indices": [
+            0,
+            1,
+            2,
+            3
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"model\": \"shared-engine\"}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha"
+        },
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "étoile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ],
+        "claim": {
+          "service_index": 18,
+          "app_indices": []
+        }
+      },
+      {
+        "row": {
+          "id": "svc-middle",
+          "profile": "wan",
+          "port": 18090,
+          "pid": 4133,
+          "state": "stopped",
+          "gpus_json": "malformed",
+          "uptime_s": null,
+          "profile_json": "{\"model\": \"wan\"}"
+        },
+        "profile_fp": "",
+        "members": [],
+        "claim": {
+          "service_index": 16,
+          "app_indices": [
+            4,
+            5
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 10,
+        "used_mb": 30
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": 10
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 20
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 999,
+        "used_mb": 7
+      },
+      {
+        "pid": 4133,
+        "gpu_index": 10,
+        "used_mb": 5
+      },
+      {
+        "pid": 4133,
+        "gpu_index": 2,
+        "used_mb": -5
+      }
+    ],
+    "gpus": [
+      {
+        "index": 10,
+        "total_mb": 100,
+        "free_mb": 99,
+        "used_mb": 80,
+        "name": "explicit"
+      },
+      {
+        "index": 2,
+        "total_mb": 100,
+        "free_mb": 40,
+        "name": "fallback"
+      },
+      {
+        "index": 10,
+        "total_mb": 200,
+        "free_mb": 0,
+        "used_mb": 0
+      },
+      {
+        "index": 0,
+        "total_mb": 100,
+        "free_mb": 90,
+        "used_mb": null
+      },
+      {
+        "index": -1,
+        "total_mb": 100,
+        "free_mb": 99
+      }
+    ],
+    "other": [],
+    "source": {
+      "measured_at": "2026-12-18T20:00:00Z",
+      "services": [
+        {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "uptime_s": 170,
+          "gpus": [
+            2,
+            0
+          ],
+          "vram_mb": {
+            "10": 30,
+            "2": 10,
+            "0": 20,
+            "999": 7
+          },
+          "vram_total_mb": 67,
+          "profile_fp": "ab12cd34"
+        },
+        {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "uptime_s": 390,
+          "gpus": [
+            0,
+            2
+          ],
+          "vram_mb": {},
+          "vram_total_mb": 0,
+          "profile_fp": "ef56ab78",
+          "members": [
+            {
+              "profile": "zeta-lora",
+              "fp": "11223344"
+            },
+            {
+              "profile": "alpha-lora",
+              "fp": "aabbccdd"
+            },
+            {
+              "profile": "étoile",
+              "fp": ""
+            }
+          ]
+        },
+        {
+          "id": "svc-middle",
+          "profile": "wan",
+          "port": 18090,
+          "pid": 4133,
+          "state": "stopping",
+          "uptime_s": null,
+          "gpus": [],
+          "vram_mb": {
+            "10": 5,
+            "2": -5
+          },
+          "vram_total_mb": 0,
+          "profile_fp": ""
+        }
+      ],
+      "gpus": [
+        {
+          "index": 10,
+          "name": "explicit",
+          "total_mb": 100,
+          "used_mb": 80,
+          "free_mb": 99,
+          "services_mb": 35,
+          "other_mb": 45
+        },
+        {
+          "index": 2,
+          "name": "fallback",
+          "total_mb": 100,
+          "used_mb": 60,
+          "free_mb": 40,
+          "services_mb": 5,
+          "other_mb": 55
+        },
+        {
+          "index": 10,
+          "name": null,
+          "total_mb": 200,
+          "used_mb": 0,
+          "free_mb": 0,
+          "services_mb": 35,
+          "other_mb": 0
+        },
+        {
+          "index": 0,
+          "name": null,
+          "total_mb": 100,
+          "used_mb": 10,
+          "free_mb": 90,
+          "services_mb": 20,
+          "other_mb": 0
+        },
+        {
+          "index": -1,
+          "name": null,
+          "total_mb": 100,
+          "used_mb": 1,
+          "free_mb": 99,
+          "services_mb": 0,
+          "other_mb": 1
+        }
+      ],
+      "other": []
+    }
+  },
+  {
+    "name": "retained_order_avoids_sorted_overflow",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 0,
+          "app_indices": [
+            0,
+            1,
+            2
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 10,
+        "used_mb": 2147483647
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": -1
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 1
+      }
+    ],
+    "gpus": [
+      {
+        "index": 10,
+        "total_mb": 2147483647,
+        "free_mb": 0
+      },
+      {
+        "index": 2,
+        "total_mb": 0,
+        "free_mb": 0
+      },
+      {
+        "index": 0,
+        "total_mb": 0,
+        "free_mb": 0
+      }
+    ],
+    "other": [],
+    "source": {
+      "measured_at": "2026-12-18T20:00:00Z",
+      "services": [
+        {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "uptime_s": 170,
+          "gpus": [
+            2,
+            0
+          ],
+          "vram_mb": {
+            "10": 2147483647,
+            "2": -1,
+            "0": 1
+          },
+          "vram_total_mb": 2147483647,
+          "profile_fp": "ab12cd34"
+        }
+      ],
+      "gpus": [
+        {
+          "index": 10,
+          "name": null,
+          "total_mb": 2147483647,
+          "used_mb": 2147483647,
+          "free_mb": 0,
+          "services_mb": 2147483647,
+          "other_mb": 0
+        },
+        {
+          "index": 2,
+          "name": null,
+          "total_mb": 0,
+          "used_mb": 0,
+          "free_mb": 0,
+          "services_mb": -1,
+          "other_mb": 1
+        },
+        {
+          "index": 0,
+          "name": null,
+          "total_mb": 0,
+          "used_mb": 0,
+          "free_mb": 0,
+          "services_mb": 1,
+          "other_mb": 0
+        }
+      ],
+      "other": []
+    }
+  },
+  {
+    "name": "explicit_used_bypasses_fallback",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 20,
+          "app_indices": [
+            0
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 1
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "total_mb": 2147483647,
+        "free_mb": -1,
+        "used_mb": 0
+      },
+      {
+        "index": 1,
+        "total_mb": -2147483648,
+        "free_mb": 1,
+        "used_mb": 6
+      }
+    ],
+    "other": [],
+    "source": {
+      "measured_at": "2026-12-18T20:00:00Z",
+      "services": [
+        {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "uptime_s": 170,
+          "gpus": [
+            2,
+            0
+          ],
+          "vram_mb": {
+            "0": 1
+          },
+          "vram_total_mb": 1,
+          "profile_fp": "ab12cd34"
+        }
+      ],
+      "gpus": [
+        {
+          "index": 0,
+          "name": null,
+          "total_mb": 2147483647,
+          "used_mb": 0,
+          "free_mb": -1,
+          "services_mb": 1,
+          "other_mb": 0
+        },
+        {
+          "index": 1,
+          "name": null,
+          "total_mb": -2147483648,
+          "used_mb": 6,
+          "free_mb": 1,
+          "services_mb": 0,
+          "other_mb": 6
+        }
+      ],
+      "other": []
+    }
+  },
+  {
+    "name": "positive_service_intermediate_overflow",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 20,
+          "app_indices": [
+            0
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"model\": \"shared-engine\"}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha"
+        },
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "étoile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ],
+        "claim": {
+          "service_index": 18,
+          "app_indices": [
+            1
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-middle",
+          "profile": "wan",
+          "port": 18090,
+          "pid": 4133,
+          "state": "stopped",
+          "gpus_json": "malformed",
+          "uptime_s": null,
+          "profile_json": "{\"model\": \"wan\"}"
+        },
+        "profile_fp": "",
+        "members": [],
+        "claim": {
+          "service_index": 16,
+          "app_indices": [
+            2
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": 2147483647
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 2,
+        "used_mb": 1
+      },
+      {
+        "pid": 4133,
+        "gpu_index": 2,
+        "used_mb": -1
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "total_mb": 100,
+        "free_mb": 20
+      },
+      {
+        "index": 2,
+        "total_mb": 2147483647,
+        "free_mb": -1
+      }
+    ],
+    "other": [],
+    "overflow": {
+      "gpu_row": 1,
+      "kind": "ServiceSum",
+      "service_row": 1
+    },
+    "source": {
+      "error": "[line 115] Integer overflow: i32 addition",
+      "phase": "residual",
+      "services_completed": 3,
+      "gpu_row": 1
+    }
+  },
+  {
+    "name": "negative_service_intermediate_overflow",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 20,
+          "app_indices": [
+            0
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"model\": \"shared-engine\"}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha"
+        },
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "étoile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ],
+        "claim": {
+          "service_index": 18,
+          "app_indices": [
+            1
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-middle",
+          "profile": "wan",
+          "port": 18090,
+          "pid": 4133,
+          "state": "stopped",
+          "gpus_json": "malformed",
+          "uptime_s": null,
+          "profile_json": "{\"model\": \"wan\"}"
+        },
+        "profile_fp": "",
+        "members": [],
+        "claim": {
+          "service_index": 16,
+          "app_indices": [
+            2
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": -2147483648
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 0,
+        "used_mb": -1
+      },
+      {
+        "pid": 4133,
+        "gpu_index": 0,
+        "used_mb": 1
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "total_mb": -2147483648,
+        "free_mb": 0,
+        "used_mb": -2147483648
+      }
+    ],
+    "other": [],
+    "overflow": {
+      "gpu_row": 0,
+      "kind": "ServiceSum",
+      "service_row": 1
+    },
+    "source": {
+      "error": "[line 115] Integer overflow: i32 addition",
+      "phase": "residual",
+      "services_completed": 3,
+      "gpu_row": 0
+    }
+  },
+  {
+    "name": "gpu_outer_order_first_failure",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 20,
+          "app_indices": [
+            0
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"model\": \"shared-engine\"}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha"
+        },
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "étoile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ],
+        "claim": {
+          "service_index": 18,
+          "app_indices": [
+            1
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 2147483647
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 0,
+        "used_mb": 1
+      }
+    ],
+    "gpus": [
+      {
+        "index": 5,
+        "total_mb": 2147483647,
+        "free_mb": -1
+      },
+      {
+        "index": 0,
+        "total_mb": 100,
+        "free_mb": 20
+      }
+    ],
+    "other": [],
+    "overflow": {
+      "gpu_row": 0,
+      "kind": "UsedFallback"
+    },
+    "source": {
+      "error": "[line 116] Integer overflow: i32 subtraction",
+      "phase": "residual",
+      "services_completed": 2,
+      "gpu_row": 0
+    }
+  },
+  {
+    "name": "positive_residual_overflow",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 20,
+          "app_indices": [
+            0
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": -1
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "total_mb": 2147483647,
+        "free_mb": 0,
+        "used_mb": 2147483647
+      }
+    ],
+    "other": [],
+    "overflow": {
+      "gpu_row": 0,
+      "kind": "Residual"
+    },
+    "source": {
+      "error": "[line 117] Integer overflow: i32 subtraction",
+      "phase": "residual",
+      "services_completed": 1,
+      "gpu_row": 0
+    }
+  },
+  {
+    "name": "negative_residual_overflow_before_clamp",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 20,
+          "app_indices": [
+            0
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 1
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "total_mb": -2147483648,
+        "free_mb": 0
+      }
+    ],
+    "other": [],
+    "overflow": {
+      "gpu_row": 0,
+      "kind": "Residual"
+    },
+    "source": {
+      "error": "[line 117] Integer overflow: i32 subtraction",
+      "phase": "residual",
+      "services_completed": 1,
+      "gpu_row": 0
+    }
+  },
+  {
+    "name": "negative_fallback_overflow",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [],
+    "apps": [],
+    "gpus": [
+      {
+        "index": 0,
+        "total_mb": -2147483648,
+        "free_mb": 1,
+        "used_mb": null
+      }
+    ],
+    "other": [],
+    "overflow": {
+      "gpu_row": 0,
+      "kind": "UsedFallback"
+    },
+    "source": {
+      "error": "[line 116] Integer overflow: i32 subtraction",
+      "phase": "residual",
+      "services_completed": 0,
+      "gpu_row": 0
+    }
+  },
+  {
+    "name": "earlier_total_precedes_later_accumulation_and_gpu_failure",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 3,
+          "app_indices": [
+            0,
+            1,
+            2
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"model\": \"shared-engine\"}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha"
+        },
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "étoile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ],
+        "claim": {
+          "service_index": 7,
+          "app_indices": [
+            3,
+            4
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": 2147483647
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 10,
+        "used_mb": 1
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": -1
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 3,
+        "used_mb": -2147483648
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 3,
+        "used_mb": -1
+      }
+    ],
+    "gpus": [
+      {
+        "index": 5,
+        "total_mb": 2147483647,
+        "free_mb": -1
+      }
+    ],
+    "other": [],
+    "overflow_index": 1,
+    "source": {
+      "error": "[line 18] Integer overflow: i32 addition",
+      "phase": "total",
+      "service_index": 3,
+      "services_completed": 0
+    }
+  },
+  {
+    "name": "accumulation_precedes_same_service_total_and_gpu_failure",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 0,
+          "app_indices": [
+            0,
+            1,
+            2,
+            3
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": 2147483647
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 10,
+        "used_mb": 1
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 3,
+        "used_mb": -2147483648
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 3,
+        "used_mb": -1
+      }
+    ],
+    "gpus": [
+      {
+        "index": 5,
+        "total_mb": 2147483647,
+        "free_mb": -1
+      }
+    ],
+    "other": [],
+    "source": {
+      "error": "[line 78] Integer overflow: i32 addition",
+      "phase": "accumulation",
+      "service_index": 0,
+      "app_index": 3,
+      "gpu_index": 3,
+      "services_completed": 0
+    }
+  },
+  {
+    "name": "later_accumulation_precedes_gpu_failure",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 1,
+          "app_indices": [
+            0
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"model\": \"shared-engine\"}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha"
+        },
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "étoile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ],
+        "claim": {
+          "service_index": 7,
+          "app_indices": [
+            1,
+            2,
+            3,
+            4
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 9
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 0,
+        "used_mb": 2147483647
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 1,
+        "used_mb": 2
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 0,
+        "used_mb": 1
+      },
+      {
+        "pid": 4810,
+        "gpu_index": 0,
+        "used_mb": -1
+      }
+    ],
+    "gpus": [
+      {
+        "index": 0,
+        "total_mb": 2147483647,
+        "free_mb": -1
+      }
+    ],
+    "other": [],
+    "source": {
+      "error": "[line 78] Integer overflow: i32 addition",
+      "phase": "accumulation",
+      "service_index": 7,
+      "app_index": 3,
+      "gpu_index": 0,
+      "services_completed": 1
+    }
+  },
+  {
+    "name": "later_total_precedes_gpu_failure",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 1,
+          "app_indices": [
+            0,
+            1,
+            2,
+            4,
+            6
+          ]
+        }
+      },
+      {
+        "row": {
+          "id": "svc-alpha",
+          "profile": "shared-engine",
+          "port": 18080,
+          "pid": 4810,
+          "state": "running",
+          "gpus_json": "[0,2]",
+          "uptime_s": 390,
+          "profile_json": "{\"model\": \"shared-engine\"}",
+          "share_role": "server",
+          "share_key": "share-svc-alpha"
+        },
+        "profile_fp": "ef56ab78",
+        "members": [
+          {
+            "profile": "zeta-lora",
+            "profile_json": "{\"model\": \"zeta-lora\"}",
+            "fp": "11223344"
+          },
+          {
+            "profile": "alpha-lora",
+            "profile_json": "{\"model\": \"alpha-lora\"}",
+            "fp": "aabbccdd"
+          },
+          {
+            "profile": "étoile",
+            "profile_json": "{\"model\": \"\\u00e9toile\"}",
+            "fp": ""
+          }
+        ],
+        "claim": {
+          "service_index": 3,
+          "app_indices": []
+        }
+      },
+      {
+        "row": {
+          "id": "svc-middle",
+          "profile": "wan",
+          "port": 18090,
+          "pid": 4133,
+          "state": "stopped",
+          "gpus_json": "malformed",
+          "uptime_s": null,
+          "profile_json": "{\"model\": \"wan\"}"
+        },
+        "profile_fp": "",
+        "members": [],
+        "claim": {
+          "service_index": 4,
+          "app_indices": [
+            5,
+            7
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 30
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 7,
+        "used_mb": 40
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 30
+      },
+      {
+        "pid": 42,
+        "gpu_index": -1,
+        "used_mb": 99
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 7,
+        "used_mb": 2
+      },
+      {
+        "pid": 4133,
+        "gpu_index": 0,
+        "used_mb": 5
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 2147483647,
+        "used_mb": 0
+      },
+      {
+        "pid": 4133,
+        "gpu_index": 7,
+        "used_mb": 2147483647
+      }
+    ],
+    "gpus": [
+      {
+        "index": 7,
+        "total_mb": 2147483647,
+        "free_mb": -1
+      }
+    ],
+    "other": [
+      {
+        "pid": 42,
+        "gpu_index": -1,
+        "used_mb": 99
+      }
+    ],
+    "overflow_index": 1,
+    "source": {
+      "error": "[line 18] Integer overflow: i32 addition",
+      "phase": "total",
+      "service_index": 4,
+      "services_completed": 2
+    }
+  },
+  {
+    "name": "null_gpus_do_not_hide_service_total_error",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 0,
+          "app_indices": [
+            0,
+            1,
+            2
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": -2147483648
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 10,
+        "used_mb": -1
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 0,
+        "used_mb": 1
+      }
+    ],
+    "gpus": null,
+    "other": [],
+    "overflow_index": 1,
+    "source": {
+      "error": "[line 18] Integer overflow: i32 addition",
+      "phase": "total",
+      "service_index": 0,
+      "services_completed": 0
+    }
+  },
+  {
+    "name": "empty_gpus_do_not_hide_accumulation_error",
+    "measured_at": "2026-12-18T20:00:00Z",
+    "services": [
+      {
+        "row": {
+          "id": "svc-zeta",
+          "profile": "vision",
+          "port": 18093,
+          "pid": 4912,
+          "state": "running",
+          "gpus_json": "[2,0]",
+          "uptime_s": 170,
+          "profile_json": "{\"model\": \"vision\"}"
+        },
+        "profile_fp": "ab12cd34",
+        "members": [],
+        "claim": {
+          "service_index": 0,
+          "app_indices": [
+            0,
+            1,
+            2
+          ]
+        }
+      }
+    ],
+    "apps": [
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": -2147483648
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": -1
+      },
+      {
+        "pid": 4912,
+        "gpu_index": 2,
+        "used_mb": 1
+      }
+    ],
+    "gpus": [],
+    "other": [],
+    "source": {
+      "error": "[line 78] Integer overflow: i32 addition",
+      "phase": "accumulation",
+      "service_index": 0,
+      "app_index": 1,
+      "gpu_index": 2,
+      "services_completed": 0
+    }
+  }
+]

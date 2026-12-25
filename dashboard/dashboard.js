@@ -21,6 +21,43 @@ function themeToggle() {
   };
 }
 
+// ── live panel refresh + live targets (C91) ──────────────────────
+// Live panels declare `hx-trigger="load, every 30s, wg-refresh"`; firing
+// `wg-refresh` on one makes htmx request it at once (C91, #62). htmx 2
+// fires a `load` trigger once at init and registers no listener for it, so
+// triggering `load` again (v0.9.7) requested nothing.
+function wgRefreshPanel(panel) {
+  window.htmx.trigger(panel, 'wg-refresh');
+}
+
+// The nodes a picker may offer as a target: those the CP accepts for the
+// action, from GET /ui/targets (C91, #61). kind 'spawn' (spawn form, deploy,
+// bench): an agent URL, state active, a heartbeat within the stale window
+// (the planner's rule). kind 'pull' (HF pull, copy-to): the same but
+// draining allowed (draining only stops new spawns), as /models/distribute
+// and /models/pull_hf check. `nodes` is a GET /nodes listing (each picker's
+// own filter applied first, as before); the result keeps its order.
+// Anything but a list (a 401 body) is passed through as before.
+// Progressive: `show` gets, at once, what /nodes alone shows as usable
+// (state usable for the kind, an agent URL), then, when /ui/targets
+// answers, the CP's own list. A /ui/targets that fails keeps the first
+// list, and one that never answers never leaves the picker empty. Callers
+// need not wait for the returned promise (it settles after the last show).
+function wgLiveTargets(nodes, kind, show) {
+  if (!Array.isArray(nodes)) { show(nodes); return Promise.resolve(); }
+  const usable = kind === 'pull' ? (s) => s !== 'disabled' : (s) => s === 'active';
+  show(nodes.filter(n => usable(n.state || 'active') && n.agent_url));
+  return fetch('/ui/targets')
+    .then(r => (r.ok ? r.json() : null))
+    .then(t => {
+      if (t) {
+        const ok = new Set(t[kind] || []);
+        show(nodes.filter(n => ok.has(n.node_id)));
+      }
+    })
+    .catch(() => { /* keep the /nodes list */ });
+}
+
 // ── /services POST form (Overview only) ───────────────────────────
 function spawnForm() {
   return {
@@ -42,7 +79,7 @@ function spawnForm() {
         // ready as soon as the page paints.
         const [pr, nr] = await Promise.all([fetch('/api/profiles'), fetch('/nodes')]);
         this.profiles = await pr.json();
-        this.nodes = (await nr.json()).filter(n => (n.state || 'active') !== 'disabled');
+        wgLiveTargets((await nr.json()).filter(n => (n.state || 'active') !== 'disabled'), 'spawn', (v) => { this.nodes = v; });
       } catch (e) {
         this.message = 'could not load form data: ' + e;
         this.isError = true;
@@ -634,7 +671,7 @@ async function toggleAutoRestart(node_id, enable) {
     return;
   }
   const panel = document.querySelector('[hx-get="/ui/nodes"]');
-  if (panel && window.htmx) { window.htmx.trigger(panel, 'load'); }
+  if (panel && window.htmx) { wgRefreshPanel(panel); }
   else { window.location.reload(); }
 }
 
@@ -656,7 +693,7 @@ async function killUnmanaged(node, pid) {
     return;
   }
   const panel = document.querySelector('[hx-get="/ui/nodes"]');
-  if (panel && window.htmx) { window.htmx.trigger(panel, 'load'); }
+  if (panel && window.htmx) { wgRefreshPanel(panel); }
   else { window.location.reload(); }
 }
 
@@ -949,7 +986,7 @@ async function stopService(id, profile, node) {
   // waiting for the next 5s htmx poll. Falls back to a full reload
   // if the panel isn't on this page.
   const panel = document.querySelector('[hx-get="/ui/services"]');
-  if (panel && window.htmx) { window.htmx.trigger(panel, 'load'); }
+  if (panel && window.htmx) { wgRefreshPanel(panel); }
   else { window.location.reload(); }
 }
 
@@ -1014,20 +1051,24 @@ function newProfile() {
 })();
 
 // ── live state stream (SSE) ──────────────────────────────────────────
-// One EventSource per tab consumes /events. On each pushed snapshot we
+// One EventSource per page consumes /events. On each pushed snapshot we
 // (a) refresh this page's htmx live panels immediately and (b) diff against
 // the previous snapshot to raise toasts for the transitions an operator
 // actually wants pushed at them — services going down/failed/recovered and
 // nodes going offline/online. This replaces the old 5s polling cadence; the
 // htmx panels keep a slow 30s fallback timer. EventSource auto-reconnects.
+// The stream is closed on pagehide so it doesn't outlive a navigation (an
+// open EventSource also keeps the page out of the back/forward cache), and
+// reopened on pageshow when the page comes back from that cache.
 (function () {
   let prev = null;   // { services: {id:svc}, nodes: {id:node} } or null (first)
+  let es = null;     // the open EventSource, or null while closed
 
   function refreshLivePanels() {
     if (!window.htmx) return;
     document
       .querySelectorAll('[hx-get="/ui/services"],[hx-get="/ui/nodes"],[hx-get="/ui/stats"]')
-      .forEach((el) => { try { window.htmx.trigger(el, 'load'); } catch (e) {} });
+      .forEach((el) => { try { wgRefreshPanel(el); } catch (e) {} });
   }
 
   function index(snap) {
@@ -1073,13 +1114,26 @@ function newProfile() {
   }
 
   function connect() {
-    let es;
-    try { es = new EventSource('/events'); } catch (e) { return; }
+    if (es) return;   // one stream per page
+    try { es = new EventSource('/events'); } catch (e) { es = null; return; }
     es.addEventListener('state', (e) => {
       try { onSnapshot(JSON.parse(e.data)); } catch (_) {}
     });
     // No explicit onerror handler needed: EventSource reconnects itself.
   }
+
+  function disconnect() {
+    if (!es) return;
+    es.close();
+    es = null;
+  }
+
+  window.addEventListener('pagehide', disconnect);
+  window.addEventListener('pageshow', (e) => {
+    if (!e.persisted) return;   // a normal load connects below
+    prev = null;                // restored page: no toasts for stale state
+    connect();
+  });
 
   if (document.readyState !== 'loading') connect();
   else document.addEventListener('DOMContentLoaded', connect);

@@ -1,0 +1,22 @@
+// Build beside agent/fingerprint.hml from the Witchgrid v0.9.7 tag.
+// This socket-free probe captures source behavior, not packaged-agent output.
+import { canonical_json, profile_fingerprint } from "./fingerprint";
+import { parse, stringify } from "@stdlib/json";
+import { read_file } from "@stdlib/fs";
+import { getenv } from "@stdlib/env";
+
+let cases = parse(read_file(getenv("FINGERPRINT_CORPUS")));
+for (entry in cases) {
+	let profile = parse(entry.profile_json);
+	let stored = stringify(profile);
+	let reloaded = parse(stored);
+	// The corpus profiles contain only nonempty, non-null shaping fields.
+	print(stringify({
+		name: entry.name,
+		canonical_input: canonical_json(profile),
+		input_profile_fp: profile_fingerprint(profile),
+		stored_profile_json: stored,
+		canonical_persisted: canonical_json(reloaded),
+		expected_profile_fp: profile_fingerprint(reloaded),
+	}));
+}

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Witchgrid agent: launchd user LaunchAgent (Rust agent, macOS arm64).
+
+  Install: copy to ~/Library/LaunchAgents/ai.flammen.witchgrid-agent.plist, then
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.flammen.witchgrid-agent.plist
+  Restart: launchctl kickstart -k gui/$(id -u)/ai.flammen.witchgrid-agent
+  Binary: ~/.local/bin/witchgrid-agent. launchd neither expands ~ nor reads
+  env files, so /bin/sh exports the KEY=VALUE lines of ~/.witchgrid/agent.env
+  (the file the systemd units and the Hemlock launcher use) and execs the agent.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>ai.flammen.witchgrid-agent</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>set -a; . "$HOME/.witchgrid/agent.env"; set +a; cd "$HOME" &amp;&amp; exec "$HOME/.local/bin/witchgrid-agent" &gt;&gt;"$HOME/.witchgrid/agent.log" 2&gt;&amp;1</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<!-- Zero-downtime agent restarts: launchd must not kill the inference
+	     services the agent spawned into its own process groups (the
+	     equivalent of systemd KillMode=process). -->
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>65536</integer>
+	</dict>
+</dict>
+</plist>

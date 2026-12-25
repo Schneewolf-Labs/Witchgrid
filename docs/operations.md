@@ -577,6 +577,101 @@ node's services, so there's no manual re-spawn. A CP restart doesn't touch
 running inference (it's not on the data path). `ldd witchgrid-cp` on the target
 before restart catches any missing shared lib.
 
+## Rust replacement (in progress)
+
+Everything above describes the Hemlock binaries (`agent/`, `cp/`). On the
+`oxana/rust-agent-prototype` branch, two Rust crates are being built as drop-in
+replacements for them. Both target **v0.9.7 wire and database compatibility**:
+same environment variables, same `witchgrid-agent.db` / `witchgrid.db`, same
+ports and routes, so you can swap between Hemlock and Rust on the same state.
+Neither is the production default yet. Feature status is in
+[`rust-agent/PARITY.md`](../rust-agent/PARITY.md) and
+[`rust-cp/PARITY.md`](../rust-cp/PARITY.md). Intentional differences from
+v0.9.7 (what differs, why, what an operator notices) are in
+[`rust-agent/DEVIATIONS.md`](../rust-agent/DEVIATIONS.md).
+
+| Crate | Replaces | Binaries |
+|---|---|---|
+| `rust-agent/` | the Hemlock agent (`agent/`) and `witchgrid-inspect` | `witchgrid-rust-agent`, `witchgrid-inspect` |
+| `rust-cp/` | the Hemlock CP (`cp/`), with the dashboard embedded from `dashboard/` + `assets/` | `witchgrid-rust-cp` |
+
+**Build.** Run `cargo build --release --locked` in each crate. The MSRV is
+`rust-version = "1.94"` in each `Cargo.toml`. You also need a C compiler,
+because SQLite is compiled from the copy `libsqlite3-sys` bundles. The Rust
+binaries don't need a system `libsqlite3`. Run the unit and integration tests
+with `cargo test` in each crate. The full check lists are in
+[`rust-agent/README.md`](../rust-agent/README.md#requirements-and-checks) and
+[`rust-cp/README.md`](../rust-cp/README.md#checks). The agent needs Linux with
+procfs and pidfds; 6.9+ is recommended, and older kernels use the verified
+`kill(-pgid)` fallback described in the agent README.
+
+**Differential suites.** `scripts/ci-oracle.sh <suite>` runs one suite against
+the SHA-256-pinned v0.9.7 Linux x86-64 release binaries. The suites are
+`hemlock_parity` (or one shard, `hemlock_parity:1` to `:4`), `inspect_parity`,
+`cp_parity`, `fleet_interop` and `dashboard_browser`, plus `shards-check`.
+
+- **Where the release binaries come from.** If `WITCHGRID_ORACLE_DIR` is set,
+  they are read from that directory. Otherwise the script downloads them with
+  `gh release download` (needs `GH_TOKEN` or a gh login). Either way it checks
+  them against its pins before it runs anything.
+- **What it runs.** The script builds the debug crates with
+  `cargo build --locked`. It then runs the suite in an emptied environment,
+  passing the binaries' paths in `WITCHGRID_HEMLOCK_ORACLE`,
+  `WITCHGRID_HEMLOCK_CP_ORACLE` and `WITCHGRID_HEMLOCK_INSPECT_ORACLE`.
+- **`dashboard_browser`.** This suite needs `/usr/bin/google-chrome` and
+  `/usr/bin/firefox`. It also
+  needs pinned copies of htmx, Alpine and Pico, which the script downloads, or
+  copies from `WITCHGRID_DASHBOARD_VENDOR_SRC` if that is set.
+- **Optional variables.** The script passes through
+  `WITCHGRID_MCP_CLIENT_PYTHON` and `WITCHGRID_RUST_FORCE_PGID_FALLBACK`. Logs
+  go to `WITCHGRID_ORACLE_LOG_DIR`.
+- **Other Rust builds.** `WITCHGRID_RUST_AGENT_BIN` / `WITCHGRID_RUST_CP_BIN`
+  (absolute paths) run the suite against those binaries instead of debug.
+  `WITCHGRID_RUST_CP_PACKAGE=build` builds the CP release tarball with
+  `rust-cp/scripts/package.sh` (an absolute tarball path uses an existing one),
+  unpacks it privately, checks both `SHA256SUMS` and runs the packaged
+  `bin/witchgrid-rust-cp` for `cp_parity`, `fleet_interop` or
+  `dashboard_browser`.
+- **CI.** The `oracle` job in `.github/workflows/build.yml` runs the same
+  suites. `rust-cp/tests/real_workload.py`, which needs a real `llama-server`,
+  stays a manual run.
+
+**Install.** Linux x86-64 only. The tarballs are workflow artifacts and are not
+published in releases.
+
+- **Agent.** `rust-agent/scripts/package.sh` builds
+  `witchgrid-rust-agent-<version>-linux-x86_64.tar.gz` and `SHA256SUMS`. The
+  tarball's `install-agent.sh` installs the agent as `witchgrid-agent`, by
+  default into `~/.local/bin`; use `--prefix` or `--dest` to choose another
+  location.
+  - It replaces the binary atomically and keeps the old one as `.prev` and
+    `.bak.<time>`.
+  - It never touches `~/.witchgrid`.
+  - It restarts a unit only when you pass `--restart-unit witchgrid-agent [--user]`.
+  - The units in `rust-agent/packaging/` keep `KillMode=process`, so inference
+    survives an agent swap.
+- **CP.** `rust-cp/scripts/package.sh [OUT_DIR]` builds
+  `witchgrid-rust-cp-<version>-linux-x86_64.tar.gz`. It contains
+  `bin/witchgrid-rust-cp`, `systemd/witchgrid-cp.service` (the release unit
+  with only `ExecStart` changed) and the launcher `witchgrid-rust-cp.sh`.
+  - Upgrading is a binary and unit swap under the same unit name, on the same
+    DB and port, with no migration.
+  - The step-by-step runbook is
+    [`rust-cp/README.md`](../rust-cp/README.md#install-upgrade-and-rollback).
+    It was written from the differential evidence and has not been run under a
+    real systemd.
+
+**Rollback.** The Hemlock `agent/` and `cp/` sources and the v0.9.7 release
+binaries stay as the rollback reference. Both engines open each other's
+databases; the Rust agent adds only its `rust_local_identity` table, and the
+Rust CP adds nothing. For the agent, this is covered by `TakeoverRelease` and
+`UpgradeRollbackRelease`; for the CP, by `Handoff` and `CpSwap`.
+
+- **Agent.** Run `install-agent.sh --rollback` (with the same `--prefix` or
+  `--dest`). It puts `FILE.prev` back. Then restart `witchgrid-agent`.
+- **CP.** Reinstall the saved v0.9.7 unit and restart `witchgrid-cp`, as in
+  the runbook.
+
 ## Auth
 
 Set `WITCHGRID_SHARED_SECRET` to the **same** value on the CP and every agent.

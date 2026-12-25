@@ -112,6 +112,17 @@ flammen.ai is the **first consumer** Witchgrid was designed against, and now run
 - **`legacy-python/`** — v0.3 Python prototype. Frozen.
 - **`cp/` + `agent/` + `dashboard/`** — pre-1.0, **v0.9 line** (1.0 candidate; version in `version.hml`). In daily **production** use serving flammen.ai (chat / image / caption). Multi-node, capacity-aware, multi-engine (llama / sd / whisper / piper), self-healing (auto-restart watchdog), observable (`/metrics`), with unit + integration tests in CI and multi-platform release artifacts. The 1.0 punch list in `README.md` is complete; the 0.9.x line is the soak before 1.0.
 
+## Rust replacement (in progress)
+
+On branch `oxana/rust-agent-prototype`, `rust-agent/` (agent + `witchgrid-inspect`) and `rust-cp/` (CP, dashboard embedded from `dashboard/` + `assets/`) are Rust ports meant as **drop-in replacements targeting v0.9.7 wire and DB compatibility** (same env vars, `witchgrid-agent.db` / `witchgrid.db`, ports and routes). They are not the production default; the Hemlock `agent/` and `cp/` binaries stay as the rollback reference.
+
+- **Build:** `cargo build --release --locked` in each crate; MSRV is `rust-version = "1.94"` in each `Cargo.toml`; SQLite is bundled (needs a C compiler, no system `libsqlite3`).
+- **Differential suites:** `scripts/ci-oracle.sh <suite>` (`hemlock_parity[:1-4]`, `inspect_parity`, `cp_parity`, `fleet_interop`, `dashboard_browser`, `shards-check`). It takes the v0.9.7 release binaries from `WITCHGRID_ORACLE_DIR` or `gh release download`, checks their pinned SHA-256s, and passes them to the suite as `WITCHGRID_HEMLOCK_ORACLE` / `WITCHGRID_HEMLOCK_CP_ORACLE` / `WITCHGRID_HEMLOCK_INSPECT_ORACLE`. The CI `oracle` job in `build.yml` runs the same script.
+- **Install / rollback:** Linux x86-64 only.
+  - Agent: `rust-agent/scripts/package.sh` builds the tarball. `install-agent.sh` does atomic installs with `.prev` / `.bak.<time>` backups, and `--rollback` restores `.prev`.
+  - CP: `rust-cp/scripts/package.sh` builds the tarball. The runbook in `rust-cp/README.md` swaps the binary and unit under the same name on the same DB.
+- **Status:** feature checklists are in `rust-agent/PARITY.md` + `rust-cp/PARITY.md`, intentional differences from v0.9.7 are in `rust-agent/DEVIATIONS.md`, and `rust-agent/PROGRESS.md` is the changelog. The operator view is `docs/operations.md#rust-replacement-in-progress`.
+
 ## Roadmap
 
 The original 9-item v0.1 priority list (`docs/flammen-as-first-consumer.md`) is fully closed:
