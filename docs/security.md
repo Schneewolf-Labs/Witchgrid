@@ -38,24 +38,21 @@ everything.
 
 Set the **same** `WITCHGRID_SHARED_SECRET` on the CP **and every agent**. Then:
 
-- Non-`public` routes require `Authorization: Bearer <secret>` (compared with a
-  SHA-256 digest, so the check isn't a raw byte-compare).
-- CP→agent calls carry the bearer automatically (header on GETs; an in-band
-  `_auth_token` body field on POSTs — a workaround for a Hemlock libwebsockets
-  limitation that drops arbitrary request headers, to be removed when the
-  runtime grows POST-with-headers).
+- Non-`public` routes require `Authorization: Bearer <secret>` (compared via
+  constant-time SHA-256 digests).
+- CP→agent RPCs carry `Authorization: Bearer <secret>` in-process (the legacy
+  `_auth_token` body field and `?token=<sha256>` peer-pull query digest remain
+  accepted for rolling-upgrade compatibility with `v0.9.7` agents).
 - Programmatic consumers (FlameWorker/FlameGen, curl, …) send the bearer
   themselves.
 
 This authenticates the **machine-to-machine** surface. It does **not** give the
 dashboard a login (see below).
 
-When the secret is set, agents also require it for peer model pulls: the
-pulling agent appends `?token=<sha256(secret)>` to the source agent's
-`/models/{alias}/blob` URL (Hemlock's streaming downloader can't attach
-headers). The token is a derived, URL-safe digest — the raw secret never
-appears in a URL, a transfers row, or a log — and it only unlocks the blob
-route, never the rest of the API.
+When the secret is set, peer model pulls authenticate with a derived, URL-safe
+SHA-256 digest (`?token=<sha256(secret)>`) — the raw secret never appears in a
+URL, a transfers row, or a log — and that digest only unlocks the
+`/models/{alias}/blob` route, never the rest of the API.
 
 ## What's public vs protected
 
@@ -64,7 +61,9 @@ Routes fall into **three tiers** when the secret is set:
 **Always public** — status + static surfaces with no fleet data:
 
 - `GET /healthz`
-- The dashboard HTML shell pages + `/assets/*` (baked into the binary)
+- The dashboard HTML shell pages + `/assets/*` (including vendored PicoCSS,
+  HTMX, and Alpine.js, all baked into the `witchgrid-cp` binary — zero external
+  CDN requests)
 
 **Read surface** — public by default, bearer-gated when
 `WITCHGRID_AUTH_PROTECT_READ=1`:
@@ -102,26 +101,26 @@ Most high-throughput consumers should skip the proxy entirely: `GET /resolve/
 {profile}` returns the live `host:port` and they connect to the llama-server
 directly, keeping the CP out of the hot path.
 
-## Secret handling details
+## Secret handling & agent hardening details
 
-- The bearer is compared via SHA-256 digests, not raw bytes.
-- **v0.9.7 (Hemlock CP):** the CP's dashboard fan-outs shell out to `curl`; the
-  bearer is passed via a `0600` curl config file (`curl_auth.cfg` in the data
-  dir, rewritten at every boot, deleted when auth is off) — **not** via `-H`
-  argv, which would be world-readable through `/proc/<pid>/cmdline` on every
-  fan-out.
-- **Rust CP (`rust-cp/`, in progress):** agent RPCs and fan-outs are made
-  in-process, so the bearer stays in the CP's memory and is never written to
-  disk or put on a child's argv. The Rust CP never writes `curl_auth.cfg`; at
-  boot it only deletes a stale copy left by v0.9.7 (a directory of that name
-  is left alone), and a v0.9.7 CP rolled back onto the same data dir rewrites
-  it at its next boot. Its only `curl` use is the unauthenticated Hugging Face
-  fetch. See `rust-cp/src/config.rs::retire_curl_auth_cfg`.
+- The bearer is compared via constant-time SHA-256 digests, not raw bytes.
+- Agent RPCs and dashboard fan-outs run in-process in `witchgrid-cp`, so the
+  bearer stays in memory and is never written to disk or passed on a child's
+  argv. At boot the CP deletes any stale `curl_auth.cfg` left behind by a
+  legacy `v0.9.7` install (`cp/src/config.rs::retire_curl_auth_cfg`).
 - `GET /api/config` reports *whether* auth and the scope knobs are on; the
   secret itself is never exposed by any endpoint.
-- CP↔agent POSTs carry the secret as an in-band `_auth_token` body field (a
-  Hemlock libwebsockets workaround); agents strip it from anything they
-  persist — it never lands in `services.profile_json` or transfer rows.
+- Spawned inference engines never inherit `WITCHGRID_SHARED_SECRET` in their
+  environment, and the proxy strips `Authorization`, `_auth_token`, and any
+  request header containing the secret before forwarding to workloads.
+- Agents refuse (`400`) `llama-server` `extra_flags` that write files,
+  directories, or sockets on the host (e.g. `--log-file`, `--log-prompts-dir`,
+  `--slot-save-path`, `-cdisk`/`--cache-disk`, `--kv-offload-dir`,
+  `-lcd`/`--lookup-cache-dynamic`, `--prompt-cache`, `--service-sock`,
+  `--logits-output-dir`, plus any aliases discovered from `--help`).
+- For `local` engine services, command lines and environment values live solely
+  in declaration files on the agent (`WITCHGRID_LOCAL_SERVICES`); the CP can
+  only name a declared service, never supply argv or `extra_flags`.
 
 ## Exposing beyond a trusted LAN
 

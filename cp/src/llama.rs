@@ -158,7 +158,7 @@ pub fn upstream_head(
     );
     if stream {
         head.push_str(
-            "User-Agent: hemlock/1.0\r\nAccept: text/event-stream, application/json, */*\r\n",
+            "User-Agent: witchgrid-cp/1.0\r\nAccept: text/event-stream, application/json, */*\r\n",
         );
     }
     head.push_str("Content-Type: application/json\r\n");
@@ -1860,7 +1860,7 @@ mod tests {
         assert!(!get.contains("Content-Length"));
         let stream = upstream_head("POST", "/c", "h", 15, true);
         assert!(stream.contains(
-            "connection: close\r\nUser-Agent: hemlock/1.0\r\nAccept: text/event-stream, application/json, */*\r\nContent-Type"
+            "connection: close\r\nUser-Agent: witchgrid-cp/1.0\r\nAccept: text/event-stream, application/json, */*\r\nContent-Type"
         ));
     }
 

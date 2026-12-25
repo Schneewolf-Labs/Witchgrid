@@ -289,6 +289,9 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/assets/styles.css", Public, Page),
     route("GET", "/assets/dashboard.js", Public, Page),
     route("GET", "/assets/logo.svg", Public, Page),
+    route("GET", "/assets/vendor/pico.min.css", Public, Page),
+    route("GET", "/assets/vendor/htmx.min.js", Public, Page),
+    route("GET", "/assets/vendor/alpine.min.js", Public, Page),
     route("GET", "/ui/nodes", Read, UiNodes),
     route("GET", "/ui/services", Read, UiServices),
     route("GET", "/ui/layout", Read, UiLayout),
@@ -814,11 +817,12 @@ mod tests {
         assert_eq!(find_route("GET", "/").unwrap().tier, Public);
         assert_eq!(find_route("GET", "/ui/targets").unwrap().handler, UiTargets);
         assert_eq!(find_route("GET", "/ui/targets").unwrap().tier, Read);
-        // The release table's 69 routes, every one served (no 501 handler),
-        // plus C91's `/ui/targets`.
-        assert_eq!(ROUTES.len(), 70);
+        // 70 base routes plus the 3 vendored frontend assets (`/assets/vendor/*`).
+        assert_eq!(ROUTES.len(), 73);
         for (path, _, _) in crate::dashboard::STATIC {
-            assert_eq!(find_route("GET", path).unwrap().handler, Page, "{path}");
+            let route = find_route("GET", path).unwrap();
+            assert_eq!(route.handler, Page, "{path}");
+            assert_eq!(route.tier, Public, "{path}");
         }
     }
 

@@ -239,6 +239,13 @@ impl Supervisor {
         }
         let empty = Default::default();
         let flags = engine::capabilities_for(self.catalog.caps(), &prof["binary"], &empty);
+        if let Some(items) = prof["extra_flags"].as_array() {
+            let extra: Vec<String> = items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            engine::validate_llama_extra_flags(&extra, flags).map_err(ApiError::bad)?;
+        }
         if flags.get("lora-scaled").is_none() {
             return Err(ApiError::conflict(
                 "share: this llama-server has no --lora-scaled (needed to load adapters at \

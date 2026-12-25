@@ -150,6 +150,65 @@ pub struct Request<'a> {
     pub tensor_split: Option<&'a str>,
 }
 
+/// Canonical long flag names (without leading `--`) for `llama-server` options
+/// that write files, directories, or sockets on the agent host (Issue #71).
+/// Audited against `ggml-org/llama.cpp` `common/arg.cpp`. Read-only path flags
+/// (`--chat-template-file`, `--mmproj`, `--lora`, `--grammar-file`, etc.) are
+/// intentionally not listed.
+const DENIED_LLAMA_FILE_WRITE_LONGS: &[&str] = &[
+    "log-file",
+    "log-prompts-dir",
+    "slot-save-path",
+    "cache-disk",
+    "kv-offload-dir",
+    "lookup-cache-dynamic",
+    "prompt-cache",
+    "service-sock",
+    "logits-output-dir",
+];
+
+/// Known short aliases for [`DENIED_LLAMA_FILE_WRITE_LONGS`] so refusal holds
+/// even when the installed binary's `--help` output omits them.
+const DENIED_LLAMA_FILE_WRITE_SHORTS: &[&str] = &["-cdisk", "-lcd"];
+
+/// Refuse `llama-server` `extra_flags` that write files on the agent host
+/// (Issue #71). Combines a fixed deny-list of audited file-writing flags with
+/// any additional short/long aliases advertised for those flags in the
+/// binary's parsed `--help` capability map.
+pub fn validate_llama_extra_flags(extra_flags: &[String], caps: &Flags) -> Result<(), String> {
+    let mut cap_aliases: Vec<&str> = Vec::new();
+    for (_, flag) in caps.iter() {
+        let is_denied = flag.longs.iter().any(|long| {
+            long.strip_prefix("--")
+                .is_some_and(|name| DENIED_LLAMA_FILE_WRITE_LONGS.contains(&name))
+        });
+        if is_denied {
+            if let Some(short) = flag.short.as_deref() {
+                cap_aliases.push(short);
+            }
+            for long in &flag.longs {
+                cap_aliases.push(long.as_str());
+            }
+        }
+    }
+    for token in extra_flags {
+        let flag_name = token
+            .split_once('=')
+            .map_or(token.as_str(), |(name, _)| name);
+        let denied = flag_name
+            .strip_prefix("--")
+            .is_some_and(|name| DENIED_LLAMA_FILE_WRITE_LONGS.contains(&name))
+            || DENIED_LLAMA_FILE_WRITE_SHORTS.contains(&flag_name)
+            || cap_aliases.contains(&flag_name);
+        if denied {
+            return Err(format!(
+                "extra_flags: '{flag_name}' is refused because it writes files on the agent host"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Everything `spawn_service` decides before `posix_spawn`, in its order.
 pub fn plan(request: &Request<'_>, caps: &Capabilities, home: &str) -> Result<Plan, PlanError> {
     let profile = request.profile;
@@ -174,6 +233,9 @@ pub fn plan(request: &Request<'_>, caps: &Capabilities, home: &str) -> Result<Pl
     };
     let binary = engine.current_binary_path(home);
     let extra_flags = string_list(&profile["extra_flags"], "extra_flags")?;
+    if engine == Engine::Llama {
+        validate_llama_extra_flags(&extra_flags, flags).map_err(PlanError::Bad)?;
+    }
     let mut argv = vec![binary.clone()];
     argv.extend(
         intent::render_argv(&intent_fields(request.stored_profile)?, &extra_flags, flags)
@@ -675,5 +737,74 @@ mod tests {
             ),
             Err(PlanError::Bad(_))
         ));
+    }
+
+    #[test]
+    fn refuses_file_writing_llama_extra_flags() {
+        let c = caps(
+            "-c, --ctx-size N  ctx\n\
+             -lf, --log-file, --log-out FNAME  Log to file\n\
+             --slot-save-path PATH  path to save slot kv cache\n",
+            "",
+        );
+        // Every audited file-writing flag (long, short, =value, and cap-discovered aliases) is refused.
+        for bad in [
+            vec!["--log-file", "/tmp/pwn.log"],
+            vec!["--log-file=/tmp/pwn.log"],
+            vec!["-lf", "/tmp/pwn.log"],
+            vec!["-lf=/tmp/pwn.log"],
+            vec!["--log-out", "/tmp/pwn.log"],
+            vec!["--log-prompts-dir", "/tmp/prompts"],
+            vec!["--slot-save-path", "/tmp/slots"],
+            vec!["--slot-save-path=/tmp/slots"],
+            vec!["--cache-disk", "/tmp/cache"],
+            vec!["-cdisk", "/tmp/cache"],
+            vec!["-cdisk=/tmp/cache"],
+            vec!["--kv-offload-dir", "/tmp/kv"],
+            vec!["--lookup-cache-dynamic", "/tmp/dyn.bin"],
+            vec!["-lcd", "/tmp/dyn.bin"],
+            vec!["--prompt-cache", "/tmp/prompt.bin"],
+            vec!["--service-sock", "/tmp/llama.sock"],
+            vec!["--logits-output-dir", "/tmp/logits"],
+            vec!["--jinja", "--log-file", "/etc/evil"],
+        ] {
+            let err = run(
+                json!({"binary": "llama-server", "extra_flags": bad}),
+                "/m",
+                None,
+                &c,
+                "/x",
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, PlanError::Bad(ref msg) if msg.contains("writes files")),
+                "expected file-write refusal for {bad:?}, got {err:?}"
+            );
+        }
+
+        // Read-only path flags and non-writing log/cache flags remain allowed.
+        for ok in [
+            vec!["--jinja", "--chat-template-file", "/t.jinja"],
+            vec!["--mmproj", "/m/mmproj.gguf"],
+            vec!["--lora", "/m/a.gguf"],
+            vec!["--grammar-file", "/g.gbnf"],
+            vec!["--json-schema-file", "/s.json"],
+            vec!["--log-disable"],
+            vec!["--log-colors", "off"],
+            vec!["--cache-ram", "0"],
+            vec!["--cache-reuse", "256"],
+        ] {
+            assert!(
+                run(
+                    json!({"binary": "llama-server", "extra_flags": ok}),
+                    "/m",
+                    None,
+                    &c,
+                    "/x"
+                )
+                .is_ok(),
+                "expected safe flag {ok:?} to be allowed"
+            );
+        }
     }
 }
