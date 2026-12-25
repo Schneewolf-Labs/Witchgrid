@@ -1,10 +1,2 @@
-# Compiled binaries
-witchgrid
-witchgrid-cp
-witchgrid-inspect
-
-# Runtime sqlite state
-*.db
-*.db-journal
-*.db-shm
-*.db-wal
+/target/
+/tests/__pycache__/

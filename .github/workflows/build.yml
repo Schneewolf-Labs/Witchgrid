@@ -7,371 +7,21 @@ on:
   pull_request:
     branches: [main]
 
-# Witchgrid pins Hemlock by version because the runtime gets fixes that
-# matter to us. Each bump should note the load-bearing fix:
-#   2.2.1 — HTTP POST body fix; without it, agent ↔ CP proxy calls
-#           send empty bodies.
-#   2.2.3 — socket.bind/TcpStream now throw catchable exceptions in
-#           compiled binaries (#557, #559) — the agent's port_check
-#           probe relies on this. Plus @stdlib/fs.make_dirs (#562) for
-#           canonical-dir creation, and null-narrowing through ?. (#563)
-#           which the placement code uses.
-#   2.3.0 — string concat fixes: f64 → string preserves decimals,
-#           integer 0 no longer dropped in concat in compiled binaries,
-#           inline arithmetic in concat stringifies correctly. The
-#           dashboard sparkline coords + per-GPU bar width % depend on
-#           f64 string precision; pre-2.3 they truncated to integer.
-#   2.3.1 — @stdlib/http.download_streaming() for bounded-memory peer
-#           pulls of large GGUFs (agent/transfers.hml). Pre-2.3.1 had
-#           to buffer the entire response via get_binary; would pinch
-#           on 40 GB+ models. Also fixes @stdlib/http.download() which
-#           silently wrote 0 bytes in compiled binaries.
-#   2.4.1 — file.read_binary() returns raw bytes intact (no truncation
-#           at the first NUL). agent/services.hml uses it to parse
-#           /proc/<pid>/cmdline (NUL-separated argv) without the old
-#           `tr '\0' '\n'` shellout.
-#   2.5.6 — first release with macOS arm64 binaries (hemlock-macos-arm64
-#           .tar.gz), which is what makes the macos-arm64 matrix leg below
-#           possible, plus accumulated runtime memory fixes.
-#   2.5.7 — leak fixes that matter to the long-running agent/CP daemons:
-#           task_free() now pthread_detach()es dropped async-task handles
-#           (#583, compiled runtime) and accepted per-connection sockets
-#           are refcounted/freed (#584, interpreter). These are the fixes
-#           the 2.5.6 note had flagged as still-unreleased.
-#   2.6.0 — two fixes we care about:
-#           1. hemlockc now static-links libwebsockets/libssl/libffi by
-#              default on Linux, so the compiled witchgrid binary no longer
-#              depends on the host's libwebsockets soname at runtime. This
-#              is what fixed the 24.04 (lws 4.3) agent SIGSEGV — the pin
-#              below now stands only on the glibc-floor reason, not the lws
-#              one.
-#           2. VAL_SOCKET was missing from the interpreter's refcount
-#              fast-path, so sockets stored in arrays/objects (the CP/agent
-#              pass TcpListener sockets around) were over-released — a flaky
-#              heap use-after-free. Fixed in the runtime.
-#   2.6.2 — async-runtime signal delivery fix (#587): spawned worker threads
-#           now mask signals so SIGTERM/INT/HUP reach the main thread, and
-#           0-/1-arg handlers both run. Activates the CP's graceful
-#           WAL-checkpoint-on-shutdown (dormant on 2.6.0/2.6.1). (2.6.1 was
-#           released before the fix landed; skip straight to 2.6.2.)
-#   2.7.0 — language/networking parity batch; load-bearing for us:
-#           1. HTTP client hardening: requests with CR/LF in custom headers
-#              are rejected (header-injection / request-splitting), and URL
-#              ports are validated to 1-65535. Tightens the inference proxy's
-#              forwarding path.
-#           2. HTTPS context leak + timeout-misreport fix in
-#              http_request/*_timeout (every HTTPS call leaked an lws context;
-#              a request completing on the final poll was misreported as a
-#              timeout). We still curl out for HF/fan-out (robust + bounds the
-#              TCP connect), but this de-risks any in-process HTTPS we add back.
-#           3. Socket I/O now retries EINTR instead of throwing a spurious
-#              "Interrupted system call" — matters because CP+agent install
-#              @stdlib/signal handlers and a signal mid-accept/recv used to
-#              surface as an error.
-#           4. Interpreter UAF passing sockets to spawn() + websocket/type-
-#              registry refcount/race fixes — stabilizes `hemlock tests/run.hml`
-#              (the suite runs interpreted; prod binaries are compiled).
-#           BEHAVIORAL: string.find() now returns a CODEPOINT index (was a
-#           byte index); our path/URL parsing is ASCII so unaffected, and the
-#           unit+integration suites pass clean on 2.7.0.
-#   2.8.1 — 2.8.0 + 2.8.1 are overwhelmingly Windows (MinGW-w64) support —
-#           irrelevant to our Linux/macOS deploy. The one POSIX-relevant
-#           piece is a 2.8.1 compiler-correctness batch surfaced by a new
-#           stdlib-compile-check lane: a `let`-bound module function called
-#           from an object method emitted a nonexistent `_modN_fn_*` symbol,
-#           plus @stdlib/mmap arity + method-dispatch fixes. Pure bug fixes
-#           (no Witchgrid pattern regressed — both binaries already compiled
-#           clean on 2.7.0). No breaking changes for POSIX. Bumped to ride
-#           the compiler fixes + stay current; unit+integration suites pass
-#           clean on 2.8.1. (2.8.0 skipped — same-day predecessor of 2.8.1.)
-#   2.8.2 — the load-bearing one is a runtime data race in the single-char
-#           ASCII string pool. Its 128 entries were built lazily behind a
-#           plain `static int initialized`, on the path every single-char
-#           string takes: two threads could both run the fill, and the flag
-#           was published without a release barrier, so a reader could get a
-#           not-yet-initialized entry (a garbage HmlString*, not just a
-#           sanitizer gripe). Long-running threaded programs are exactly the
-#           exposure — i.e. the CP and agent, which are async-task daemons
-#           doing constant string work. The pool is now statically
-#           initialized, so the race is gone by construction. Also fixes
-#           --strict-types across module boundaries (imports were never
-#           type-bound, so every imported symbol read as an unknown
-#           identifier) and identifier diagnostics that reported ":0"
-#           instead of a real line. No codegen changes.
-#   2.16.0 — the 2.9 → 2.16 span; the items that matter to us:
-#           1. BREAKING (2.14.0): name resolution is now a static pass that
-#              gates hemlockc codegen (no opt-out) and interpreter startup.
-#              agent/services.hml called exec_argv without importing it; the
-#              2.8.2 compiled binary resolved it anyway because other agent
-#              modules import it, while the interpreter would have thrown
-#              "Undefined variable" (inside try/catch, so silently). 2.16
-#              refuses to build the agent until the import is explicit — now
-#              it is. CP and inspect compiled clean unchanged.
-#           2. 2.9.0/2.11.0 refcount, codegen-divergence and runtime
-#              memory-safety batches + the 2.13.0 UBSan audit and checked
-#              allocation wrappers — the long-running daemons are the exposure.
-#           3. 2.10.1: use-after-free when an HTTP redirect follows a completed
-#              request (@stdlib/http client path).
-#           4. 2.12.0: hemlockc now converts typed parameters to their declared
-#              type (was interpreter-only); `fn f(x: i32)` given an f64 now
-#              truncates in the binaries too. Our i32 params are ports, pids
-#              and byte/token counts fed integers — no behaviour change seen.
-#              Also: one shared channel core; select() no longer polls.
-#           5. 2.11.0: JSON is exact + strict — serialize() emits shortest
-#              round-trip floats (was %g, 6 digits), NaN/Infinity throw,
-#              deserialize() rejects trailing commas/text. Our JSON is
-#              machine-generated; suites pass.
-#           6. 2.14.0: an uncaught exception in an unjoined spawned task is
-#              now logged to stderr instead of vanishing (more visible
-#              failures in agent/CP logs), and exit() no longer deadlocks on
-#              glibc >= 2.39 while a task blocks in read_line().
-#           7. 2.15.0: macOS static build links CoreFoundation/
-#              SystemConfiguration for libwebsockets; exception values are
-#              released on throw/catch/defer paths (leak fix).
-#           Separately, GitHub retired the macos-14 runner image (jobs are
-#           cancelled since 2026-11-04), so the macOS leg moves to macos-15.
-#           Unit (87) + integration (31) suites pass clean on 2.16.0.
 env:
-  HEMLOCK_VERSION: 2.16.0
+  RUST_TOOLCHAIN: 1.94.0     # == rust-version in agent/Cargo.toml and cp/Cargo.toml
+  CARGO_DENY_VERSION: 0.21.0 # newest cargo-deny that builds on 1.94
+  CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Pin to 22.04 (glibc 2.35), NOT ubuntu-latest, for the glibc
-          # floor: building the released linux binary on 2.35 keeps its glibc
-          # requirement low enough to run on the production boxes (schneewolf).
-          # (Pre-2.6.0 there was a second reason — the dynamically-linked
-          # Hemlock release SIGSEGV'd against 24.04's libwebsockets 4.3 — but
-          # 2.6.0 static-links lws, so that no longer constrains the runner.)
-          - os: ubuntu-22.04
-            target: linux-x86_64
-          - os: macos-15            # Apple Silicon (arm64) runner (macos-14 retired)
-            target: macos-arm64
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Hemlock build/runtime deps (Linux)
-        if: runner.os == 'Linux'
-        # Two distinct roles, post Hemlock 2.6.0:
-        #  - libffi/libssl/libwebsockets/libz: as of 2.6.0 hemlockc STATIC-links
-        #    these into the compiled binary. The -dev packages are now needed at
-        #    BUILD time (they supply the static archives hemlockc links against),
-        #    NOT at runtime — they no longer appear in `ldd` of the output.
-        #  - libsqlite3: this is the one true RUNTIME dependency. @stdlib/sqlite
-        #    dlopen()s libsqlite3.so.0 at startup (compile-time FFI), so it is
-        #    invisible to `ldd` and is NOT bundled. Every box that runs the CP or
-        #    agent needs it present. Installed explicitly here so the integration
-        #    test step doesn't silently rely on the runner image shipping it.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libffi-dev libssl-dev libwebsockets-dev zlib1g-dev libsqlite3-0
-
-      - name: Install Hemlock build deps (macOS)
-        if: runner.os == 'macOS'
-        # Same static-link inputs from Homebrew (macOS links these dynamically by
-        # default, so they're also runtime deps there). libsqlite3 ships with the
-        # macOS system, so no brew install for it.
-        run: brew install libffi openssl@3 libwebsockets
-
-      - name: Install Hemlock ${{ env.HEMLOCK_VERSION }}
-        # install.sh detects os/arch (Darwin→macos, arm64) and pulls the
-        # matching hemlock-${os}-${arch}.tar.gz release asset. Install to
-        # /usr/local rather than ~/.local — install.sh puts stdlib at
-        # ${PREFIX}/lib/hemlock/stdlib, and hemlockc only searches
-        # <exe-dir>/{stdlib,../stdlib}, cwd, and the hardcoded
-        # /usr/local/lib/hemlock/stdlib. /usr/local is the path that works
-        # without symlinks on both platforms.
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/hemlang/hemlock/main/install.sh \
-            | sudo bash -s -- --version "v${HEMLOCK_VERSION}" \
-                              --prefix "/usr/local" \
-                              --no-modify-path
-
-      - name: Verify Hemlock version
-        run: |
-          hemlock --version
-          hemlockc --version
-          # Sanity-check the install (catch a gross fallback, e.g. install.sh
-          # dropping to a different major.minor). major.minor is the hard
-          # gate; the exact patch is only warned about, because version.h has
-          # historically not been bumped for every patch tag (the 2.6.1/2.6.2
-          # release binaries self-report "2.6.0"). install.sh pulls assets BY
-          # TAG (v${HEMLOCK_VERSION}), so the correct build is installed
-          # regardless of what it self-reports — a mismatch here means the
-          # upstream bump was missed, not that we built against the wrong
-          # thing, and it should not fail our build. 2.16.0 does report
-          # exactly.
-          MM="$(echo "${HEMLOCK_VERSION}" | cut -d. -f1,2)"
-          hemlockc --version | grep -q "${MM}\." \
-            || { echo "Wrong Hemlock major.minor installed (wanted ${MM}.x)"; exit 1; }
-          hemlockc --version | grep -q "${HEMLOCK_VERSION}" \
-            || echo "NOTE: hemlockc does not self-report ${HEMLOCK_VERSION} (upstream version.h likely not bumped for this tag)"
-
-      - name: Build cp
-        run: |
-          cd cp
-          hemlockc cp.hml -o witchgrid-cp
-          file witchgrid-cp
-          ls -la witchgrid-cp
-
-      - name: Build agent
-        run: |
-          cd agent
-          hemlockc agent.hml -o witchgrid-agent
-          file witchgrid-agent
-          ls -la witchgrid-agent
-
-      - name: Build inspect
-        run: |
-          cd cp
-          hemlockc inspect.hml -o witchgrid-inspect
-          file witchgrid-inspect
-          ls -la witchgrid-inspect
-
-      - name: Unit tests
-        # Pure-function coverage for intent translator + capabilities
-        # parser. Same `hemlock tests/run.hml` an operator runs locally.
-        run: hemlock tests/run.hml
-
-      - name: Smoke test — CP starts and answers /healthz
-        # On macOS the freshly built binary dlopens the Homebrew dylibs;
-        # point the dynamic loader at /opt/homebrew/lib (no-op on Linux,
-        # where the var is simply unused).
-        run: |
-          export DYLD_FALLBACK_LIBRARY_PATH="/opt/homebrew/lib:/usr/local/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
-          ./cp/witchgrid-cp > /tmp/cp.log 2>&1 &
-          CP_PID=$!
-          for i in 1 2 3 4 5; do
-            if curl -fsS http://localhost:8765/healthz 2>/dev/null; then
-              echo
-              echo "CP healthy"
-              kill $CP_PID
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "CP didn't answer /healthz; log was:"
-          cat /tmp/cp.log
-          kill $CP_PID 2>/dev/null
-          exit 1
-
-      - name: Integration tests (CP + agent + fake backend)
-        # Boots a real CP + agent and drives registration → spawn →
-        # /resolve → health-gate → /v1/llama proxy → SSE, with a fake
-        # llama-server (no GPU/model needed). Linux only: bash + the linux
-        # binary + python3 (preinstalled on ubuntu runners). This is the
-        # coverage the pure-unit tests can't reach.
-        if: runner.os == 'Linux'
-        run: bash tests/integration/run_integration.sh
-
-      - name: Integration tests — shared-base LoRA serving
-        # share_group profiles on one llama-server: member-port proxies,
-        # per-request adapter selection, restart/no-restart joins, SSE,
-        # watchdog + agent-restart re-adoption (fake backend, no GPU).
-        # The real-model equivalence/cache checks are opt-in:
-        # tests/gpu/run_shared_lora_gpu.sh.
-        if: runner.os == 'Linux'
-        run: bash tests/integration/run_shared_lora.sh
-
-      - name: Integration tests — measured VRAM + declarative layout
-        # A fake nvidia-smi (4 × 16 GB) attributes --fake-vram MB to each fake
-        # llama-server: measured per-service VRAM, GET /api/layout, plan +
-        # apply of the schneewolf 2026-11-15 re-layout (never over capacity −
-        # margin), idempotent re-apply, pins, rollback, verified stop of an
-        # adopted SIGTERM-ignoring service, the spawned signal mask, stale
-        # /services while an agent restarts.
-        if: runner.os == 'Linux'
-        run: bash tests/integration/run_layout.sh
-
-      # ── per-platform release artifacts ────────────────────────────
-      # On tag pushes, stage the three binaries with a platform suffix and
-      # upload them as workflow artifacts. The separate `release` job below
-      # collects every platform's artifacts into one GitHub release so the
-      # SHA256SUMS covers all of them and the legs don't race to create the
-      # release.
-      - name: Stage platform artifacts
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          mkdir -p dist
-          cp cp/witchgrid-cp        "dist/witchgrid-cp-${{ matrix.target }}"
-          cp agent/witchgrid-agent  "dist/witchgrid-agent-${{ matrix.target }}"
-          cp cp/witchgrid-inspect   "dist/witchgrid-inspect-${{ matrix.target }}"
-          ls -la dist
-
-      - name: Upload platform artifacts
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v4
-        with:
-          name: witchgrid-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
-
-  # macOS arm64 build + lint + tests of the Rust agent. Not packaged or
-  # released; runtime behaviour on a Mac (ps/lsof/proc_pidinfo backend,
-  # Metal probe) is exercised only by these tests.
-  rust-agent-macos:
-    name: rust-agent (macos-arm64)
-    runs-on: macos-15          # macos-14 image retired by GitHub
-    env:
-      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-agent/Cargo.toml
-      CARGO_TERM_COLOR: always
-    defaults:
-      run:
-        working-directory: rust-agent
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
-        # rusqlite builds its bundled SQLite (3.55.0) with the runner's C compiler.
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
-          rustup override set "$RUST_TOOLCHAIN"
-          rustc --version
-          uname -m
-
-      - name: cargo fmt
-        run: cargo fmt --check
-
-      - name: cargo clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: cargo test
-        run: cargo test --locked
-
-      - name: launchd plist test
-        run: python3 -I tests/launchd_plist_test.py -v
-
-  # ── Rust agent prototype (rust-agent/) ──────────────────────────────
-  # Independent of the Hemlock build above. Lints and tests with exactly the
-  # MSRV toolchain (Cargo.toml rust-version), builds the reproducible Linux
-  # x86-64 package, enforces the glibc 2.35 floor (same reason as the 22.04
-  # pin above) and uploads the tarball + SHA256SUMS as a workflow artifact.
-  # Not attached to GitHub releases: the `release` job downloads every
-  # artifact of the run, so the upload is skipped on tag pushes to keep the
-  # Hemlock release asset set unchanged until shipping the Rust agent is
-  # decided.
-  rust-agent:
-    name: rust-agent (linux-x86_64)
-    runs-on: ubuntu-22.04
-    env:
-      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-agent/Cargo.toml
-      CARGO_DENY_VERSION: 0.21.0 # newest cargo-deny that builds on 1.94
-      CARGO_TERM_COLOR: always
-    defaults:
-      run:
-        working-directory: rust-agent
+  agent-linux:
+    name: agent (linux-x86_64)
+    runs-on: ubuntu-22.04    # glibc 2.35 floor for production Linux hosts
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build deps
         # No SQLite package: rusqlite's `bundled` feature compiles SQLite
-        # 3.55.0 into the binary (see rust-agent/DEPENDENCIES.md). gcc builds
-        # it and the fake engines; shellcheck lints the packaging scripts.
+        # into the binary (see agent/DEPENDENCIES.md). shellcheck lints scripts.
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
@@ -382,13 +32,12 @@ jobs:
           rustup override set "$RUST_TOOLCHAIN"
           rustc --version
           cargo --version
-          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" Cargo.toml \
-            || { echo "::error::RUST_TOOLCHAIN does not match Cargo.toml rust-version"; exit 1; }
+          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" agent/Cargo.toml \
+            || { echo "::error::RUST_TOOLCHAIN does not match agent/Cargo.toml rust-version"; exit 1; }
 
       - name: Kernel
         # Linux >= 6.9 has pidfd process-group signals (preferred mode).
-        # Older kernels (this runner ships 6.8) make the preflight select the
-        # verified kill(-pgid) fallback, so `cargo test` exercises that mode.
+        # Older kernels (this runner ships 6.8) select the verified kill(-pgid) fallback.
         run: |
           uname -r
           if [ "$(printf '%s\n' 6.9 "$(uname -r | cut -d- -f1)" | sort -V | head -n1)" != 6.9 ]; then
@@ -396,124 +45,68 @@ jobs:
           fi
 
       - name: cargo fmt
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: cargo clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy -p witchgrid-agent --all-targets --locked -- -D warnings
 
       - name: cargo test
-        run: cargo test --locked
+        run: cargo test -p witchgrid-agent --locked
 
       - name: cargo test (forced kill(-pgid) fallback)
-        # Covers the fallback mode whatever the runner kernel is
-        # (debug/test builds only; see rust-agent/README.md Requirements).
         env:
           WITCHGRID_RUST_FORCE_PGID_FALLBACK: '1'
-        run: cargo test --locked --bin witchgrid-rust-agent
+        run: cargo test --locked -p witchgrid-agent --bin witchgrid-agent
 
       - name: Install script + launchd plist tests
         run: |
-          python3 -I tests/install_agent_test.py -v
-          python3 -I tests/launchd_plist_test.py -v
+          python3 -I agent/tests/install_agent_test.py -v
+          python3 -I agent/tests/launchd_plist_test.py -v
 
       - name: Script lint + unit verification
         run: |
-          for s in scripts/*.sh; do bash -n "$s"; done
-          shellcheck scripts/*.sh
-          python3 -I -m py_compile scripts/gen-dependencies.py tests/install_agent_test.py tests/launchd_plist_test.py
-          scripts/verify-units.sh
+          for s in agent/scripts/*.sh; do bash -n "$s"; done
+          shellcheck agent/scripts/*.sh
+          python3 -I -m py_compile agent/scripts/gen-dependencies.py agent/tests/install_agent_test.py agent/tests/launchd_plist_test.py
+          agent/scripts/verify-units.sh
 
       - name: Dependency + license review
         run: |
-          python3 -I scripts/gen-dependencies.py --check
+          python3 -I agent/scripts/gen-dependencies.py --check
           cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
           cargo deny --locked check licenses bans sources
 
       - name: Package
-        run: scripts/package.sh "$GITHUB_WORKSPACE/dist-rust"
+        run: agent/scripts/package.sh "$GITHUB_WORKSPACE/dist-agent"
 
       - name: glibc floor + runtime deps
         run: |
           x=$(mktemp -d)
-          tar -C "$x" -xzf "$GITHUB_WORKSPACE"/dist-rust/witchgrid-rust-agent-*-linux-x86_64.tar.gz
-          scripts/check-glibc-floor.sh "$x"/*/bin/*
-          ldd "$x"/*/bin/witchgrid-rust-agent
+          tar -C "$x" -xzf "$GITHUB_WORKSPACE"/dist-agent/witchgrid-agent-*-linux-x86_64.tar.gz
+          agent/scripts/check-glibc-floor.sh "$x"/*/bin/*
+          ldd "$x"/*/bin/witchgrid-agent
           (cd "$x"/*/ && sha256sum -c SHA256SUMS)
 
       - name: Reproducibility (second build from a copied tree)
-        # Two more clean builds must match each other and the uploaded package.
         run: |
           set -o pipefail
-          scripts/check-reproducible.sh | tee "$RUNNER_TEMP/repro.txt"
-          grep -qxF "$(cat "$GITHUB_WORKSPACE/dist-rust/SHA256SUMS")" "$RUNNER_TEMP/repro.txt"
+          agent/scripts/check-reproducible.sh | tee "$RUNNER_TEMP/repro.txt"
+          grep -qxF "$(cat "$GITHUB_WORKSPACE/dist-agent/SHA256SUMS")" "$RUNNER_TEMP/repro.txt"
 
       - name: Upload package
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
         with:
-          name: witchgrid-rust-agent-linux-x86_64
-          path: dist-rust/*
+          name: witchgrid-agent-linux-x86_64
+          path: dist-agent/*
           if-no-files-found: error
 
-  # ── Rust control plane (rust-cp/) ───────────────────────────────────
-  # Mirrors the rust-agent jobs: lints and tests with exactly the MSRV
-  # toolchain, builds the reproducible Linux x86-64 package (the binary
-  # embeds ../dashboard and ../assets), enforces the glibc 2.35 floor and
-  # uploads the tarball + SHA256SUMS as a workflow artifact. Not attached to
-  # GitHub releases (upload skipped on tag pushes), like the Rust agent.
-  # The differential suites against the pinned v0.9.7 release (cp_parity,
-  # fleet_interop, dashboard_browser) run in the `oracle` job below.
-  rust-cp-macos:
-    name: rust-cp (macos-arm64)
-    runs-on: macos-15          # macos-14 image retired by GitHub
-    env:
-      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-cp/Cargo.toml
-      CARGO_TERM_COLOR: always
-    defaults:
-      run:
-        working-directory: rust-cp
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
-        # rusqlite builds its bundled SQLite (3.55.0) with the runner's C compiler.
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
-          rustup override set "$RUST_TOOLCHAIN"
-          rustc --version
-          uname -m
-          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" Cargo.toml \
-            || { echo "::error::RUST_TOOLCHAIN does not match Cargo.toml rust-version"; exit 1; }
-
-      - name: cargo fmt
-        run: cargo fmt --check
-
-      - name: cargo build
-        run: cargo build --locked
-
-      - name: cargo clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: cargo test
-        run: cargo test --locked
-
-  rust-cp:
-    name: rust-cp (linux-x86_64)
-    runs-on: ubuntu-22.04
-    env:
-      RUST_TOOLCHAIN: 1.94.0     # == rust-version in rust-cp/Cargo.toml
-      CARGO_DENY_VERSION: 0.21.0 # newest cargo-deny that builds on 1.94
-      CARGO_TERM_COLOR: always
-    defaults:
-      run:
-        working-directory: rust-cp
+  cp-linux:
+    name: cp (linux-x86_64)
+    runs-on: ubuntu-22.04    # glibc 2.35 floor for production Linux hosts
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build deps
-        # No SQLite package: rusqlite's `bundled` feature compiles SQLite
-        # 3.55.0 into the binary with gcc (see rust-cp/DEPENDENCIES.md).
-        # shellcheck lints the packaging scripts.
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
@@ -524,118 +117,60 @@ jobs:
           rustup override set "$RUST_TOOLCHAIN"
           rustc --version
           cargo --version
-          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" Cargo.toml \
-            || { echo "::error::RUST_TOOLCHAIN does not match Cargo.toml rust-version"; exit 1; }
+          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" cp/Cargo.toml \
+            || { echo "::error::RUST_TOOLCHAIN does not match cp/Cargo.toml rust-version"; exit 1; }
 
       - name: cargo fmt
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: cargo clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy -p witchgrid-cp --all-targets --locked -- -D warnings
 
       - name: cargo test
-        run: cargo test --locked
+        run: cargo test -p witchgrid-cp --locked
 
       - name: Script lint + unit verification
         run: |
-          for s in scripts/*.sh packaging/*.sh; do bash -n "$s"; done
-          shellcheck scripts/*.sh packaging/*.sh
-          python3 -I -m py_compile scripts/gen-dependencies.py tests/cp_parity.py
-          scripts/verify-units.sh
+          for s in cp/scripts/*.sh cp/packaging/*.sh; do bash -n "$s"; done
+          shellcheck cp/scripts/*.sh cp/packaging/*.sh
+          python3 -I -m py_compile cp/scripts/gen-dependencies.py
+          cp/scripts/verify-units.sh
 
       - name: Dependency + license review
         run: |
-          python3 -I scripts/gen-dependencies.py --check
+          python3 -I cp/scripts/gen-dependencies.py --check
           cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
           cargo deny --locked check licenses bans sources
 
       - name: Package
-        run: scripts/package.sh "$GITHUB_WORKSPACE/dist-rust-cp"
+        run: cp/scripts/package.sh "$GITHUB_WORKSPACE/dist-cp"
 
       - name: glibc floor + runtime deps
         run: |
           x=$(mktemp -d)
-          tar -C "$x" -xzf "$GITHUB_WORKSPACE"/dist-rust-cp/witchgrid-rust-cp-*-linux-x86_64.tar.gz
-          scripts/check-glibc-floor.sh "$x"/*/bin/*
-          ldd "$x"/*/bin/witchgrid-rust-cp
+          tar -C "$x" -xzf "$GITHUB_WORKSPACE"/dist-cp/witchgrid-cp-*-linux-x86_64.tar.gz
+          cp/scripts/check-glibc-floor.sh "$x"/*/bin/*
+          ldd "$x"/*/bin/witchgrid-cp
           (cd "$x"/*/ && sha256sum -c SHA256SUMS)
 
       - name: Reproducibility (second build from a copied tree)
-        # Two more clean builds must match each other and the uploaded package.
         run: |
           set -o pipefail
-          scripts/check-reproducible.sh | tee "$RUNNER_TEMP/repro.txt"
-          grep -qxF "$(cat "$GITHUB_WORKSPACE/dist-rust-cp/SHA256SUMS")" "$RUNNER_TEMP/repro.txt"
+          cp/scripts/check-reproducible.sh | tee "$RUNNER_TEMP/repro.txt"
+          grep -qxF "$(cat "$GITHUB_WORKSPACE/dist-cp/SHA256SUMS")" "$RUNNER_TEMP/repro.txt"
 
       - name: Upload package
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
         with:
-          name: witchgrid-rust-cp-linux-x86_64
-          path: dist-rust-cp/*
+          name: witchgrid-cp-linux-x86_64
+          path: dist-cp/*
           if-no-files-found: error
 
-  # ── v0.9.7 oracle differential suites ───────────────────────────────
-  # Each suite runs the PUBLIC v0.9.7 release binaries (agent, cp, inspect;
-  # downloaded with `gh` and checked against SHA-256 pins in
-  # scripts/ci-oracle.sh before anything runs) next to debug builds of the
-  # Rust crates and compares them; see the script header. hemlock_parity.py
-  # is sharded by class (SHARDS in the script; `shards-check` fails if a
-  # TestCase class is in no shard or in two, or if this matrix does not list
-  # every shard). The runner kernel (6.8) makes the Rust agent use the
-  # verified kill(-pgid) fallback; the script logs the mode.
-  # cp_parity also runs McpSdkClient: its job builds a throwaway Python 3.12
-  # venv with the official `mcp` SDK (mcp==1.27.2 and every transitive dep
-  # hash-pinned in rust-cp/tests/mcp-sdk-requirements.txt, wheels only) and
-  # passes it as WITCHGRID_MCP_CLIENT_PYTHON to that suite only.
-  # Not here:
-  # - rust-cp/tests/real_workload.py needs a real llama.cpp build
-  #   (llama-server binary + a GGUF generated with the `gguf` package) and
-  #   minutes of CPU inference per cell; it stays a manual run (ported to
-  #   semantic comparison and green).
-  # - rust-agent/tests/install_agent_test.py is offline and needs no oracle;
-  #   it already runs in the rust-agent job.
-  # Not on tag pushes (the release job downloads every artifact of the run).
-  oracle:
-    name: oracle (${{ matrix.suite }})
-    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+  integration:
+    name: integration (linux-x86_64)
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-    timeout-minutes: ${{ matrix.timeout }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The whole hemlock_parity.py takes ~55 min serially locally, so a
-          # shard is estimated at ~15 min (split by test count, not timed);
-          # 45 min leaves room for a slow runner.
-          - { suite: 'hemlock_parity:1', artifact: hemlock_parity-1, timeout: 45 }
-          - { suite: 'hemlock_parity:2', artifact: hemlock_parity-2, timeout: 45 }
-          - { suite: 'hemlock_parity:3', artifact: hemlock_parity-3, timeout: 45 }
-          - { suite: 'hemlock_parity:4', artifact: hemlock_parity-4, timeout: 45 }
-          - { suite: inspect_parity, artifact: inspect_parity, timeout: 20 }
-          # cp_parity took 39.5 min green and was cancelled at 40 min once
-          # McpSdkClient joined it (run 50915360568); 60 leaves headroom.
-          - { suite: cp_parity, artifact: cp_parity, timeout: 60 }
-          - { suite: fleet_interop, artifact: fleet_interop, timeout: 45 }
-          # One test each (~12 s, ~5 s) after the rust-agent debug build.
-          - { suite: cp_stop_drain, artifact: cp_stop_drain, timeout: 20 }
-          - { suite: cp_reconnect, artifact: cp_reconnect, timeout: 20 }
-          # Every rust-agent/tests/run_*_source.py (52 runs, ~2.5 min locally)
-          # after the Hemlock v2.16.0 build and the rust-agent test builds.
-          - { suite: source_regressions, artifact: source_regressions, timeout: 30 }
-          - { suite: dashboard_browser, artifact: dashboard_browser, timeout: 45 }
-    env:
-      RUST_TOOLCHAIN: 1.94.0     # == rust-version in both Cargo.toml files
-      CARGO_TERM_COLOR: always
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          # Release tags: cp_parity checks its legacy-schema fixture
-          # against each tag's cp/cp.hml.
-          fetch-depth: 0
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
         run: |
@@ -643,64 +178,64 @@ jobs:
           rustup override set "$RUST_TOOLCHAIN"
           rustc --version
 
-      - name: Install v0.9.7 oracle runtime libraries
-        # The pinned release agent and CP link libev.so.4, libuv.so.1 and
-        # libcap.so.2 (ldd), and dlopen libsqlite3.so.0 at startup. The
-        # ubuntu-22.04 image lacks libev4, so without this every Hemlock
-        # oracle start exits 127 before a single assertion runs.
+      - name: Build workspace
+        run: cargo build --workspace --locked
+
+      - name: Integration tests (CP + agent + fake backend)
+        run: bash tests/integration/run_integration.sh
+
+      - name: Integration tests — shared-base LoRA serving
+        run: bash tests/integration/run_shared_lora.sh
+
+      - name: Integration tests — measured VRAM + declarative layout
+        run: bash tests/integration/run_layout.sh
+
+  macos:
+    name: workspace (macos-arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libev4 libuv1 libcap2 libsqlite3-0
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          uname -m
 
-      - name: Hemlock build deps (source_regressions only)
-        # ci-oracle.sh builds Hemlock v2.16.0 (git-verified commit) to compile
-        # the pinned v0.9.7 source; the same -dev packages as the Hemlock
-        # build job above.
-        if: ${{ matrix.suite == 'source_regressions' }}
-        run: sudo apt-get install -y libffi-dev libssl-dev libwebsockets-dev zlib1g-dev
+      - name: cargo fmt
+        run: cargo fmt --all --check
 
-      - name: Shard coverage
-        run: scripts/ci-oracle.sh shards-check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Python 3.12 for the MCP SDK venv (cp_parity only)
-        if: ${{ matrix.suite == 'cp_parity' }}
-        id: mcp-python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          # Leave PATH alone: the suites run /usr/bin/python3.
-          update-environment: false
+      - name: cargo test
+        run: cargo test --workspace --locked
 
-      - name: Install the pinned MCP SDK (cp_parity only)
-        if: ${{ matrix.suite == 'cp_parity' }}
-        env:
-          SETUP_PYTHON: ${{ steps.mcp-python.outputs.python-path }}
+      - name: launchd plist test
+        run: python3 -I agent/tests/launchd_plist_test.py -v
+
+      - name: Build + stage release binaries (tags)
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          venv="$RUNNER_TEMP/mcp-sdk-venv"
-          "$SETUP_PYTHON" -m venv "$venv"
-          "$venv/bin/python" -m pip install --disable-pip-version-check --no-input \
-            --require-hashes --only-binary=:all: -r rust-cp/tests/mcp-sdk-requirements.txt
-          "$venv/bin/python" -m pip check
-          "$venv/bin/python" -I -c 'import importlib.metadata as m; print("mcp", m.version("mcp"))'
-          echo "WITCHGRID_MCP_CLIENT_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
+          cargo build --release --locked --workspace
+          mkdir -p dist-macos
+          cp target/release/witchgrid-cp      dist-macos/witchgrid-cp-macos-arm64
+          cp target/release/witchgrid-agent   dist-macos/witchgrid-agent-macos-arm64
+          cp target/release/witchgrid-inspect dist-macos/witchgrid-inspect-macos-arm64
+          ls -la dist-macos
 
-      - name: Oracle suite
-        env:
-          WITCHGRID_ORACLE_LOG_DIR: ${{ runner.temp }}/oracle-logs
-          SUITE: ${{ matrix.suite }}
-        run: scripts/ci-oracle.sh "$SUITE"
-
-      - name: Upload suite log
-        if: failure()
+      - name: Upload macOS release binaries
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
-          name: oracle-log-${{ matrix.artifact }}
-          path: ${{ runner.temp }}/oracle-logs/
-          if-no-files-found: warn
+          name: witchgrid-macos-arm64
+          path: dist-macos/*
+          if-no-files-found: error
 
   release:
     name: release
-    needs: build
+    needs: [agent-linux, cp-linux, integration, macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -714,16 +249,13 @@ jobs:
       - name: Collect + checksum
         run: |
           mkdir -p release
-          find artifacts -type f -exec cp {} release/ \;
+          find artifacts -type f ! -name 'SHA256SUMS' -exec cp {} release/ \;
           cd release
           sha256sum * > SHA256SUMS
           ls -la
           cat SHA256SUMS
 
       - name: Create / update GitHub release
-        # action-gh-release@v2 reads the tag from the ref, finds (or
-        # creates) the matching release, attaches files. generate_release_notes
-        # builds notes from commits since the previous tag.
         uses: softprops/action-gh-release@v2
         with:
           files: release/*

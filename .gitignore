@@ -1,3 +1,4 @@
+/target/
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -13,21 +14,24 @@ venv/
 .DS_Store
 build/
 dist/
+dist-agent/
+dist-cp/
+dist-macos/
 
-# CP / agent runtime sqlite written next to the binary at root when
-# someone runs `./witchgrid-cp` or `./witchgrid-agent` from the repo
-# directly (sub-dir runs are already covered by cp/.gitignore + agent/.gitignore).
+# CP / agent runtime sqlite written at root if someone runs a binary from
+# the repo directly.
 witchgrid.db
 witchgrid-agent.db
 *.db-journal
 *.db-shm
 *.db-wal
+agent.lock
 
-# Compiled witchgrid binaries (shipped via release artifacts only;
-# source-of-truth is the .hml files).
+# Standalone compiled binaries if dropped at repo root.
 witchgrid-agent
 witchgrid-cp
+witchgrid-inspect
 
-# Local agent logs from manual launches.
+# Local logs from manual launches.
 witchgrid-agent.log
 witchgrid-cp.log

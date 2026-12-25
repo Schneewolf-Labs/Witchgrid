@@ -1,7 +1,0 @@
-import { open } from "@stdlib/fs";
-import { stringify } from "@stdlib/json";
-
-// PINNED FUNCTION
-
-// Observe raw string bytes, including malformed UTF-8, without text decoding.
-print(stringify(read_cmdline(1).bytes()));

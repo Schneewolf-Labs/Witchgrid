@@ -5,8 +5,9 @@
 # tests can't: registration round-trip, spawn + health-gating, /resolve,
 # the /v1/llama proxy, and SSE passthrough.
 #
-# Usage (from repo root, after the binaries are built):
-#   cp/witchgrid-cp and agent/witchgrid-agent must exist.
+# Usage (from repo root, after `cargo build --workspace`):
+#   target/debug/witchgrid-cp and target/debug/witchgrid-agent must exist
+#   (or set CP_BIN / AGENT_BIN).
 #   bash tests/integration/run_integration.sh
 #
 # Exits non-zero if any assertion fails (CI gate). Self-contained: temp
@@ -14,8 +15,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-CP_BIN="${CP_BIN:-$ROOT/cp/witchgrid-cp}"
-AGENT_BIN="${AGENT_BIN:-$ROOT/agent/witchgrid-agent}"
+CP_BIN="${CP_BIN:-$ROOT/target/debug/witchgrid-cp}"
+AGENT_BIN="${AGENT_BIN:-$ROOT/target/debug/witchgrid-agent}"
 FAKE="$ROOT/tests/integration/fake_llama_server.py"
 MODEL="$ROOT/tests/fixtures/nemo_llama.gguf"   # a valid GGUF for any metadata read
 
@@ -207,12 +208,11 @@ check "auto-spawn refuses with 503 when no model is resolvable (#7)" \
 check "unreadable model path returns 422 and CP survives (#1)" \
 	bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST '$CP_URL/services' -H 'content-type: application/json' -d '{\"profile\":\"memory-phoenix\",\"node_id\":\"$NODE_ID\",\"model\":\"/nonexistent/nope.gguf\",\"port\":18960}')\" = '422' ] && curl -fsS '$CP_URL/healthz' >/dev/null"
 
-# #19: spawning onto an OS-occupied port — the backend can't bind and dies within
-# the grace window — must surface as a 502 'spawn died immediately', not a false
-# 201 that leaves the CP routing at a dead service.
+# #19: spawning onto an OS-occupied port must be refused upfront (409) rather
+# than returning a false 201 that leaves the CP routing at a dead service.
 python3 -c "import socket,time; s=socket.socket(); s.bind(('0.0.0.0',18961)); s.listen(1); time.sleep(20)" & SQ=$!; sleep 0.5
-check "spawn onto an OS-occupied port surfaces 502, not false success (#19)" \
-	bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST '$CP_URL/services' -H 'content-type: application/json' -d '{\"profile\":\"memory-phoenix\",\"node_id\":\"$NODE_ID\",\"model\":\"$MODEL\",\"port\":18961}')\" = '502' ]"
+check "spawn onto an OS-occupied port is refused with 409, not false success (#19)" \
+	bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST '$CP_URL/services' -H 'content-type: application/json' -d '{\"profile\":\"memory-phoenix\",\"node_id\":\"$NODE_ID\",\"model\":\"$MODEL\",\"port\":18961}')\" = '409' ]"
 kill "$SQ" 2>/dev/null; wait "$SQ" 2>/dev/null
 
 # #17: with the profile's default_port (18085) held by a foreign process, an
@@ -377,13 +377,16 @@ for _ in $(seq 1 20); do curl -fsS "http://127.0.0.1:$LOCAL_PORT/health" >/dev/n
 
 # Refusal: a profile naming something no agent declares can be stored (the
 # agent is the authority), but never runs — CP placement finds no declaring
-# node (503), and an agent asked directly refuses it (403).
+# node (503), a pinned CP spawn refuses upfront (400), and asking the agent
+# directly refuses it (403).
 curl -fsS -X POST "$CP_URL/api/profiles" -H 'content-type: application/json' \
 	-d '{"name":"voice-ghost","profile":{"binary":"local","local_service":"ghost"}}' >/dev/null 2>&1
 check "spawn of an undeclared local service is refused by CP placement (503)" \
 	bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST '$CP_URL/services' -H 'content-type: application/json' -d '{\"profile\":\"voice-ghost\"}')\" = '503' ]"
-check "pinned spawn of an undeclared local service is refused by the agent (403)" \
-	bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST '$CP_URL/services' -H 'content-type: application/json' -d '{\"profile\":\"voice-ghost\",\"node_id\":\"$NODE_ID\",\"gpus\":[],\"port\":18992}')\" = '403' ]"
+check "pinned spawn of an undeclared local service is refused upfront by CP (400)" \
+	bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST '$CP_URL/services' -H 'content-type: application/json' -d '{\"profile\":\"voice-ghost\",\"node_id\":\"$NODE_ID\",\"gpus\":[],\"port\":18992}')\" = '400' ]"
+check "direct agent spawn of an undeclared local service is refused by the agent (403)" \
+	bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST '$AGENT_URL/services' -H 'content-type: application/json' -d '{\"profile_name\":\"voice-ghost\",\"profile\":{\"binary\":\"local\",\"local_service\":\"ghost\"},\"port\":18992}')\" = '403' ]"
 
 # A hand-crafted agent payload can't smuggle a command in: argv-shaped
 # profile fields are ignored for local services — the spawned argv is

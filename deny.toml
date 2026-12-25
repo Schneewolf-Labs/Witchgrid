@@ -1,0 +1,48 @@
+# cargo-deny policy for the Witchgrid workspace (`cargo deny check licenses bans sources`).
+# Keep [licenses].allow in step with ALLOWED in agent/scripts/gen-dependencies.py
+# and cp/scripts/gen-dependencies.py.
+# cargo-deny 0.21.x is the newest release that builds on the 1.94 MSRV toolchain.
+
+[graph]
+# Only what ships: the Linux x86-64 release target.
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = false
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# Allowed in policy even when no current crate uses it.
+unused-allowed-license = "allow"
+# The crate itself is publish = false with no license field.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+# SQLite is the copy bundled by libsqlite3-sys (`bundled`, see DEPENDENCIES.md).
+# The libsqlite3-sys releases that fix RUSTSEC-2026-0459 (>= 0.39) need system
+# SQLite >= 3.44 symbols to link, above Ubuntu 22.04's 3.37.2 (the supported
+# floor), so the system-library build is no longer possible there. SQLCipher
+# and the Windows bundle stay banned.
+features = [
+    { crate = "libsqlite3-sys", deny = ["bundled-sqlcipher", "bundled-windows"] },
+    { crate = "rusqlite", deny = ["bundled-sqlcipher", "bundled-windows"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

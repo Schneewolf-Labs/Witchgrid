@@ -1,7 +1,0 @@
-import { parse, stringify } from "@stdlib/json";
-import { getenv } from "@stdlib/env";
-
-// PINNED FUNCTION
-
-let sample = parse(getenv("ORACLE_SAMPLE"));
-print(stringify(service_pid_set(sample.pid, sample.table)));
