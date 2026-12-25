@@ -35,7 +35,7 @@ pub fn canonical_flag(flag: &Flag) -> &str {
 pub fn render_one(name: &str, value: &RawValue, caps: &Flags) -> Result<Vec<String>, String> {
     let Some((key, kind)) = spec(name) else {
         return Err(format!(
-            "unknown intent '{name}' in profile (extend INTENTS in agent/intent.hml or move to extra_flags)"
+            "unknown intent '{name}' in profile (extend spec() in agent/src/intent.rs or move to extra_flags)"
         ));
     };
     let Some(cap) = caps.get(key) else {
@@ -221,7 +221,7 @@ mod tests {
         );
         assert_eq!(
             render(NEW_HELP, &[("bogus", "1")], &[]).unwrap_err(),
-            "unknown intent 'bogus' in profile (extend INTENTS in agent/intent.hml or move to extra_flags)"
+            "unknown intent 'bogus' in profile (extend spec() in agent/src/intent.rs or move to extra_flags)"
         );
         // The first failing intent wins, even after successful ones.
         assert!(

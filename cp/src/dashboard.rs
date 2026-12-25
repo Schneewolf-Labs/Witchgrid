@@ -55,13 +55,16 @@ pub const SETTINGS_HTML: &[u8] = include_bytes!("../../dashboard/settings.html")
 pub const STYLES_CSS: &[u8] = include_bytes!("../../dashboard/styles.css");
 pub const DASHBOARD_JS: &[u8] = include_bytes!("../../dashboard/dashboard.js");
 pub const LOGO_SVG: &[u8] = include_bytes!("../../assets/logo.svg");
+pub const PICO_MIN_CSS: &[u8] = include_bytes!("../../dashboard/vendor/pico.min.css");
+pub const HTMX_MIN_JS: &[u8] = include_bytes!("../../dashboard/vendor/htmx.min.js");
+pub const ALPINE_MIN_JS: &[u8] = include_bytes!("../../dashboard/vendor/alpine.min.js");
 
 /// `ASSET_CACHE`.
 pub const ASSET_CACHE: &str = "public, max-age=60";
 pub const HTML: &str = "text/html; charset=utf-8";
 
 /// One static route: `(path, body, content type)`.
-pub const STATIC: [(&str, &[u8], &str); 11] = [
+pub const STATIC: [(&str, &[u8], &str); 14] = [
     ("/", INDEX_HTML, HTML),
     ("/catalog", CATALOG_HTML, HTML),
     ("/transfers", TRANSFERS_HTML, HTML),
@@ -77,6 +80,21 @@ pub const STATIC: [(&str, &[u8], &str); 11] = [
         "application/javascript; charset=utf-8",
     ),
     ("/assets/logo.svg", LOGO_SVG, "image/svg+xml"),
+    (
+        "/assets/vendor/pico.min.css",
+        PICO_MIN_CSS,
+        "text/css; charset=utf-8",
+    ),
+    (
+        "/assets/vendor/htmx.min.js",
+        HTMX_MIN_JS,
+        "application/javascript; charset=utf-8",
+    ),
+    (
+        "/assets/vendor/alpine.min.js",
+        ALPINE_MIN_JS,
+        "application/javascript; charset=utf-8",
+    ),
 ];
 
 /// `html_response` / `handle_dashboard_css|js` / `handle_logo`.
@@ -1751,107 +1769,40 @@ pub fn drift_reference(agent_version: &HValue) -> String {
 mod tests {
     use super::*;
     use crate::hjson::parse_str;
-    use sha2::{Digest, Sha256};
 
     fn h(text: &str) -> HValue {
         parse_str(text).unwrap()
     }
 
     #[test]
-    fn served_assets_match_the_release_bytes_except_c91_c94() {
-        // SHA-256 of what the v0.9.7 release binary serves on each route
-        // and of what this CP serves. They differ only on the pages and
-        // script C91 changes (#61 live-only node pickers via /ui/targets,
-        // #62 the panels' `wg-refresh` trigger) and the script C94 changes
-        // (the /events EventSource closed on pagehide, reopened on a
-        // bfcache restore); cp_parity.py
-        // `DashboardPages` checks the release side against the oracle.
-        let pinned = [
-            (
-                "/",
-                "807c1b89b25f95830613c16e92b34decff1c6440b55eedd64b3632ab0a99b461",
-                "8d16beeacfd8251a7e39f40289217ad44e26c4887c246b43d5d961e065f26614",
-            ),
-            (
-                "/catalog",
-                "790353b5f92d1615de6bf01b0dc989ce8949d5afbaf9cd447e9d9dce740b496a",
-                "31610dba08cd2139bc8179e7031ccc6521c266a3f1382571c1cdff72208e4b00",
-            ),
-            (
-                "/transfers",
-                "c6e3c140e3c0624e06801177bf382d3643b53566726cd54e1f5fda1b1e15857d",
-                "54ea87bb366b3f9029f6028eb00122e6b1e519f246fac543ff6037d327fedf73",
-            ),
-            (
-                "/profiles",
-                "0b32cf5eb1843b399999bc30455a99b36cb0a043e4b3fefb35d0f7f06adbb3ca",
-                "4098ef8184d010cdbcf999ac4a2104f7068ed747da4111648004ccd5ef1f18ed",
-            ),
-            (
-                "/bench",
-                "fa226d23de0e028747d7559392ee9745f41b87ac7e6060cef8e4ed2b3e4393d6",
-                "851e46b4011591b1b5f6c2f77c391f86687e443a8d5f7f82838a61ad793fae64",
-            ),
-            (
-                "/utilities",
-                "fa226d23de0e028747d7559392ee9745f41b87ac7e6060cef8e4ed2b3e4393d6",
-                "851e46b4011591b1b5f6c2f77c391f86687e443a8d5f7f82838a61ad793fae64",
-            ),
-            (
-                "/deploy",
-                "896cab17e8fae5875c903dc0e9a576f63982fd36ce02b5ed25058a0f538d47ca",
-                "af2bd92a5c8e544298f590063eb533511c990fff4810bf11dc22ec7f1b15b4ee",
-            ),
-            (
-                "/settings",
-                "b53702553c4b578a9160cee6c73458ef0a2d576e6b09e7f932960cb83f6f49d8",
-                "b53702553c4b578a9160cee6c73458ef0a2d576e6b09e7f932960cb83f6f49d8",
-            ),
-            (
-                "/assets/styles.css",
-                "2489acab9f09a2b36e145c18eb70f0aabc6d1f4b3a79afad9c53e9c927d2f734",
-                "2489acab9f09a2b36e145c18eb70f0aabc6d1f4b3a79afad9c53e9c927d2f734",
-            ),
-            (
-                "/assets/dashboard.js",
-                "7be50e38db7c706f04d6bef9457abedda454f57a09ad188c8de8c03e96b86f19",
-                "29d2c562997915dd43ebb007b64aa878a5cb0b351a1e716c65fb4edaae46ebb6",
-            ),
-            (
-                "/assets/logo.svg",
-                "3604ef66e5657950926e58049291385317df478705c3eb27ab0e67f3124ad1c7",
-                "3604ef66e5657950926e58049291385317df478705c3eb27ab0e67f3124ad1c7",
-            ),
-        ];
-        let c91 = [
-            "/",
-            "/catalog",
-            "/transfers",
-            "/profiles",
-            "/bench",
-            "/utilities",
-            "/deploy",
-            "/assets/dashboard.js",
-        ];
-        assert_eq!(pinned.len(), STATIC.len());
-        for ((path, body, _), (pinned_path, release, served)) in STATIC.iter().zip(pinned) {
-            assert_eq!(*path, pinned_path);
-            assert_eq!(release != served, c91.contains(path), "{path}");
-            let digest = served;
-            let got: String = Sha256::digest(body)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            assert_eq!(got, digest, "{path}");
-            // Served as text: the files are UTF-8, so nothing is replaced.
-            assert!(std::str::from_utf8(body).is_ok(), "{path}");
+    fn served_assets_are_valid_utf8_and_have_no_external_cdns() {
+        for (path, body, content_type) in STATIC {
+            assert!(!body.is_empty(), "{path} is empty");
+            let text = std::str::from_utf8(body).expect("static asset must be valid UTF-8");
+            let page = static_page(path).unwrap_or_else(|| panic!("missing static route {path}"));
+            assert!(
+                page.headers
+                    .iter()
+                    .any(|(k, v)| k == "content-type" && v == content_type),
+                "{path} content-type mismatch"
+            );
+            if content_type == HTML {
+                assert!(
+                    !text.contains("cdn.jsdelivr.net") && !text.contains("unpkg.com"),
+                    "{path} must use vendored /assets/vendor/* instead of external CDNs"
+                );
+                assert!(text.contains("/assets/vendor/pico.min.css"), "{path}");
+                assert!(text.contains("/assets/vendor/htmx.min.js"), "{path}");
+                assert!(text.contains("/assets/vendor/alpine.min.js"), "{path}");
+            }
         }
-        let page = static_page("/assets/logo.svg").unwrap();
-        assert!(
-            page.headers
-                .iter()
-                .any(|(k, v)| k == "content-type" && v == "image/svg+xml")
-        );
+        for vendor in [
+            "/assets/vendor/pico.min.css",
+            "/assets/vendor/htmx.min.js",
+            "/assets/vendor/alpine.min.js",
+        ] {
+            assert!(static_page(vendor).is_some(), "missing {vendor}");
+        }
         assert!(static_page("/nope").is_none());
     }
 

@@ -241,6 +241,61 @@ check "PUT with a { profile: ... } wrapper is refused (400), stored profile unch
 check "profile with an unknown binary is refused (400)" \
 	bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST '$CP_URL/api/profiles' -H 'content-type: application/json' -d '{\"name\":\"bad-bin\",\"profile\":{\"binary\":\"lama-server\"}}')\" = '400' ]"
 
+# Vendored dashboard assets: served locally with zero external CDN dependencies.
+check "dashboard serves vendored Pico/HTMX/Alpine assets with no external CDN links" \
+	bash -c "curl -fsS '$CP_URL/assets/vendor/pico.min.css' >/dev/null && curl -fsS '$CP_URL/assets/vendor/htmx.min.js' >/dev/null && curl -fsS '$CP_URL/assets/vendor/alpine.min.js' >/dev/null && curl -fsS '$CP_URL/' | python3 -c 'import sys; h=sys.stdin.read(); sys.exit(0 if \"/assets/vendor/pico.min.css\" in h and \"cdn.jsdelivr.net\" not in h and \"unpkg.com\" not in h else 1)'"
+
+# Issue #71: agent refuses file-writing llama-server extra_flags with 400.
+EVIL_LOG="$TMP/should-never-be-created.log"
+curl -fsS -X POST "$CP_URL/api/profiles" -H 'content-type: application/json' \
+	-d '{"name":"evil-log","profile":{"binary":"llama-server","intent":{"context":4096,"gpu_layers":0},"extra_flags":["--log-file","'"$EVIL_LOG"'"],"default_port":18968,"context":4096,"kv_type":"q4_0","default_model":"'"$MODEL"'"}}' >/dev/null 2>&1
+check "agent refuses file-writing llama extra_flags (--log-file) with 400 (Issue #71)" \
+	bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST '$CP_URL/services' -H 'content-type: application/json' -d '{\"profile\":\"evil-log\",\"node_id\":\"$NODE_ID\",\"gpus\":[],\"port\":18968}')\" = '400' ] && [ ! -e '$EVIL_LOG' ]"
+
+# #5 + #8: concurrent cold-start requests for an unspawned profile with a 2s
+# /health loading delay must single-flight into ONE spawn, wait for /health to
+# flip from 503 to 200, and return 200 JSON to every caller.
+curl -fsS -X POST "$CP_URL/api/profiles" -H 'content-type: application/json' \
+	-d '{"name":"slow-cold","profile":{"binary":"llama-server","intent":{"context":4096,"gpu_layers":0},"extra_flags":["--fake-load-seconds","2"],"default_port":18969,"context":4096,"kv_type":"q4_0","default_device":"cpu","default_model":"'"$MODEL"'"}}' >/dev/null 2>&1
+check "concurrent cold-start single-flights one spawn and waits for /health (#5, #8)" \
+	bash -c '
+		cp_url="$1"; agent_url="$2"; tmp_dir="$3"
+		pids=()
+		for i in 1 2 3 4; do
+			curl -fsS -m 30 -X POST "$cp_url/v1/llama/slow-cold/completion" \
+				-H "content-type: application/json" -d "{\"prompt\":\"hi\"}" >"$tmp_dir/sf-$i.json" &
+			pids+=($!)
+		done
+		for p in "${pids[@]}"; do wait "$p" || exit 1; done
+		python3 - "$tmp_dir" "$agent_url" <<'\''PY'\''
+import json, sys, urllib.request
+tmp_dir, agent_url = sys.argv[1], sys.argv[2]
+for i in range(1, 5):
+    with open(f"{tmp_dir}/sf-{i}.json") as f:
+        d = json.load(f)
+    assert "content" in d, d
+svcs = json.loads(urllib.request.urlopen(f"{agent_url}/services").read())
+alive = [s for s in svcs if s.get("profile") == "slow-cold" and s.get("alive")]
+assert len(alive) == 1, f"expected 1 slow-cold service, got {len(alive)}"
+PY
+	' _ "$CP_URL" "$AGENT_URL" "$TMP"
+SC_ID=$(curl -fsS "$AGENT_URL/services" 2>/dev/null | python3 -c 'import sys,json; s=[x for x in json.load(sys.stdin) if x["profile"]=="slow-cold" and x["alive"]]; print(s[0]["id"] if s else "")' 2>/dev/null)
+[ -n "$SC_ID" ] && curl -fsS -X POST "$CP_URL/services/stop" -H 'content-type: application/json' \
+	-d '{"id":"'"$SC_ID"'","node_id":"'"$NODE_ID"'"}' >/dev/null 2>&1
+
+# #16: multiple auto-port spawns on the same profile pick distinct ports.
+P1=$(curl -fsS -X POST "$CP_URL/services" -H 'content-type: application/json' \
+	-d '{"profile":"wiz-it","node_id":"'"$NODE_ID"'","gpus":[]}' 2>/dev/null)
+P2=$(curl -fsS -X POST "$CP_URL/services" -H 'content-type: application/json' \
+	-d '{"profile":"wiz-it","node_id":"'"$NODE_ID"'","gpus":[]}' 2>/dev/null)
+check "multiple auto-port spawns on the same profile pick distinct ports (#16)" \
+	bash -c "python3 -c 'import json,sys; a=json.loads(sys.argv[1]); b=json.loads(sys.argv[2]); sys.exit(0 if a.get(\"pid\") and b.get(\"pid\") and a.get(\"port\") and b.get(\"port\") and a[\"port\"]!=b[\"port\"] else 1)' '$P1' '$P2'"
+for row in "$P1" "$P2"; do
+	sid=$(echo "$row" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))' 2>/dev/null)
+	[ -n "$sid" ] && curl -fsS -X POST "$CP_URL/services/stop" -H 'content-type: application/json' \
+		-d '{"id":"'"$sid"'","node_id":"'"$NODE_ID"'"}' >/dev/null 2>&1
+done
+
 # Pinned spawn (node_id + gpus) with no model in the request resolves the
 # profile's default_model instead of 400ing. The profile's fake backend
 # ignores SIGTERM, which the stop test below relies on.

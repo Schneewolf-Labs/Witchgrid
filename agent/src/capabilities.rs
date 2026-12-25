@@ -50,6 +50,10 @@ impl Flags {
     pub fn get(&self, key: &str) -> Option<&Flag> {
         self.0.iter().find(|(k, _)| k == key).map(|(_, flag)| flag)
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Flag)> {
+        self.0.iter().map(|(k, flag)| (k.as_str(), flag))
+    }
 }
 
 impl Serialize for Flags {

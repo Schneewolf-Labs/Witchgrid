@@ -87,6 +87,7 @@ def main():
     model = "fake-model.gguf"
     alias = None
     adapters = []          # [{"id", "path", "scale"}] like GET /lora-adapters
+    load_s = float(os.environ.get("FAKE_LLAMA_LOAD_SECONDS", "0") or 0)
     for i, a in enumerate(args):
         nxt = args[i + 1] if i + 1 < len(args) else None
         if a == "--port" and nxt:
@@ -104,8 +105,9 @@ def main():
             for item in nxt.split(","):
                 p, sc = item.split(":")
                 adapters.append({"id": len(adapters), "path": p, "scale": float(sc)})
+        elif a == "--fake-load-seconds" and nxt:
+            load_s = float(nxt)
     model_name = alias or model
-    load_s = float(os.environ.get("FAKE_LLAMA_LOAD_SECONDS", "0") or 0)
     import time
     started = time.time()
 
