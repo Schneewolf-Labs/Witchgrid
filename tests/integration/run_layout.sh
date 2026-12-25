@@ -12,13 +12,13 @@
 # to one main service per card:
 #   GPU0 luna + voice | GPU1 riko | GPU2 mahou (patched) | GPU3 familiar + niku
 #
-# Usage (repo root, binaries built):
+# Usage (repo root, after `cargo build --workspace`):
 #   CP_PORT=8865 AGENT_PORT=8866 bash tests/integration/run_layout.sh
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-CP_BIN="${CP_BIN:-$ROOT/cp/witchgrid-cp}"
-AGENT_BIN="${AGENT_BIN:-$ROOT/agent/witchgrid-agent}"
+CP_BIN="${CP_BIN:-$ROOT/target/debug/witchgrid-cp}"
+AGENT_BIN="${AGENT_BIN:-$ROOT/target/debug/witchgrid-agent}"
 MODEL="$ROOT/tests/fixtures/nemo_llama.gguf"
 CP_PORT="${CP_PORT:-8865}"
 AGENT_PORT="${AGENT_PORT:-8866}"
@@ -267,12 +267,12 @@ check "agent down: GET /services still lists its services, marked stale (+ heade
 boot_agent
 sleep 1.5
 T0=$(date +%s.%N)
-CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$CP_URL/services/stop" -H 'content-type: application/json' -d '{"id":"'"$STUB_ID"'","node_id":"'"$NODE_ID"'"}')
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$CP_URL/services/stop" -H 'content-type: application/json' -d '{"id":"'"$STUB_ID"'","node_id":"'"$NODE_ID"'","grace_s":2}')
 T1=$(date +%s.%N)
 check "stop of an adopted SIGTERM-ignoring service returns only when it is gone (204)" \
 	bash -c "[ '$CODE' = 204 ] && [ ! -e /proc/$STUB_PID ]"
-check "…and doesn't wait out the full grace (SIGTERM ignored → SIGKILL after ~1 s)" \
-	py "exit(0 if $T1 - $T0 < 6 else 1)"
+check "…and escalates to SIGKILL after the requested grace_s (2s)" \
+	py "exit(0 if 1.5 < $T1 - $T0 < 6 else 1)"
 
 # LAYOUT_ARTIFACTS=<dir>: keep the request/response documents (docs examples)
 if [ -n "${LAYOUT_ARTIFACTS:-}" ]; then

@@ -4,9 +4,9 @@ Orchestration + dashboard for self-hosted AI inference. The control plane that l
 
 For the case where you have a small fleet of CPU/GPU boxes and want to manage what's running where, what's loaded, and what's available — without hand-wiring each consumer to a hardcoded inference URL.
 
-> **Status: v0.9.7 — 1.0 candidate.** Single-operator, LAN-first. In daily production use serving [flammen.ai](https://github.com/Schneewolf-Labs). Multi-node capacity-aware placement, auto-spawn, on-demand model management, a real-time dashboard (SSE-pushed, failure-first), a self-healing service supervisor, a first-class CPU/GPU toggle, a guided profile wizard, and graceful WAL-checkpoint shutdown all work. The whole [1.0 punch list](#roadmap-to-10) is checked; the 0.9.x line is the soak-before-1.0 cut.
+> **Status: Rust workspace — production.** Single-operator, LAN-first. In daily production use serving [flammen.ai](https://github.com/Schneewolf-Labs). Multi-node capacity-aware placement, auto-spawn, on-demand model management, a real-time dashboard (SSE-pushed, failure-first), a self-healing service supervisor, a first-class CPU/GPU toggle, a guided profile wizard, declarative GPU layouts, MCP server, and graceful WAL-checkpoint shutdown.
 
-Built in [Hemlock](https://hemlang.dev) (2.16.0). Each binary is a single ~10 MB ELF. Since Hemlock 2.6.0 `hemlockc` static-links libwebsockets/libssl/libffi, so they are build-time inputs, not runtime deps; what's left dynamic is universal (`libcap`, `libuv`, `libev`, `libm`, `libc`). The one real runtime requirement is **libsqlite3** — `@stdlib/sqlite` `dlopen()`s `libsqlite3.so.0` at startup, so it never shows up in `ldd` and must be present on every box that runs the CP or an agent. Deploy is `scp` + a service unit.
+Built in Rust (MSRV 1.94, Cargo workspace at repo root). `witchgrid-cp`, `witchgrid-agent`, and `witchgrid-inspect` are standalone native binaries with **bundled SQLite** (via `rusqlite`) and **rustls** — no external SQLite or OpenSSL runtime packages needed. On Linux x86-64, the only dynamic deps are glibc (≥ 2.35, Ubuntu 22.04 floor) and `libgcc_s`. Deploy is a single tarball or binary swap + a systemd/launchd unit. (The legacy Hemlock implementation stays tagged at `v0.9.7` in git history.)
 
 ---
 
@@ -59,21 +59,23 @@ Built in [Hemlock](https://hemlang.dev) (2.16.0). Each binary is a single ~10 MB
 └──────────┘      └──────────┘        └──────────────┘
 ```
 
-`cp/` and `agent/` each compile to a standalone ELF (`witchgrid-cp`, `witchgrid-agent`). Profiles, the node registry, and routing all live on the CP; agents are stateless-ish supervisors that run whatever the CP inlines into a spawn.
+`cp/` and `agent/` are Rust workspace crates compiling to standalone binaries (`witchgrid-cp`, `witchgrid-agent`, `witchgrid-inspect`). Profiles, the node registry, and routing all live on the CP; agents are lightweight supervisors that run whatever the CP inlines into a spawn.
 
 ## Quickstart
 
 ```bash
+# Build workspace (requires Rust 1.94+ and a C compiler for bundled SQLite)
+cargo build --release --locked
+
 # Control plane — on the box you'll call from
-cd cp && hemlockc cp.hml -o witchgrid-cp && ./witchgrid-cp
+./target/release/witchgrid-cp
 #  → :8765, dashboard at GET /, metrics at GET /metrics
 
 # Agent — on every box that hosts inference
-cd agent && hemlockc agent.hml -o witchgrid-agent
 WITCHGRID_CP_URL=http://<cp-host>:8765 \
 WITCHGRID_AGENT_URL=http://<this-host>:8766 \
 WITCHGRID_DATA_DIR=$HOME/.witchgrid \
-  ./witchgrid-agent
+  ./target/release/witchgrid-agent
 #  → registers, heartbeats every 30s, supervises engines on demand
 
 # Drive it
@@ -91,7 +93,7 @@ A fresh CP seeds a set of ready-to-use **default profiles** — no config to wri
 
 Plus the flammen.ai production profiles (`chat-mahou`, `designer-cpu`, `memory-phoenix`, `image-niku`) kept as worked examples. Clone any of them in the dashboard's profile wizard to retune for your hardware. Defaults are filled in with insert-or-ignore, so upgrades pick up new ones without touching profiles you've edited.
 
-Prebuilt binaries (linux-x86_64 + macos-arm64) are attached to each [GitHub release](https://github.com/Schneewolf-Labs/Witchgrid/releases); installing the matching [Hemlock](https://hemlang.dev) runtime is only needed to *build*.
+Prebuilt release packages (linux-x86_64 tarballs + macos-arm64 binaries + `SHA256SUMS`) are attached to each [GitHub release](https://github.com/Schneewolf-Labs/Witchgrid/releases).
 
 ## Docs
 
@@ -99,8 +101,8 @@ Prebuilt binaries (linux-x86_64 + macos-arm64) are attached to each [GitHub rele
 |-----|--------------|
 | [`docs/operations.md`](docs/operations.md) | **Deploy + run in production**: service units (systemd / pm2 / launchd), the full env-var reference, auto-restart, **declarative layout** (measured VRAM, pins, plan/apply), metrics scraping, backup/restore, reboot recovery, upgrades. |
 | [`docs/examples/layouts/schneewolf.json`](docs/examples/layouts/schneewolf.json) | A layout document: one main service per 16 GB card, two profiles sharing one server. |
-| [`cp/README.md`](cp/README.md) | Control-plane endpoint reference + build/run + smoke test. |
-| [`agent/README.md`](agent/README.md) | Agent endpoints, config, profiles (owned by CP), engine install lifecycle, restart behavior. |
+| [`cp/README.md`](cp/README.md) | Control-plane overview, configuration, reproducible packaging, upgrade/rollback. |
+| [`agent/README.md`](agent/README.md) | Agent requirements, process-group supervision, installer (`install-agent.sh`), packaging. |
 | [`CLAUDE.md`](CLAUDE.md) | Architecture, components, design decisions, project relationships. |
 | [`docs/shared-lora.md`](docs/shared-lora.md) | Shared-base LoRA serving: `share_group` profiles, the member-port proxy, llama-server LoRA/cache semantics, equivalence + cache + concurrency measurements, the Luna/Familiar example. |
 | [`docs/test-cases-todo.md`](docs/test-cases-todo.md) | Test backlog (what's automated vs. still manual). |
@@ -110,67 +112,37 @@ Prebuilt binaries (linux-x86_64 + macos-arm64) are attached to each [GitHub rele
 
 | Dir | What's there |
 |-----|--------------|
-| `cp/` | Control-plane daemon: registry, placement, routing, profiles, catalog, dashboard, GGUF introspection. |
-| `agent/` | Per-node agent: hardware probe, capability introspection, engine supervisor + watchdog, install lifecycle. |
-| `dashboard/` | HTMX + Alpine + Pico assets, embedded into `cp` via `scripts/embed_assets.sh`. |
-| `scripts/` | Build helpers (`embed_assets.sh`) + the CP `systemd` unit template. |
-| `tests/` | Unit suite (`hemlock tests/run.hml`) + integration harness (`tests/integration/`). |
-| `docs/` | Design docs, ops guide, roadmaps, the Hemlock language-eval archive. |
-| `rust-agent/`, `rust-cp/` | Rust replacements in progress for `agent/` (plus `witchgrid-inspect`) and `cp/`; see [Rust replacement](#rust-replacement-in-progress). |
-| `legacy-python/` | Frozen v0.3 Python prototype. Reference only. |
+| `Cargo.toml`, `Cargo.lock`, `deny.toml` | Root Cargo workspace (`agent`, `cp`) + license/dependency policy. |
+| `cp/` | Control-plane crate (`witchgrid-cp`): registry, placement, routing, profiles, catalog, dashboard, GGUF introspection, layout, MCP, packaging. |
+| `agent/` | Per-node agent crate (`witchgrid-agent`, `witchgrid-inspect`): hardware probe, capability introspection, process-group supervisor + watchdog, shared-LoRA proxy, engine install lifecycle, installer + packaging. |
+| `dashboard/`, `assets/` | HTMX + Alpine + Pico assets, embedded directly into `witchgrid-cp` via `include_bytes!`. |
+| `tests/` | Black-box integration harnesses (`tests/integration/`), GGUF fixtures (`tests/fixtures/`), opt-in GPU suite (`tests/gpu/`). |
+| `docs/` | Design docs, ops guide, security guide, layout & profile examples. |
 
 ## Tests
 
 ```bash
-hemlock tests/run.hml                         # unit: intent / capabilities / GGUF parser / layout planner …
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+cargo build --workspace --locked
 bash tests/integration/run_integration.sh     # integration: real CP+agent, fake backend
 bash tests/integration/run_shared_lora.sh     # integration: shared-base LoRA serving, fake backend
 bash tests/integration/run_layout.sh          # integration: measured VRAM + layout plan/apply, fake nvidia-smi
 bash tests/gpu/run_shared_lora_gpu.sh         # opt-in, GPU + GGUFs: equivalence/cache/concurrency (see the script)
 ```
 
-CI (`.github/workflows/build.yml`) builds both platforms, runs the unit + integration suites, and on a `v*` tag attaches per-platform binaries + `SHA256SUMS` to the release. See [`tests/README.md`](tests/README.md).
+Reproducible Linux x86-64 release tarballs:
 
-## Rust replacement (in progress)
+```bash
+agent/scripts/package.sh                      # → target/package/witchgrid-agent-<ver>-linux-x86_64.tar.gz
+cp/scripts/package.sh                         # → target/package/witchgrid-cp-<ver>-linux-x86_64.tar.gz
+```
 
-`rust-agent/` and `rust-cp/` are Rust ports of the agent, the inspect CLI and
-the CP. They are meant as drop-in replacements targeting **v0.9.7 wire and
-database compatibility**: same environment, same databases, same ports and
-routes. They are not the production default yet, and the Hemlock `agent/` and
-`cp/` binaries stay as the rollback reference.
-
-- **Build.** Run `cargo build --release --locked` in each crate. The MSRV is
-  `rust-version` in each `Cargo.toml` (1.94). You also need a C compiler for
-  the bundled SQLite.
-- **Differential suites.** `scripts/ci-oracle.sh <suite>` runs a suite against
-  the SHA-256-pinned v0.9.7 release binaries. The suites are
-  `hemlock_parity[:1-4]`, `inspect_parity`, `cp_parity`, `fleet_interop` and
-  `dashboard_browser`. The CI `oracle` job runs the same suites.
-- **Install and rollback.** For the agent, `rust-agent/scripts/package.sh`
-  builds a tarball whose `install-agent.sh` installs the agent and supports
-  `--rollback`. For the CP, `rust-cp/scripts/package.sh` builds a tarball, and
-  the runbook is in [`rust-cp/README.md`](rust-cp/README.md#install-upgrade-and-rollback).
-  Both are Linux x86-64 only.
-- **Where to read more.** Status is in
-  [`rust-agent/PARITY.md`](rust-agent/PARITY.md) and
-  [`rust-cp/PARITY.md`](rust-cp/PARITY.md), and intentional differences are in
-  [`rust-agent/DEVIATIONS.md`](rust-agent/DEVIATIONS.md). Operator details are
-  in [`docs/operations.md`](docs/operations.md#rust-replacement-in-progress).
-
-## Roadmap to 1.0
-
-Capability-wise it's there; 1.0 is about coherence, deployability, and test breadth:
-
-- [x] **Single source of truth for the version** (`version.hml`), surfaced in `/healthz` + `/metrics` (`witchgrid_build_info`) + the dashboard header.
-- [x] **CP bind configurable** — `WITCHGRID_CP_HOST` / `WITCHGRID_CP_PORT`.
-- [x] **Deploy/ops documented** — see [`docs/operations.md`](docs/operations.md).
-- [x] **Test breadth** — the integration harness now covers port-contention, stale-node drop, spawn-failure, bad-model-path, multi-node registration, the CPU/GPU device override, stop-escalation to SIGKILL, profile-PUT validation, the live/health endpoints, and the `local` engine end to end (47 assertions).
-- [x] **Auth posture finalized** — LAN-first shared-secret model, documented in [`docs/security.md`](docs/security.md) (what's public vs protected, reverse-proxy guidance for exposure). Deferred to post-1.0: a dashboard login (slice 2) + per-consumer `/v1/llama` tokens (slice 3) + native TLS.
-- [x] **Graceful shutdown** — on SIGINT/TERM/HUP the CP checkpoints the WAL (TRUNCATE) and exits cleanly. Live as of the Hemlock 2.6.2 pin, which carries the async-runtime signal fix ([hemlang/hemlock#587](https://github.com/hemlang/hemlock/pull/587)). Single-host multi-node registration is tested; a cross-node 2-agent test (mocked `nvidia-smi`) is the remaining test nicety.
+CI (`.github/workflows/build.yml`) builds and tests both Linux x86-64 and macOS arm64, verifies reproducibility and the glibc 2.35 floor, runs all three integration suites, and on a `v*` tag attaches per-platform artifacts + `SHA256SUMS` to the GitHub release. See [`tests/README.md`](tests/README.md).
 
 ## Related projects
 
 - **[Merlina](https://github.com/Schneewolf-Labs/Merlina)** — the lab's fine-tuning UI. *Merlina trains, Witchgrid serves.*
 - **[flammen.ai](https://github.com/Schneewolf-Labs)** — Witchgrid's first consumer (chat + image + caption workers route through it).
-
-Built in [Hemlock](https://hemlang.dev). The language-evaluation writeup that informed the rewrite lives in [`docs/hemlock-feedback-archive.md`](docs/hemlock-feedback-archive.md).

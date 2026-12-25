@@ -1,0 +1,36 @@
+# Witchgrid control plane — systemd unit (Linux x86-64).
+#
+# Runs the packaged launcher witchgrid-cp.sh (sources ~/.witchgrid/cp.env,
+# cd's to ~/witchgrid and execs ~/witchgrid-cp). Install as
+# /etc/systemd/system/witchgrid-cp.service.
+[Unit]
+Description=Witchgrid control plane
+Documentation=https://github.com/Schneewolf-Labs/Witchgrid
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nbeerbower
+Group=nbeerbower
+# The launcher sources ~/.witchgrid/cp.env, cd's to the data dir
+# (so the relative DB_PATH "witchgrid.db" and ./backups/ land in
+# ~/witchgrid), then exec's the binary.
+ExecStart=/home/nbeerbower/witchgrid-cp.sh
+WorkingDirectory=/home/nbeerbower/witchgrid
+
+# Restart policy: any non-zero exit or crash → bring it back. 5s
+# grace period gives sqlite time to release the WAL lock cleanly.
+Restart=on-failure
+RestartSec=5
+
+# StandardOutput goes to the journal — view with `journalctl -u witchgrid-cp -f`.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=witchgrid-cp
+
+# Resource limits — generous defaults so socket fan-out never hits EMFILE.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

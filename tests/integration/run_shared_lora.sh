@@ -12,13 +12,13 @@
 #   respawn of the server, agent restart (server adopted, proxies re-bound),
 #   stopping the server row, auto-spawn through /v1/llama.
 #
-# Usage (from repo root, after building cp/witchgrid-cp + agent/witchgrid-agent):
+# Usage (from repo root, after `cargo build --workspace`):
 #   CP_PORT=8865 AGENT_PORT=8866 bash tests/integration/run_shared_lora.sh
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-CP_BIN="${CP_BIN:-$ROOT/cp/witchgrid-cp}"
-AGENT_BIN="${AGENT_BIN:-$ROOT/agent/witchgrid-agent}"
+CP_BIN="${CP_BIN:-$ROOT/target/debug/witchgrid-cp}"
+AGENT_BIN="${AGENT_BIN:-$ROOT/target/debug/witchgrid-agent}"
 FAKE="$ROOT/tests/integration/fake_llama_server.py"
 CP_PORT="${CP_PORT:-8865}"
 AGENT_PORT="${AGENT_PORT:-8866}"

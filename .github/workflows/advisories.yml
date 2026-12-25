@@ -1,13 +1,12 @@
 name: advisories
 
-# RustSec advisory check for the Rust replacement crates (rust-agent/,
-# rust-cp/). It lives apart from build.yml because `cargo deny check
-# advisories` fetches the advisory database at run time: a newly published
-# advisory can turn it red with no change in this repo, and that failure
-# must be visible on its own, not mixed into the build gate. The build.yml
-# rust-agent / rust-cp jobs keep `check licenses bans sources`, which only
-# read the repo. The weekly run catches advisories published against an
-# unchanged Cargo.lock.
+# RustSec advisory check for the Witchgrid workspace. It lives apart from
+# build.yml because `cargo deny check advisories` fetches the advisory database
+# at run time: a newly published advisory can turn it red with no change in
+# this repo, and that failure must be visible on its own, not mixed into the
+# build gate. build.yml runs `check licenses bans sources`, which only reads
+# the repo. The weekly run catches advisories published against an unchanged
+# Cargo.lock.
 on:
   pull_request:
     branches: [main]
@@ -20,20 +19,13 @@ permissions:
 
 jobs:
   cargo-deny-advisories:
-    name: advisories (${{ matrix.crate }})
+    name: advisories (workspace)
     runs-on: ubuntu-22.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        crate: [rust-agent, rust-cp]
     env:
-      RUST_TOOLCHAIN: 1.94.0     # == rust-version in both Cargo.toml files
+      RUST_TOOLCHAIN: 1.94.0     # == rust-version in agent/Cargo.toml and cp/Cargo.toml
       CARGO_DENY_VERSION: 0.21.0 # same pin as build.yml; newest that builds on 1.94
       CARGO_TERM_COLOR: always
-    defaults:
-      run:
-        working-directory: ${{ matrix.crate }}
     steps:
       - uses: actions/checkout@v4
 

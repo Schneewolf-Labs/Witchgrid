@@ -17,6 +17,8 @@
 # what it started.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+CP_BIN="${CP_BIN:-$ROOT/target/release/witchgrid-cp}"
+AGENT_BIN="${AGENT_BIN:-$ROOT/target/release/witchgrid-agent}"
 : "${BASE_GGUF:?set BASE_GGUF}" "${LORA_A:?set LORA_A}" "${LORA_B:?set LORA_B}"
 LLAMA_SERVER="${LLAMA_SERVER:-$(command -v llama-server)}"
 CP_PORT="${CP_PORT:-8865}"; AGENT_PORT="${AGENT_PORT:-8866}"
@@ -45,13 +47,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-( cd "$TMP/cp" && exec env WITCHGRID_DATA_DIR="$TMP/cp" WITCHGRID_CP_PORT="$CP_PORT" "$ROOT/cp/witchgrid-cp" ) >"$TMP/cp.log" 2>&1 &
+( cd "$TMP/cp" && exec env WITCHGRID_DATA_DIR="$TMP/cp" WITCHGRID_CP_PORT="$CP_PORT" "$CP_BIN" ) >"$TMP/cp.log" 2>&1 &
 CP_PID=$!
 for i in $(seq 1 30); do curl -fsS "$CP_URL/healthz" >/dev/null 2>&1 && break; sleep 0.3; done
 PATH="$TMP/bin:$PATH" HOME="$TMP" WITCHGRID_CP_URL="$CP_URL" WITCHGRID_AGENT_URL="$AGENT_URL" \
 	WITCHGRID_AGENT_PORT="$AGENT_PORT" WITCHGRID_NODE_ID="$NODE_ID" WITCHGRID_DATA_DIR="$TMP/agent" \
 	WITCHGRID_MODEL_DIR="$TMP/models" WITCHGRID_HEARTBEAT_SECONDS=5 WITCHGRID_SHARED_PORT_BASE=18970 \
-	"$ROOT/agent/witchgrid-agent" >"$TMP/agent.log" 2>&1 &
+	"$AGENT_BIN" >"$TMP/agent.log" 2>&1 &
 AGENT_PID=$!
 for i in $(seq 1 60); do curl -fsS "$CP_URL/nodes" 2>/dev/null | grep -q "$NODE_ID" && break; sleep 0.5; done
 
