@@ -264,14 +264,19 @@ fn without_secret<'a>(
     (!contains(value, secret)).then_some(Cow::Borrowed(value))
 }
 
+/// `host:port` for URLs and `Host` headers (IPv6 literals bracketed).
+fn host_port(host: &str, port: &Value) -> String {
+    let port = concat(port);
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// `host:port` for a `Host` field (IPv6 literals bracketed).
 fn authority(target: &Target) -> String {
-    let port = concat(&target.port);
-    if target.host.contains(':') && !target.host.starts_with('[') {
-        format!("[{}]:{port}", target.host)
-    } else {
-        format!("{}:{port}", target.host)
-    }
+    host_port(&target.host, &target.port)
 }
 
 /// The request head sent to the workload (fixed release defect C77, #43;
@@ -524,7 +529,7 @@ pub(crate) async fn forward(
     body: &[u8],
     client: &Client<'_>,
 ) -> Reply {
-    let url = format!("http://{}:{}{}", target.host, concat(&target.port), suffix);
+    let url = format!("http://{}{}", authority(target), suffix);
     let head = proxy_request_head(
         method,
         suffix,
@@ -766,7 +771,7 @@ pub async fn wait_for_service_ready(
     health_path: &str,
     timeout_seconds: i64,
 ) -> bool {
-    let url = format!("http://{host}:{}{health_path}", concat(port));
+    let url = format!("http://{}{health_path}", host_port(host, port));
     let budget = Duration::from_secs(u64::try_from(timeout_seconds).unwrap_or(0));
     // None: a budget past the clock's range, i.e. no deadline at all.
     let deadline = tokio::time::Instant::now().checked_add(budget);
@@ -1714,6 +1719,9 @@ mod tests {
             head,
             "POST /c HTTP/1.1\r\nHost: h:5\r\nConnection: close\r\nContent-Length: 0\r\n"
         );
+        assert_eq!(host_port("10.0.0.5", &json!(18080)), "10.0.0.5:18080");
+        assert_eq!(host_port("::1", &json!(18080)), "[::1]:18080");
+        assert_eq!(host_port("[::1]", &json!(18080)), "[::1]:18080");
     }
 
     /// C77 (#37): the upstream's end-to-end fields come back, in order;

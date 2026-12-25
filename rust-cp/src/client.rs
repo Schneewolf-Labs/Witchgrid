@@ -116,7 +116,10 @@ fn parse_url(url: &str) -> Result<Target, String> {
             None => (hostport.to_owned(), default_port),
         }
     };
-    if host.is_empty() || path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+    if host.is_empty()
+        || hostport.bytes().any(|b| b <= b' ' || b == 0x7f)
+        || path.bytes().any(|b| b <= b' ' || b == 0x7f)
+    {
         return Err("Invalid URL format".to_owned());
     }
     Ok(Target {
@@ -398,14 +401,6 @@ pub(crate) mod memory {
         sender.send(server).map_err(|_| refused())?;
         Ok(client)
     }
-}
-
-/// A TLS peer that closes without `close_notify` makes tokio-rustls report
-/// `UnexpectedEof`. That is never a clean end of stream: a close-delimited
-/// body cut that way is a failed (truncated) response. Plain TCP never
-/// reports `UnexpectedEof`.
-fn tls_truncation(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::UnexpectedEof
 }
 
 pub async fn request(
@@ -700,6 +695,9 @@ impl Chunked {
             if buffer.len() - self.pos < size + 2 {
                 return Ok(None);
             }
+            if &buffer[self.pos + size..self.pos + size + 2] != b"\r\n" {
+                return Err("bad chunk terminator".to_owned());
+            }
             self.out
                 .extend_from_slice(&buffer[self.pos..self.pos + size]);
             self.pos += size + 2;
@@ -896,12 +894,14 @@ impl Upstream {
             let mut chunk = [0u8; 16 * 1024];
             let n = match timeout(idle, self.stream.read(&mut chunk)).await {
                 Err(_) => return Err(BodyEnd::Idle),
-                Ok(Err(e)) if tls_truncation(&e) => {
+                Ok(Err(_)) => {
+                    // Any read error (TCP RST, broken pipe, TLS EOF without
+                    // close_notify) cuts the body even when close-delimited.
                     self.framing = Framing::Done;
                     return Err(BodyEnd::Truncated);
                 }
-                Ok(Err(_)) | Ok(Ok(0)) => {
-                    // Close-delimited bodies end here; anything else was cut.
+                Ok(Ok(0)) => {
+                    // Close-delimited bodies end on clean EOF; anything else was cut.
                     let end = if self.framing == Framing::Close {
                         BodyEnd::Complete
                     } else {
@@ -1705,5 +1705,44 @@ bqtg6MtvYW2Vs38AqtVy9y4HakqDOA==
             Some(response),
             old_parse_response(&bytes, "GET", false).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn read_error_on_close_delimited_upstream_is_truncated() {
+        let mut reads = std::collections::VecDeque::new();
+        reads.push_back(Ok(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npart".to_vec()
+        ));
+        reads.push_back(Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset by peer",
+        )));
+        let mut upstream = open_on(
+            Conn::Tls(Box::new(Scripted(reads))),
+            b"GET /x HTTP/1.1\r\n",
+            b"",
+            "GET",
+        )
+        .await
+        .unwrap();
+        let idle = Duration::from_secs(5);
+        assert_eq!(upstream.next_chunk(idle).await, Ok(b"part".to_vec()));
+        assert_eq!(upstream.next_chunk(idle).await, Err(BodyEnd::Truncated));
+    }
+
+    #[test]
+    fn chunked_advance_rejects_bad_terminator_and_parse_url_rejects_host_controls() {
+        assert_eq!(
+            decode_chunked(b"2\r\nokXX0\r\n\r\n").unwrap_err(),
+            "bad chunk terminator"
+        );
+        for bad in [
+            "http://host\r\nX-Injected: 1/x",
+            "http://host name/x",
+            "http://[::1\r\n]:8766/x",
+            "http://host\x7f/x",
+        ] {
+            assert!(parse_url(bad).is_err(), "{bad:?}");
+        }
     }
 }

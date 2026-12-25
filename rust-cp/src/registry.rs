@@ -41,6 +41,12 @@ pub fn extract_host(agent_url: &str) -> &str {
     if let Some(i) = rest.find('/') {
         rest = &rest[..i];
     }
+    if rest.starts_with('[') {
+        return match rest.find(']') {
+            Some(i) => &rest[..=i],
+            None => rest,
+        };
+    }
     if let Some(i) = rest.find(':') {
         rest = &rest[..i];
     }
@@ -1295,6 +1301,12 @@ mod tests {
         assert_eq!(extract_host("http://localhost:8766/x"), "localhost");
         assert_eq!(extract_host("https://h"), "h");
         assert_eq!(extract_host("http://u@8.8.8.8:1"), "u@8.8.8.8");
+        assert_eq!(extract_host("http://[::1]:8766"), "[::1]");
+        assert_eq!(extract_host("http://[fd00::5]:8766/x"), "[fd00::5]");
+        assert_eq!(extract_host("https://[::1]"), "[::1]");
+        assert!(!host_is_lan(extract_host(
+            "http://[2001:4860:4860::8888]:8766"
+        )));
     }
 
     #[test]
