@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use witchgrid_cp::config::{self, Config, VERSION};
-use witchgrid_cp::{App, backup, db, serve};
+use witchgrid_cp::{App, backup, db, idle, serve};
 
 fn log_auth(config: &Config) {
     let auth = &config.auth;
@@ -89,6 +89,7 @@ async fn run(config: Config) -> Result<(), String> {
     // Detached, as in the release: a no-op until db_backup_interval_min > 0.
     // Its first pass comes shortly after this, not an interval later (C87).
     tokio::spawn(backup::run(std::sync::Arc::clone(&app)));
+    tokio::spawn(idle::run(std::sync::Arc::clone(&app)));
     serve(app, listener, shutdown)
         .await
         .map_err(|e| e.to_string())

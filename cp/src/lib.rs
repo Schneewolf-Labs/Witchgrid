@@ -25,6 +25,7 @@ pub mod hjson;
 pub mod hrt;
 pub mod http;
 pub mod hval;
+pub mod idle;
 pub mod layout;
 pub mod layout_api;
 pub mod llama;
@@ -77,6 +78,8 @@ pub struct Tuning {
     /// How long a card built from a failed HF fetch is served from memory
     /// before HF is asked again (C74, #51; 5 min). Never persisted.
     pub hf_card_retry: Duration,
+    /// Period of the opt-in `idle_timeout_secs` reaper sweep (5 s).
+    pub idle_poll: Duration,
 }
 
 impl Default for Tuning {
@@ -88,6 +91,7 @@ impl Default for Tuning {
             backup_minute: Duration::from_secs(60),
             backup_first_delay: Duration::from_secs(10),
             hf_card_retry: Duration::from_secs(300),
+            idle_poll: Duration::from_secs(5),
         }
     }
 }
@@ -99,6 +103,8 @@ pub struct App {
     pub sse_streams: AtomicUsize,
     /// In-flight `/v1/llama` cold starts, one per profile.
     pub cold_starts: llama::ColdStarts,
+    /// In-flight request and last-activity tracking for `idle_timeout_secs`.
+    pub idle: idle::IdleTracker,
     /// Cards built from a failed HF fetch, kept in memory only (C74, #51).
     pub failed_cards: hf::FailedCards,
     db: Mutex<Connection>,
@@ -121,6 +127,7 @@ impl App {
             tuning,
             sse_streams: AtomicUsize::new(0),
             cold_starts: llama::ColdStarts::default(),
+            idle: idle::IdleTracker::default(),
             failed_cards: hf::FailedCards::default(),
             db: Mutex::new(db),
             db_path,

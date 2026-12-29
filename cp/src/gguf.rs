@@ -394,11 +394,113 @@ pub fn estimate_vram_mb(
     Ok(finish(weights_mb, kv_per_token_b, context_tokens))
 }
 
-/// `i32(profile.context)` and `profile.kv_type` as the placement callers
-/// read them (missing keys throw).
+fn is_ple_safetensors(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".safetensors")
+        && (lower.starts_with("out-ple")
+            || lower.starts_with("ple-")
+            || lower.starts_with("ple_")
+            || lower == "ple.safetensors")
+}
+
+/// Read a Sabrewing safetensors model directory (`config.json` + GPU-resident
+/// `.safetensors` weights, excluding host-RAM mmap'd PLE shards) into the same
+/// row shape as `node_models` for [`estimate_catalog_row`].
+pub fn read_sabrewing_dir(dir: &Path) -> Result<Value, String> {
+    let cfg_bytes = std::fs::read(dir.join("config.json"))
+        .map_err(|e| format!("sabrewing: cannot read {}/config.json: {e}", dir.display()))?;
+    let cfg: Value = serde_json::from_slice(&cfg_bytes)
+        .map_err(|e| format!("sabrewing: invalid {}/config.json: {e}", dir.display()))?;
+    let mut gpu_bytes: u64 = 0;
+    let mut count: usize = 0;
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("sabrewing: cannot list {}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.ends_with(".safetensors") {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        count += 1;
+        if !is_ple_safetensors(&name) {
+            gpu_bytes = gpu_bytes.saturating_add(meta.len());
+        }
+    }
+    if count == 0 {
+        return Err(format!(
+            "sabrewing: no .safetensors files found in {}",
+            dir.display()
+        ));
+    }
+    let tc = cfg.get("text_config").filter(|v| v.is_object());
+    let cfg_int = |key: &str| {
+        tc.and_then(|o| o.get(key))
+            .and_then(Value::as_i64)
+            .or_else(|| cfg.get(key).and_then(Value::as_i64))
+    };
+    let n_heads = cfg_int("num_attention_heads");
+    let n_kv_heads = cfg_int("num_key_value_heads").or(n_heads);
+    Ok(serde_json::json!({
+        "size_mb": (gpu_bytes / 1_048_576) as i64,
+        "n_layers": cfg_int("num_hidden_layers"),
+        "n_heads": n_heads,
+        "n_kv_heads": n_kv_heads,
+        "embedding_length": cfg_int("hidden_size"),
+    }))
+}
+
+/// Estimate VRAM for either a GGUF file or a Sabrewing model directory on disk.
+pub fn estimate_model_path(path: &Path, context_tokens: i64, kv_type: &Value) -> HResult<Estimate> {
+    if path.is_dir() {
+        let row = read_sabrewing_dir(path).map_err(Internal)?;
+        return match estimate_catalog_row(&row, context_tokens, kv_type)? {
+            RowEstimate::Full(e) | RowEstimate::WeightsOnly(e) => Ok(e),
+            RowEstimate::Unsized => Err(Internal(format!(
+                "sabrewing: cannot size model directory {}",
+                path.display()
+            ))),
+        };
+    }
+    let parsed = read_metadata(path).map_err(Internal)?;
+    estimate_vram_mb(&parsed, context_tokens, kv_type)
+}
+
+/// Context size and KV cache type for placement/estimation: prefers
+/// `intent.context` / `intent.kv_cache_k` when set, falling back to legacy
+/// top-level `context` / `kv_type` (requiring `context` in one of those two
+/// places so profiles without any context are still refused by `/api/bench`).
 pub fn profile_context_and_kv(profile: &Value) -> HResult<(i64, Value)> {
-    let context = crate::hval::to_i64(req(profile, "context")?)?;
-    let kv = req(profile, "kv_type")?.clone();
+    let intent = opt(profile, "intent")?;
+    let intent_ctx = match intent {
+        Some(obj) => opt(obj, "context")?,
+        None => None,
+    };
+    let ctx_val = match intent_ctx {
+        Some(v) => v,
+        None => req(profile, "context")?,
+    };
+    let context = crate::hval::to_i64(ctx_val)?;
+    let intent_kv = match intent {
+        Some(obj) => opt(obj, "kv_cache_k")?,
+        None => None,
+    };
+    let is_sabrewing = opt(profile, "binary")?.and_then(Value::as_str) == Some("sabrewing");
+    let kv = if let Some(v) = intent_kv {
+        v.clone()
+    } else if let Some(v) = opt(profile, "kv_type")? {
+        v.clone()
+    } else if intent_ctx.is_some() || is_sabrewing {
+        Value::String("f16".into())
+    } else {
+        req(profile, "kv_type")?.clone()
+    };
     Ok((context, kv))
 }
 
@@ -550,5 +652,63 @@ mod tests {
         assert_eq!(weights_only.total_mb(), Some(1034.0));
         // An unknown KV type is the profile's error, as before.
         assert!(estimate_catalog_row(&bare, 1, &json!("q3")).is_err());
+    }
+
+    #[test]
+    fn estimate_model_path_handles_sabrewing_dir_and_excludes_ple() {
+        let dir = std::env::temp_dir().join(format!("wg-cp-sabrewing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen4_moe","text_config":{"hidden_size":2048,"num_hidden_layers":40,"num_attention_heads":16,"num_key_value_heads":2}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("out-layer-000.safetensors"),
+            vec![0u8; 4 * 1024 * 1024],
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("out-ple-L001.safetensors"),
+            vec![0u8; 16 * 1024 * 1024],
+        )
+        .unwrap();
+
+        let est = estimate_model_path(&dir, 8192, &json!("f16")).unwrap();
+        assert_eq!(est.kv_total_mb, 320.0);
+        assert_eq!(est.total_mb, 4.0 + 320.0 + ACTIVATION_OVERHEAD_MB);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_context_and_kv_supports_intent_only_and_rejects_noctx() {
+        assert_eq!(
+            profile_context_and_kv(&json!({
+                "binary": "sabrewing",
+                "intent": {"context": 8192}
+            }))
+            .unwrap(),
+            (8192, json!("f16"))
+        );
+        assert_eq!(
+            profile_context_and_kv(&json!({
+                "binary": "llama-server",
+                "intent": {"context": 16384, "kv_cache_k": "q8_0"}
+            }))
+            .unwrap(),
+            (16384, json!("q8_0"))
+        );
+        assert_eq!(
+            profile_context_and_kv(&json!({
+                "context": 4096,
+                "kv_type": "q4_0"
+            }))
+            .unwrap(),
+            (4096, json!("q4_0"))
+        );
+        // Profiles with neither intent.context nor top-level context still fail.
+        assert!(profile_context_and_kv(&json!({"binary": "llama-server"})).is_err());
     }
 }

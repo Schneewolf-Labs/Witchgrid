@@ -230,6 +230,7 @@ pub enum Engine {
     Sd,
     Whisper,
     Piper,
+    Sabrewing,
 }
 
 impl Engine {
@@ -239,6 +240,7 @@ impl Engine {
             Self::Sd => "sd-server",
             Self::Whisper => "whisper-server",
             Self::Piper => "piper",
+            Self::Sabrewing => "sabrewing",
         }
     }
 
@@ -262,6 +264,7 @@ impl Engine {
                 "build/bin/piper",
                 "build/Release/piper",
             ],
+            Self::Sabrewing => &["openai_server.py", "c/openai_server.py"],
         }
     }
 
@@ -299,6 +302,15 @@ impl Serialize for Engines<'_> {
             &Capabilities::presence(caps.whisper_installed),
         )?;
         map.serialize_entry("piper", &Capabilities::presence(caps.piper_installed))?;
+        if caps.sabrewing_installed {
+            map.serialize_entry(
+                "sabrewing",
+                &json!({
+                    "installed": true,
+                    "engines": caps.sabrewing_engines,
+                }),
+            )?;
+        }
         if let Some(local) = self.local {
             map.serialize_entry("local", local)?;
         }
@@ -313,22 +325,32 @@ pub struct Capabilities {
     pub sd_server: Flags,
     pub whisper_installed: bool,
     pub piper_installed: bool,
+    pub sabrewing_installed: bool,
+    pub sabrewing_engines: Vec<String>,
     pub llama_version: Option<Version>,
 }
 
 impl Capabilities {
-    /// Same probes, in the same order, as v0.9.7 boot.
+    /// Same probes, in the same order, as v0.9.7 boot, plus Sabrewing when installed.
     pub fn probe(home: &str) -> Self {
         let llama = Engine::Llama.current_binary_path(home);
         let llama_server = introspect(&llama);
         let llama_version = probe_version(&llama);
         let sd_server = introspect(&Engine::Sd.current_binary_path(home));
         let installed = |engine: Engine| engine.current_binary_path(home) != engine.name();
+        let sabrewing_server = crate::catalog::sabrewing::resolve_server_path(home);
+        let sabrewing_installed = sabrewing_server.is_some();
+        let sabrewing_engines = sabrewing_server
+            .as_deref()
+            .map(crate::catalog::sabrewing::installed_engines)
+            .unwrap_or_default();
         Self {
             llama_server,
             sd_server,
             whisper_installed: installed(Engine::Whisper),
             piper_installed: installed(Engine::Piper),
+            sabrewing_installed,
+            sabrewing_engines,
             llama_version,
         }
     }

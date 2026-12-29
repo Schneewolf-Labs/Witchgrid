@@ -116,7 +116,12 @@ impl Supervisor {
                 continue;
             };
             out.push(pid);
-            if state == "running" && row_binary(profile.as_deref()).as_deref() == Ok("local") {
+            if state == "running"
+                && matches!(
+                    row_binary(profile.as_deref()).as_deref(),
+                    Ok("local" | "sabrewing")
+                )
+            {
                 let table = table.get_or_insert_with(|| read_proc_table(self.roots.proc_root()));
                 out.extend(
                     group_member_pids(table, pid)

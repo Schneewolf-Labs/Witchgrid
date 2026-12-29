@@ -734,6 +734,12 @@ impl Supervisor {
                         .rfind('/')
                         .map_or_else(|| ".".to_owned(), |slash| argv[0][..slash].to_owned());
                     env.push(("LD_LIBRARY_PATH", library));
+                } else if profile["binary"] == "sabrewing" {
+                    env.push(("COLI_ALLOW_INSECURE_BIND", "1".to_owned()));
+                    if gpus.is_empty() && cpu_only(profile) {
+                        env.push(("NOCUDA", "1".to_owned()));
+                        env.push(("INK2_NOCUDA", "1".to_owned()));
+                    }
                 }
                 (false, cwd, program, env)
             }

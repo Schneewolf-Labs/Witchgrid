@@ -22,12 +22,17 @@ use crate::hval::{self, HResult, Internal, bind, concat, opt};
 use crate::registry::{list_all_agents, valid_local_name};
 use crate::rpc;
 
-const KNOWN_BINARIES: [&str; 5] = [
+const KNOWN_BINARIES: [&str; 6] = [
     "llama-server",
     "sd-server",
     "whisper-server",
     "piper",
+    "sabrewing",
     "local",
+];
+
+const KNOWN_SABREWING_ARCHES: [&str; 10] = [
+    "auto", "qwen4", "inkling2", "laguna", "qwen35", "inkling", "glm53", "deepseek", "olmoe", "glm",
 ];
 
 /// `parse(text)` with the release's reader; a failure is a handler throw.
@@ -203,6 +208,29 @@ pub fn validate_profile(profile: &Value, is_put: bool) -> HResult<Option<String>
             "vram_mb must be a non-negative integer (MB the service needs, summed over its GPUs)"
                 .into(),
         ));
+    }
+    if let Some(idle) = opt(profile, "idle_timeout_secs")?
+        && (!is_int(idle) || num(idle) < 1.0)
+    {
+        return Ok(Some(
+            "idle_timeout_secs must be a positive integer (seconds of inactivity before stopping)"
+                .into(),
+        ));
+    }
+    if let Some(arch) = opt(profile, "arch")? {
+        if binary.and_then(Value::as_str) != Some("sabrewing") {
+            return Ok(Some("arch is only for sabrewing profiles".into()));
+        }
+        if !arch
+            .as_str()
+            .is_some_and(|a| KNOWN_SABREWING_ARCHES.contains(&a))
+        {
+            return Ok(Some(format!(
+                "unknown sabrewing arch '{}'; expected one of {}",
+                concat(arch),
+                KNOWN_SABREWING_ARCHES.join(", ")
+            )));
+        }
     }
     if opt(profile, "share_group")?.is_some() {
         if binary.is_some_and(|b| b.as_str() != Some("llama-server")) {
@@ -634,7 +662,7 @@ mod tests {
         );
         assert_eq!(
             check(json!({"binary": 5}), false).unwrap(),
-            "unknown binary '5'; expected one of llama-server, sd-server, whisper-server, piper, local"
+            "unknown binary '5'; expected one of llama-server, sd-server, whisper-server, piper, sabrewing, local"
         );
         assert_eq!(
             check(json!({"intent": []}), false).unwrap(),
@@ -677,6 +705,30 @@ mod tests {
         assert_eq!(
             check(json!({"binary": "llama-server", "x": 1}), false),
             None
+        );
+        assert_eq!(
+            check(
+                json!({"binary": "sabrewing", "arch": "qwen4", "idle_timeout_secs": 300}),
+                false
+            ),
+            None
+        );
+        assert!(
+            check(
+                json!({"binary": "sabrewing", "idle_timeout_secs": 0}),
+                false
+            )
+            .unwrap()
+            .starts_with("idle_timeout_secs")
+        );
+        assert_eq!(
+            check(json!({"binary": "llama-server", "arch": "qwen4"}), false).unwrap(),
+            "arch is only for sabrewing profiles"
+        );
+        assert!(
+            check(json!({"binary": "sabrewing", "arch": "bogus"}), false)
+                .unwrap()
+                .starts_with("unknown sabrewing arch 'bogus'")
         );
     }
 }

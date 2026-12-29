@@ -2,6 +2,7 @@
 
 pub mod gguf;
 pub mod inspect;
+pub mod sabrewing;
 
 use crate::command::{self, Limits};
 use gguf::{Metadata, Value};
@@ -193,6 +194,30 @@ pub fn scan(canonical: Option<&str>, extras: &[String]) -> Vec<Entry> {
                     entries.push(found);
                 }
             }
+        }
+    }
+    let mut sabrewing_dirs = Vec::new();
+    for root in canonical
+        .into_iter()
+        .chain(extras.iter().map(String::as_str))
+    {
+        if exists(root) {
+            sabrewing::walk(root, &mut sabrewing_dirs);
+        }
+    }
+    for dir in sabrewing_dirs {
+        let Some(found) = sabrewing::entry(&dir) else {
+            continue;
+        };
+        if let Some(first) = entries.iter().find(|e| e.alias == found.alias) {
+            eprintln!(
+                "[catalog] dup alias {} (already at {}; ignoring {})",
+                found.alias,
+                first.path,
+                dir.display()
+            );
+        } else {
+            entries.push(found);
         }
     }
     entries

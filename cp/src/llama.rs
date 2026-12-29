@@ -378,7 +378,8 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         headers: &req.headers,
         secret: &app.config.auth.shared_secret,
     };
-    Ok(forward(&target, &suffix, &req.method, &body, &client).await)
+    let guard = app.idle.begin_request(app, &profile_name);
+    Ok(forward_guarded(&target, &suffix, &req.method, &body, &client, Some(guard)).await)
 }
 
 /// What [`forward`] sends on from the client besides the body.
@@ -522,12 +523,24 @@ fn skip_value(body: &[u8], mut i: usize) -> Option<usize> {
 /// answer: streamed when the body asks for `stream: true`, else buffered.
 /// Either way the upstream's status and end-to-end headers are relayed
 /// (C77, #37).
+#[cfg(test)]
 pub(crate) async fn forward(
     target: &Target,
     suffix: &str,
     method: &str,
     body: &[u8],
     client: &Client<'_>,
+) -> Reply {
+    forward_guarded(target, suffix, method, body, client, None).await
+}
+
+async fn forward_guarded(
+    target: &Target,
+    suffix: &str,
+    method: &str,
+    body: &[u8],
+    client: &Client<'_>,
+    guard: Option<crate::idle::ActivityGuard>,
 ) -> Reply {
     let url = format!("http://{}{}", authority(target), suffix);
     let head = proxy_request_head(
@@ -562,7 +575,7 @@ pub(crate) async fn forward(
                 Reply::upstream(
                     upstream.status,
                     headers,
-                    UpstreamBody::Stream(SseBody::pump(upstream)),
+                    UpstreamBody::Stream(SseBody::pump_guarded(upstream, guard)),
                 )
             }
             Err(_) => unreachable_reply(&url, STREAM_FAILURE),
@@ -573,6 +586,7 @@ pub(crate) async fn forward(
         fetch(&url, &head, body, method, UPSTREAM_HEADERS),
     )
     .await;
+    drop(guard);
     match buffered {
         Ok(Some(answer)) if answer.complete => Reply::upstream(
             answer.status,
@@ -704,9 +718,14 @@ impl SseBody {
     /// framing says the body is complete; a connection cut short, broken
     /// framing, or [`STREAM_IDLE`] without a byte end it with a
     /// [`StreamCut`].
-    pub fn pump(mut upstream: Upstream) -> Self {
+    pub fn pump(upstream: Upstream) -> Self {
+        Self::pump_guarded(upstream, None)
+    }
+
+    pub fn pump_guarded(mut upstream: Upstream, guard: Option<crate::idle::ActivityGuard>) -> Self {
         let (tx, rx) = mpsc::channel::<Result<Bytes, StreamCut>>(1);
         tokio::spawn(async move {
+            let _guard = guard;
             loop {
                 tokio::select! {
                     _ = tx.closed() => break,
@@ -728,7 +747,8 @@ impl SseBody {
                     },
                 }
             }
-            // Dropping `upstream` closes the connection to the workload.
+            // Dropping `upstream` closes the connection to the workload, and
+            // dropping `_guard` records stream completion for idle tracking.
         });
         SseBody {
             feed: Feed::Relay(rx),
@@ -892,6 +912,17 @@ impl ColdStarts {
     pub fn in_flight(&self) -> usize {
         self.lock().flights.len()
     }
+
+    /// True while a cold start for `profile` is currently in flight.
+    pub fn is_in_flight(&self, profile: &str) -> bool {
+        self.lock().flights.contains_key(profile)
+    }
+
+    /// Drop any cached `ready` target for `profile` (called after the idle
+    /// reaper stops the service so a concurrent request will cold-start again).
+    pub fn invalidate(&self, profile: &str) {
+        self.lock().ready.remove(profile);
+    }
 }
 
 /// Owns a profile's in-flight entry. Dropping it removes the entry, so a
@@ -914,6 +945,7 @@ impl FlightGuard {
                 state
                     .ready
                     .insert(self.profile.clone(), (completed, target.clone()));
+                self.app.idle.touch(&self.profile);
             }
             remove_flight(&mut state, &self.profile, self.id);
         }
@@ -1067,7 +1099,7 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
             503,
             format!(
                 "auto-spawn declined: no GPU has free VRAM for {profile_name} at context {}",
-                concat(field(&profile, "context")?)
+                crate::profile_vram::profile_ctx(&profile)?
             ),
         )));
     };
