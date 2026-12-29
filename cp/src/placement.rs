@@ -364,9 +364,8 @@ pub fn pick_placement(
             ),
         )));
     }
-    let parsed = gguf::read_metadata(Path::new(&path_text)).map_err(Internal)?;
     let (context, kv) = gguf::profile_context_and_kv(profile)?;
-    let needed = gguf::estimate_vram_mb(&parsed, context, &kv)?.total_mb;
+    let needed = gguf::estimate_model_path(Path::new(&path_text), context, &kv)?.total_mb;
     let cpu_only = is_zero(gpu_layers(profile)?.as_ref());
     let db = app.db();
     let nodes = rows(
@@ -938,7 +937,7 @@ fn no_vram_reply(profile_name: &Value, profile: &Value, only: Option<&Value>) ->
         format!(
             "no GPU{on} has enough free VRAM for {} + this model at context {}",
             concat(profile_name),
-            concat(field(profile, "context")?)
+            crate::profile_vram::profile_ctx(profile)?
         ),
     ))
 }

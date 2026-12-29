@@ -339,7 +339,7 @@ pub fn catalog_estimate_mb(
     ngpus: usize,
 ) -> HResult<i64> {
     let binary = opt(profile, "binary")?;
-    if binary.is_some_and(|b| b.as_str() != Some("llama-server")) {
+    if binary.is_some_and(|b| !matches!(b.as_str(), Some("llama-server" | "sabrewing"))) {
         return Ok(-1);
     }
     if let Some(Value::Number(layers)) = intent_field(profile, "gpu_layers")?
@@ -361,8 +361,7 @@ pub fn catalog_estimate_mb(
             Some(row) => gguf::estimate_from_ingredients(row, ctx, &kv)?.total_mb,
             None => {
                 let path = default_model.and_then(Value::as_str).unwrap_or("");
-                let parsed = gguf::read_metadata(Path::new(path)).map_err(Internal)?;
-                gguf::estimate_vram_mb(&parsed, ctx, &kv)?.total_mb
+                gguf::estimate_model_path(Path::new(path), ctx, &kv)?.total_mb
             }
         })
     })();

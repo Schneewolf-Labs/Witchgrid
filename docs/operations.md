@@ -223,6 +223,8 @@ All config is env vars. Both binaries read `WITCHGRID_DATA_DIR` and
 | `WITCHGRID_SHARED_SECRET` | *(unset)* | See above; must match the CP. |
 | `WITCHGRID_SHARED_PORT_BASE` | `18700` | First internal (loopback) port for shared-LoRA llama-servers; walks up past ports in use. Members keep their own ports. See [`shared-lora.md`](shared-lora.md). |
 | `WITCHGRID_LOCAL_SERVICES` | `~/.witchgrid/local-services` | Dir of `local` engine declarations (one `<name>.json` per service: argv, cwd, env, port, health path, VRAM). Missing = no local services. Must not be group/world-writable. See [`agent/README.md`](../agent/README.md#local-services-local-engine). |
+| `WITCHGRID_SABREWING_DIR` | `~/.witchgrid/sabrewing/current` | Directory containing Sabrewing's `openai_server.py` (or `c/openai_server.py`) and compiled engine binaries (`qwen4`, `inkling2`, `laguna`, `qwen35`, `inkling`, `glm53`, `deepseek`, `olmoe`, `colibri`). |
+| `WITCHGRID_PYTHON` | `python3` | Python interpreter used to launch Sabrewing's `openai_server.py`. |
 
 ## Device selection (CPU/GPU)
 
@@ -280,6 +282,34 @@ metadata placement needs, so it can't use capacity-aware placement):
 curl -X POST http://<cp>:8765/services -H 'content-type: application/json' \
   -d '{"profile":"image-niku","node_id":"<node>","gpus":[0],"port":19080,"model":"/abs/model.gguf"}'
 ```
+
+## Sabrewing engine & idle scale-to-zero
+
+Profiles with `"binary": "sabrewing"` run Sabrewing's `openai_server.py` +
+compiled C/CUDA engine binaries as first-class managed services:
+
+- **Catalog discovery:** the agent scans `WITCHGRID_MODEL_DIR` and
+  `WITCHGRID_MODEL_DIRS_EXTRA` for Sabrewing model directories (`config.json`
+  with a recognized `model_type` + `*.safetensors`), recording
+  `architecture: "sabrewing:<arch>"` and excluding host-RAM mmap'd PLE shards
+  (`out-ple*.safetensors`, `ple-*.safetensors`, `ple_*.safetensors`,
+  `ple.safetensors`) from GPU `size_mb` estimates.
+- **Launch & placement:** the agent auto-detects the engine binary from
+  `config.json` (or optional profile `"arch"`), sets `CTX_MAX` from
+  `intent.context`, passes `--kv-slots` from `intent.parallel_slots`, sets
+  `--model-id` to the profile name (unless overridden in `extra_flags`), passes
+  `Q4_CUDA_SPLIT` on multi-GPU `qwen4` placements, and sets `NOCUDA=1` /
+  `INK2_NOCUDA=1` for CPU-only spawns. `extra_flags` is restricted to a strict
+  allowlist (never `--engine`). Process-group attribution tracks child engine
+  VRAM cleanly.
+
+**Opt-in scale-to-zero (`idle_timeout_secs`):** any profile (Sabrewing,
+`llama-server`, etc.) may set `"idle_timeout_secs": <positive integer>` to stop
+its service after that many seconds without `/v1/llama/{profile}/*` activity.
+In-flight buffered and SSE streaming requests hold an activity guard so active
+generations are never reaped mid-stream, and stopped services stay stopped until
+the next `/v1/llama/{profile}/*` request auto-spawns them back up. Profiles
+without `idle_timeout_secs` remain always-on.
 
 ## Declarative layout
 

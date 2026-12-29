@@ -167,7 +167,7 @@ impl Row {
         }
         let engine = matches!(
             profile["binary"].as_str(),
-            Some("llama-server" | "sd-server")
+            Some("llama-server" | "sd-server" | "sabrewing")
         );
         (engine && self.shared.is_none() && !crate::engine::is_sharing(&profile))
             .then_some((RowKind::Engine, profile))

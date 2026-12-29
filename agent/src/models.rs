@@ -236,6 +236,12 @@ impl Catalog {
         } else {
             eprintln!("[agent] llama-server: {} flags", caps.llama_server.len());
         }
+        if caps.sabrewing_installed {
+            eprintln!(
+                "[agent] sabrewing: engines=[{}]",
+                caps.sabrewing_engines.join(", ")
+            );
+        }
         live_put(db, "caps", caps.engines(None))?;
         live_put(db, "runtime", caps.runtime())?;
 

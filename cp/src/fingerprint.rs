@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::hjson::{HValue, concat_float};
 
 /// Profile fields that change the spawned process.
-const FP_FIELDS: [&str; 10] = [
+const FP_FIELDS: [&str; 11] = [
+    "arch",
     "binary",
     "intent",
     "extra_flags",
@@ -148,6 +149,22 @@ mod tests {
             "44136fa355b3678a"
         );
         assert_eq!(profile_fingerprint(&HValue::Null), "");
+
+        // idle_timeout_secs is a scheduling policy, not process-shaping; arch IS.
+        let sw_base = parse_str(
+            r#"{"binary":"sabrewing","model_alias":"kintsugi2_qwen4_i4","intent":{"context":32768}}"#,
+        )
+        .unwrap();
+        let sw_idle = parse_str(
+            r#"{"binary":"sabrewing","model_alias":"kintsugi2_qwen4_i4","intent":{"context":32768},"idle_timeout_secs":300}"#,
+        )
+        .unwrap();
+        let sw_arch = parse_str(
+            r#"{"binary":"sabrewing","arch":"qwen4","model_alias":"kintsugi2_qwen4_i4","intent":{"context":32768}}"#,
+        )
+        .unwrap();
+        assert_eq!(profile_fingerprint(&sw_base), profile_fingerprint(&sw_idle));
+        assert_ne!(profile_fingerprint(&sw_base), profile_fingerprint(&sw_arch));
     }
 
     #[test]

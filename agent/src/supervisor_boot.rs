@@ -92,7 +92,7 @@ impl Supervisor {
             .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
             .and_then(|profile| profile["binary"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "llama-server".to_owned());
-        if binary == "local" {
+        if matches!(binary.as_str(), "local" | "sabrewing") {
             return Ok(process::group_has_members(pid).unwrap_or(true));
         }
         let root = Path::new(PROC);

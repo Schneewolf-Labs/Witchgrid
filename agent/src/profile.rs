@@ -507,6 +507,7 @@ fn canonical_profile(json: &str) -> serde_json::Result<String> {
     let raw: &RawValue = serde_json::from_str(json)?;
     let entries = legacy_entries(raw.get())?;
     let fields = [
+        "arch",
         "binary",
         "context",
         "default_model",

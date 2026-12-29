@@ -32,6 +32,9 @@ pub struct Plan {
     pub argv: Vec<String>,
     /// `LD_LIBRARY_PATH` for sd-server (the binary's directory, or ".").
     pub library_path: Option<String>,
+    /// Additional engine-specific child environment variables (e.g. Sabrewing
+    /// `COLI_ALLOW_INSECURE_BIND`, `CTX_MAX`, `Q4_CUDA_SPLIT`).
+    pub extra_env: Vec<(&'static str, String)>,
 }
 
 /// v0.9.7 `is_sharing_profile || is_shared_server_profile`: a row whose
@@ -72,6 +75,7 @@ pub fn engine_for(binary: &Value) -> Option<Engine> {
         Some("sd-server") => Some(Engine::Sd),
         Some("whisper-server") => Some(Engine::Whisper),
         Some("piper") => Some(Engine::Piper),
+        Some("sabrewing") => Some(Engine::Sabrewing),
         _ => None,
     }
 }
@@ -209,11 +213,201 @@ pub fn validate_llama_extra_flags(extra_flags: &[String], caps: &Flags) -> Resul
     Ok(())
 }
 
+/// Safe `openai_server.py` CLI options that a Sabrewing profile may supply in
+/// `extra_flags` (every flag takes a single value argument). Managed flags
+/// (`--engine`, `--model`, `--host`, `--port`, `--api-key`) are deliberately
+/// excluded so a profile cannot execute arbitrary binaries via `--engine`.
+const ALLOWED_SABREWING_FLAGS: &[&str] = &[
+    "--arch",
+    "--lora",
+    "--model-id",
+    "--cors-origin",
+    "--cap",
+    "--max-tokens",
+    "--max-queue",
+    "--queue-timeout",
+    "--kv-slots",
+];
+
+pub fn validate_sabrewing_extra_flags(extra_flags: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < extra_flags.len() {
+        let token = &extra_flags[i];
+        if let Some((flag, _)) = token.split_once('=') {
+            if !ALLOWED_SABREWING_FLAGS.contains(&flag) {
+                return Err(format!(
+                    "extra_flags: '{flag}' is not an allowed sabrewing flag"
+                ));
+            }
+            i += 1;
+        } else if ALLOWED_SABREWING_FLAGS.contains(&token.as_str()) {
+            if i + 1 >= extra_flags.len() {
+                return Err(format!("extra_flags: '{token}' requires a value"));
+            }
+            i += 2;
+        } else {
+            return Err(format!(
+                "extra_flags: '{token}' is not an allowed sabrewing flag"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extra_flags_has(extra_flags: &[String], flag: &str) -> bool {
+    extra_flags
+        .iter()
+        .any(|token| token == flag || token.split_once('=').is_some_and(|(name, _)| name == flag))
+}
+
+fn parse_split_weights_csv(stored: &str) -> Result<Option<String>, PlanError> {
+    let weights: Vec<&RawValue> = match stored.as_bytes().first() {
+        Some(b'[') => serde_json::from_str(stored)
+            .map_err(|_| PlanError::Bad("tensor_split must be an array (Rust agent)".into()))?,
+        Some(b'n') | None => return Ok(None),
+        _ => {
+            return Err(PlanError::Bad(
+                "tensor_split must be an array (Rust agent)".into(),
+            ));
+        }
+    };
+    if weights.len() <= 1 {
+        return Ok(None);
+    }
+    let csv = weights
+        .iter()
+        .map(|weight| concat_text(weight))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(Some(csv))
+}
+
+fn plan_sabrewing(request: &Request<'_>, home: &str) -> Result<Plan, PlanError> {
+    use std::os::unix::fs::PermissionsExt;
+    use witchgrid_agent::catalog::sabrewing;
+
+    let server_py = sabrewing::resolve_server_path(home).ok_or_else(|| {
+        PlanError::Bad(
+            "sabrewing is not installed (set WITCHGRID_SABREWING_DIR or install under \
+             ~/.witchgrid/sabrewing/current)"
+                .to_owned(),
+        )
+    })?;
+    let engine_dir = server_py.parent().ok_or_else(|| {
+        PlanError::Bad("sabrewing server path has no parent directory".to_owned())
+    })?;
+
+    let profile = request.profile;
+    let explicit_arch = profile["arch"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "auto");
+    let (arch, bin_name) = if let Some(arch) = explicit_arch {
+        let bin = sabrewing::engine_binary_for_arch(arch)
+            .ok_or_else(|| PlanError::Bad(format!("unsupported sabrewing arch '{arch}'")))?;
+        (arch, bin)
+    } else {
+        sabrewing::detect_arch_from_dir(Path::new(request.model)).ok_or_else(|| {
+            PlanError::Bad(format!(
+                "cannot detect sabrewing architecture from {}/config.json (set profile.arch or check model path)",
+                request.model
+            ))
+        })?
+    };
+
+    let engine_bin = engine_dir.join(bin_name);
+    let executable = fs::metadata(&engine_bin)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0);
+    if !executable {
+        return Err(PlanError::Bad(format!(
+            "sabrewing engine binary '{}' not found or not executable in {}",
+            bin_name,
+            engine_dir.display()
+        )));
+    }
+
+    let extra_flags = string_list(&profile["extra_flags"], "extra_flags")?;
+    validate_sabrewing_extra_flags(&extra_flags).map_err(PlanError::Bad)?;
+
+    let python = std::env::var("WITCHGRID_PYTHON")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "python3".to_owned());
+
+    let mut argv = vec![
+        python,
+        server_py.to_string_lossy().into_owned(),
+        "--engine".to_owned(),
+        engine_bin.to_string_lossy().into_owned(),
+        "--model".to_owned(),
+        request.model.to_owned(),
+        "--host".to_owned(),
+        "0.0.0.0".to_owned(),
+        "--port".to_owned(),
+        request.port.to_string(),
+    ];
+
+    if explicit_arch.is_some() && !extra_flags_has(&extra_flags, "--arch") {
+        argv.extend(["--arch".to_owned(), arch.to_owned()]);
+    }
+
+    if !extra_flags_has(&extra_flags, "--model-id")
+        && let Some(model_id) = profile["__name"]
+            .as_str()
+            .or_else(|| profile["model_alias"].as_str())
+            .filter(|s| !s.is_empty())
+    {
+        argv.extend(["--model-id".to_owned(), model_id.to_owned()]);
+    }
+
+    let intent = profile["intent"].as_object();
+    if let Some(slots) = intent
+        .and_then(|m| m.get("parallel_slots"))
+        .and_then(Value::as_i64)
+        && slots > 0
+        && !extra_flags_has(&extra_flags, "--kv-slots")
+    {
+        argv.extend(["--kv-slots".to_owned(), slots.clamp(1, 16).to_string()]);
+    }
+    argv.extend(extra_flags);
+
+    let mut extra_env = vec![("COLI_ALLOW_INSECURE_BIND", "1".to_owned())];
+    let context = intent
+        .and_then(|m| m.get("context"))
+        .and_then(Value::as_i64)
+        .or_else(|| profile["context"].as_i64());
+    if let Some(ctx) = context
+        && ctx > 0
+    {
+        extra_env.push(("CTX_MAX", ctx.to_string()));
+        if arch == "glm" {
+            extra_env.push(("CTX", ctx.to_string()));
+        }
+    }
+    if arch == "qwen4"
+        && let Some(stored) = request.tensor_split
+        && let Some(csv) = parse_split_weights_csv(stored)?
+    {
+        extra_env.push(("Q4_CUDA_SPLIT", csv));
+    }
+
+    Ok(Plan {
+        engine: Engine::Sabrewing,
+        argv,
+        library_path: None,
+        extra_env,
+    })
+}
+
 /// Everything `spawn_service` decides before `posix_spawn`, in its order.
 pub fn plan(request: &Request<'_>, caps: &Capabilities, home: &str) -> Result<Plan, PlanError> {
     let profile = request.profile;
     if crate::lora_share::is_sharing_profile(profile) {
         return Err(PlanError::Share);
+    }
+    if profile["binary"] == "sabrewing" {
+        return plan_sabrewing(request, home);
     }
     let empty = Flags::default();
     let flags = capabilities_for(caps, &profile["binary"], &empty);
@@ -282,6 +476,7 @@ pub fn plan(request: &Request<'_>, caps: &Capabilities, home: &str) -> Result<Pl
         engine,
         argv,
         library_path,
+        extra_env: Vec::new(),
     })
 }
 
@@ -331,8 +526,15 @@ pub fn env_overrides(plan: &Plan, gpus: &[u32], cpu_only: bool) -> Vec<(&'static
     } else if cpu_only {
         env.push(("CUDA_VISIBLE_DEVICES", OsString::new()));
     }
+    if plan.engine == Engine::Sabrewing && cpu_only {
+        env.push(("NOCUDA", OsString::from("1")));
+        env.push(("INK2_NOCUDA", OsString::from("1")));
+    }
     if let Some(dir) = &plan.library_path {
         env.push(("LD_LIBRARY_PATH", dir.into()));
+    }
+    for (key, value) in &plan.extra_env {
+        env.push((*key, OsString::from(value)));
     }
     env
 }
@@ -378,6 +580,7 @@ mod tests {
             engine: Engine::Llama,
             argv: vec!["/bin/true".to_owned()],
             library_path: None,
+            extra_env: Vec::new(),
         };
         let command = command(&plan, &[], false);
         assert!(
@@ -582,6 +785,7 @@ mod tests {
             engine: Engine::Llama,
             argv: vec!["llama-server".into()],
             library_path: None,
+            extra_env: Vec::new(),
         };
         assert_eq!(
             env_overrides(&llama, &[2, 0], false),
@@ -806,5 +1010,136 @@ mod tests {
                 "expected safe flag {ok:?} to be allowed"
             );
         }
+    }
+
+    #[test]
+    fn sabrewing_plans_argv_env_multi_gpu_and_cpu_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp("sabrewing");
+        let home = root.join("home");
+        let sw_dir = home.join(".witchgrid/sabrewing/current/c");
+        fs::create_dir_all(&sw_dir).unwrap();
+        let server_py = sw_dir.join("openai_server.py");
+        fs::write(&server_py, "#!/usr/bin/env python3\n").unwrap();
+        let qwen4_bin = sw_dir.join("qwen4");
+        fs::write(&qwen4_bin, b"").unwrap();
+        fs::set_permissions(&qwen4_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let model_dir = root.join("kintsugi2_qwen4_i4");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join("config.json"),
+            r#"{"model_type":"qwen4_moe","text_config":{"hidden_size":2048,"num_hidden_layers":40}}"#,
+        )
+        .unwrap();
+
+        let empty_caps = caps("", "");
+        let p = run(
+            json!({
+                "binary": "sabrewing",
+                "intent": {"context": 32768, "parallel_slots": 2},
+                "extra_flags": ["--max-tokens", "2048"]
+            }),
+            model_dir.to_str().unwrap(),
+            Some("[15000,15000]"),
+            &empty_caps,
+            home.to_str().unwrap(),
+        )
+        .expect("sabrewing plan succeeds");
+
+        assert_eq!(p.engine, Engine::Sabrewing);
+        assert_eq!(p.argv[0], "python3");
+        assert_eq!(p.argv[1], server_py.to_string_lossy());
+        assert_eq!(
+            &p.argv[2..],
+            &[
+                "--engine",
+                qwen4_bin.to_str().unwrap(),
+                "--model",
+                model_dir.to_str().unwrap(),
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "18080",
+                "--kv-slots",
+                "2",
+                "--max-tokens",
+                "2048",
+            ]
+        );
+        let gpu_env = env_overrides(&p, &[0, 1], false);
+        assert!(gpu_env.contains(&("CUDA_VISIBLE_DEVICES", OsString::from("0,1"))));
+        assert!(gpu_env.contains(&("COLI_ALLOW_INSECURE_BIND", OsString::from("1"))));
+        assert!(gpu_env.contains(&("CTX_MAX", OsString::from("32768"))));
+        assert!(gpu_env.contains(&("Q4_CUDA_SPLIT", OsString::from("15000,15000"))));
+        assert!(!gpu_env.iter().any(|(k, _)| *k == "NOCUDA"));
+
+        let cpu_env = env_overrides(&p, &[], true);
+        assert!(cpu_env.contains(&("CUDA_VISIBLE_DEVICES", OsString::new())));
+        assert!(cpu_env.contains(&("NOCUDA", OsString::from("1"))));
+        assert!(cpu_env.contains(&("INK2_NOCUDA", OsString::from("1"))));
+
+        // Default --model-id tracks CP's stamped __name unless extra_flags overrides it.
+        let named = run(
+            json!({
+                "__name": "kintsugi-v2",
+                "binary": "sabrewing",
+                "intent": {"context": 8192}
+            }),
+            model_dir.to_str().unwrap(),
+            None,
+            &empty_caps,
+            home.to_str().unwrap(),
+        )
+        .expect("named sabrewing plan succeeds");
+        assert!(
+            named
+                .argv
+                .windows(2)
+                .any(|w| w == ["--model-id", "kintsugi-v2"])
+        );
+
+        let custom_id = run(
+            json!({
+                "__name": "kintsugi-v2",
+                "binary": "sabrewing",
+                "extra_flags": ["--model-id", "custom-name"]
+            }),
+            model_dir.to_str().unwrap(),
+            None,
+            &empty_caps,
+            home.to_str().unwrap(),
+        )
+        .expect("custom --model-id sabrewing plan succeeds");
+        assert_eq!(
+            custom_id
+                .argv
+                .iter()
+                .filter(|a| a.as_str() == "--model-id")
+                .count(),
+            1
+        );
+        assert!(
+            custom_id
+                .argv
+                .windows(2)
+                .any(|w| w == ["--model-id", "custom-name"])
+        );
+
+        // Disallowed flag (--engine) must be refused.
+        let err = run(
+            json!({"binary": "sabrewing", "extra_flags": ["--engine", "/bin/sh"]}),
+            model_dir.to_str().unwrap(),
+            None,
+            &empty_caps,
+            home.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PlanError::Bad(ref msg) if msg.contains("not an allowed sabrewing flag"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
