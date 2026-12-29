@@ -1691,8 +1691,9 @@ async fn llama_proxy_forwards_buffered_requests_to_the_running_service() {
             .unwrap()
             .ends_with("Content-Length: 11\r\n\r\n{\"a\":\"b\0c\"}")
     );
-    // One listing per request that named a profile.
-    assert_eq!(agent.seen("/services").len(), 6);
+    // One listing for the first `chat` hit (cached for subsequent `chat`
+    // requests) plus one each for the uncached misses `ghost` and `gone`.
+    assert_eq!(agent.seen("/services").len(), 3);
 }
 
 /// C77 (#38): a body the upstream cuts short is not passed on as complete.

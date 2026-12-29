@@ -398,7 +398,10 @@ pub async fn stop_service(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     )
     .await
     {
-        Ok(response) => Ok(crate::proxies::relay(response)),
+        Ok(response) => {
+            app.target_cache.clear();
+            Ok(crate::proxies::relay(response))
+        }
         Err(error) => Ok(Reply::value(
             502,
             &json!({"error": format!("agent unreachable: {error}")}),
@@ -515,8 +518,56 @@ pub(crate) struct Target {
     pub(crate) port: Value,
 }
 
+/// Short-TTL cache of live profile -> [`Target`] resolutions for the
+/// `/v1/llama/{profile}/*` hot path. Only positive resolutions are cached;
+/// misses always query agents so cold starts and newly spawned services
+/// are seen immediately, and stale entries are invalidated on stop/reap or
+/// upstream TCP connect failure.
+#[derive(Default)]
+pub struct TargetCache {
+    entries: std::sync::Mutex<std::collections::HashMap<String, (Target, tokio::time::Instant)>>,
+}
+
+impl TargetCache {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, (Target, tokio::time::Instant)>>
+    {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn get(&self, profile: &str, ttl: Duration) -> Option<Target> {
+        if ttl.is_zero() {
+            return None;
+        }
+        let mut map = self.lock();
+        if let Some((target, fetched_at)) = map.get(profile) {
+            if fetched_at.elapsed() < ttl {
+                return Some(target.clone());
+            }
+            map.remove(profile);
+        }
+        None
+    }
+
+    pub(crate) fn put(&self, profile: &str, target: Target) {
+        self.lock()
+            .insert(profile.to_owned(), (target, tokio::time::Instant::now()));
+    }
+
+    pub fn invalidate(&self, profile: &str) {
+        self.lock().remove(profile);
+    }
+
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+}
+
 /// `find_service_for_profile`: the first live (`alive == true`) service
-/// with this profile, asking agents one at a time in registry order.
+/// with this profile, asking agents concurrently and scanning in registry order.
 pub(crate) async fn find_service_for_profile(
     app: &Arc<App>,
     profile_name: &str,
@@ -533,8 +584,20 @@ pub(crate) async fn find_service_or_listing(
 ) -> HResult<(Option<Target>, bool)> {
     let mut listed = false;
     let agents = list_all_agents(&app.db(), app.config.stale_node_seconds)?;
-    for (_, agent_url) in agents {
-        let Ok(response) = agent_get(app, &format!("{agent_url}/services")).await else {
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, (_, agent_url)) in agents.iter().enumerate() {
+        let app = Arc::clone(app);
+        let url = format!("{agent_url}/services");
+        tasks.spawn(async move { (index, agent_get(&app, &url).await) });
+    }
+    let mut responses: Vec<Option<client::Response>> = vec![None; agents.len()];
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((index, Ok(response))) = joined {
+            responses[index] = Some(response);
+        }
+    }
+    for ((_, agent_url), maybe_resp) in agents.into_iter().zip(responses) {
+        let Some(response) = maybe_resp else {
             continue;
         };
         if !(200..300).contains(&response.status) {
@@ -566,7 +629,7 @@ pub(crate) async fn find_service_or_listing(
     Ok((None, listed))
 }
 
-fn alias_from(path: &str, prefix: &str) -> Option<String> {
+pub(crate) fn alias_from(path: &str, prefix: &str) -> Option<String> {
     if path.len() <= prefix.len() {
         return None;
     }

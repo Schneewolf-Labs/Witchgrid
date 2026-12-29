@@ -19,11 +19,12 @@ use tokio::time::Instant;
 
 use crate::App;
 use crate::hjson::HValue;
-use crate::hval::{as_int, bind, concat, opt};
+use crate::http::{Reply, Req};
+use crate::hval::{HResult, as_int, bind, concat, opt};
 use crate::profiles::all_profiles_map;
 use crate::registry::lookup_agent;
 use crate::rpc;
-use crate::services::collect_services;
+use crate::services::{alias_from, collect_services, resolve_profile_name};
 
 /// Per-profile activity state held in memory on [`App`].
 #[derive(Default)]
@@ -143,6 +144,28 @@ impl IdleTracker {
     }
 }
 
+/// `POST /api/idle/touch/{profile-or-alias}`: lightweight activity heartbeat
+/// for clients that promoted to a direct workload URL via `/resolve/{profile}`
+/// so the idle reaper's `idle_timeout_secs` window stays accurate without
+/// routing inference traffic through the CP.
+pub fn touch_route(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    const MISSING: &str = r#"{"error":"profile required: /api/idle/touch/{profile-or-alias}"}"#;
+    let Some(alias) = alias_from(req.route_path(), "/api/idle/touch/").filter(|a| !a.is_empty())
+    else {
+        return Ok(Reply::json(400, MISSING));
+    };
+    let profile_name = resolve_profile_name(&app.db(), &alias)?;
+    app.idle.touch(&profile_name);
+    Ok(Reply::value(
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "profile": profile_name,
+            "alias": alias,
+        }),
+    ))
+}
+
 /// Read all profiles that have a valid positive `idle_timeout_secs`.
 fn configured_timeouts(db: &Connection) -> HashMap<String, Duration> {
     let mut out = HashMap::new();
@@ -226,6 +249,7 @@ pub async fn reap_once(app: &Arc<App>) -> usize {
         match rpc::post_json(app, &format!("{agent_url}/services/stop"), &payload).await {
             Ok(resp) if rpc::is_2xx(&resp) => {
                 app.cold_starts.invalidate(profile);
+                app.target_cache.invalidate(profile);
                 app.idle.clear(profile);
                 stopped += 1;
                 println!(
@@ -401,5 +425,36 @@ mod tests {
         let count = reap_once(&app).await;
         assert_eq!(count, 1);
         assert_eq!(*stopped_ids.lock().unwrap(), vec!["svc-idle".to_owned()]);
+    }
+
+    #[test]
+    fn touch_route_resolves_alias_and_prevents_reap() {
+        let app = test_app();
+        app.db()
+            .execute(
+                "insert into profile_aliases (alias_name, target_profile, created_at, updated_at) \
+                 values ('kira-alias', 'kintsugi-v2', datetime('now'), datetime('now'))",
+                [],
+            )
+            .unwrap();
+        let req = Req {
+            method: "POST".to_owned(),
+            path: "/api/idle/touch/kira-alias".to_owned(),
+            headers: axum::http::HeaderMap::new(),
+            authorization: None,
+            body: String::new(),
+            raw: Vec::new(),
+        };
+        let reply = touch_route(&app, &req).unwrap();
+        assert_eq!(reply.status, 200);
+        let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["profile"], "kintsugi-v2");
+        assert_eq!(parsed["alias"], "kira-alias");
+        // Even with a large reported uptime_s, the touch resets the idle window.
+        assert!(
+            !app.idle
+                .should_reap("kintsugi-v2", Duration::from_secs(60), Some(9999.0))
+        );
     }
 }

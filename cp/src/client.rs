@@ -740,7 +740,27 @@ pub struct Upstream {
 
 /// Why an upstream request failed before its response headers arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenError(pub String);
+pub struct OpenError {
+    pub message: String,
+    /// True when TCP/TLS connection failed before any request bytes were sent.
+    pub connect_failed: bool,
+}
+
+impl OpenError {
+    fn other(message: impl Into<String>) -> Self {
+        OpenError {
+            message: message.into(),
+            connect_failed: false,
+        }
+    }
+
+    fn connect(message: impl Into<String>) -> Self {
+        OpenError {
+            message: message.into(),
+            connect_failed: true,
+        }
+    }
+}
 
 /// Send `head` (request line and header lines, already in wire order,
 /// without the blank line) and `body`, then read the response headers.
@@ -754,13 +774,13 @@ pub async fn open_upstream(
     connect_deadline: Duration,
     deadline: Duration,
 ) -> Result<Upstream, OpenError> {
-    let target = parse_url(url).map_err(OpenError)?;
+    let target = parse_url(url).map_err(OpenError::other)?;
     timeout(
         deadline,
         open_exchange(target, head, body, method, connect_deadline),
     )
     .await
-    .map_err(|_| OpenError("timed out waiting for response headers".to_owned()))?
+    .map_err(|_| OpenError::other("timed out waiting for response headers"))?
 }
 
 async fn open_exchange(
@@ -773,8 +793,8 @@ async fn open_exchange(
     // Workloads: no bearer is sent upstream.
     let stream = timeout(connect_deadline, connect(&target, Reach::Any))
         .await
-        .map_err(|_| OpenError("connect timed out".to_owned()))?
-        .map_err(OpenError)?;
+        .map_err(|_| OpenError::connect("connect timed out"))?
+        .map_err(OpenError::connect)?;
     open_on(stream, head, body, method).await
 }
 
@@ -785,7 +805,7 @@ async fn open_on(
     body: &[u8],
     method: &str,
 ) -> Result<Upstream, OpenError> {
-    let fail = |what: &str| OpenError(what.to_owned());
+    let fail = |what: &str| OpenError::other(what);
     let mut request = Vec::with_capacity(head.len() + 2 + body.len());
     request.extend_from_slice(head);
     request.extend_from_slice(b"\r\n");
@@ -793,11 +813,11 @@ async fn open_on(
     stream
         .write_all(&request)
         .await
-        .map_err(|e| OpenError(format!("write failed: {e}")))?;
+        .map_err(|e| OpenError::other(format!("write failed: {e}")))?;
     stream
         .flush()
         .await
-        .map_err(|e| OpenError(format!("write failed: {e}")))?;
+        .map_err(|e| OpenError::other(format!("write failed: {e}")))?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     let header_end = loop {
@@ -810,7 +830,7 @@ async fn open_on(
         let n = stream
             .read(&mut chunk)
             .await
-            .map_err(|e| OpenError(format!("read failed: {e}")))?;
+            .map_err(|e| OpenError::other(format!("read failed: {e}")))?;
         if n == 0 {
             return Err(fail("connection closed before response headers"));
         }
@@ -836,7 +856,7 @@ async fn open_on(
 }
 
 fn upstream_framing(head: &str, method: &str) -> Result<(u16, Framing), OpenError> {
-    let bad = || OpenError("malformed status line".to_owned());
+    let bad = || OpenError::other("malformed status line");
     let mut lines = head.split("\r\n");
     let mut parts = lines.next().unwrap_or("").split(' ');
     if !parts.next().unwrap_or("").starts_with("HTTP/") {

@@ -362,9 +362,34 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         return Ok(Reply::json(400, PROFILE_REQUIRED));
     }
     let profile_name = resolve_profile_name(&app.db(), &alias)?;
+    let body = without_auth_token(&req.raw);
+    let client = Client {
+        headers: &req.headers,
+        secret: &app.config.auth.shared_secret,
+    };
+
+    if let Some(cached) = app
+        .target_cache
+        .get(&profile_name, app.tuning.target_cache_ttl)
+    {
+        let guard = app.idle.begin_request(app, &profile_name);
+        match forward_guarded_checked(&cached, &suffix, &req.method, &body, &client, Some(guard))
+            .await
+        {
+            ForwardResult::Reply(reply) => return Ok(reply),
+            ForwardResult::ConnectFailed(_) => {
+                // Cached target became unreachable before sending bytes; drop and re-resolve once.
+                app.target_cache.invalidate(&profile_name);
+            }
+        }
+    }
+
     let looked_at = app.cold_starts.completed();
     let target = match find_service_or_listing(app, &profile_name).await? {
-        (Some(target), _) => target,
+        (Some(target), _) => {
+            app.target_cache.put(&profile_name, target.clone());
+            target
+        }
         (None, false) if fetch_profile_by_name(&app.db(), &json!(profile_name))?.is_none() => {
             return Ok(unknown_profile(&profile_name));
         }
@@ -373,13 +398,12 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             Err(reply) => return Ok(reply),
         },
     };
-    let body = without_auth_token(&req.raw);
-    let client = Client {
-        headers: &req.headers,
-        secret: &app.config.auth.shared_secret,
-    };
     let guard = app.idle.begin_request(app, &profile_name);
-    Ok(forward_guarded(&target, &suffix, &req.method, &body, &client, Some(guard)).await)
+    Ok(
+        forward_guarded_checked(&target, &suffix, &req.method, &body, &client, Some(guard))
+            .await
+            .into_reply(),
+    )
 }
 
 /// What [`forward`] sends on from the client besides the body.
@@ -519,6 +543,19 @@ fn skip_value(body: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
+enum ForwardResult {
+    Reply(Reply),
+    ConnectFailed(Reply),
+}
+
+impl ForwardResult {
+    fn into_reply(self) -> Reply {
+        match self {
+            ForwardResult::Reply(r) | ForwardResult::ConnectFailed(r) => r,
+        }
+    }
+}
+
 /// Send the request to the running workload at `target` and relay its
 /// answer: streamed when the body asks for `stream: true`, else buffered.
 /// Either way the upstream's status and end-to-end headers are relayed
@@ -531,17 +568,19 @@ pub(crate) async fn forward(
     body: &[u8],
     client: &Client<'_>,
 ) -> Reply {
-    forward_guarded(target, suffix, method, body, client, None).await
+    forward_guarded_checked(target, suffix, method, body, client, None)
+        .await
+        .into_reply()
 }
 
-async fn forward_guarded(
+async fn forward_guarded_checked(
     target: &Target,
     suffix: &str,
     method: &str,
     body: &[u8],
     client: &Client<'_>,
     guard: Option<crate::idle::ActivityGuard>,
-) -> Reply {
+) -> ForwardResult {
     let url = format!("http://{}{}", authority(target), suffix);
     let head = proxy_request_head(
         method,
@@ -572,22 +611,44 @@ async fn forward_guarded(
                 {
                     headers.push(("Cache-Control".into(), "no-cache".into()));
                 }
-                Reply::upstream(
+                ForwardResult::Reply(Reply::upstream(
                     upstream.status,
                     headers,
                     UpstreamBody::Stream(SseBody::pump_guarded(upstream, guard)),
-                )
+                ))
             }
-            Err(_) => unreachable_reply(&url, STREAM_FAILURE),
+            Err(err) if err.connect_failed => {
+                ForwardResult::ConnectFailed(unreachable_reply(&url, STREAM_FAILURE))
+            }
+            Err(_) => ForwardResult::Reply(unreachable_reply(&url, STREAM_FAILURE)),
         };
     }
-    let buffered = tokio::time::timeout(
-        BUFFERED_TOTAL,
-        fetch(&url, &head, body, method, UPSTREAM_HEADERS),
+    let deadline = tokio::time::Instant::now() + BUFFERED_TOTAL;
+    let opened = match client::open_upstream(
+        &url,
+        &head,
+        body,
+        method,
+        UPSTREAM_CONNECT,
+        UPSTREAM_HEADERS,
     )
-    .await;
+    .await
+    {
+        Ok(upstream) => upstream,
+        Err(err) => {
+            drop(guard);
+            let reply = unreachable_reply(&url, BUFFERED_FAILURE);
+            return if err.connect_failed {
+                ForwardResult::ConnectFailed(reply)
+            } else {
+                ForwardResult::Reply(reply)
+            };
+        }
+    };
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let buffered = tokio::time::timeout(remaining, read_fetched(opened)).await;
     drop(guard);
-    match buffered {
+    ForwardResult::Reply(match buffered {
         Ok(Some(answer)) if answer.complete => Reply::upstream(
             answer.status,
             relayed_headers(&answer.headers),
@@ -599,7 +660,7 @@ async fn forward_guarded(
             format!("llama-server at {url} sent an incomplete response: {TRUNCATED}"),
         ),
         _ => unreachable_reply(&url, BUFFERED_FAILURE),
-    }
+    })
 }
 
 /// Why a relayed upstream body is incomplete.
@@ -618,19 +679,7 @@ pub(crate) struct Fetched {
     pub complete: bool,
 }
 
-/// The whole upstream answer, or `None` for the release's 502 (no
-/// response headers within `headers`, a stalled body, or a body over
-/// [`MAX_BUFFERED_BYTES`]). The caller bounds the whole exchange.
-async fn fetch(
-    url: &str,
-    head: &[u8],
-    body: &[u8],
-    method: &str,
-    headers: Duration,
-) -> Option<Fetched> {
-    let mut upstream = client::open_upstream(url, head, body, method, UPSTREAM_CONNECT, headers)
-        .await
-        .ok()?;
+async fn read_fetched(mut upstream: Upstream) -> Option<Fetched> {
     let mut out = Vec::new();
     loop {
         // The caller's outer bound (BUFFERED_TOTAL for the proxy) is what
@@ -653,6 +702,22 @@ async fn fetch(
             Err(BodyEnd::Idle) => return None,
         }
     }
+}
+
+/// The whole upstream answer, or `None` for the release's 502 (no
+/// response headers within `headers`, a stalled body, or a body over
+/// [`MAX_BUFFERED_BYTES`]). The caller bounds the whole exchange.
+async fn fetch(
+    url: &str,
+    head: &[u8],
+    body: &[u8],
+    method: &str,
+    headers: Duration,
+) -> Option<Fetched> {
+    let upstream = client::open_upstream(url, head, body, method, UPSTREAM_CONNECT, headers)
+        .await
+        .ok()?;
+    read_fetched(upstream).await
 }
 
 /// The bench's exchange: the status and body, or `None` for the release's

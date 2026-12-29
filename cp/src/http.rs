@@ -229,6 +229,8 @@ pub enum Handler {
     UiStats,
     /// `GET /ui/targets` (C91, #61; not in the release table).
     UiTargets,
+    /// `POST /api/idle/touch/{profile}`: direct-client activity heartbeat.
+    IdleTouch,
 }
 
 pub struct Route {
@@ -337,6 +339,7 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/ui/stats", Read, UiStats),
     // C91 (#61): the live nodes the dashboard's pickers offer as targets.
     route("GET", "/ui/targets", Read, UiTargets),
+    prefix("POST", "/api/idle/touch/", Inference, IdleTouch),
     prefix("*", crate::llama::LLAMA_PREFIX, Inference, Llama),
 ];
 
@@ -388,6 +391,7 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         StopService => crate::services::stop_service(app, req).await,
         Resolve => crate::services::resolve(app, req).await,
         Ready => crate::services::ready(app, req).await,
+        IdleTouch => crate::idle::touch_route(app, req),
         Spawn => crate::placement::spawn(app, req).await,
         KillUnmanaged => crate::proxies::kill_unmanaged(app, req).await,
         ServiceLog => crate::proxies::service_log(app, req).await,
@@ -817,8 +821,21 @@ mod tests {
         assert_eq!(find_route("GET", "/").unwrap().tier, Public);
         assert_eq!(find_route("GET", "/ui/targets").unwrap().handler, UiTargets);
         assert_eq!(find_route("GET", "/ui/targets").unwrap().tier, Read);
-        // 70 base routes plus the 3 vendored frontend assets (`/assets/vendor/*`).
-        assert_eq!(ROUTES.len(), 73);
+        assert_eq!(
+            find_route("POST", "/api/idle/touch/kintsugi-v2")
+                .unwrap()
+                .handler,
+            IdleTouch
+        );
+        assert_eq!(
+            find_route("POST", "/api/idle/touch/kintsugi-v2")
+                .unwrap()
+                .tier,
+            Inference
+        );
+        // 70 base routes plus 3 vendored frontend assets (`/assets/vendor/*`)
+        // plus `POST /api/idle/touch/{profile}`.
+        assert_eq!(ROUTES.len(), 74);
         for (path, _, _) in crate::dashboard::STATIC {
             let route = find_route("GET", path).unwrap();
             assert_eq!(route.handler, Page, "{path}");
