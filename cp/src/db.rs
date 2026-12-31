@@ -134,6 +134,17 @@ const SCHEMA: &[&str] = &[
      card_json text not null,\
      fetched_at text not null\
      )",
+    "create table if not exists node_reservations (\
+     id text primary key,\
+     node_id text not null,\
+     gpus_json text,\
+     owner text not null,\
+     reason text,\
+     job_id text,\
+     created_at text not null,\
+     expires_at text not null\
+     )",
+    "create index if not exists ix_node_reservations_node on node_reservations(node_id, expires_at)",
 ];
 
 /// Additive migrations; each fails harmlessly when the column exists.

@@ -707,6 +707,7 @@ pub fn list_nodes(app: &Arc<App>) -> HResult<Reply> {
             (0..15).map(|i| row.get::<_, Sql>(i)).collect()
         })?
         .collect::<Result<_, _>>()?;
+    let mut reservations_by_node = crate::reservations::active_by_node(&db)?;
     let mut out = Vec::new();
     for row in rows {
         let cell = |i: usize| hval::from_sql(row[i].clone());
@@ -741,8 +742,16 @@ pub fn list_nodes(app: &Arc<App>) -> HResult<Reply> {
             Sql::Real(r) => Value::Bool(*r == 1.0),
             _ => Value::Bool(false),
         };
+        let node_id_val = cell(0);
+        let node_id_key = concat(&node_id_val);
+        let node_reservations: Vec<Value> = reservations_by_node
+            .remove(&node_id_key)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.to_json())
+            .collect();
         let mut node = Map::new();
-        node.insert("node_id".into(), cell(0));
+        node.insert("node_id".into(), node_id_val);
         node.insert("hostname".into(), cell(1));
         node.insert("role".into(), cell(2));
         node.insert("hardware".into(), hardware);
@@ -755,6 +764,7 @@ pub fn list_nodes(app: &Arc<App>) -> HResult<Reply> {
         node.insert("auto_restart".into(), auto_restart);
         node.insert("agent_version".into(), cell(10));
         node.insert("local_services".into(), local_services);
+        node.insert("reservations".into(), Value::Array(node_reservations));
         out.push(Value::Object(node));
     }
     Ok(Reply::value(200, &Value::Array(out)))
@@ -852,6 +862,7 @@ pub fn delete_node(app: &Arc<App>, req: &Req) -> HResult<Reply> {
             "delete from node_services_cache where node_id = ?",
             "delete from node_samples where node_id = ?",
             "delete from node_unmanaged_procs where node_id = ?",
+            "delete from node_reservations where node_id = ?",
             "delete from nodes where node_id = ?",
         ] {
             db.execute(sql, [node_id])?;

@@ -1958,3 +1958,23 @@ window.wgManualRefresh = wgManualRefresh;
   });
 })();
 
+// ── reservation release action ───────────────────────────────────────
+async function releaseReservation(id) {
+  if (!id) return;
+  if (!confirm(`Release reservation ${id}?`)) return;
+  try {
+    const r = await fetch(`/api/reservations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      if (window.wgToast) window.wgToast(`Failed to release reservation: ${d.error || r.status}`, 'err');
+      return;
+    }
+    if (window.wgToast) window.wgToast(`✓ Released reservation ${id}`, 'ok');
+    if (window.wgManualRefresh) window.wgManualRefresh();
+  } catch (e) {
+    if (window.wgToast) window.wgToast(`Failed to release reservation: ${e}`, 'err');
+  }
+}
+window.releaseReservation = releaseReservation;
+
+

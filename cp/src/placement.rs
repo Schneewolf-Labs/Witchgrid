@@ -286,11 +286,15 @@ pub fn pick_placement_via_alias(
             vec![bind(field(&cand, "node_id")?)?, stale_window(app)],
         )?;
         let Some(n) = nodes.first() else { continue };
+        let node_id = field(&cand, "node_id")?.clone();
+        let res_state = crate::reservations::node_reservation_state(&db, &concat(&node_id))?;
+        if res_state.is_whole_node() {
+            continue;
+        }
         let (context, kv) = gguf::profile_context_and_kv(profile)?;
         // C78 (#24): a row without ingredients is sized by its weights, or
         // not at all; v0.9.7 throws (500).
         let est = gguf::estimate_catalog_row(&cand, context, &kv)?;
-        let node_id = field(&cand, "node_id")?.clone();
         let agent_url = concat(field(n, "agent_url")?);
         let model_path = field(&cand, "path")?.clone();
         if cpu_only {
@@ -322,7 +326,8 @@ pub fn pick_placement_via_alias(
             continue;
         };
         let hw = parse_json(field(n, "hardware_json")?)?;
-        let gpus = opt(&hw, "gpus")?.cloned().unwrap_or_else(|| json!([]));
+        let raw_gpus = opt(&hw, "gpus")?.cloned().unwrap_or_else(|| json!([]));
+        let gpus = crate::reservations::filter_unreserved_gpus(&raw_gpus, &res_state);
         if let Some(subset) = pick_gpu_subset(&gpus, total_mb)? {
             return Ok(Some(subset_pick(
                 node_id, agent_url, subset, total_mb, model_path,
@@ -589,6 +594,33 @@ pub fn diagnose_alias_miss(
             unavailable.push((node_id_s, "stale".into()));
             continue;
         }
+        let res_state = crate::reservations::node_reservation_state(&db, &node_id_s)?;
+        if let Some(res) = res_state.whole_node.as_ref() {
+            unavailable.push((node_id_s, crate::reservations::format_unavailable_tag(res)));
+            continue;
+        }
+        let gpu_summary_filtered =
+            |node_id: String, hw_json: &Value| -> HResult<Option<NodeVramSummary>> {
+                if res_state.reserved_gpus.is_empty() {
+                    return Ok(Some(node_gpu_summary(node_id, hw_json)?));
+                }
+                let hw = parse_json(hw_json)?;
+                let raw_gpus = opt(&hw, "gpus")?.cloned().unwrap_or_else(|| json!([]));
+                let filtered = crate::reservations::filter_unreserved_gpus(&raw_gpus, &res_state);
+                let list = as_list(&filtered)?;
+                if list.is_empty() {
+                    return Ok(None);
+                }
+                let mut total_free_mb: i64 = 0;
+                for g in list {
+                    total_free_mb += number(field(g, "free_mb")?)?.trunc() as i64;
+                }
+                Ok(Some(NodeVramSummary {
+                    node_id,
+                    total_free_mb,
+                    gpu_count: list.len(),
+                }))
+            };
         match gguf::estimate_catalog_row(&cand, context, &kv)? {
             gguf::RowEstimate::Unsized => {
                 unsized_live += 1;
@@ -604,8 +636,12 @@ pub fn diagnose_alias_miss(
                         role,
                         field(n, "hardware_json")?,
                     )?);
-                } else {
-                    vram_candidates.push(node_gpu_summary(node_id_s, field(n, "hardware_json")?)?);
+                } else if let Some(summary) =
+                    gpu_summary_filtered(node_id_s.clone(), field(n, "hardware_json")?)?
+                {
+                    vram_candidates.push(summary);
+                } else if let Some(res) = res_state.any_reservation() {
+                    unavailable.push((node_id_s, crate::reservations::format_unavailable_tag(res)));
                 }
             }
             gguf::RowEstimate::WeightsOnly(est) => {
@@ -619,8 +655,12 @@ pub fn diagnose_alias_miss(
                         role,
                         field(n, "hardware_json")?,
                     )?);
-                } else {
-                    vram_candidates.push(node_gpu_summary(node_id_s, field(n, "hardware_json")?)?);
+                } else if let Some(summary) =
+                    gpu_summary_filtered(node_id_s.clone(), field(n, "hardware_json")?)?
+                {
+                    vram_candidates.push(summary);
+                } else if let Some(res) = res_state.any_reservation() {
+                    unavailable.push((node_id_s, crate::reservations::format_unavailable_tag(res)));
                 }
             }
         }
@@ -861,6 +901,10 @@ pub fn pick_placement(
         if !on_node(only, &node_id) {
             continue;
         }
+        let res_state = crate::reservations::node_reservation_state(&db, &concat(&node_id))?;
+        if res_state.is_whole_node() {
+            continue;
+        }
         let agent_url = concat(field(&row, "agent_url")?);
         if cpu_only {
             let role = row.get("role").map(concat).unwrap_or_default();
@@ -887,7 +931,8 @@ pub fn pick_placement(
             continue;
         }
         let hw = parse_json(field(&row, "hardware_json")?)?;
-        let gpus = opt(&hw, "gpus")?.cloned().unwrap_or_else(|| json!([]));
+        let raw_gpus = opt(&hw, "gpus")?.cloned().unwrap_or_else(|| json!([]));
+        let gpus = crate::reservations::filter_unreserved_gpus(&raw_gpus, &res_state);
         if let Some(subset) = pick_gpu_subset(&gpus, needed)? {
             return Ok(Ok(Some(subset_pick(
                 node_id,
@@ -1065,6 +1110,12 @@ pub(crate) async fn find_shared_join(
                 cand = found.into_iter().next();
             }
             let gpus = opt(s, "gpus")?.cloned().unwrap_or_else(|| json!([]));
+            let target_gpus = crate::reservations::extract_gpu_indices(Some(&gpus));
+            if crate::reservations::blocking_reservation(&db, &concat(&node_id), &target_gpus)?
+                .is_some()
+            {
+                continue;
+            }
             if let Some(pin) = pin
                 && HValue::from_serde(&gpus).stringify()
                     != HValue::from_serde(field(pin, "gpus")?).stringify()
@@ -1146,6 +1197,15 @@ pub(crate) fn pick_placement_local(
     profile: &Value,
     only: Option<&Value>,
 ) -> HResult<Result<Pick, (u16, String)>> {
+    pick_placement_local_with(app, profile, only, None)
+}
+
+pub(crate) fn pick_placement_local_with(
+    app: &App,
+    profile: &Value,
+    only: Option<&Value>,
+    ignore_reservation_id: Option<&str>,
+) -> HResult<Result<Pick, (u16, String)>> {
     let name = opt(profile, "local_service")?;
     let label = concat_or_null(name);
     let db = app.db();
@@ -1158,6 +1218,7 @@ pub(crate) fn pick_placement_local(
     )?;
     let mut declared = false;
     let mut need = json!(0);
+    let mut reserved_skip: Option<(String, crate::reservations::Reservation)> = None;
     for row in nodes {
         let node_id = field(&row, "node_id")?.clone();
         if !on_node(only, &node_id) {
@@ -1167,6 +1228,16 @@ pub(crate) fn pick_placement_local(
             continue;
         };
         declared = true;
+        let node_id_s = concat(&node_id);
+        let res_state = crate::reservations::node_reservation_state(&db, &node_id_s)?;
+        if let Some(res) = res_state.whole_node.clone()
+            && ignore_reservation_id != Some(res.id.as_str())
+        {
+            if reserved_skip.is_none() {
+                reserved_skip = Some((node_id_s, res));
+            }
+            continue;
+        }
         need = opt(&decl, "vram_mb")?.cloned().unwrap_or_else(|| json!(0));
         let need_mb = number(&need)?;
         let agent_url = concat(field(&row, "agent_url")?);
@@ -1186,6 +1257,21 @@ pub(crate) fn pick_placement_local(
         let mut best: Option<(&Value, f64)> = None;
         if let Some(gpus) = opt(&hw, "gpus")? {
             for g in as_list(gpus)? {
+                let idx = field(g, "index")?.as_i64().or_else(|| {
+                    field(g, "index")
+                        .ok()
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse().ok())
+                });
+                if let Some(i) = idx
+                    && let Some(res) = res_state.reserved_gpus.get(&i)
+                    && ignore_reservation_id != Some(res.id.as_str())
+                {
+                    if reserved_skip.is_none() {
+                        reserved_skip = Some((node_id_s.clone(), res.clone()));
+                    }
+                    continue;
+                }
                 let free = number(field(g, "free_mb")?)?;
                 if free >= need_mb && best.is_none_or(|(_, b)| free > b) {
                     best = Some((g, free));
@@ -1211,6 +1297,12 @@ pub(crate) fn pick_placement_local(
                 "no live node declares local service '{label}' (add {label}.json to an \
                  agent's WITCHGRID_LOCAL_SERVICES dir)"
             ),
+        )));
+    }
+    if let Some((node, res)) = reserved_skip {
+        return Ok(Err((
+            503,
+            crate::reservations::format_block_reason(&node, &res),
         )));
     }
     Ok(Err((
@@ -1570,6 +1662,14 @@ pub fn path_no_capacity_reply(
 /// Unknown or URL-less is v0.9.7's `404 no agent for node_id`; a node that is
 /// stale or not `active` (draining, disabled) is a 503 naming why.
 fn requested_node_reason(app: &App, node: &Value) -> HResult<Option<(u16, String)>> {
+    requested_node_reason_with(app, node, None)
+}
+
+fn requested_node_reason_with(
+    app: &App,
+    node: &Value,
+    ignore_reservation_id: Option<&str>,
+) -> HResult<Option<(u16, String)>> {
     let found = rows(
         &app.db(),
         "select agent_url, state, last_seen_at > datetime('now', ?) as fresh \
@@ -1607,11 +1707,28 @@ fn requested_node_reason(app: &App, node: &Value) -> HResult<Option<(u16, String
             ),
         )));
     }
+    let node_s = concat(node);
+    let res_state = crate::reservations::node_reservation_state(&app.db(), &node_s)?;
+    if let Some(res) = res_state.whole_node.as_ref()
+        && ignore_reservation_id != Some(res.id.as_str())
+    {
+        return Ok(Some((
+            503,
+            crate::reservations::format_block_reason(&node_s, res),
+        )));
+    }
     Ok(None)
 }
 
-fn requested_node_error(app: &App, node: &Value) -> HResult<Option<Reply>> {
-    Ok(requested_node_reason(app, node)?.map(|(status, msg)| error_reply(status, msg)))
+fn requested_node_error(
+    app: &App,
+    node: &Value,
+    ignore_reservation_id: Option<&str>,
+) -> HResult<Option<Reply>> {
+    Ok(
+        requested_node_reason_with(app, node, ignore_reservation_id)?
+            .map(|(status, msg)| error_reply(status, msg)),
+    )
 }
 
 /// C83 (#26): the port for an explicit spawn on `node`: `pick_port` from
@@ -1648,6 +1765,12 @@ pub(crate) async fn spawn_reporting_port(
     let mut gpus = opt(&payload, "gpus")?.cloned().filter(|v| !v.is_null());
     let mut port = opt(&payload, "port")?.cloned();
     let mut tensor_split = opt(&payload, "tensor_split")?.cloned();
+    let reservation_id = match opt(&payload, "reservation_id")? {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(Value::String(_)) => None,
+        Some(_) => return Ok(error_reply(400, "reservation_id must be a string".into())),
+    };
 
     let stored = fetch_profile_by_name(&app.db(), &profile_name)?;
     let Some(mut profile_h) = stored else {
@@ -1683,10 +1806,30 @@ pub(crate) async fn spawn_reporting_port(
                 .into(),
         ));
     }
+    if let Some(rid) = &reservation_id {
+        let Some(held) = crate::reservations::get_active(&app.db(), rid)? else {
+            return Ok(error_reply(
+                409,
+                format!("reservation '{rid}' not found or expired"),
+            ));
+        };
+        if let Some(node) = &node_id
+            && concat(node) != held.node_id
+        {
+            return Ok(error_reply(
+                409,
+                format!(
+                    "reservation '{rid}' belongs to node '{}', not '{}'",
+                    held.node_id,
+                    concat(node)
+                ),
+            ));
+        }
+    }
     // C83 (#26): a requested node must be placeable: known with an agent
     // (else the 404 v0.9.7 answers at send time), heartbeating and active.
     if let Some(node) = &node_id
-        && let Some(reply) = requested_node_error(app, node)?
+        && let Some(reply) = requested_node_error(app, node, reservation_id.as_deref())?
     {
         return Ok(reply);
     }
@@ -1759,7 +1902,12 @@ pub(crate) async fn spawn_reporting_port(
     if binary == Some("local") {
         let name = opt(&profile, "local_service")?.cloned();
         if node_id.is_none() || gpus.is_none() {
-            let lp = match pick_placement_local(app, &profile, only.as_ref())? {
+            let lp = match pick_placement_local_with(
+                app,
+                &profile,
+                only.as_ref(),
+                reservation_id.as_deref(),
+            )? {
                 Ok(lp) => lp,
                 Err((status, message)) => return Ok(error_reply(status, message)),
             };
@@ -1962,6 +2110,15 @@ pub(crate) async fn spawn_reporting_port(
         tensor_split = None;
     }
     let node = node_id.clone().unwrap_or(Value::Null);
+    let target_gpus = crate::reservations::extract_gpu_indices(gpus.as_ref());
+    if let Err((status, msg)) = crate::reservations::check_spawn_allowed(
+        &app.db(),
+        &concat(&node),
+        &target_gpus,
+        reservation_id.as_deref(),
+    )? {
+        return Ok(error_reply(status, msg));
+    }
     let Some(agent_url) = lookup_agent(&app.db(), &bind(&node)?)? else {
         return Ok(error_reply(
             404,

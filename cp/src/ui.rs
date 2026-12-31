@@ -104,6 +104,7 @@ pub fn nodes_for_dashboard(db: &Connection) -> HResult<Vec<DashNode>> {
          from nodes order by registered_at desc",
         Vec::new(),
     )?;
+    let mut reservations_by_node = crate::reservations::active_by_node(db)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let [
@@ -125,6 +126,13 @@ pub fn nodes_for_dashboard(db: &Connection) -> HResult<Vec<DashNode>> {
         } else {
             parse_stored(&runtime).unwrap_or(HValue::Null)
         };
+        let node_key = node_id.concat_text();
+        let reservations = reservations_by_node
+            .remove(&node_key)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.to_dash_hval())
+            .collect();
         out.push(DashNode {
             node_id,
             hostname,
@@ -146,6 +154,7 @@ pub fn nodes_for_dashboard(db: &Connection) -> HResult<Vec<DashNode>> {
                 _ => Some(false),
             },
             agent_version,
+            reservations,
         });
     }
     Ok(out)

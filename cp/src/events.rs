@@ -130,17 +130,30 @@ fn node_rows(db: &rusqlite::Connection, stale_seconds: i64) -> HResult<Vec<HValu
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<Result<_, _>>()?;
+    let mut reservations_by_node = crate::reservations::active_by_node(db)?;
     Ok(rows
         .into_iter()
         .map(|(node_id, role, up)| {
-            HValue::Obj(vec![
-                ("node_id".into(), crate::settings::sql_value(node_id)),
+            let node_val = crate::settings::sql_value(node_id);
+            let node_key = node_val.concat_text();
+            let res_list: Vec<HValue> = reservations_by_node
+                .remove(&node_key)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.to_stable_hval())
+                .collect();
+            let mut fields = vec![
+                ("node_id".into(), node_val),
                 ("role".into(), crate::settings::sql_value(role)),
                 (
                     "up".into(),
                     HValue::Bool(crate::settings::sql_value(up) == HValue::Int(1)),
                 ),
-            ])
+            ];
+            if !res_list.is_empty() {
+                fields.push(("reservations".into(), HValue::Arr(res_list)));
+            }
+            HValue::Obj(fields)
         })
         .collect())
 }

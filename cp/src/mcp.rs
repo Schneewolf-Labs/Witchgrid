@@ -40,13 +40,13 @@ pub const SERVER_INSTRUCTIONS: &str = "Witchgrid inference cluster control plane
 Start with fleet_status or get_layout (or read witchgrid://status, witchgrid://layout, or resource templates like witchgrid://profiles/{name}). \
 Always dry-run before mutating: call preview_placement before spawn_service, and plan_layout before apply_layout (confirm: true). \
 Use get_service_logs, check_ready, and probe_inference to diagnose or verify services; use restart_service for in-place restarts and engine_status to inspect node runtimes. \
-Drain nodes with set_node_state(state=\"draining\") before maintenance.";
+Use reserve_node/release_reservation for leased training exclusions (with optional eviction) and set_node_state(state=\"draining\") before maintenance.";
 
 /// The `tools` array advertised by `tools/list`.
 pub const TOOLS_JSON: &str = include_str!("mcp_tools.json");
 
 /// Tool names in `mcp_tools.json` order.
-pub const TOOL_NAMES: [&str; 49] = [
+pub const TOOL_NAMES: [&str; 53] = [
     // Core 12 (preserved original order)
     "list_nodes",
     "list_services",
@@ -103,6 +103,11 @@ pub const TOOL_NAMES: [&str; 49] = [
     "restart_service",
     "probe_inference",
     "get_metrics",
+    // Leased node/GPU reservations
+    "list_reservations",
+    "reserve_node",
+    "renew_reservation",
+    "release_reservation",
 ];
 
 /// Read-only live resources exposed via `resources/list` and `resources/read`.
@@ -184,6 +189,12 @@ pub const RESOURCES: &[ResourceSpec] = &[
         uri: "witchgrid://idle",
         name: "idle-status",
         description: "Idle scale-to-zero timers, in-flight request counts, and remaining idle windows.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://reservations",
+        name: "reservations",
+        description: "Active leased node and GPU reservations blocking placement and auto-spawn.",
         mime_type: "application/json",
     },
 ];
@@ -1030,21 +1041,28 @@ async fn invoke(app: &Arc<App>, name: &str, args: &HValue) -> HResult<Reply> {
         "list_services" => crate::services::list_services(app).await,
         "list_profiles" => crate::profiles::list_profiles(app),
         "list_catalog" => crate::models::list_catalog(app),
-        "fleet_status" => crate::events::handle_state(app).await,
+        "fleet_status" => Box::pin(crate::events::handle_state(app)).await,
         "resolve_profile" => {
             let path = format!("/resolve/{}", arg_text(args, "profile")?);
             crate::services::resolve_target(app, &path).await
         }
-        "spawn_service" => crate::placement::spawn(app, &post("/services", args)?).await,
+        "spawn_service" => {
+            let req = post("/services", args)?;
+            Box::pin(crate::placement::spawn(app, &req)).await
+        }
         "stop_service" => crate::services::stop_service(app, &post("/services/stop", args)?).await,
-        "get_layout" => crate::layout_api::get_layout(app).await,
-        "plan_layout" => crate::layout_api::plan(app, &post("/api/layout/plan", args)?).await,
+        "get_layout" => Box::pin(crate::layout_api::get_layout(app)).await,
+        "plan_layout" => {
+            let req = post("/api/layout/plan", args)?;
+            Box::pin(crate::layout_api::plan(app, &req)).await
+        }
         "apply_layout" => {
             let mut a = args.clone();
             if hrt::opt(&a, "wait_s")?.is_none() {
                 a.set("wait_s", HValue::Int(APPLY_WAIT_S))?;
             }
-            crate::layout_api::apply(app, &post("/api/layout/apply", &a)?).await
+            let req = post("/api/layout/apply", &a)?;
+            Box::pin(crate::layout_api::apply(app, &req)).await
         }
         // The argument is a name, not a URL: a `?` in it is kept (C79).
         "get_layout_run" => crate::layout_api::get_run_by_id(app, &arg_text(args, "run_id")?),
@@ -1274,6 +1292,47 @@ async fn invoke(app: &Arc<App>, name: &str, args: &HValue) -> HResult<Reply> {
         "restart_service" => Box::pin(invoke_restart_service(app, args)).await,
         "probe_inference" => Box::pin(invoke_probe_inference(app, args)).await,
         "get_metrics" => crate::metrics::handle(app),
+        "list_reservations" => {
+            let node_id = arg_text(args, "node_id")?;
+            let path = if node_id.is_empty() {
+                "/api/reservations".to_owned()
+            } else {
+                let node_id = match safe_segment("node_id", &node_id) {
+                    Ok(n) => n,
+                    Err(reply) => return Ok(reply),
+                };
+                format!("/api/reservations?node_id={node_id}")
+            };
+            crate::reservations::list_reservations(app, &get(path))
+        }
+        "reserve_node" => {
+            let node_id = arg_text(args, "node_id")?;
+            let node_id = match safe_segment("node_id", &node_id) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            let req = post(&format!("/api/nodes/{node_id}/reservations"), args)?;
+            Box::pin(crate::reservations::create_reservation(app, node_id, &req)).await
+        }
+        "renew_reservation" => {
+            let id = arg_text(args, "id")?;
+            let id = match safe_segment("id", &id) {
+                Ok(v) => v,
+                Err(reply) => return Ok(reply),
+            };
+            crate::reservations::renew_reservation(
+                app,
+                &post(&format!("/api/reservations/{id}/renew"), args)?,
+            )
+        }
+        "release_reservation" => {
+            let id = arg_text(args, "id")?;
+            let id = match safe_segment("id", &id) {
+                Ok(v) => v,
+                Err(reply) => return Ok(reply),
+            };
+            crate::reservations::delete_reservation(app, &delete(format!("/api/reservations/{id}")))
+        }
         other => Ok(Reply::value(
             404,
             &serde_json::json!({"error": format!("unknown tool: {other}")}),
@@ -1483,6 +1542,9 @@ async fn read_resource(app: &Arc<App>, uri: &str) -> HResult<(Reply, &'static st
                 "witchgrid://config" => crate::settings::get_config(app)?,
                 "witchgrid://metrics" => crate::metrics::handle(app)?,
                 "witchgrid://idle" => crate::idle::status_route(app)?,
+                "witchgrid://reservations" => {
+                    crate::reservations::list_reservations(app, &get("/api/reservations".into()))?
+                }
                 other => Reply::value(
                     404,
                     &serde_json::json!({"error": format!("unknown resource: {other}")}),

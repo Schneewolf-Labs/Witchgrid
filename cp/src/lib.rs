@@ -38,6 +38,7 @@ pub mod profile_vram;
 pub mod profiles;
 pub mod proxies;
 pub mod registry;
+pub mod reservations;
 pub mod rpc;
 pub mod server;
 pub mod services;

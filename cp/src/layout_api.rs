@@ -918,6 +918,41 @@ async fn plan_now(app: &Arc<App>, body: &HValue) -> HResult<Planned> {
     };
     let mut plan = layout::plan_layout(&b.input);
     let ok = plan["ok"] == json!(true);
+    if ok && let Some(steps) = plan.get("steps").and_then(Value::as_array) {
+        let db = app.db();
+        for step in steps {
+            let op = step.get("op").and_then(Value::as_str).unwrap_or_default();
+            if op != "start" && op != "restart" {
+                continue;
+            }
+            let Some(node_id) = step.get("node_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let target_gpus = crate::reservations::extract_gpu_indices(step.get("gpus"));
+            if let Some(res) =
+                crate::reservations::blocking_reservation(&db, node_id, &target_gpus)?
+            {
+                let profile = step
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .unwrap_or("service");
+                let msg = format!(
+                    "cannot {op} {profile} on {node_id}: {}",
+                    crate::reservations::format_block_reason(node_id, &res)
+                );
+                return Ok(Planned {
+                    status: 409,
+                    plan: json!({
+                        "ok": false,
+                        "error": msg,
+                        "reservation": res.to_json(),
+                    }),
+                    build: None,
+                    snap,
+                });
+            }
+        }
+    }
     if let Value::Object(map) = &mut plan {
         map.insert("estimates".into(), Value::Array(b.estimates.clone()));
         let mut warnings = match map.remove("warnings") {

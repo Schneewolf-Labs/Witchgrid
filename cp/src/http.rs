@@ -236,6 +236,12 @@ pub enum Handler {
     IdleTouch,
     /// `GET /api/idle`: inspect idle timeouts and active request windows.
     IdleStatus,
+    /// `GET /api/reservations` (optional `?node_id=...`).
+    ListReservations,
+    /// `POST /api/reservations/{id}/renew`.
+    RenewReservation,
+    /// `DELETE /api/reservations/{id}`.
+    DeleteReservation,
 }
 
 pub struct Route {
@@ -347,6 +353,9 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/ui/targets", Read, UiTargets),
     route("GET", "/api/idle", Read, IdleStatus),
     prefix("POST", "/api/idle/touch/", Inference, IdleTouch),
+    prefix("GET", "/api/reservations", Read, ListReservations),
+    prefix("POST", "/api/reservations/", Control, RenewReservation),
+    prefix("DELETE", "/api/reservations/", Control, DeleteReservation),
     route("GET", "/v1/models", Inference, OpenAiModels),
     route("POST", "/v1/chat/completions", Inference, OpenAiProxy),
     route("POST", "/v1/completions", Inference, OpenAiProxy),
@@ -407,7 +416,26 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
                 crate::registry::delete_node(app, req)
             }
         }
-        NodeSubresource => crate::proxies::node_subresource(app, req).await,
+        NodeSubresource => {
+            let rest = req
+                .route_path()
+                .strip_prefix("/api/nodes/")
+                .unwrap_or_default();
+            if let Some(node_id) = rest.strip_suffix("/reservations")
+                && !node_id.is_empty()
+                && !node_id.contains('/')
+            {
+                match req.method.as_str() {
+                    "GET" => crate::reservations::list_reservations_for(app, node_id),
+                    "POST" => {
+                        Box::pin(crate::reservations::create_reservation(app, node_id, req)).await
+                    }
+                    _ => Ok(Reply::not_found()),
+                }
+            } else {
+                crate::proxies::node_subresource(app, req).await
+            }
+        }
         Health => Ok(crate::registry::health()),
         ListServices => crate::services::list_services(app).await,
         StopService => crate::services::stop_service(app, req).await,
@@ -415,7 +443,10 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         Ready => crate::services::ready(app, req).await,
         IdleTouch => crate::idle::touch_route(app, req),
         IdleStatus => crate::idle::status_route(app),
-        Spawn => crate::placement::spawn(app, req).await,
+        ListReservations => crate::reservations::list_reservations(app, req),
+        RenewReservation => crate::reservations::renew_reservation(app, req),
+        DeleteReservation => crate::reservations::delete_reservation(app, req),
+        Spawn => Box::pin(crate::placement::spawn(app, req)).await,
         KillUnmanaged => crate::proxies::kill_unmanaged(app, req).await,
         ServiceLog => crate::proxies::service_log(app, req).await,
         ListProfiles => crate::profiles::list_profiles(app),
@@ -429,24 +460,24 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         ModelDelete => crate::proxies::model_delete(app, req).await,
         ScanDirs => crate::proxies::scan_dirs(app, req).await,
         PlacementPreview => crate::placement::preview(app, req),
-        Llama => crate::llama::handle(app, req).await,
+        Llama => Box::pin(crate::llama::handle(app, req)).await,
         OpenAiModels => crate::llama::openai_models(app),
-        OpenAiProxy => crate::llama::handle_openai(app, req).await,
+        OpenAiProxy => Box::pin(crate::llama::handle_openai(app, req)).await,
         GetLayout => crate::layout_api::get_layout(app).await,
-        PlanLayout => crate::layout_api::plan(app, req).await,
-        ApplyLayout => crate::layout_api::apply(app, req).await,
+        PlanLayout => Box::pin(crate::layout_api::plan(app, req)).await,
+        ApplyLayout => Box::pin(crate::layout_api::apply(app, req)).await,
         LayoutRun => crate::layout_api::get_run(app, req),
         ListSettings => crate::settings::list_settings(app),
         GetConfig => crate::settings::get_config(app),
         UpdateSettings => crate::settings::update_settings(app, req),
         ListCapabilities => crate::models::list_capabilities(app).await,
         ListCatalog => crate::models::list_catalog(app),
-        Distribute => crate::models::distribute(app, req).await,
+        Distribute => Box::pin(crate::models::distribute(app, req)).await,
         HfSearch => crate::hf::search(app, req).await,
         HfFiles => crate::hf::files(app, req).await,
         HfCard => crate::hf::card(app, req).await,
         HfDiscover => crate::hf::discover(app, req).await,
-        PullHf => crate::hf::pull_hf(app, req).await,
+        PullHf => Box::pin(crate::hf::pull_hf(app, req)).await,
         ListTransfers => crate::models::list_transfers(app).await,
         Metrics => crate::metrics::handle(app),
         Events => Ok(crate::events::handle_events(app)),
@@ -454,7 +485,7 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         CreateBench => crate::bench::create(app, req),
         ListBench => crate::bench::list(app),
         GetBench => crate::bench::get(app, req),
-        Mcp => crate::mcp::handle(app, req).await,
+        Mcp => Box::pin(crate::mcp::handle(app, req)).await,
         McpGet => Ok(crate::mcp::handle_get()),
         Page => crate::dashboard::static_page(route.path)
             .ok_or_else(|| Internal(format!("no embedded asset for {}", route.path))),
@@ -878,11 +909,48 @@ mod tests {
             assert_eq!(route.handler, OpenAiProxy, "{ep}");
             assert_eq!(route.tier, Inference, "{ep}");
         }
+        assert_eq!(
+            find_route("GET", "/api/reservations").unwrap().handler,
+            ListReservations
+        );
+        assert_eq!(
+            find_route("GET", "/api/reservations?node_id=spark")
+                .unwrap()
+                .handler,
+            ListReservations
+        );
+        assert_eq!(find_route("GET", "/api/reservations").unwrap().tier, Read);
+        assert_eq!(
+            find_route("POST", "/api/reservations/res-1/renew")
+                .unwrap()
+                .handler,
+            RenewReservation
+        );
+        assert_eq!(
+            find_route("POST", "/api/reservations/res-1/renew")
+                .unwrap()
+                .tier,
+            Control
+        );
+        assert_eq!(
+            find_route("DELETE", "/api/reservations/res-1")
+                .unwrap()
+                .handler,
+            DeleteReservation
+        );
+        assert_eq!(
+            find_route("DELETE", "/api/reservations/res-1")
+                .unwrap()
+                .tier,
+            Control
+        );
         // 70 base routes + 3 vendored frontend assets (`/assets/vendor/*`)
         // + idle routes (`POST /api/idle/touch/*`, `GET /api/idle`)
         // + `DELETE /api/nodes/*` + 4 OpenAI root endpoints (`/v1/models`,
-        // `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`).
-        assert_eq!(ROUTES.len(), 80);
+        // `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`)
+        // + 3 reservation routes (`GET /api/reservations`,
+        // `POST /api/reservations/*`, `DELETE /api/reservations/*`).
+        assert_eq!(ROUTES.len(), 83);
         for (path, _, _) in crate::dashboard::STATIC {
             let route = find_route("GET", path).unwrap();
             assert_eq!(route.handler, Page, "{path}");

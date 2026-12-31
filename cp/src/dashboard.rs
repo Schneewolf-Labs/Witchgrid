@@ -543,6 +543,7 @@ pub struct DashNode {
     pub runtime: HValue,
     pub auto_restart: Option<bool>,
     pub agent_version: HValue,
+    pub reservations: Vec<HValue>,
 }
 
 /// Per-node sample series (`samples_for_dashboard`).
@@ -666,8 +667,28 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
         };
         (line, drift)
     };
+    let res_badge = if n.reservations.is_empty() {
+        String::new()
+    } else if n.reservations.len() == 1 {
+        let owner = opt(&n.reservations[0], "owner").ok().flatten();
+        let reason = opt(&n.reservations[0], "reason").ok().flatten();
+        let title = match reason {
+            Some(r) => format!("reserved by {}: {}", esc(owner), esc(Some(r))),
+            None => format!("reserved by {}", esc(owner)),
+        };
+        format!(
+            "<span class=\"badge badge-state-draining\" title=\"{title}\">reserved · {}</span>",
+            esc(owner)
+        )
+    } else {
+        format!(
+            "<span class=\"badge badge-state-draining\" title=\"{} active reservations\">reserved ({})</span>",
+            n.reservations.len(),
+            n.reservations.len()
+        )
+    };
     let mut html = format!(
-        "<details class=\"node-card\" open data-detail-key=\"node-{}\"><summary class=\"node-card-head\"><span class=\"node-card-chevron\">›</span><div class=\"node-card-id\"><strong>{}</strong><span class=\"id\">{} · {}</span>{runtime_line}{agent_line}</div><div class=\"node-card-status\"><span class=\"badge {state_class}\">{}</span>{ar_badge}{drift_badge}<span class=\"{age_class}\">{}s ago</span></div></summary><div class=\"node-card-hw\">",
+        "<details class=\"node-card\" open data-detail-key=\"node-{}\"><summary class=\"node-card-head\"><span class=\"node-card-chevron\">›</span><div class=\"node-card-id\"><strong>{}</strong><span class=\"id\">{} · {}</span>{runtime_line}{agent_line}</div><div class=\"node-card-status\"><span class=\"badge {state_class}\">{}</span>{res_badge}{ar_badge}{drift_badge}<span class=\"{age_class}\">{}s ago</span></div></summary><div class=\"node-card-hw\">",
         esc(Some(&n.node_id)),
         esc(Some(&n.node_id)),
         esc(Some(&n.hostname)),
@@ -834,8 +855,14 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
             }
         }
     }
-    if !node_svcs.is_empty() || !um_flat.is_empty() {
+    if !n.reservations.is_empty() || !node_svcs.is_empty() || !um_flat.is_empty() {
         html.push_str("<div class=\"node-card-procs\">");
+        if !n.reservations.is_empty() {
+            html.push_str("<div class=\"proc-head\">reservations</div>");
+            for r in &n.reservations {
+                html.push_str(&node_reservation(r));
+            }
+        }
         if !node_svcs.is_empty() {
             html.push_str("<div class=\"proc-head\">services</div>");
             for s in node_svcs {
@@ -855,6 +882,40 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
         js(Some(state))
     ));
     Ok(html)
+}
+
+/// One active reservation row in a node card.
+fn node_reservation(r: &HValue) -> String {
+    let field = |k: &str| opt(r, k).ok().flatten();
+    let id = field("id");
+    let owner = field("owner");
+    let reason = field("reason");
+    let job_id = field("job_id");
+    let rem = field("remaining_seconds");
+    let scope = match field("gpus") {
+        Some(gpus @ HValue::Arr(_)) => gpu_label(gpus).unwrap_or_else(|_| "GPU".to_owned()),
+        _ => "whole node".to_owned(),
+    };
+    let mut detail = String::new();
+    if let Some(reason) = reason {
+        detail.push_str(&format!(
+            " <span class=\"meta\">{}</span>",
+            esc(Some(reason))
+        ));
+    }
+    if let Some(job) = job_id {
+        detail.push_str(&format!(" <code class=\"meta\">{}</code>", esc(Some(job))));
+    }
+    let ttl_html = match rem {
+        Some(v) => format!("<span class=\"meta\">{}s left</span>", raw(v)),
+        None => String::new(),
+    };
+    format!(
+        "<div class=\"proc-row\"><span class=\"badge badge-state-draining\">{}</span><strong class=\"proc-name\">{}</strong>{detail}{ttl_html}<span class=\"proc-actions\"><button class=\"row-action row-action-danger\" onclick=\"releaseReservation('{}')\">release</button></span></div>",
+        esc_str(&scope),
+        esc(owner),
+        js(id),
+    )
 }
 
 /// One listed service in a node card. Never fails (C56/C57): a missing
@@ -2126,6 +2187,7 @@ mod tests {
             runtime: HValue::Null,
             auto_restart: None,
             agent_version: HValue::Str(DRIFT_REFERENCE_VERSION.into()),
+            reservations: Vec::new(),
         }
     }
 
