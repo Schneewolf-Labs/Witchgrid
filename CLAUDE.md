@@ -144,6 +144,6 @@ Plus operability/infra: spawn-failure visibility, port reservation, zombie reapi
 - ✅ Engines beyond llama.cpp — `sd-server`, `whisper-server`, `piper`, each with an install/activate lifecycle.
 - ✅ Auto-restart watchdog + Prometheus `/metrics` (post-v0.7).
 
-**Toward 1.0**: the `README.md` punch list is done (version coherence, configurable CP bind via `WITCHGRID_CP_HOST`/`WITCHGRID_CP_PORT`, integration-test breadth, auth posture, graceful shutdown); 1.0.0 is cut once the 0.9.x line has soaked in production.
+**v1.0.0 release**: workspace version is centralized in `[workspace.package].version` (`Cargo.toml`), with full CPU-first-class placement, unified-memory NVIDIA support, mixed-vendor GPU isolation, OpenAI root endpoints (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`), full 49-tool MCP server + resources/prompts + `skills/`, and session-authenticated Web UI.
 
 Longer-term — see `docs/llama-cpp-as-managed-runtime.md` for the "Witchgrid as the llama.cpp manager" brainstorm (vendoring binaries, prebuilt download, source build, eventual auto-canary). vLLM / ComfyUI as further `binary` types remain candidates.
