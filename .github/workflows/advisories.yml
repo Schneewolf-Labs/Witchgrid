@@ -17,17 +17,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   cargo-deny-advisories:
     name: advisories (workspace)
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     env:
-      RUST_TOOLCHAIN: 1.94.0     # == rust-version in agent/Cargo.toml and cp/Cargo.toml
+      RUST_TOOLCHAIN: 1.94.0     # == [workspace.package].rust-version in Cargo.toml
       CARGO_DENY_VERSION: 0.21.0 # same pin as build.yml; newest that builds on 1.94
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
         run: |

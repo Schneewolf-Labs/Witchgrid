@@ -6,9 +6,17 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  RUST_TOOLCHAIN: 1.94.0     # == rust-version in agent/Cargo.toml and cp/Cargo.toml
+  RUST_TOOLCHAIN: 1.94.0     # == [workspace.package].rust-version in Cargo.toml
   CARGO_DENY_VERSION: 0.21.0 # newest cargo-deny that builds on 1.94
   CARGO_TERM_COLOR: always
 
@@ -16,8 +24,9 @@ jobs:
   agent-linux:
     name: agent (linux-x86_64)
     runs-on: ubuntu-22.04    # glibc 2.35 floor for production Linux hosts
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build deps
         # No SQLite package: rusqlite's `bundled` feature compiles SQLite
@@ -32,8 +41,16 @@ jobs:
           rustup override set "$RUST_TOOLCHAIN"
           rustc --version
           cargo --version
-          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" agent/Cargo.toml \
-            || { echo "::error::RUST_TOOLCHAIN does not match agent/Cargo.toml rust-version"; exit 1; }
+          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" Cargo.toml \
+            || { echo "::error::RUST_TOOLCHAIN does not match [workspace.package].rust-version in Cargo.toml"; exit 1; }
+          grep -qx "rust-version.workspace = true" agent/Cargo.toml \
+            || { echo "::error::agent/Cargo.toml must inherit rust-version.workspace = true"; exit 1; }
+          grep -qx "version.workspace = true" agent/Cargo.toml \
+            || { echo "::error::agent/Cargo.toml must inherit version.workspace = true"; exit 1; }
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: agent-linux
 
       - name: Kernel
         # Linux >= 6.9 has pidfd process-group signals (preferred mode).
@@ -94,7 +111,7 @@ jobs:
           grep -qxF "$(cat "$GITHUB_WORKSPACE/dist-agent/SHA256SUMS")" "$RUNNER_TEMP/repro.txt"
 
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: witchgrid-agent-linux-x86_64
           path: dist-agent/*
@@ -103,8 +120,18 @@ jobs:
   cp-linux:
     name: cp (linux-x86_64)
     runs-on: ubuntu-22.04    # glibc 2.35 floor for production Linux hosts
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Verify release tag matches workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          ws_ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if [ "${GITHUB_REF_NAME}" != "v${ws_ver}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version v${ws_ver}"
+            exit 1
+          fi
 
       - name: Install build deps
         run: |
@@ -117,8 +144,16 @@ jobs:
           rustup override set "$RUST_TOOLCHAIN"
           rustc --version
           cargo --version
-          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" cp/Cargo.toml \
-            || { echo "::error::RUST_TOOLCHAIN does not match cp/Cargo.toml rust-version"; exit 1; }
+          grep -qx "rust-version = \"${RUST_TOOLCHAIN%.*}\"" Cargo.toml \
+            || { echo "::error::RUST_TOOLCHAIN does not match [workspace.package].rust-version in Cargo.toml"; exit 1; }
+          grep -qx "rust-version.workspace = true" cp/Cargo.toml \
+            || { echo "::error::cp/Cargo.toml must inherit rust-version.workspace = true"; exit 1; }
+          grep -qx "version.workspace = true" cp/Cargo.toml \
+            || { echo "::error::cp/Cargo.toml must inherit version.workspace = true"; exit 1; }
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cp-linux
 
       - name: cargo fmt
         run: cargo fmt --all --check
@@ -128,6 +163,26 @@ jobs:
 
       - name: cargo test
         run: cargo test -p witchgrid-cp --locked
+
+      - name: Dashboard JS syntax check
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const dir = "dashboard";
+            for (const f of fs.readdirSync(dir).sort()) {
+              if (!f.endsWith(".js") && !f.endsWith(".html")) continue;
+              const src = fs.readFileSync(path.join(dir, f), "utf8");
+              if (f.endsWith(".js")) {
+                new Function(src);
+                console.log(f, "OK");
+              } else {
+                const scripts = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)];
+                scripts.forEach((m) => new Function(m[1]));
+                console.log(f, "OK (" + scripts.length + " inline script(s))");
+              }
+            }
+          '
 
       - name: Script lint + unit verification
         run: |
@@ -160,7 +215,7 @@ jobs:
           grep -qxF "$(cat "$GITHUB_WORKSPACE/dist-cp/SHA256SUMS")" "$RUNNER_TEMP/repro.txt"
 
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: witchgrid-cp-linux-x86_64
           path: dist-cp/*
@@ -169,14 +224,19 @@ jobs:
   integration:
     name: integration (linux-x86_64)
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup override set "$RUST_TOOLCHAIN"
           rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: integration-linux
 
       - name: Build workspace
         run: cargo build --workspace --locked
@@ -190,11 +250,12 @@ jobs:
       - name: Integration tests — measured VRAM + declarative layout
         run: bash tests/integration/run_layout.sh
 
-  macos:
-    name: workspace (macos-arm64)
-    runs-on: macos-15
+  linux-arm64:
+    name: workspace (linux-arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
         run: |
@@ -202,6 +263,55 @@ jobs:
           rustup override set "$RUST_TOOLCHAIN"
           rustc --version
           uname -m
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-arm64
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+      - name: Build + stage release binaries (tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cargo build --release --locked --workspace
+          mkdir -p dist-linux-arm64
+          cp target/release/witchgrid-cp      dist-linux-arm64/witchgrid-cp-linux-arm64
+          cp target/release/witchgrid-agent   dist-linux-arm64/witchgrid-agent-linux-arm64
+          cp target/release/witchgrid-inspect dist-linux-arm64/witchgrid-inspect-linux-arm64
+          ls -la dist-linux-arm64
+
+      - name: Upload linux-arm64 release binaries
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: witchgrid-linux-arm64
+          path: dist-linux-arm64/*
+          if-no-files-found: error
+
+  macos:
+    name: workspace (macos-arm64)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (MSRV)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup override set "$RUST_TOOLCHAIN"
+          rustc --version
+          uname -m
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-arm64
 
       - name: cargo fmt
         run: cargo fmt --all --check
@@ -227,7 +337,7 @@ jobs:
 
       - name: Upload macOS release binaries
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: witchgrid-macos-arm64
           path: dist-macos/*
@@ -235,14 +345,15 @@ jobs:
 
   release:
     name: release
-    needs: [agent-linux, cp-linux, integration, macos]
+    needs: [agent-linux, cp-linux, integration, linux-arm64, macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -256,7 +367,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Create / update GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: release/*
           draft: false

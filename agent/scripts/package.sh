@@ -28,8 +28,8 @@ target_dir=$(realpath -m -- "${CARGO_TARGET_DIR:-$repo/target/release-package}")
 cargo_home=$(realpath -m -- "${CARGO_HOME:-$HOME/.cargo}")
 rustup_home=$(realpath -m -- "${RUSTUP_HOME:-$HOME/.rustup}")
 
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
-[[ -n $version ]] || { echo "package.sh: no version in Cargo.toml" >&2; exit 1; }
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml "$repo/Cargo.toml" | head -n1)
+[[ -n $version ]] || { echo "package.sh: no version in Cargo.toml or workspace Cargo.toml" >&2; exit 1; }
 if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
     SOURCE_DATE_EPOCH=$(git -C "$repo" log -1 --format=%ct)
 fi

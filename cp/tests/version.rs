@@ -56,3 +56,47 @@ fn startup_log_names_the_crate_version() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(seen.contains(&want), "{seen:?}");
 }
+
+#[test]
+fn workspace_version_is_single_source_of_truth() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let workspace_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let expected_line = format!("version = \"{}\"", env!("CARGO_PKG_VERSION"));
+    assert!(
+        workspace_toml.contains("[workspace.package]") && workspace_toml.contains(&expected_line),
+        "root Cargo.toml must define [workspace.package] {expected_line}"
+    );
+    for member in ["agent/Cargo.toml", "cp/Cargo.toml"] {
+        let toml = std::fs::read_to_string(root.join(member)).unwrap();
+        assert!(
+            toml.contains("version.workspace = true"),
+            "{member} must inherit version from workspace"
+        );
+    }
+    let dash_js = std::fs::read_to_string(root.join("dashboard/dashboard.js")).unwrap();
+    assert!(
+        dash_js.contains("fetch('/healthz')") && dash_js.contains("fetch('/api/config')"),
+        "dashboard.js must fetch version dynamically from backend"
+    );
+    for page in [
+        "index.html",
+        "catalog.html",
+        "profiles.html",
+        "bench.html",
+        "deploy.html",
+        "settings.html",
+        "transfers.html",
+    ] {
+        let html = std::fs::read_to_string(root.join("dashboard").join(page)).unwrap();
+        assert!(
+            html.contains("id=\"wg-version\""),
+            "{page} missing #wg-version"
+        );
+        assert!(
+            html.contains("id=\"wg-footer-info\""),
+            "{page} missing #wg-footer-info"
+        );
+    }
+}
