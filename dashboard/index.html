@@ -25,19 +25,26 @@
       <div class="brand">
         <img src="/assets/logo.svg" alt="witchgrid">
         <h1>witchgrid<span class="cursor">_</span></h1>
-        <span id="wg-version" class="meta" style="align-self:flex-end; padding-bottom:0.3rem"></span>
+        <span id="wg-version" class="version-pill"></span>
       </div>
       <nav class="page-nav">
-        <a href="/">overview</a>
-        <a href="/catalog">catalog</a>
-        <a href="/profiles">profiles</a>
-        <a href="/utilities">utilities</a>
-        <a href="/deploy">deploy</a>
-        <a href="/settings">settings</a>
+        <a href="/" data-key="1">overview</a>
+        <a href="/catalog" data-key="2">catalog</a>
+        <a href="/profiles" data-key="3">profiles</a>
+        <a href="/utilities" data-key="4">utilities</a>
+        <a href="/deploy" data-key="5">deploy</a>
+        <a href="/settings" data-key="6">settings</a>
       </nav>
-      <button class="theme-toggle" @click="toggle()" :title="theme === 'dark' ? 'switch to light' : 'switch to dark'">
-        <span x-text="theme === 'dark' ? '☀' : '☾'"></span>
-      </button>
+      <div class="topbar-tools">
+        <button id="wg-sse-status" type="button" class="live-pill" onclick="wgManualRefresh()" title="SSE live stream — click to refresh">
+          <span class="live-dot"></span><span class="live-label">syncing</span>
+        </button>
+        <button id="wg-refresh-btn" type="button" class="icon-btn" onclick="wgManualRefresh(this)" title="refresh live panels (r)">↻</button>
+        <button type="button" class="icon-btn" onclick="wgToggleShortcuts()" title="keyboard shortcuts (?)">?</button>
+        <button class="theme-toggle" @click="toggle()" :title="theme === 'dark' ? 'switch to light' : 'switch to dark'">
+          <span x-text="theme === 'dark' ? '☀' : '☾'"></span>
+        </button>
+      </div>
     </div>
 
     <!-- Failure-first health banner: pure function of the live SSE snapshot.
@@ -77,11 +84,29 @@
     </div>
 
     <section x-data="nodeEditor()">
-      <h2>Nodes</h2>
-      <div hx-get="/ui/nodes" hx-trigger="load, every 30s, wg-refresh">loading…</div>
+      <div class="section-head">
+        <h2>Nodes <span id="wg-nodes-count" class="meta"></span></h2>
+        <div class="toolbar">
+          <input id="wg-node-q" class="toolbar-search" type="text" placeholder="filter nodes, GPUs, services… (/)" oninput="wgNodesUi.filter()">
+          <div class="seg-group" aria-label="node status filter">
+            <button id="wg-f-all" type="button" class="seg-btn active" data-wg-node-status="all" onclick="wgNodesUi.setStatus('all')">all</button>
+            <button id="wg-f-live" type="button" class="seg-btn seg-btn-ok" data-wg-node-status="live" onclick="wgNodesUi.setStatus('live')">live</button>
+            <button id="wg-f-stale" type="button" class="seg-btn seg-btn-err" data-wg-node-status="stale" onclick="wgNodesUi.setStatus('stale')">stale</button>
+          </div>
+          <div class="seg-group" aria-label="node cards collapse">
+            <button type="button" class="seg-btn" onclick="wgNodesUi.expandAll()" title="expand all visible nodes">expand</button>
+            <button type="button" class="seg-btn" onclick="wgNodesUi.collapseAll()" title="collapse all visible nodes">collapse</button>
+          </div>
+          <div class="seg-group" aria-label="node layout">
+            <button type="button" class="seg-btn active" data-wg-layout="grid" onclick="wgNodesUi.setLayout('grid')" title="multi-column fleet grid">grid</button>
+            <button type="button" class="seg-btn" data-wg-layout="list" onclick="wgNodesUi.setLayout('list')" title="single-column full width">list</button>
+          </div>
+        </div>
+      </div>
+      <div hx-get="/ui/nodes" id="wg-nodes-panel" hx-trigger="load, every 30s, wg-refresh">loading…</div>
 
       <!-- ── Node editor modal ─────────────────────────────────── -->
-      <div class="modal-backdrop" x-show="open" x-cloak @click.self="cancel()" style="display:none">
+      <div class="modal-backdrop" x-show="open" x-cloak @click.self="cancel()" @keydown.escape.window="open && cancel()" style="display:none">
         <div class="modal-card" @click.stop style="max-width:560px">
           <h3 style="margin:0 0 0.75rem 0">edit <span x-text="node_id"></span></h3>
 
@@ -109,14 +134,29 @@
           </div>
 
           <p class="msg err" x-show="error" x-text="error" style="margin-top:0.75rem"></p>
-          <div style="display:flex; gap:0.5rem; justify-content:flex-end; margin-top:1rem">
-            <button type="button" class="row-action" @click="cancel()" :disabled="busy">cancel</button>
-            <button type="button" @click="save()" :disabled="busy" x-text="busy ? '…' : 'save state'"></button>
+          <p class="msg ok" x-show="actionMsg" x-text="actionMsg" style="margin-top:0.5rem"></p>
+          <div style="display:flex; gap:0.5rem; justify-content:space-between; align-items:center; flex-wrap:wrap; margin-top:1rem">
+            <div style="display:flex; gap:0.4rem; flex-wrap:wrap">
+              <button type="button" class="row-action" @click="rescan()" :disabled="busy">rescan models</button>
+              <button type="button" class="row-action row-action-danger" @click="deleteNode()" :disabled="busy">delete node</button>
+            </div>
+            <div style="display:flex; gap:0.5rem">
+              <button type="button" class="row-action" @click="cancel()" :disabled="busy">cancel</button>
+              <button type="button" @click="save()" :disabled="busy" x-text="busy ? '…' : 'save state'"></button>
+            </div>
           </div>
 
           <hr style="margin:1.25rem 0; border:none; border-top:1px solid var(--border-soft)">
 
-          <h3 style="margin:0 0 0.5rem 0">llama.cpp</h3>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; margin-bottom:0.5rem">
+            <h3 style="margin:0">Engine builds</h3>
+            <select x-model="engine" @change="installFlavor=''; refreshInstalls()" style="width:auto; min-width:150px; margin:0; padding:0.25rem 0.5rem; font-size:0.8rem">
+              <option value="llama_cpp">llama.cpp</option>
+              <option value="sd_cpp">stable-diffusion.cpp</option>
+              <option value="whisper_cpp">whisper.cpp</option>
+              <option value="piper_cpp">piper</option>
+            </select>
+          </div>
           <p class="meta note-lg">
             current: <code x-text="currentPath || '—'"></code>
           </p>
@@ -158,17 +198,22 @@
 
     <section>
       <h2>GPU layout</h2>
-      <p class="meta">Measured memory per card (per service, then other processes/driver). Change it declaratively with <code>POST /api/layout/plan</code> → <code>/apply</code>, or the <code>plan_layout</code>/<code>apply_layout</code> MCP tools.</p>
-      <div hx-get="/ui/layout" hx-trigger="load, every 30s">loading…</div>
+      <p class="meta note">Measured memory per card (per service, then other processes/driver). Change it declaratively with <code>POST /api/layout/plan</code> → <code>/apply</code>, or the <code>plan_layout</code>/<code>apply_layout</code> MCP tools.</p>
+      <div hx-get="/ui/layout" hx-trigger="load, every 30s, wg-refresh">loading…</div>
     </section>
 
     <section x-data="serviceLogModal()">
-      <h2>Services</h2>
-      <div hx-get="/ui/services" hx-trigger="load, every 30s, wg-refresh">loading…</div>
+      <div class="section-head">
+        <h2>Services <span id="wg-svc-count" class="meta"></span></h2>
+        <div class="toolbar">
+          <input id="wg-svc-q" class="toolbar-search" type="text" placeholder="filter services, node, port…" oninput="wgServicesUi.filter()">
+        </div>
+      </div>
+      <div hx-get="/ui/services" id="wg-services-panel" hx-trigger="load, every 30s, wg-refresh">loading…</div>
 
       <!-- Service log modal — opens via showServiceLog() from the
            rendered table's "logs" button. Polls every 3s while open. -->
-      <div class="modal-backdrop" x-show="open" x-cloak @click.self="close()" style="display:none">
+      <div class="modal-backdrop" x-show="open" x-cloak @click.self="close()" @keydown.escape.window="open && close()" style="display:none">
         <div class="modal-card" @click.stop style="max-width:900px">
           <h3 style="margin:0 0 0.25rem 0">
             <span x-text="profile"></span> · <span class="meta" x-text="node + ' · ' + id.slice(0,8) + '…'"></span>
@@ -248,22 +293,32 @@
 
         <!-- Pin placement: visible by default since you almost always
              want it during bring-up. Auto = leave empty. -->
-        <div>
-          <label for="sp-node">node <span class="meta">(blank = auto)</span></label>
-          <select id="sp-node" x-model="node_id">
-            <option value="">— auto —</option>
-            <template x-for="n in nodes" :key="n.node_id">
-              <option :value="n.node_id" x-text="n.node_id + ' · ' + n.role + (n.state === 'active' ? '' : ' (' + n.state + ')')"></option>
-            </template>
-          </select>
-        </div>
-        <div>
-          <label for="sp-gpus">gpus <span class="meta">(comma-separated, blank = auto)</span></label>
-          <input id="sp-gpus" type="text" x-model="gpus" placeholder="e.g. 0,2">
-        </div>
-        <div>
-          <label for="sp-port">port <span class="meta">(blank = auto)</span></label>
-          <input id="sp-port" type="number" x-model="port" placeholder="e.g. 18080">
+        <div class="spawn-pin-row">
+          <div>
+            <label for="sp-node">node <span class="meta">(blank = auto)</span></label>
+            <select id="sp-node" x-model="node_id" @change="refreshPreview()">
+              <option value="">— auto —</option>
+              <template x-for="n in nodes" :key="n.node_id">
+                <option :value="n.node_id" x-text="n.node_id + ' · ' + n.role + (n.state === 'active' ? '' : ' (' + n.state + ')')"></option>
+              </template>
+            </select>
+          </div>
+          <div>
+            <label for="sp-device">device</label>
+            <select id="sp-device" x-model="device" @change="refreshPreview()">
+              <option value="auto">auto (profile)</option>
+              <option value="gpu">GPU</option>
+              <option value="cpu">CPU</option>
+            </select>
+          </div>
+          <div>
+            <label for="sp-gpus">gpus <span class="meta">(blank = auto)</span></label>
+            <input id="sp-gpus" type="text" x-model="gpus" placeholder="e.g. 0,2">
+          </div>
+          <div>
+            <label for="sp-port">port <span class="meta">(blank = auto)</span></label>
+            <input id="sp-port" type="number" x-model="port" placeholder="e.g. 18080">
+          </div>
         </div>
 
         <p class="msg" :class="isError ? 'err' : 'ok'" x-show="message" x-text="message"></p>
@@ -271,8 +326,8 @@
     </details>
 
   </main>
-  <footer style="text-align:center; padding:1.5rem; font-size:0.82rem; color:var(--fg-dim)">
-    made with love 💜 by <a href="https://schneewolflabs.com/" target="_blank" rel="noopener" style="color:#a855f7">schneewolf labs</a>
+  <footer class="wg-footer">
+    made with love 💜 by <a href="https://schneewolflabs.com/" target="_blank" rel="noopener">schneewolf labs</a>
     <div id="wg-footer-info" class="meta"></div>
   </footer>
 </body>

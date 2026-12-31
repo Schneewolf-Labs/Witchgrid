@@ -25,19 +25,26 @@
       <div class="brand">
         <img src="/assets/logo.svg" alt="witchgrid">
         <h1>witchgrid<span class="cursor">_</span></h1>
-        <span id="wg-version" class="meta" style="align-self:flex-end; padding-bottom:0.3rem"></span>
+        <span id="wg-version" class="version-pill"></span>
       </div>
       <nav class="page-nav">
-        <a href="/">overview</a>
-        <a href="/catalog">catalog</a>
-        <a href="/profiles">profiles</a>
-        <a href="/utilities">utilities</a>
-        <a href="/deploy">deploy</a>
-        <a href="/settings">settings</a>
+        <a href="/" data-key="1">overview</a>
+        <a href="/catalog" data-key="2">catalog</a>
+        <a href="/profiles" data-key="3">profiles</a>
+        <a href="/utilities" data-key="4">utilities</a>
+        <a href="/deploy" data-key="5">deploy</a>
+        <a href="/settings" data-key="6">settings</a>
       </nav>
-      <button class="theme-toggle" @click="toggle()" :title="theme === 'dark' ? 'switch to light' : 'switch to dark'">
-        <span x-text="theme === 'dark' ? '☀' : '☾'"></span>
-      </button>
+      <div class="topbar-tools">
+        <button id="wg-sse-status" type="button" class="live-pill" onclick="wgManualRefresh()" title="SSE live stream — click to refresh">
+          <span class="live-dot"></span><span class="live-label">syncing</span>
+        </button>
+        <button id="wg-refresh-btn" type="button" class="icon-btn" onclick="wgManualRefresh(this)" title="refresh live panels (r)">↻</button>
+        <button type="button" class="icon-btn" onclick="wgToggleShortcuts()" title="keyboard shortcuts (?)">?</button>
+        <button class="theme-toggle" @click="toggle()" :title="theme === 'dark' ? 'switch to light' : 'switch to dark'">
+          <span x-text="theme === 'dark' ? '☀' : '☾'"></span>
+        </button>
+      </div>
     </div>
 
     <div hx-get="/ui/stats" hx-trigger="load, every 30s, wg-refresh" class="stats-wrap">
@@ -141,14 +148,113 @@
       </div>
     </section>
 
+    <section x-data="layoutPlanner()">
+      <div class="section-head" style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; flex-wrap:wrap">
+        <div>
+          <h2 style="margin-bottom:0.2rem">Declarative layout</h2>
+          <p class="meta note" style="margin:0">Snapshot live fleet placement, dry-run a diff plan, and apply atomically with rollback.</p>
+        </div>
+        <div class="row-actions" style="display:flex; gap:0.45rem; flex-wrap:wrap">
+          <button type="button" class="row-action" @click="loadLive()" :disabled="busy" x-text="loading ? 'loading…' : 'load live layout'"></button>
+          <button type="button" class="row-action" @click="loadRuns()" :disabled="busy">refresh runs</button>
+        </div>
+      </div>
+
+      <div style="display:flex; gap:1rem; flex-wrap:wrap; align-items:center; margin:0.65rem 0 0.5rem 0">
+        <label class="meta" style="display:inline-flex; align-items:center; gap:0.35rem; margin:0">
+          <input type="checkbox" x-model="keepUnlisted" style="margin:0">
+          keep unlisted services
+        </label>
+        <label class="meta" style="display:inline-flex; align-items:center; gap:0.35rem; margin:0">
+          <input type="checkbox" x-model="pin" style="margin:0">
+          pin placement
+        </label>
+        <label class="meta" style="display:inline-flex; align-items:center; gap:0.35rem; margin:0">
+          margin MB
+          <input type="number" min="0" step="64" x-model.number="marginMb" style="width:5.5rem; margin:0; padding:0.2rem 0.4rem">
+        </label>
+      </div>
+
+      <label class="meta" style="display:block; margin-bottom:0.5rem">
+        desired placement JSON (<code>[{"profile": "…", "node_id": "…", "gpus": [0]}]</code> — use <code>"gpus": []</code> for CPU)
+        <textarea x-model="desiredJson" rows="7" spellcheck="false"
+                  placeholder='[{"profile":"chat","node_id":"gpu-node-1","gpus":[0]}]'
+                  style="font-family:var(--font-mono); font-size:0.8rem; margin-top:0.3rem"></textarea>
+      </label>
+
+      <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap">
+        <button type="button" class="row-action" @click="runPlan()" :disabled="busy" x-text="planning ? 'planning…' : 'plan (dry run)'"></button>
+        <button type="button" @click="runApply()" :disabled="busy || !planResult || !planResult.ok" x-text="applying ? 'applying…' : 'apply layout'"></button>
+        <span class="meta" x-show="activeRunId">run <code x-text="activeRunId"></code> · <span x-text="activeRunStatus"></span></span>
+      </div>
+
+      <p class="msg" :class="msgError ? 'err' : 'ok'" x-show="msg" x-text="msg" style="margin-top:0.5rem"></p>
+
+      <template x-if="planResult">
+        <div class="deploy-step" style="margin-top:0.75rem">
+          <div class="deploy-step-head">
+            <span class="badge" :class="planResult.ok ? 'ok' : 'err'" x-text="planResult.ok ? 'feasible' : 'infeasible'"></span>
+            <strong x-text="planSummary()"></strong>
+          </div>
+          <div class="deploy-step-body">
+            <template x-if="planResult.error">
+              <p class="msg err" x-text="planResult.error" style="margin:0 0 0.4rem 0"></p>
+            </template>
+            <template x-if="planNotes().length > 0">
+              <ul class="meta" style="margin:0 0 0.5rem 1.1rem; padding:0">
+                <template x-for="(note, idx) in planNotes()" :key="idx">
+                  <li x-text="note"></li>
+                </template>
+              </ul>
+            </template>
+            <template x-if="(planResult.steps || []).length > 0">
+              <ol class="meta" style="margin:0 0 0 1.2rem; padding:0; font-family:var(--font-mono); font-size:0.78rem">
+                <template x-for="(st, idx) in planResult.steps" :key="idx">
+                  <li x-text="formatStep(st)"></li>
+                </template>
+              </ol>
+            </template>
+            <p class="meta" x-show="planResult.ok && (planResult.steps || []).length === 0" style="margin:0">
+              No changes required — live fleet already matches desired layout.
+            </p>
+          </div>
+        </div>
+      </template>
+
+      <div style="margin-top:0.85rem" x-show="runs.length > 0">
+        <h3 class="meta" style="text-transform:uppercase; letter-spacing:0.06em; margin-bottom:0.35rem">Recent layout runs</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>run id</th><th>status</th><th>started</th><th>finished</th><th></th></tr>
+            </thead>
+            <tbody>
+              <template x-for="r in runs" :key="r.run_id">
+                <tr>
+                  <td><code x-text="r.run_id"></code></td>
+                  <td><span class="badge" :class="r.status === 'done' || r.status === 'noop' ? 'ok' : (r.status === 'running' ? 'warn' : 'err')" x-text="r.status"></span></td>
+                  <td class="meta" x-text="r.started_at || '—'"></td>
+                  <td class="meta" x-text="r.finished_at || '—'"></td>
+                  <td><button type="button" class="row-action" style="padding:0.15rem 0.45rem; font-size:0.72rem" @click="inspectRun(r.run_id)">inspect</button></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+        <template x-if="inspectedRun">
+          <pre style="margin-top:0.5rem; max-height:14rem; overflow:auto; font-size:0.75rem" x-text="JSON.stringify(inspectedRun, null, 2)"></pre>
+        </template>
+      </div>
+    </section>
+
     <section>
       <h2>Services</h2>
       <p class="meta note">Live services across the fleet — updates live.</p>
       <div hx-get="/ui/services" hx-trigger="load, every 30s, wg-refresh">loading…</div>
     </section>
   </main>
-  <footer style="text-align:center; padding:1.5rem; font-size:0.82rem; color:var(--fg-dim)">
-    made with love 💜 by <a href="https://schneewolflabs.com/" target="_blank" rel="noopener" style="color:#a855f7">schneewolf labs</a>
+  <footer class="wg-footer">
+    made with love 💜 by <a href="https://schneewolflabs.com/" target="_blank" rel="noopener">schneewolf labs</a>
     <div id="wg-footer-info" class="meta"></div>
   </footer>
 
@@ -178,16 +284,26 @@
             this.profiles = p;
           } catch (e) { this.msg = 'load failed: ' + e; this.msgError = true; }
         },
-        // Nodes that have the chosen alias on disk, annotated with
-        // free-vram so the operator can eyeball headroom before pinning.
+        // Nodes that have the chosen alias on disk, annotated with free
+        // VRAM (GPU nodes) or free RAM + cores (CPU-only nodes / CPU device).
         nodesForAlias() {
           if (!this.alias) return [];
           const m = this.catalog.find(c => c.alias === this.alias);
           if (!m) return [];
           const have = new Set(m.on_nodes.map(o => o.node_id));
+          const fmtMb = mb => mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : Math.round(mb) + ' MB';
           return this.nodes.filter(n => have.has(n.node_id)).map(n => {
-            const totalFree = (n.hardware?.gpus || []).reduce((s, g) => s + (g.free_mb || 0), 0);
-            return { ...n, label: totalFree >= 1024 ? (totalFree / 1024).toFixed(1) + ' GB free' : totalFree + ' MB free' };
+            const gpus = n.hardware?.gpus || [];
+            const cpuOnly = gpus.length === 0 || n.role === 'cpu';
+            if (cpuOnly || this.device === 'cpu') {
+              const ramFree = n.hardware?.ram_free_mb;
+              const cores = n.hardware?.cpu_cores;
+              const ramPart = ramFree != null ? fmtMb(ramFree) + ' RAM free' : 'RAM unknown';
+              const corePart = cores ? ' · ' + cores + ' cores' : '';
+              return { ...n, label: ramPart + corePart };
+            }
+            const totalFree = gpus.reduce((s, g) => s + (g.free_mb || 0), 0);
+            return { ...n, label: fmtMb(totalFree) + ' free' };
           });
         },
         // Profiles that name the chosen alias via model_alias.
@@ -213,22 +329,30 @@
           if (!this.profile) { this.preview = ''; return; }
           this.preview = '…';
           try {
+            const payload = { profile_name: this.profile, device: this.device };
+            if (this.node) payload.node_id = this.node;
             const r = await fetch('/api/placement_preview', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ profile_name: this.profile, device: this.device }),
+              body: JSON.stringify(payload),
             });
             const d = await r.json();
             const fmt = mb => mb >= 1024 ? (mb/1024).toFixed(1) + ' GB' : Math.round(mb) + ' MB';
             if (d.ok) {
-              const headroom = (d.free_mb_on_picked_gpus || 0) - (d.est_mb || 0);
               const where = d.cpu_only
                 ? d.node_id + ' (CPU)'
                 : d.node_id + ' GPU ' + (d.gpu_indices||[]).join(',');
               const capLabel = d.cpu_only ? 'RAM' : 'VRAM';
-              this.preview = '→ auto-placement: ' + where
-                + ' · ~' + fmt(d.est_mb) + ' needed of ' + fmt(d.free_mb_on_picked_gpus) + ' free ' + capLabel
-                + (headroom > 0 ? ' (' + fmt(headroom) + ' headroom)' : '');
+              const prefix = this.node ? '→ placement: ' : '→ auto-placement: ';
+              if (d.est_mb == null) {
+                this.preview = prefix + where
+                  + ' · size unknown · ' + fmt(d.free_mb_on_picked_gpus || 0) + ' free ' + capLabel;
+              } else {
+                const headroom = (d.free_mb_on_picked_gpus || 0) - d.est_mb;
+                this.preview = prefix + where
+                  + ' · ~' + fmt(d.est_mb) + ' needed of ' + fmt(d.free_mb_on_picked_gpus) + ' free ' + capLabel
+                  + (headroom > 0 ? ' (' + fmt(headroom) + ' headroom)' : '');
+              }
             } else {
               this.preview = '⚠ ' + (d.reason || 'no fit');
             }
@@ -270,6 +394,204 @@
             this.msg = 'request failed: ' + e;
           }
           this.busy = false;
+        },
+      };
+    }
+
+    function layoutPlanner() {
+      return {
+        desiredJson: '[]',
+        keepUnlisted: true,
+        pin: true,
+        marginMb: 512,
+        loading: false,
+        planning: false,
+        applying: false,
+        busy: false,
+        msg: '',
+        msgError: false,
+        planResult: null,
+        runs: [],
+        inspectedRun: null,
+        activeRunId: '',
+        activeRunStatus: '',
+        async init() {
+          await this.loadRuns();
+        },
+        parseDesired() {
+          let parsed;
+          try {
+            parsed = JSON.parse(this.desiredJson || '[]');
+          } catch (e) {
+            this.msg = 'invalid JSON: ' + e.message;
+            this.msgError = true;
+            return null;
+          }
+          if (!Array.isArray(parsed)) {
+            this.msg = 'desired must be a JSON array';
+            this.msgError = true;
+            return null;
+          }
+          return parsed;
+        },
+        async loadLive() {
+          this.loading = true; this.busy = true; this.msg = ''; this.msgError = false;
+          try {
+            const r = await fetch('/api/layout');
+            const d = await r.json();
+            if (!r.ok) {
+              this.msg = d.error || ('HTTP ' + r.status);
+              this.msgError = true;
+            } else {
+              this.desiredJson = JSON.stringify(d.desired || [], null, 2);
+              this.planResult = null;
+              this.msg = 'loaded ' + (d.desired || []).length + ' live service placement(s)';
+            }
+          } catch (e) {
+            this.msg = 'load failed: ' + e;
+            this.msgError = true;
+          }
+          this.loading = false; this.busy = false;
+        },
+        async loadRuns() {
+          try {
+            const r = await fetch('/api/layout/runs/');
+            if (r.ok) {
+              const d = await r.json();
+              if (Array.isArray(d)) this.runs = d.slice(0, 10);
+            }
+          } catch (e) {}
+        },
+        async inspectRun(id) {
+          if (this.inspectedRun && this.inspectedRun.run_id === id) {
+            this.inspectedRun = null;
+            return;
+          }
+          try {
+            const r = await fetch('/api/layout/runs/' + encodeURIComponent(id));
+            this.inspectedRun = await r.json();
+          } catch (e) {
+            this.msg = 'inspect failed: ' + e;
+            this.msgError = true;
+          }
+        },
+        planNotes() {
+          if (!this.planResult) return [];
+          const out = [];
+          if (Array.isArray(this.planResult.notes)) out.push(...this.planResult.notes);
+          if (Array.isArray(this.planResult.warnings)) out.push(...this.planResult.warnings);
+          return out;
+        },
+        planSummary() {
+          if (!this.planResult) return '';
+          const steps = (this.planResult.steps || []).length;
+          return steps + ' step' + (steps === 1 ? '' : 's') + (this.planResult.ok ? ' ready to apply' : ' blocked');
+        },
+        formatStep(st) {
+          if (!st || typeof st !== 'object') return String(st);
+          const action = st.action || st.op || 'step';
+          const prof = st.profile || st.unit || '';
+          const node = st.node_id ? ' @ ' + st.node_id : '';
+          const gpus = Array.isArray(st.gpus)
+            ? (st.gpus.length ? ' GPU [' + st.gpus.join(',') + ']' : ' CPU')
+            : '';
+          return action + (prof ? ' ' + prof : '') + node + gpus;
+        },
+        async runPlan() {
+          const desired = this.parseDesired();
+          if (!desired) return;
+          this.planning = true; this.busy = true; this.msg = ''; this.msgError = false;
+          try {
+            const r = await fetch('/api/layout/plan', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                desired,
+                keep_unlisted: !!this.keepUnlisted,
+                pin: !!this.pin,
+                margin_mb: Number(this.marginMb) || 0,
+              }),
+            });
+            const d = await r.json();
+            this.planResult = d;
+            if (!r.ok || d.ok === false) {
+              this.msgError = true;
+              this.msg = d.error || ('plan failed (HTTP ' + r.status + ')');
+            } else {
+              this.msg = 'plan succeeded — review steps before applying';
+            }
+          } catch (e) {
+            this.msgError = true;
+            this.msg = 'plan failed: ' + e;
+          }
+          this.planning = false; this.busy = false;
+        },
+        async runApply() {
+          const desired = this.parseDesired();
+          if (!desired) return;
+          const stepCount = (this.planResult && Array.isArray(this.planResult.steps))
+            ? this.planResult.steps.length : 0;
+          if (!window.confirm('Apply layout plan (' + stepCount + ' step' + (stepCount === 1 ? '' : 's') + ')?')) {
+            return;
+          }
+          this.applying = true; this.busy = true; this.msg = ''; this.msgError = false;
+          this.activeRunId = ''; this.activeRunStatus = 'starting';
+          try {
+            const r = await fetch('/api/layout/apply', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                desired,
+                confirm: true,
+                keep_unlisted: !!this.keepUnlisted,
+                pin: !!this.pin,
+                margin_mb: Number(this.marginMb) || 0,
+                wait_s: 5,
+              }),
+            });
+            const d = await r.json();
+            if (d.run_id) {
+              this.activeRunId = d.run_id;
+              this.activeRunStatus = d.status || 'running';
+            }
+            if (r.status === 202 && d.run_id) {
+              await this.pollRun(d.run_id);
+            } else if (!r.ok) {
+              this.msgError = true;
+              this.msg = d.error || ('apply failed (HTTP ' + r.status + ')');
+            } else {
+              this.msg = 'layout applied (' + (d.status || 'done') + ')';
+              if (window.wgManualRefresh) window.wgManualRefresh();
+            }
+            await this.loadRuns();
+          } catch (e) {
+            this.msgError = true;
+            this.msg = 'apply failed: ' + e;
+          }
+          this.applying = false; this.busy = false;
+        },
+        async pollRun(id) {
+          for (let i = 0; i < 120; i++) {
+            await new Promise(res => setTimeout(res, 1500));
+            try {
+              const r = await fetch('/api/layout/runs/' + encodeURIComponent(id));
+              const d = await r.json();
+              this.activeRunStatus = d.status || 'running';
+              if (d.status && d.status !== 'running') {
+                this.inspectedRun = d;
+                if (d.status === 'done' || d.status === 'noop') {
+                  this.msg = 'layout applied (' + d.status + ')';
+                  this.msgError = false;
+                } else {
+                  this.msg = 'layout run ' + d.status + (d.result && d.result.error ? ': ' + d.result.error : '');
+                  this.msgError = true;
+                }
+                if (window.wgManualRefresh) window.wgManualRefresh();
+                return;
+              }
+            } catch (e) {}
+          }
+          this.msg = 'layout run ' + id + ' still running — refresh runs to check status';
         },
       };
     }

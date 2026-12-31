@@ -25,19 +25,26 @@
       <div class="brand">
         <img src="/assets/logo.svg" alt="witchgrid">
         <h1>witchgrid<span class="cursor">_</span></h1>
-        <span id="wg-version" class="meta" style="align-self:flex-end; padding-bottom:0.3rem"></span>
+        <span id="wg-version" class="version-pill"></span>
       </div>
       <nav class="page-nav">
-        <a href="/">overview</a>
-        <a href="/catalog">catalog</a>
-        <a href="/profiles">profiles</a>
-        <a href="/utilities">utilities</a>
-        <a href="/deploy">deploy</a>
-        <a href="/settings">settings</a>
+        <a href="/" data-key="1">overview</a>
+        <a href="/catalog" data-key="2">catalog</a>
+        <a href="/profiles" data-key="3">profiles</a>
+        <a href="/utilities" data-key="4">utilities</a>
+        <a href="/deploy" data-key="5">deploy</a>
+        <a href="/settings" data-key="6">settings</a>
       </nav>
-      <button class="theme-toggle" @click="toggle()" :title="theme === 'dark' ? 'switch to light' : 'switch to dark'">
-        <span x-text="theme === 'dark' ? '☀' : '☾'"></span>
-      </button>
+      <div class="topbar-tools">
+        <button id="wg-sse-status" type="button" class="live-pill" onclick="wgManualRefresh()" title="SSE live stream — click to refresh">
+          <span class="live-dot"></span><span class="live-label">syncing</span>
+        </button>
+        <button id="wg-refresh-btn" type="button" class="icon-btn" onclick="wgManualRefresh(this)" title="refresh live panels (r)">↻</button>
+        <button type="button" class="icon-btn" onclick="wgToggleShortcuts()" title="keyboard shortcuts (?)">?</button>
+        <button class="theme-toggle" @click="toggle()" :title="theme === 'dark' ? 'switch to light' : 'switch to dark'">
+          <span x-text="theme === 'dark' ? '☀' : '☾'"></span>
+        </button>
+      </div>
     </div>
 
     <div x-data="settingsPage()">
@@ -122,8 +129,8 @@
       </section>
     </div>
   </main>
-  <footer style="text-align:center; padding:1.5rem; font-size:0.82rem; color:var(--fg-dim)">
-    made with love 💜 by <a href="https://schneewolflabs.com/" target="_blank" rel="noopener" style="color:#a855f7">schneewolf labs</a>
+  <footer class="wg-footer">
+    made with love 💜 by <a href="https://schneewolflabs.com/" target="_blank" rel="noopener">schneewolf labs</a>
     <div id="wg-footer-info" class="meta"></div>
   </footer>
 

@@ -25,19 +25,26 @@
       <div class="brand">
         <img src="/assets/logo.svg" alt="witchgrid">
         <h1>witchgrid<span class="cursor">_</span></h1>
-        <span id="wg-version" class="meta" style="align-self:flex-end; padding-bottom:0.3rem"></span>
+        <span id="wg-version" class="version-pill"></span>
       </div>
       <nav class="page-nav">
-        <a href="/">overview</a>
-        <a href="/catalog">catalog</a>
-        <a href="/profiles">profiles</a>
-        <a href="/utilities">utilities</a>
-        <a href="/deploy">deploy</a>
-        <a href="/settings">settings</a>
+        <a href="/" data-key="1">overview</a>
+        <a href="/catalog" data-key="2">catalog</a>
+        <a href="/profiles" data-key="3">profiles</a>
+        <a href="/utilities" data-key="4">utilities</a>
+        <a href="/deploy" data-key="5">deploy</a>
+        <a href="/settings" data-key="6">settings</a>
       </nav>
-      <button class="theme-toggle" @click="toggle()" :title="theme === 'dark' ? 'switch to light' : 'switch to dark'">
-        <span x-text="theme === 'dark' ? '☀' : '☾'"></span>
-      </button>
+      <div class="topbar-tools">
+        <button id="wg-sse-status" type="button" class="live-pill" onclick="wgManualRefresh()" title="SSE live stream — click to refresh">
+          <span class="live-dot"></span><span class="live-label">syncing</span>
+        </button>
+        <button id="wg-refresh-btn" type="button" class="icon-btn" onclick="wgManualRefresh(this)" title="refresh live panels (r)">↻</button>
+        <button type="button" class="icon-btn" onclick="wgToggleShortcuts()" title="keyboard shortcuts (?)">?</button>
+        <button class="theme-toggle" @click="toggle()" :title="theme === 'dark' ? 'switch to light' : 'switch to dark'">
+          <span x-text="theme === 'dark' ? '☀' : '☾'"></span>
+        </button>
+      </div>
     </div>
 
     <div hx-get="/ui/stats" hx-trigger="load, every 30s, wg-refresh" class="stats-wrap">
@@ -47,18 +54,18 @@
     </div>
 
     <section x-data="profileEditor()">
-      <div style="display:flex; align-items:center; justify-content:space-between; gap:1rem;">
-        <h2 style="margin:0">Profiles</h2>
-        <div style="display:flex; gap:0.5rem;">
-          <button class="row-action" onclick="newProfileWizard()">✨ guided setup</button>
+      <div class="section-head">
+        <h2>Profiles</h2>
+        <div class="toolbar">
+          <button class="row-action row-action-primary" onclick="newProfileWizard()">✨ guided setup</button>
           <button class="row-action" onclick="newProfile()">+ blank profile</button>
         </div>
       </div>
-      <p class="meta" style="margin: 0.25rem 0 0.5rem 0">Spawn templates owned by CP. <code>model_alias</code> resolves to a per-node path via the catalog at spawn time. Edits bump the version; running services keep their old argv.</p>
+      <p class="meta note">Spawn templates owned by CP. <code>model_alias</code> resolves to a per-node path via the catalog at spawn time. Edits bump the version; running services keep their old argv.</p>
       <div hx-get="/ui/profiles" hx-trigger="load, every 30s">loading…</div>
 
       <!-- ── Profile editor modal ─────────────────────────────────── -->
-      <div class="modal-backdrop" x-show="open" x-cloak @click.self="cancel()" style="display:none">
+      <div class="modal-backdrop" x-show="open" x-cloak @click.self="cancel()" @keydown.escape.window="open && cancel()" style="display:none">
         <div class="modal-card" @click.stop>
           <h3 style="margin:0 0 0.75rem 0" x-text="isNew ? 'New profile' : 'Edit ' + name"></h3>
           <div class="form-grid">
@@ -96,6 +103,25 @@
                 <option value="gpu">GPU</option>
               </select>
             </div>
+            <div>
+              <label>idle timeout <span class="meta">(seconds, 0 = off)</span></label>
+              <input type="number" min="0" x-model="idle_timeout_secs" placeholder="0 (disabled)">
+            </div>
+            <template x-if="pinInfo">
+              <div class="full" style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;padding:0.45rem 0.65rem;border:1px solid var(--border);border-radius:6px;background:var(--bg-2)">
+                <span class="meta" style="margin:0" x-text="clearPin ? 'placement pin will be cleared on save' : ('pinned: ' + pinSummary())"></span>
+                <button type="button" class="row-action" :class="clearPin ? '' : 'row-action-danger'"
+                        @click="clearPin = !clearPin"
+                        x-text="clearPin ? 'keep pin' : 'clear pin'"></button>
+              </div>
+            </template>
+            <template x-if="!isNew && preservedKeys().length > 0">
+              <div class="full">
+                <p class="meta" style="margin:0">
+                  preserving extra fields: <code x-text="preservedKeys().join(', ')"></code>
+                </p>
+              </div>
+            </template>
             <div class="full">
               <label>
                 model
@@ -200,7 +226,7 @@
 
     <!-- ── Guided profile wizard ─────────────────────────────────── -->
     <div x-data="profileWizard()">
-      <div class="modal-backdrop" x-show="open" x-cloak @click.self="cancel()" style="display:none">
+      <div class="modal-backdrop" x-show="open" x-cloak @click.self="cancel()" @keydown.escape.window="open && cancel()" style="display:none">
         <div class="modal-card" @click.stop style="max-width:760px">
           <h3 style="margin:0 0 0.25rem 0">New profile — guided setup</h3>
           <p class="meta" style="margin:0 0 1rem 0">Step <span x-text="step"></span> of 3 ·
@@ -331,8 +357,8 @@
       <div hx-get="/ui/capabilities" hx-trigger="load, every 30s">loading…</div>
     </section>
   </main>
-  <footer style="text-align:center; padding:1.5rem; font-size:0.82rem; color:var(--fg-dim)">
-    made with love 💜 by <a href="https://schneewolflabs.com/" target="_blank" rel="noopener" style="color:#a855f7">schneewolf labs</a>
+  <footer class="wg-footer">
+    made with love 💜 by <a href="https://schneewolflabs.com/" target="_blank" rel="noopener">schneewolf labs</a>
     <div id="wg-footer-info" class="meta"></div>
   </footer>
 

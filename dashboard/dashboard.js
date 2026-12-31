@@ -21,6 +21,163 @@ function themeToggle() {
   };
 }
 
+// ── optional Bearer-token auth (session-scoped) ──────────────────
+// When CP runs with WITCHGRID_SHARED_SECRET, browser fetch() and HTMX
+// requests need an Authorization: Bearer <token> header. Store the token
+// in sessionStorage (cleared when the tab closes) and surface a compact
+// key button in the topbar whenever auth_enabled is true or a 401 arrives.
+(function () {
+  const AUTH_KEY = 'wg-auth-token';
+  function getToken() {
+    try { return sessionStorage.getItem(AUTH_KEY) || ''; } catch (e) { return ''; }
+  }
+  function setToken(tok) {
+    try {
+      if (tok) sessionStorage.setItem(AUTH_KEY, tok);
+      else sessionStorage.removeItem(AUTH_KEY);
+    } catch (e) {}
+  }
+  function isSameOrigin(input) {
+    try {
+      const raw = typeof input === 'string' ? input : (input && input.url) || '';
+      if (!raw) return false;
+      if (raw.startsWith('/') && !raw.startsWith('//')) return true;
+      return new URL(raw, window.location.origin).origin === window.location.origin;
+    } catch (e) { return false; }
+  }
+
+  let authNeeded = false;
+  function updateAuthButton() {
+    const tools = document.querySelector('.topbar-tools');
+    if (!tools) return;
+    const tok = getToken();
+    let btn = document.getElementById('wg-auth-btn');
+    if (!authNeeded && !tok) {
+      if (btn) btn.remove();
+      return;
+    }
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.id = 'wg-auth-btn';
+      btn.type = 'button';
+      btn.className = 'icon-btn';
+      btn.onclick = () => openAuthModal();
+      const ref = document.getElementById('wg-refresh-btn');
+      if (ref && ref.parentNode === tools) tools.insertBefore(btn, ref);
+      else tools.appendChild(btn);
+    }
+    btn.textContent = tok ? '🔑' : '🔒';
+    btn.title = tok ? 'API bearer token set (click to edit/clear)' : 'API authentication required — click to set bearer token';
+    btn.style.borderColor = tok ? 'var(--ok-border)' : 'var(--warn-border)';
+    btn.style.color = tok ? 'var(--ok)' : 'var(--warn)';
+  }
+
+  function ensureAuthModal() {
+    let el = document.getElementById('wg-auth-modal');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'wg-auth-modal';
+    el.className = 'modal-backdrop';
+    el.style.display = 'none';
+    el.innerHTML =
+      '<div class="modal-card" style="max-width:460px">'
+      + '<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem">'
+      + '<h3 style="margin:0">API bearer token</h3>'
+      + '<button type="button" class="row-action" id="wg-auth-close">esc</button>'
+      + '</div>'
+      + '<p class="meta" style="margin-top:0.35rem">Stored in <code>sessionStorage</code> for this browser tab only. Attached as <code>Authorization: Bearer …</code> on same-origin API &amp; HTMX requests.</p>'
+      + '<form id="wg-auth-form">'
+      + '<label for="wg-auth-input" style="display:block;font-family:var(--font-mono);font-size:0.7rem;text-transform:uppercase;letter-spacing:0.07em;color:var(--fg-2);margin-bottom:0.25rem">token</label>'
+      + '<input id="wg-auth-input" type="password" autocomplete="off" placeholder="WITCHGRID_SHARED_SECRET" style="width:100%">'
+      + '<div style="display:flex;gap:0.5rem;justify-content:flex-end;margin-top:0.85rem">'
+      + '<button type="button" class="row-action row-action-danger" id="wg-auth-clear">clear token</button>'
+      + '<button type="submit" class="row-action row-action-primary">save &amp; refresh</button>'
+      + '</div></form></div>';
+    el.addEventListener('click', (ev) => { if (ev.target === el) closeAuthModal(); });
+    el.querySelector('#wg-auth-close').addEventListener('click', closeAuthModal);
+    el.querySelector('#wg-auth-clear').addEventListener('click', () => {
+      setToken('');
+      updateAuthButton();
+      closeAuthModal();
+      if (window.wgToast) window.wgToast('Cleared session API token');
+    });
+    el.querySelector('#wg-auth-form').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const v = (el.querySelector('#wg-auth-input').value || '').trim();
+      setToken(v);
+      updateAuthButton();
+      closeAuthModal();
+      if (window.wgToast) window.wgToast(v ? '✓ API token saved for this session' : 'Cleared session API token', v ? 'ok' : '');
+      if (window.wgManualRefresh) window.wgManualRefresh();
+    });
+    document.body.appendChild(el);
+    return el;
+  }
+
+  function openAuthModal() {
+    const el = ensureAuthModal();
+    const inp = el.querySelector('#wg-auth-input');
+    inp.value = getToken();
+    el.style.display = 'flex';
+    setTimeout(() => { inp.focus(); inp.select(); }, 20);
+  }
+  function closeAuthModal() {
+    const el = document.getElementById('wg-auth-modal');
+    if (el) el.style.display = 'none';
+  }
+  window.wgOpenAuthModal = openAuthModal;
+  window.wgCloseAuthModal = closeAuthModal;
+
+  const origFetch = window.fetch.bind(window);
+  let last401Toast = 0;
+  window.fetch = function (input, init) {
+    const tok = getToken();
+    let nextInit = init;
+    if (tok && isSameOrigin(input)) {
+      const headers = new Headers((init && init.headers) || (input instanceof Request ? input.headers : undefined));
+      if (!headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + tok);
+      nextInit = Object.assign({}, init || {}, { headers });
+    }
+    return origFetch(input, nextInit).then((resp) => {
+      if (resp.status === 401 && isSameOrigin(input)) {
+        authNeeded = true;
+        updateAuthButton();
+        const now = Date.now();
+        if (now - last401Toast > 5000) {
+          last401Toast = now;
+          if (window.wgToast) window.wgToast('🔒 Auth required — click 🔒 in the topbar to set bearer token', 'err');
+        }
+      }
+      return resp;
+    });
+  };
+
+  document.addEventListener('htmx:configRequest', (e) => {
+    const tok = getToken();
+    if (tok && e.detail && e.detail.headers) {
+      e.detail.headers['Authorization'] = 'Bearer ' + tok;
+    }
+  });
+  document.addEventListener('htmx:responseError', (e) => {
+    if (e.detail && e.detail.xhr && e.detail.xhr.status === 401) {
+      authNeeded = true;
+      updateAuthButton();
+    }
+  });
+
+  function probeAuth() {
+    updateAuthButton();
+    origFetch('/api/config').then((r) => {
+      if (r.status === 401) { authNeeded = true; updateAuthButton(); return null; }
+      return r.ok ? r.json() : null;
+    }).then((cfg) => {
+      if (cfg && cfg.auth_enabled) { authNeeded = true; updateAuthButton(); }
+    }).catch(() => {});
+  }
+  if (document.readyState !== 'loading') probeAuth();
+  else document.addEventListener('DOMContentLoaded', probeAuth);
+})();
+
 // ── live panel refresh + live targets (C91) ──────────────────────
 // Live panels declare `hx-trigger="load, every 30s, wg-refresh"`; firing
 // `wg-refresh` on one makes htmx request it at once (C91, #62). htmx 2
@@ -66,6 +223,7 @@ function spawnForm() {
     profileName: '',
     model: '',
     node_id: '',
+    device: 'auto',
     port: '',
     gpus: '',
     message: '',
@@ -100,12 +258,15 @@ function spawnForm() {
     },
     preview: '',
     async refreshPreview() {
+      if (!this.profileName) { this.preview = ''; return; }
       this.preview = '…';
       try {
+        const payload = { profile_name: this.profileName, device: this.device || 'auto' };
+        if (this.node_id) payload.node_id = this.node_id;
         const r = await fetch('/api/placement_preview', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ profile_name: this.profileName }),
+          body: JSON.stringify(payload),
         });
         const d = await r.json();
         if (d.ok) {
@@ -130,6 +291,7 @@ function spawnForm() {
       const body = { profile: this.profileName };
       if (this.model) body.model = this.model;
       if (this.node_id) body.node_id = this.node_id;
+      if (this.device && this.device !== 'auto') body.device = this.device;
       if (this.port)    body.port    = parseInt(this.port);
       if (this.gpus) {
         body.gpus = this.gpus.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
@@ -189,8 +351,10 @@ const KNOWN_INTENTS = [
   { k: 'kv_cache_k',      flag: 'cache-type-k', kind: 'kv_quant', help: 'Quantization for the K side of the KV cache.' },
   { k: 'kv_cache_v',      flag: 'cache-type-v', kind: 'kv_quant', help: 'Quantization for the V side of the KV cache.' },
   { k: 'parallel_slots',  flag: 'parallel',     kind: 'number',   help: 'Parallel decode slots. Set 1 for RP/chat models.' },
-  { k: 'gpu_layers',      flag: 'gpu-layers',   kind: 'number',   help: 'Layers to offload to GPU. 99 = all (llama.cpp clamps to model depth).' },
-  { k: 'flash_attention', flag: 'flash-attn',   kind: 'tri_bool', help: 'FlashAttention. true → on, false → off, auto → llama.cpp decides.' },
+  { k: 'gpu_layers',      flag: 'gpu-layers',    kind: 'number',   help: 'Layers to offload to GPU. 99 = all (llama.cpp clamps to model depth).' },
+  { k: 'threads',         flag: 'threads',       kind: 'number',   help: 'CPU generation threads. Maps to -t / --threads N.' },
+  { k: 'threads_batch',   flag: 'threads-batch', kind: 'number',   help: 'CPU prompt-processing threads. Maps to -tb / --threads-batch N.' },
+  { k: 'flash_attention', flag: 'flash-attn',    kind: 'tri_bool', help: 'FlashAttention. true → on, false → off, auto → llama.cpp decides.' },
   { k: 'host',            flag: 'host',         kind: 'text',     help: 'Bind address. Spawner overrides; here for completeness.' },
   { k: 'port',            flag: 'port',         kind: 'number',   help: 'Bind port. Spawner overrides per-service.' },
 ];
@@ -227,12 +391,37 @@ function profileEditor() {
     useRawPath: false,        // toggle catalog-dropdown vs raw default_model text
     hf_repo: '',
     hf_file: '',
+    idle_timeout_secs: '',
+    pinInfo: null,
+    clearPin: false,
+    rawProfile: null,         // full loaded JSON (minus __name/__version) preserved on save
     extra_flags: '',
     intentRows: [{ k: '', v: '' }],
     catalog: [],              // [{alias, size_mb, architecture, on_nodes:[...]}]
     capabilities: {},         // { node_id → { binary → { flag → {...} } } }
     error: '',
     busy: false,
+
+    preservedKeys() {
+      if (!this.rawProfile) return [];
+      const edited = new Set([
+        'binary', 'intent', 'extra_flags', 'default_port', 'context', 'kv_type',
+        'default_device', 'model_alias', 'default_model', 'hf_source',
+        'idle_timeout_secs', 'pin', '__name', '__version',
+      ]);
+      return Object.keys(this.rawProfile).filter(k => !edited.has(k));
+    },
+
+    pinSummary() {
+      if (!this.pinInfo) return '';
+      const parts = [];
+      if (this.pinInfo.node_id) parts.push('node ' + this.pinInfo.node_id);
+      if (Array.isArray(this.pinInfo.gpus)) {
+        parts.push(this.pinInfo.gpus.length ? 'gpu ' + this.pinInfo.gpus.join(',') : 'CPU');
+      }
+      if (this.pinInfo.port) parts.push('port ' + this.pinInfo.port);
+      return parts.join(' · ') || JSON.stringify(this.pinInfo);
+    },
 
     init() {
       // Listen for synthetic events fired by the in-table buttons.
@@ -383,6 +572,10 @@ function profileEditor() {
       this.default_device = 'auto';
       this.useRawPath = false;
       this.hf_repo = ''; this.hf_file = '';
+      this.idle_timeout_secs = '';
+      this.pinInfo = null;
+      this.clearPin = false;
+      this.rawProfile = null;
       this.extra_flags = '';
       this.intentRows = [{ k: '', v: '' }];
       this.error = '';
@@ -407,6 +600,10 @@ function profileEditor() {
         const r = await fetch('/api/profiles/' + encodeURIComponent(name));
         if (!r.ok) { this.error = 'load failed: HTTP ' + r.status; this.busy = false; return; }
         const p = await r.json();
+        const raw = Object.assign({}, p);
+        delete raw.__name;
+        delete raw.__version;
+        this.rawProfile = raw;
         this.name = name;
         this.binary = p.binary || 'llama-server';
         this.default_port = p.default_port || 18080;
@@ -415,6 +612,10 @@ function profileEditor() {
         this.model_alias = p.model_alias || '';
         this.default_model = p.default_model || '';
         this.default_device = p.default_device || 'auto';
+        this.idle_timeout_secs = (p.idle_timeout_secs !== undefined && p.idle_timeout_secs !== null)
+          ? String(p.idle_timeout_secs) : '';
+        this.pinInfo = (p.pin && typeof p.pin === 'object') ? p.pin : null;
+        this.clearPin = false;
         // Pre-open the raw-path toggle when the profile already uses
         // default_model without an alias — operator clearly wanted raw.
         this.useRawPath = !this.model_alias && !!this.default_model;
@@ -470,18 +671,25 @@ function profileEditor() {
         else if (/^-?\d+$/.test(v)) intent[k] = parseInt(v, 10);
         else                     intent[k] = v;
       }
-      const profile = {
-        binary: this.binary,
-        intent,
-        extra_flags: this.extra_flags.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
-        default_port: parseInt(this.default_port, 10),
-        context: parseInt(this.context, 10),
-        kv_type: this.kv_type,
-        default_device: this.default_device || 'auto',
-      };
+      // Preserve any advanced fields (share_group, arch, local_service, pin,
+      // vram_mb, bind_host, …) loaded from CP when editing an existing profile.
+      const profile = (!this.isNew && this.rawProfile)
+        ? Object.assign({}, this.rawProfile)
+        : {};
+      delete profile.__name;
+      delete profile.__version;
+      profile.binary = this.binary;
+      profile.intent = intent;
+      profile.extra_flags = this.extra_flags.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      profile.default_port = parseInt(this.default_port, 10);
+      profile.context = parseInt(this.context, 10);
+      profile.kv_type = this.kv_type;
+      profile.default_device = this.default_device || 'auto';
       // useRawPath gates which model field saves: catalog picker → model_alias,
       // raw textbox → default_model. We never save both — that hides bugs
       // where the operator thinks they switched but stale state lingers.
+      delete profile.default_model;
+      delete profile.model_alias;
       if (this.useRawPath) {
         if (this.default_model) profile.default_model = this.default_model;
       } else {
@@ -489,6 +697,17 @@ function profileEditor() {
       }
       if (this.hf_repo && this.hf_file) {
         profile.hf_source = { repo: this.hf_repo, file: this.hf_file };
+      } else {
+        delete profile.hf_source;
+      }
+      const idleStr = String(this.idle_timeout_secs === null || this.idle_timeout_secs === undefined ? '' : this.idle_timeout_secs).trim();
+      if (idleStr !== '' && /^\d+$/.test(idleStr) && parseInt(idleStr, 10) > 0) {
+        profile.idle_timeout_secs = parseInt(idleStr, 10);
+      } else {
+        delete profile.idle_timeout_secs;
+      }
+      if (this.clearPin) {
+        delete profile.pin;
       }
       return profile;
     },
@@ -542,8 +761,10 @@ function nodeEditor() {
     node_id: '',
     state: 'active',
     error: '',
+    actionMsg: '',
     busy: false,
-    // llama.cpp install panel
+    // Engine install panel (llama_cpp, sd_cpp, whisper_cpp, piper_cpp)
+    engine: 'llama_cpp',
     installs: [],            // {tag, path, is_current, has_binary}
     currentPath: '',
     detectedFlavor: '',
@@ -556,8 +777,11 @@ function nodeEditor() {
       window.addEventListener('witchgrid:edit-node', async (e) => {
         this.node_id = e.detail.node_id;
         this.state = e.detail.state || 'active';
+        this.engine = 'llama_cpp';
         this.error = '';
+        this.actionMsg = '';
         this.installMsg = '';
+        this.installFlavor = '';
         this.open = true;
         await this.refreshInstalls();
       });
@@ -565,11 +789,66 @@ function nodeEditor() {
 
     cancel() { this.open = false; },
 
-    async refreshInstalls() {
+    async rescan() {
+      this.busy = true; this.error = ''; this.actionMsg = '';
       try {
+        const r = await fetch('/api/nodes/' + encodeURIComponent(this.node_id) + '/rescan', {
+          method: 'POST',
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          this.error = d.error || ('rescan failed: HTTP ' + r.status);
+        } else {
+          const count = d.count !== undefined ? d.count : '?';
+          this.actionMsg = 'rescanned ' + this.node_id + ': ' + count + ' model(s)';
+          if (window.wgToast) window.wgToast('✓ Rescanned ' + this.node_id + ' (' + count + ' models)', 'ok');
+          if (window.wgManualRefresh) window.wgManualRefresh();
+        }
+      } catch (e) {
+        this.error = 'rescan failed: ' + e;
+      }
+      this.busy = false;
+    },
+
+    async deleteNode() {
+      if (!confirm('Delete node "' + this.node_id + '" from Witchgrid? (Only stale/stopped nodes are allowed without force.)')) {
+        return;
+      }
+      this.busy = true; this.error = ''; this.actionMsg = '';
+      try {
+        let r = await fetch('/api/nodes/' + encodeURIComponent(this.node_id), { method: 'DELETE' });
+        if (r.status === 409) {
+          const d = await r.json().catch(() => ({}));
+          if (confirm((d.error || 'Node is live.') + '\n\nForce delete anyway?')) {
+            r = await fetch('/api/nodes/' + encodeURIComponent(this.node_id) + '?force=true', { method: 'DELETE' });
+          } else {
+            this.busy = false;
+            return;
+          }
+        }
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          this.error = d.error || ('delete failed: HTTP ' + r.status);
+        } else {
+          this.open = false;
+          if (window.wgToast) window.wgToast('✓ Deleted node ' + this.node_id, 'ok');
+          if (window.wgManualRefresh) window.wgManualRefresh();
+        }
+      } catch (e) {
+        this.error = 'delete failed: ' + e;
+      }
+      this.busy = false;
+    },
+
+    async refreshInstalls() {
+      this.installs = [];
+      this.currentPath = '';
+      this.detectedFlavor = '';
+      try {
+        const base = '/api/nodes/' + encodeURIComponent(this.node_id) + '/' + encodeURIComponent(this.engine);
         const [r1, r2] = await Promise.all([
-          fetch('/api/nodes/' + encodeURIComponent(this.node_id) + '/llama_cpp/installed'),
-          fetch('/api/nodes/' + encodeURIComponent(this.node_id) + '/llama_cpp/flavor'),
+          fetch(base + '/installed'),
+          fetch(base + '/flavor'),
         ]);
         if (r1.ok) {
           const d = await r1.json();
@@ -612,7 +891,7 @@ function nodeEditor() {
       if (!this.installFlavor) { this.installMsg = 'flavor required'; return; }
       this.installBusy = true; this.installMsg = '';
       try {
-        const r = await fetch('/api/nodes/' + encodeURIComponent(this.node_id) + '/llama_cpp/install', {
+        const r = await fetch('/api/nodes/' + encodeURIComponent(this.node_id) + '/' + encodeURIComponent(this.engine) + '/install', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ tag: this.installTag, flavor: this.installFlavor }),
@@ -630,7 +909,7 @@ function nodeEditor() {
     async activate(tag) {
       this.installBusy = true; this.installMsg = '';
       try {
-        const r = await fetch('/api/nodes/' + encodeURIComponent(this.node_id) + '/llama_cpp/activate', {
+        const r = await fetch('/api/nodes/' + encodeURIComponent(this.node_id) + '/' + encodeURIComponent(this.engine) + '/activate', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ tag }),
@@ -712,6 +991,8 @@ function adoptUnmanaged(btn) {
   const intent = {};
   const ctx = get('-c', '--ctx-size');                 if (ctx) intent.context = ctx;
   const ngl = get('-ngl', '--gpu-layers', '--n-gpu-layers'); if (ngl != null) intent.gpu_layers = ngl;
+  const thr = get('-t', '--threads');                  if (thr) intent.threads = thr;
+  const tb  = get('-tb', '--threads-batch');           if (tb) intent.threads_batch = tb;
   const np  = get('-np', '--parallel');                if (np) intent.parallel_slots = np;
   const ctk = get('-ctk', '--cache-type-k');           if (ctk) intent.kv_cache_k = ctk;
   const ctv = get('-ctv', '--cache-type-v');           if (ctv) intent.kv_cache_v = ctv;
@@ -1064,11 +1345,32 @@ function newProfile() {
   let prev = null;   // { services: {id:svc}, nodes: {id:node} } or null (first)
   let es = null;     // the open EventSource, or null while closed
 
+  function setStreamState(state, stamp) {
+    const pill = document.getElementById('wg-sse-status');
+    if (!pill) return;
+    pill.classList.remove('sse-live', 'sse-err');
+    const lbl = pill.querySelector('.live-label');
+    if (state === 'live') {
+      pill.classList.add('sse-live');
+      if (lbl) lbl.textContent = 'live';
+      pill.title = 'SSE connected · last sync ' + (stamp || 'just now') + ' (click to refresh)';
+    } else if (state === 'err') {
+      pill.classList.add('sse-err');
+      if (lbl) lbl.textContent = 'reconnecting';
+      pill.title = 'SSE stream interrupted — reconnecting automatically';
+    } else {
+      if (lbl) lbl.textContent = 'syncing';
+      pill.title = 'connecting to /events SSE stream…';
+    }
+  }
+
   function refreshLivePanels() {
     if (!window.htmx) return;
     document
       .querySelectorAll('[hx-get="/ui/services"],[hx-get="/ui/nodes"],[hx-get="/ui/stats"]')
       .forEach((el) => { try { wgRefreshPanel(el); } catch (e) {} });
+    const layout = document.querySelector('[hx-get="/ui/layout"]');
+    if (layout) { try { wgRefreshPanel(layout); } catch (e) {} }
   }
 
   function index(snap) {
@@ -1106,6 +1408,7 @@ function newProfile() {
   }
 
   function onSnapshot(snap) {
+    setStreamState('live', new Date().toLocaleTimeString([], { hour12: false }));
     refreshLivePanels();
     const cur = index(snap);
     if (prev) { try { diffToasts(prev, cur); } catch (e) {} }   // skip first paint
@@ -1115,11 +1418,13 @@ function newProfile() {
 
   function connect() {
     if (es) return;   // one stream per page
-    try { es = new EventSource('/events'); } catch (e) { es = null; return; }
+    setStreamState('connecting');
+    try { es = new EventSource('/events'); } catch (e) { es = null; setStreamState('err'); return; }
+    es.addEventListener('open', () => setStreamState('live', new Date().toLocaleTimeString([], { hour12: false })));
     es.addEventListener('state', (e) => {
       try { onSnapshot(JSON.parse(e.data)); } catch (_) {}
     });
-    // No explicit onerror handler needed: EventSource reconnects itself.
+    es.addEventListener('error', () => setStreamState('err'));
   }
 
   function disconnect() {
@@ -1362,7 +1667,7 @@ function profileWizard() {
 
 // ── version badge ────────────────────────────────────────────────────
 // Fill any #wg-version element from /healthz so the dashboard shows which
-// CP build it's talking to (single source of truth: version.hml).
+// CP build it's talking to (single source of truth: Cargo.toml [workspace.package].version).
 (function () {
   function fill() {
     const el = document.getElementById('wg-version');
@@ -1393,3 +1698,263 @@ function profileWizard() {
   if (document.readyState !== 'loading') fill();
   else document.addEventListener('DOMContentLoaded', fill);
 })();
+
+// ── manual refresh (topbar ↻ button + `r` hotkey) ────────────────────
+function wgManualRefresh(btn) {
+  const targetBtn = btn || document.getElementById('wg-refresh-btn');
+  if (targetBtn) {
+    targetBtn.classList.remove('wg-spin');
+    void targetBtn.offsetWidth;
+    targetBtn.classList.add('wg-spin');
+  }
+  if (!window.htmx) return;
+  document.querySelectorAll('[hx-get]').forEach((el) => {
+    try {
+      const trig = el.getAttribute('hx-trigger') || '';
+      if (trig.indexOf('wg-refresh') !== -1) {
+        wgRefreshPanel(el);
+      } else {
+        const url = el.getAttribute('hx-get');
+        if (url) window.htmx.ajax('GET', url, { target: el, swap: 'innerHTML' });
+      }
+    } catch (e) {}
+  });
+}
+window.wgManualRefresh = wgManualRefresh;
+
+// ── overview nodes + services client-side filter & layout ────────────
+// Purely presentational enhancement that survives every HTMX swap:
+//   - filters .node-card by text and live/stale status with live counts
+//   - persists grid vs list layout in localStorage
+//   - expand/collapse all visible node cards
+//   - humanizes huge stale ages (e.g. 16176752s ago → 187d ago, raw in title)
+//   - filters /ui/services rows by search text
+(function () {
+  const LAYOUT_KEY = 'witchgrid-nodes-layout';
+  const DETAILS_KEY = 'witchgrid-details-open';
+  let statusFilter = 'all';   // 'all' | 'live' | 'stale'
+  let layoutMode = (() => {
+    try { return localStorage.getItem(LAYOUT_KEY) === 'list' ? 'list' : 'grid'; }
+    catch (e) { return 'grid'; }
+  })();
+
+  function humanizeAges(root) {
+    (root || document).querySelectorAll('.node-card-age').forEach((el) => {
+      const m = (el.textContent || '').trim().match(/^(\d+)s ago$/);
+      if (!m) return;
+      const secs = parseInt(m[1], 10);
+      if (secs < 120) return;
+      el.title = secs + 's since last heartbeat';
+      if (secs < 3600) el.textContent = Math.floor(secs / 60) + 'm ago';
+      else if (secs < 86400) el.textContent = Math.floor(secs / 3600) + 'h ago';
+      else el.textContent = Math.floor(secs / 86400) + 'd ago';
+    });
+  }
+
+  function applyNodes() {
+    const wrap = document.querySelector('#wg-nodes-panel .node-cards');
+    if (!wrap) return;
+    humanizeAges(wrap);
+    wrap.classList.toggle('node-cards-list', layoutMode === 'list');
+
+    const qEl = document.getElementById('wg-node-q');
+    const q = ((qEl && qEl.value) || '').trim().toLowerCase();
+    const cards = Array.from(wrap.querySelectorAll(':scope > .node-card'));
+    let total = cards.length, liveCount = 0, staleCount = 0, shown = 0;
+
+    cards.forEach((card) => {
+      const isStale = !!card.querySelector('.node-card-age.stale');
+      if (isStale) staleCount++; else liveCount++;
+      const statusOk = statusFilter === 'all'
+        || (statusFilter === 'live' && !isStale)
+        || (statusFilter === 'stale' && isStale);
+      const textOk = !q || (card.textContent || '').toLowerCase().indexOf(q) !== -1;
+      const vis = statusOk && textOk;
+      card.style.display = vis ? '' : 'none';
+      if (vis) shown++;
+    });
+
+    const setTxt = (id, t) => { const e = document.getElementById(id); if (e) e.textContent = t; };
+    setTxt('wg-f-all', 'all (' + total + ')');
+    setTxt('wg-f-live', 'live (' + liveCount + ')');
+    setTxt('wg-f-stale', 'stale (' + staleCount + ')');
+    setTxt('wg-nodes-count', shown === total ? '' : (shown + ' / ' + total));
+
+    document.querySelectorAll('[data-wg-node-status]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.wgNodeStatus === statusFilter);
+    });
+    document.querySelectorAll('[data-wg-layout]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.wgLayout === layoutMode);
+    });
+
+    let empty = wrap.querySelector('.wg-filter-empty');
+    if (shown === 0 && total > 0) {
+      if (!empty) {
+        empty = document.createElement('p');
+        empty.className = 'empty wg-filter-empty';
+        empty.style.gridColumn = '1 / -1';
+        wrap.appendChild(empty);
+      }
+      empty.textContent = 'No nodes match current filter.';
+    } else if (empty) {
+      empty.remove();
+    }
+  }
+
+  function setAllNodesOpen(open) {
+    const cards = document.querySelectorAll('#wg-nodes-panel .node-cards > .node-card');
+    let state = {};
+    try { state = JSON.parse(localStorage.getItem(DETAILS_KEY) || '{}'); } catch (e) {}
+    cards.forEach((c) => {
+      if (c.style.display === 'none') return;
+      c.open = open;
+      if (c.dataset.detailKey) state[c.dataset.detailKey] = open;
+    });
+    try { localStorage.setItem(DETAILS_KEY, JSON.stringify(state)); } catch (e) {}
+  }
+
+  function applyServices() {
+    const panel = document.getElementById('wg-services-panel');
+    if (!panel) return;
+    const qEl = document.getElementById('wg-svc-q');
+    const q = ((qEl && qEl.value) || '').trim().toLowerCase();
+    const rows = Array.from(panel.querySelectorAll('tbody tr'));
+    let shown = 0;
+    rows.forEach((tr) => {
+      const ok = !q || (tr.textContent || '').toLowerCase().indexOf(q) !== -1;
+      tr.style.display = ok ? '' : 'none';
+      if (ok) shown++;
+    });
+    const badge = document.getElementById('wg-svc-count');
+    if (badge) {
+      badge.textContent = rows.length === 0
+        ? ''
+        : (q ? (shown + ' / ' + rows.length) : (rows.length + ' running'));
+    }
+  }
+
+  window.wgNodesUi = {
+    setStatus(s) { statusFilter = s; applyNodes(); },
+    setLayout(m) {
+      layoutMode = m === 'list' ? 'list' : 'grid';
+      try { localStorage.setItem(LAYOUT_KEY, layoutMode); } catch (e) {}
+      applyNodes();
+    },
+    filter() { applyNodes(); },
+    expandAll() { setAllNodesOpen(true); },
+    collapseAll() { setAllNodesOpen(false); },
+  };
+  window.wgServicesUi = { filter: applyServices };
+
+  document.addEventListener('DOMContentLoaded', () => { applyNodes(); applyServices(); });
+  document.addEventListener('htmx:afterSwap', (e) => {
+    const t = e.detail && e.detail.target;
+    if (!t) return;
+    if (t.id === 'wg-nodes-panel' || t.getAttribute('hx-get') === '/ui/nodes') applyNodes();
+    if (t.id === 'wg-services-panel' || t.getAttribute('hx-get') === '/ui/services') applyServices();
+  });
+})();
+
+// ── keyboard shortcuts + cheat-sheet modal ───────────────────────────
+(function () {
+  const ROUTES = {
+    '1': '/',
+    '2': '/catalog',
+    '3': '/profiles',
+    '4': '/utilities',
+    '5': '/deploy',
+    '6': '/settings',
+  };
+
+  function ensureModal() {
+    let el = document.getElementById('wg-kbd-modal');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'wg-kbd-modal';
+    el.className = 'modal-backdrop';
+    el.style.display = 'none';
+    el.innerHTML =
+      '<div class="modal-card" style="max-width:540px">'
+      + '<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem">'
+      + '<h3 style="margin:0">keyboard shortcuts</h3>'
+      + '<button type="button" class="row-action" onclick="wgToggleShortcuts(false)">esc</button>'
+      + '</div>'
+      + '<p class="meta" style="margin-top:0.35rem">Disabled automatically while typing in an input or textarea.</p>'
+      + '<div class="kbd-list">'
+      + '<div class="kbd-row"><span>overview</span><kbd>1</kbd></div>'
+      + '<div class="kbd-row"><span>catalog</span><kbd>2</kbd></div>'
+      + '<div class="kbd-row"><span>profiles</span><kbd>3</kbd></div>'
+      + '<div class="kbd-row"><span>utilities</span><kbd>4</kbd></div>'
+      + '<div class="kbd-row"><span>deploy</span><kbd>5</kbd></div>'
+      + '<div class="kbd-row"><span>settings</span><kbd>6</kbd></div>'
+      + '<div class="kbd-row"><span>refresh panels</span><kbd>r</kbd></div>'
+      + '<div class="kbd-row"><span>focus filter / search</span><kbd>/</kbd></div>'
+      + '<div class="kbd-row"><span>toggle shortcuts</span><kbd>?</kbd></div>'
+      + '<div class="kbd-row"><span>close modal</span><kbd>Esc</kbd></div>'
+      + '</div></div>';
+    el.addEventListener('click', (ev) => { if (ev.target === el) wgToggleShortcuts(false); });
+    document.body.appendChild(el);
+    return el;
+  }
+
+  function wgToggleShortcuts(force) {
+    const el = ensureModal();
+    const next = typeof force === 'boolean' ? force : (el.style.display === 'none');
+    el.style.display = next ? 'flex' : 'none';
+  }
+  window.wgToggleShortcuts = wgToggleShortcuts;
+
+  function isTyping(target) {
+    if (!target) return false;
+    const tag = (target.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const auth = document.getElementById('wg-auth-modal');
+      if (auth && auth.style.display !== 'none') {
+        auth.style.display = 'none';
+        e.preventDefault();
+        return;
+      }
+      const m = document.getElementById('wg-kbd-modal');
+      if (m && m.style.display !== 'none') {
+        m.style.display = 'none';
+        e.preventDefault();
+      }
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return;
+    if (e.key === '?') {
+      e.preventDefault();
+      wgToggleShortcuts();
+      return;
+    }
+    if (e.key === 'r' || e.key === 'R') {
+      e.preventDefault();
+      wgManualRefresh();
+      return;
+    }
+    if (e.key === '/') {
+      const candidates = [
+        document.getElementById('wg-node-q'),
+        document.getElementById('hfq'),
+        document.querySelector('.catalog-controls input[type="text"]'),
+        document.getElementById('wg-svc-q'),
+      ];
+      const target = candidates.find((c) => c && c.offsetParent !== null);
+      if (target) {
+        e.preventDefault();
+        target.focus();
+        target.select();
+      }
+      return;
+    }
+    if (ROUTES[e.key]) {
+      const here = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (ROUTES[e.key] !== here) window.location.href = ROUTES[e.key];
+    }
+  });
+})();
+
