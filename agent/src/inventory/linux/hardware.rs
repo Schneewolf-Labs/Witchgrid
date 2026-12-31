@@ -98,12 +98,13 @@ fn sample(
 ) -> Result<HardwareSample, HardwareError> {
     let ram = sample_memory(sysinfo).map_err(HardwareError::Memory)?;
 
+    let unified_ram = (ram.total_mb > 0).then_some((ram.total_mb, ram.free_mb));
     let nvidia = run_nvidia_smi(&inputs.nvidia_smi);
     nvidia
         .check_capture()
         .map_err(HardwareError::NvidiaCapture)?;
     let nvidia = nvidia
-        .parse()
+        .parse_with_unified_ram(unified_ram)
         .map_err(|error| HardwareError::Gpu(GpuParseError::Nvidia(error)))?;
     let amd = run_rocm_smi(&inputs.rocm_smi);
     amd.check_capture().map_err(HardwareError::AmdCapture)?;
@@ -212,7 +213,13 @@ pub(super) fn sample_degraded_with(
     };
     let (ram_total_mb, ram_free_mb) = (mib(total), mib(free));
 
-    let gpus = sample_gpus_degraded(&inputs.nvidia_smi, &inputs.rocm_smi, &mut errors);
+    let unified_ram = (ram_total_mb > 0).then_some((ram_total_mb, ram_free_mb));
+    let gpus = sample_gpus_degraded_with_ram(
+        &inputs.nvidia_smi,
+        &inputs.rocm_smi,
+        unified_ram,
+        &mut errors,
+    );
     #[cfg(target_os = "macos")]
     let gpus = crate::macos::gpus_or_metal(gpus, ram_total_mb, ram_free_mb, || {
         run_system_profiler(&inputs.system_profiler, &mut errors)
@@ -279,16 +286,29 @@ pub fn sample_gpus_degraded(
     rocm_smi: &std::path::Path,
     errors: &mut Vec<HardwareError>,
 ) -> Vec<Value> {
+    sample_gpus_degraded_with_ram(nvidia_smi, rocm_smi, None, errors)
+}
+
+/// Like [`sample_gpus_degraded`], substituting `unified_ram` `(total_mb, free_mb)`
+/// when a unified-memory NVIDIA GPU reports `[N/A]` for VRAM.
+pub fn sample_gpus_degraded_with_ram(
+    nvidia_smi: &std::path::Path,
+    rocm_smi: &std::path::Path,
+    unified_ram: Option<(i32, i32)>,
+    errors: &mut Vec<HardwareError>,
+) -> Vec<Value> {
     let nvidia_output = run_nvidia_smi(nvidia_smi);
     let nvidia = match nvidia_output.check_capture() {
         Err(error) => {
             errors.push(HardwareError::NvidiaCapture(error));
             Vec::new()
         }
-        Ok(()) => nvidia_output.parse().unwrap_or_else(|error| {
-            errors.push(HardwareError::Gpu(GpuParseError::Nvidia(error)));
-            Vec::new()
-        }),
+        Ok(()) => nvidia_output
+            .parse_with_unified_ram(unified_ram)
+            .unwrap_or_else(|error| {
+                errors.push(HardwareError::Gpu(GpuParseError::Nvidia(error)));
+                Vec::new()
+            }),
     };
     let amd_output = run_rocm_smi(rocm_smi);
     let start_index = i32::try_from(nvidia.len()).expect("NVIDIA stdout is bounded to 64 KiB");

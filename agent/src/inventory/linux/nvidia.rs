@@ -2,7 +2,9 @@ use std::{collections::HashMap, path::Path};
 
 use super::gpu_command::{CommandCapture, GpuCaptureError, capture_command};
 use crate::inventory::compute_apps::{ComputeApp, ComputeAppParseError, parse_compute_apps};
-use crate::inventory::nvidia::{NvidiaGpu, NvidiaOutput, NvidiaParseError, parse_nvidia_csv};
+use crate::inventory::nvidia::{
+    NvidiaGpu, NvidiaOutput, NvidiaParseError, parse_nvidia_csv, parse_nvidia_csv_with_unified_ram,
+};
 use crate::inventory::unmanaged::{
     ProcessMetadata, UnmanagedParseError, UnmanagedProc, parse_unmanaged_procs,
 };
@@ -24,6 +26,25 @@ impl NvidiaCommandOutput {
                 stdout,
             },
         ))
+    }
+
+    /// Like [`Self::parse`], substituting `unified_ram` `(total_mb, free_mb)`
+    /// for unified-memory NVIDIA GPUs that report `[N/A]` for VRAM.
+    pub fn parse_with_unified_ram(
+        &self,
+        unified_ram: Option<(i32, i32)>,
+    ) -> Result<Vec<NvidiaGpu<'_>>, NvidiaParseError> {
+        parse_nvidia_csv_with_unified_ram(
+            self.0
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|(exit_code, stdout)| NvidiaOutput {
+                    exit_code: *exit_code,
+                    stdout,
+                }),
+            unified_ram,
+        )
     }
 
     pub(super) fn check_capture(&self) -> Result<(), GpuCaptureError> {

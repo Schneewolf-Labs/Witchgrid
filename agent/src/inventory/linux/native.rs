@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::{
     DegradedSample, HardwareError, HardwareInputs, acquire_unmanaged_inventory_degraded,
-    run_nvidia_compute_apps, sample_gpus_degraded, sample_hardware_degraded,
+    run_nvidia_compute_apps, sample_gpus_degraded_with_ram, sample_hardware_degraded,
 };
 use crate::inventory::{compute_apps::ComputeApp, service_pids::ProcessTableEntry};
 
@@ -240,7 +240,16 @@ pub fn probe_vram(
 ) {
     let mut errors = Vec::new();
     let nvidia = roots.command("nvidia-smi");
-    let gpus = sample_gpus_degraded(&nvidia, &roots.command("rocm-smi"), &mut errors);
+    let unified_ram = super::sample_memory(super::read_sysinfo)
+        .ok()
+        .filter(|m| m.total_mb > 0)
+        .map(|m| (m.total_mb, m.free_mb));
+    let gpus = sample_gpus_degraded_with_ram(
+        &nvidia,
+        &roots.command("rocm-smi"),
+        unified_ram,
+        &mut errors,
+    );
     // v0.9.7 `probe_gpu_list` reads RAM first for the Metal budget.
     #[cfg(target_os = "macos")]
     let gpus = {

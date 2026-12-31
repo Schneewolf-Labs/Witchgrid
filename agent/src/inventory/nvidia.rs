@@ -57,6 +57,17 @@ pub enum NvidiaParseErrorKind {
 pub fn parse_nvidia_csv(
     output: Option<NvidiaOutput<'_>>,
 ) -> Result<Vec<NvidiaGpu<'_>>, NvidiaParseError> {
+    parse_nvidia_csv_with_unified_ram(output, None)
+}
+
+/// Like [`parse_nvidia_csv`], but on unified-memory NVIDIA GPUs (e.g. Grace
+/// Blackwell GB10 / DGX Spark) where `nvidia-smi` reports `[N/A]` for both
+/// `memory.total` and `memory.free`, substitute `unified_ram` `(total_mb, free_mb)`
+/// when provided and `total_mb > 0`.
+pub fn parse_nvidia_csv_with_unified_ram(
+    output: Option<NvidiaOutput<'_>>,
+    unified_ram: Option<(i32, i32)>,
+) -> Result<Vec<NvidiaGpu<'_>>, NvidiaParseError> {
     let Some(output) = output.filter(|output| output.exit_code == 0) else {
         return Ok(Vec::new());
     };
@@ -64,11 +75,15 @@ pub fn parse_nvidia_csv(
         .stdout
         .split('\n')
         .enumerate()
-        .filter_map(|(index, row)| parse_row(index + 1, row).transpose())
+        .filter_map(|(index, row)| parse_row(index + 1, row, unified_ram).transpose())
         .collect()
 }
 
-fn parse_row(line: usize, row: &str) -> Result<Option<NvidiaGpu<'_>>, NvidiaParseError> {
+fn parse_row(
+    line: usize,
+    row: &str,
+    unified_ram: Option<(i32, i32)>,
+) -> Result<Option<NvidiaGpu<'_>>, NvidiaParseError> {
     let mut columns = trim_hemlock(row).split(',').map(trim_hemlock);
     let [Some(index), Some(name), Some(total), Some(free), Some(uuid)] =
         std::array::from_fn(|_| columns.next())
@@ -98,11 +113,20 @@ fn parse_row(line: usize, row: &str) -> Result<Option<NvidiaGpu<'_>>, NvidiaPars
         .map(|temp| integer(temp, NvidiaField::TempC))
         .transpose()?;
     let index = integer(index, NvidiaField::Index)?;
-    let total_mb = integer(total, NvidiaField::TotalMb)?;
-    let free_mb = integer(free, NvidiaField::FreeMb)?;
-    let used_mb = total_mb
-        .checked_sub(free_mb)
-        .ok_or_else(|| error(NvidiaField::UsedMb, NvidiaParseErrorKind::OutOfRange))?;
+    let (total_mb, free_mb, used_mb) = match (total, free, unified_ram) {
+        ("[N/A]", "[N/A]", Some((ram_total, ram_free))) if ram_total > 0 => {
+            let free_mb = ram_free.clamp(0, ram_total);
+            (ram_total, free_mb, ram_total - free_mb)
+        }
+        _ => {
+            let total_mb = integer(total, NvidiaField::TotalMb)?;
+            let free_mb = integer(free, NvidiaField::FreeMb)?;
+            let used_mb = total_mb
+                .checked_sub(free_mb)
+                .ok_or_else(|| error(NvidiaField::UsedMb, NvidiaParseErrorKind::OutOfRange))?;
+            (total_mb, free_mb, used_mb)
+        }
+    };
     Ok(Some(NvidiaGpu {
         index,
         name,
@@ -150,4 +174,36 @@ fn has_radix_prefix(text: &str) -> bool {
     unsigned.strip_prefix('0').is_some_and(|rest| {
         rest.starts_with(['x', 'X']) || rest.starts_with(|ch: char| ch.is_ascii_digit())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_memory_nvidia_gpu_uses_system_ram_when_vram_is_na() {
+        let out = Some(NvidiaOutput {
+            exit_code: 0,
+            stdout: "0, NVIDIA GB10, [N/A], [N/A], GPU-a2cbf866-c145-7fc5-6619-46ef1348c089, 51.48, [N/A], 69\n",
+        });
+        // Without unified_ram, [N/A] remains an error (preserves strict parse_nvidia_csv).
+        assert!(
+            parse_nvidia_csv(out.as_ref().map(|o| NvidiaOutput {
+                exit_code: o.exit_code,
+                stdout: o.stdout,
+            }))
+            .is_err()
+        );
+
+        let gpus = parse_nvidia_csv_with_unified_ram(out, Some((123_904, 49_152))).unwrap();
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(gpus[0].name, "NVIDIA GB10");
+        assert_eq!(gpus[0].total_mb, 123_904);
+        assert_eq!(gpus[0].free_mb, 49_152);
+        assert_eq!(gpus[0].used_mb, 123_904 - 49_152);
+        assert_eq!(gpus[0].power_draw_w, Some(51.48));
+        assert_eq!(gpus[0].power_limit_w, None);
+        assert_eq!(gpus[0].temp_c, Some(69));
+    }
 }

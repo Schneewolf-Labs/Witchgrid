@@ -19,6 +19,8 @@ fn spec(name: &str) -> Option<(&'static str, Kind)> {
         "kv_cache_v" => ("cache-type-v", Kind::Value),
         "parallel_slots" => ("parallel", Kind::Value),
         "gpu_layers" => ("gpu-layers", Kind::Value),
+        "threads" => ("threads", Kind::Value),
+        "threads_batch" => ("threads-batch", Kind::Value),
         "flash_attention" => ("flash-attn", Kind::BooleanOrEnum),
         "host" => ("host", Kind::Value),
         "port" => ("port", Kind::Value),
@@ -92,6 +94,8 @@ mod tests {
         -ctk,  --cache-type-k TYPE   k\n\
         -ctv,  --cache-type-v TYPE   v\n\
         -ngl,  --gpu-layers, --n-gpu-layers N   layers\n\
+        -t,    --threads N   threads\n\
+        -tb,   --threads-batch N   batch threads\n\
         --host HOST   host\n--port PORT   port\n";
     const OLD_HELP: &str = "-c, --ctx-size N   ctx\n-fa, --flash-attn   enable fa\n";
     const LONG_ONLY: &str = "--ctx-size N   ctx\n--flash-attn [on|off]   fa\n";
@@ -121,6 +125,8 @@ mod tests {
                 ("kv_cache_k", "\"q4_0\""),
                 ("kv_cache_v", "\"q8_0\""),
                 ("parallel_slots", "1"),
+                ("threads", "8"),
+                ("threads_batch", "16"),
                 ("flash_attention", "true"),
                 ("host", "\"127.0.0.1\""),
                 ("port", "8080"),
@@ -141,6 +147,10 @@ mod tests {
                 "q8_0",
                 "-np",
                 "1",
+                "-t",
+                "8",
+                "-tb",
+                "16",
                 "-fa",
                 "on",
                 "--host",

@@ -374,6 +374,7 @@ async fn run_agent(
         addr.port(),
     )?;
     agent.set_proxy_host(host);
+    agent.set_gpu_topology(detect_gpu_topology());
     // v0.9.7 re-binds shared-LoRA member ports first thing, before the slow
     // boot steps: the shared server survived, only the proxies went down.
     let rebound = agent.ensure_member_proxies()?;
@@ -600,6 +601,29 @@ async fn run_agent(
     )
     .await;
     Ok(())
+}
+
+/// Probe NVIDIA and AMD GPU counts once at boot so mixed-vendor hosts can
+/// route global GPU indices to vendor-local CUDA vs ROCm/HIP/Vulkan env vars.
+fn detect_gpu_topology() -> engine::GpuTopology {
+    use witchgrid_agent::inventory::linux::{Gpu, run_gpu_commands};
+    let missing = || std::path::PathBuf::from("/nonexistent/witchgrid-gpu-tool");
+    let nvidia = engine::resolve_program("nvidia-smi").unwrap_or_else(missing);
+    let rocm = engine::resolve_program("rocm-smi").unwrap_or_else(missing);
+    let output = run_gpu_commands(&nvidia, &rocm);
+    let Ok(gpus) = output.parse() else {
+        return engine::GpuTopology::default();
+    };
+    let mut topo = engine::GpuTopology::default();
+    for gpu in gpus {
+        match gpu {
+            Gpu::Nvidia(_) => topo.nvidia += 1,
+            Gpu::Amd(_) => topo.amd += 1,
+            #[cfg(target_os = "macos")]
+            Gpu::Metal(_) => {}
+        }
+    }
+    topo
 }
 
 #[cfg(test)]

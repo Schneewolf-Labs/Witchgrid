@@ -514,18 +514,94 @@ pub fn tensor_split_csv(stored: &str, flags: &Flags) -> Result<Vec<String>, Plan
     Ok(vec![flag, csv])
 }
 
+/// Host GPU vendor layout used to map global GPU indices (`0..nvidia` are
+/// NVIDIA, `nvidia..nvidia+amd` are AMD/ROCm/Vulkan) to vendor-local indices
+/// and mask the other vendor's runtime so mixed-vendor hosts isolate cleanly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuTopology {
+    pub nvidia: usize,
+    pub amd: usize,
+}
+
+/// GPU visibility environment variables for one child launch.
+///
+/// On NVIDIA-only hosts (or when topology is unknown/default), this emits
+/// `CUDA_VISIBLE_DEVICES` only, preserving legacy parity. When AMD GPUs are
+/// present on the host, global indices `>= nvidia` map to vendor-local AMD
+/// indices (`idx - nvidia`) for `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
+/// and `GGML_VK_VISIBLE_DEVICES`, while masking the unused vendor runtime.
+pub fn gpu_env_overrides(
+    gpus: &[u32],
+    cpu_only: bool,
+    topology: GpuTopology,
+) -> Vec<(&'static str, String)> {
+    let mut env = Vec::new();
+    if topology.amd == 0 {
+        if !gpus.is_empty() {
+            env.push(("CUDA_VISIBLE_DEVICES", crate::declaration::gpu_csv(gpus)));
+        } else if cpu_only {
+            env.push(("CUDA_VISIBLE_DEVICES", String::new()));
+        }
+        return env;
+    }
+
+    let total = topology.nvidia.saturating_add(topology.amd);
+    if !gpus.is_empty() {
+        if gpus.iter().any(|&idx| (idx as usize) >= total) {
+            env.push(("CUDA_VISIBLE_DEVICES", crate::declaration::gpu_csv(gpus)));
+            return env;
+        }
+        let mut nv = Vec::new();
+        let mut amd = Vec::new();
+        for &idx in gpus {
+            if (idx as usize) < topology.nvidia {
+                nv.push(idx);
+            } else {
+                amd.push(idx - topology.nvidia as u32);
+            }
+        }
+        if nv.is_empty() {
+            env.push(("CUDA_VISIBLE_DEVICES", String::new()));
+        } else {
+            env.push(("CUDA_VISIBLE_DEVICES", crate::declaration::gpu_csv(&nv)));
+        }
+        if amd.is_empty() {
+            env.push(("ROCR_VISIBLE_DEVICES", String::new()));
+            env.push(("HIP_VISIBLE_DEVICES", String::new()));
+        } else {
+            let csv = crate::declaration::gpu_csv(&amd);
+            env.push(("ROCR_VISIBLE_DEVICES", csv.clone()));
+            env.push(("HIP_VISIBLE_DEVICES", csv.clone()));
+            env.push(("GGML_VK_VISIBLE_DEVICES", csv));
+        }
+    } else if cpu_only {
+        env.push(("CUDA_VISIBLE_DEVICES", String::new()));
+        env.push(("ROCR_VISIBLE_DEVICES", String::new()));
+        env.push(("HIP_VISIBLE_DEVICES", String::new()));
+        env.push(("GGML_VK_VISIBLE_DEVICES", String::new()));
+    }
+    env
+}
+
 /// Per-child environment overrides: the release's three placement modes
 /// plus sd's library path. `None` leaves the inherited value untouched.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn env_overrides(plan: &Plan, gpus: &[u32], cpu_only: bool) -> Vec<(&'static str, OsString)> {
-    let mut env = Vec::new();
-    if !gpus.is_empty() {
-        env.push((
-            "CUDA_VISIBLE_DEVICES",
-            crate::declaration::gpu_csv(gpus).into(),
-        ));
-    } else if cpu_only {
-        env.push(("CUDA_VISIBLE_DEVICES", OsString::new()));
-    }
+    env_overrides_with_topology(plan, gpus, cpu_only, GpuTopology::default())
+}
+
+/// Like [`env_overrides`], applying vendor-aware GPU masking for hosts with
+/// AMD or mixed NVIDIA+AMD GPUs.
+pub fn env_overrides_with_topology(
+    plan: &Plan,
+    gpus: &[u32],
+    cpu_only: bool,
+    topology: GpuTopology,
+) -> Vec<(&'static str, OsString)> {
+    let mut env: Vec<(&'static str, OsString)> = gpu_env_overrides(gpus, cpu_only, topology)
+        .into_iter()
+        .map(|(k, v)| (k, OsString::from(v)))
+        .collect();
     if plan.engine == Engine::Sabrewing && cpu_only {
         env.push(("NOCUDA", OsString::from("1")));
         env.push(("INK2_NOCUDA", OsString::from("1")));
@@ -542,11 +618,22 @@ pub fn env_overrides(plan: &Plan, gpus: &[u32], cpu_only: bool) -> Vec<(&'static
 /// The child command. It inherits the agent's environment (as v0.9.7's
 /// posix_spawn does) with overrides applied to this child only, except the
 /// agent's shared secret: an inference server never needs it (v0.9.7 leaks it).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn command(plan: &Plan, gpus: &[u32], cpu_only: bool) -> Command {
+    command_with_topology(plan, gpus, cpu_only, GpuTopology::default())
+}
+
+/// Like [`command`], applying host [`GpuTopology`] for mixed-vendor isolation.
+pub fn command_with_topology(
+    plan: &Plan,
+    gpus: &[u32],
+    cpu_only: bool,
+    topology: GpuTopology,
+) -> Command {
     let mut command = Command::new(&plan.argv[0]);
     command.args(&plan.argv[1..]);
     command.env_remove("WITCHGRID_SHARED_SECRET");
-    command.envs(env_overrides(plan, gpus, cpu_only));
+    command.envs(env_overrides_with_topology(plan, gpus, cpu_only, topology));
     command
 }
 
@@ -829,6 +916,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bare.library_path.as_deref(), Some("."));
+    }
+
+    #[test]
+    fn mixed_vendor_gpu_env_isolates_nvidia_amd_and_cpu() {
+        let sabre = GpuTopology { nvidia: 1, amd: 2 };
+        // Picking NVIDIA gpu 0 masks AMD runtimes.
+        assert_eq!(
+            gpu_env_overrides(&[0], false, sabre),
+            [
+                ("CUDA_VISIBLE_DEVICES", "0".to_owned()),
+                ("ROCR_VISIBLE_DEVICES", String::new()),
+                ("HIP_VISIBLE_DEVICES", String::new()),
+            ]
+        );
+        // Picking AMD gpu 1 (global index 1 → vendor-local 0) masks CUDA.
+        assert_eq!(
+            gpu_env_overrides(&[1], false, sabre),
+            [
+                ("CUDA_VISIBLE_DEVICES", String::new()),
+                ("ROCR_VISIBLE_DEVICES", "0".to_owned()),
+                ("HIP_VISIBLE_DEVICES", "0".to_owned()),
+                ("GGML_VK_VISIBLE_DEVICES", "0".to_owned()),
+            ]
+        );
+        // Picking both AMD GPUs (global 1,2 → vendor-local 0,1).
+        assert_eq!(
+            gpu_env_overrides(&[1, 2], false, sabre),
+            [
+                ("CUDA_VISIBLE_DEVICES", String::new()),
+                ("ROCR_VISIBLE_DEVICES", "0,1".to_owned()),
+                ("HIP_VISIBLE_DEVICES", "0,1".to_owned()),
+                ("GGML_VK_VISIBLE_DEVICES", "0,1".to_owned()),
+            ]
+        );
+        // CPU-only on a mixed host masks all GPU runtimes.
+        assert_eq!(
+            gpu_env_overrides(&[], true, sabre),
+            [
+                ("CUDA_VISIBLE_DEVICES", String::new()),
+                ("ROCR_VISIBLE_DEVICES", String::new()),
+                ("HIP_VISIBLE_DEVICES", String::new()),
+                ("GGML_VK_VISIBLE_DEVICES", String::new()),
+            ]
+        );
+        // AMD-only host keeps 0-based indices for ROCm/HIP/Vulkan and masks CUDA.
+        let amd_only = GpuTopology { nvidia: 0, amd: 2 };
+        assert_eq!(
+            gpu_env_overrides(&[1], false, amd_only),
+            [
+                ("CUDA_VISIBLE_DEVICES", String::new()),
+                ("ROCR_VISIBLE_DEVICES", "1".to_owned()),
+                ("HIP_VISIBLE_DEVICES", "1".to_owned()),
+                ("GGML_VK_VISIBLE_DEVICES", "1".to_owned()),
+            ]
+        );
     }
 
     #[test]

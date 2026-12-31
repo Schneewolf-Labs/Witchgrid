@@ -32,6 +32,8 @@ pub fn read_cpu_temp(sysfs_root: &Path) -> Option<i32> {
         let Some(name) = attribute(&path.join("name")) else {
             continue;
         };
+        let mut tdie = Vec::new();
+        let mut all = Vec::new();
         for input in entries(&path, &mut remaining)? {
             let file = input.file_name();
             let bytes = file.as_encoded_bytes();
@@ -39,8 +41,29 @@ pub fn read_cpu_temp(sysfs_root: &Path) -> Option<i32> {
                 && bytes.ends_with(b"_input")
                 && let Some(value) = attribute(&input.path())
             {
-                writeln!(output, "{name} {value}").unwrap();
+                // AMD k10temp/zenpower exposes a +10/+20/+27°C fan-curve offset
+                // on Tctl (and un-offset/raw Tccd on Zen+) alongside the true
+                // die temp on Tdie. Prefer Tdie per device when present.
+                let prefix = &bytes[..bytes.len() - b"_input".len()];
+                let is_tdie = std::str::from_utf8(prefix)
+                    .ok()
+                    .and_then(|stem| attribute(&path.join(format!("{stem}_label"))))
+                    .is_some_and(|label| label.trim() == "Tdie");
+                if is_tdie
+                    && value
+                        .trim()
+                        .parse::<i32>()
+                        .ok()
+                        .is_some_and(|raw| (20..=120).contains(&(raw / 1000)))
+                {
+                    tdie.push(value);
+                } else {
+                    all.push(value);
+                }
             }
+        }
+        for value in if tdie.is_empty() { all } else { tdie } {
+            writeln!(output, "{name} {value}").unwrap();
         }
     }
     for zone in entries(&class.join("thermal"), &mut remaining)? {

@@ -29,7 +29,7 @@ pub use gpu_command::GpuCaptureError;
 pub use gpus::{Gpu, GpuCommandOutput, GpuParseError, run_gpu_commands};
 pub use hardware::{
     DegradedSample, HardwareError, HardwareInputs, HardwareSample, sample_gpus_degraded,
-    sample_hardware, sample_hardware_degraded, sample_hardware_with,
+    sample_gpus_degraded_with_ram, sample_hardware, sample_hardware_degraded, sample_hardware_with,
 };
 pub use metadata::{ProcessMetadataError, read_process_metadata};
 pub use native::{
@@ -65,6 +65,7 @@ fn nonblocking_stdout_pipe() -> io::Result<(io::PipeReader, io::PipeWriter)> {
 /// macOS [`read_sysinfo`] fills the same shape from the runtime's sources
 /// there (`hw.memsize` total, `host_statistics64` free + inactive pages,
 /// with `mem_unit` 1 and no buffers).
+#[derive(Clone, Copy)]
 pub struct SysinfoSample {
     pub totalram: libc::c_ulong,
     pub freeram: libc::c_ulong,
@@ -220,6 +221,42 @@ fn online_cpus() -> libc::c_long {
 }
 
 #[cfg(target_os = "linux")]
+fn parse_proc_memavailable_kib(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        let Some(rest) = line.strip_prefix("MemAvailable:") else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let value = fields.next()?.parse::<u64>().ok()?;
+        if fields.next() == Some("kB") && fields.next().is_none() {
+            return Some(value);
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn apply_memavailable_kib(raw: SysinfoSample, avail_kib: Option<u64>) -> SysinfoSample {
+    let Some(avail_kib) = avail_kib else {
+        return raw;
+    };
+    let total_kib = (u128::from(raw.totalram) * u128::from(raw.mem_unit)) / 1024;
+    let Ok(totalram) = libc::c_ulong::try_from(total_kib) else {
+        return raw;
+    };
+    let Ok(freeram) = libc::c_ulong::try_from(u128::from(avail_kib)) else {
+        return raw;
+    };
+    SysinfoSample {
+        totalram,
+        freeram,
+        bufferram: 0,
+        mem_unit: 1024,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn read_sysinfo() -> io::Result<SysinfoSample> {
     let mut info = std::mem::MaybeUninit::<libc::sysinfo>::zeroed();
     // SAFETY: info provides aligned, writable storage for a libc::sysinfo.
@@ -228,12 +265,18 @@ fn read_sysinfo() -> io::Result<SysinfoSample> {
     }
     // SAFETY: sysinfo succeeded, so the kernel populated the fields we read.
     let info = unsafe { info.assume_init() };
-    Ok(SysinfoSample {
+    let raw = SysinfoSample {
         totalram: info.totalram,
         freeram: info.freeram,
         bufferram: info.bufferram,
         mem_unit: info.mem_unit,
-    })
+    };
+    // Prefer Linux's kernel MemAvailable (which counts reclaimable page cache)
+    // over sysinfo's freeram + bufferram so CPU placement sees actual usable RAM.
+    let avail_kib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| parse_proc_memavailable_kib(&text));
+    Ok(apply_memavailable_kib(raw, avail_kib))
 }
 
 /// Hemlock 2.16.0 `total_memory()`/`free_memory()` on macOS. A failed
@@ -392,5 +435,31 @@ mod tests {
             assert!(ram.next().is_none());
             assert_eq!(serde_json::to_value(inventory).unwrap(), sample.expected);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memavailable_overrides_sysinfo_free_ram_when_present() {
+        let meminfo = "MemTotal:       65721196 kB\nMemFree:         1965044 kB\nMemAvailable:   48058292 kB\nBuffers:          211396 kB\n";
+        assert_eq!(parse_proc_memavailable_kib(meminfo), Some(48_058_292));
+        assert_eq!(
+            parse_proc_memavailable_kib("MemTotal: 1024 kB\nMemFree: 512 kB\n"),
+            None
+        );
+
+        let raw = SysinfoSample {
+            totalram: 65_721_196 * 1024,
+            freeram: 1_965_044 * 1024,
+            bufferram: 211_396 * 1024,
+            mem_unit: 1,
+        };
+        let adjusted = apply_memavailable_kib(raw, parse_proc_memavailable_kib(meminfo));
+        let mem = sample_memory(|| Ok(adjusted)).unwrap();
+        assert_eq!(mem.total_mb, 64_180);
+        assert_eq!(mem.free_mb, 46_931);
+
+        let fallback = apply_memavailable_kib(raw, None);
+        let mem = sample_memory(|| Ok(fallback)).unwrap();
+        assert_eq!(mem.free_mb, 2_125);
     }
 }

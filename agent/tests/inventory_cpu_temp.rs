@@ -201,3 +201,41 @@ fn counts_unrelated_entries_across_both_classes_and_rejects_partial_scans() {
     tree.write("thermal/other", "");
     assert_eq!(read_cpu_temp(&tree.0), None);
 }
+
+#[test]
+fn prefers_tdie_over_tctl_and_tccd_per_hwmon_device() {
+    // Threadripper 2950X k10temp shape: Tctl has +27C offset, Tccd1 can also read
+    // high; Tdie is the true die temperature.
+    let tree = Fixture::new("tdie");
+    tree.write("hwmon/hwmon1/name", "k10temp\n");
+    tree.write("hwmon/hwmon1/temp1_label", "Tctl\n");
+    tree.write("hwmon/hwmon1/temp1_input", "82875\n");
+    tree.write("hwmon/hwmon1/temp2_label", "Tdie\n");
+    tree.write("hwmon/hwmon1/temp2_input", "55875\n");
+    tree.write("hwmon/hwmon1/temp3_label", "Tccd1\n");
+    tree.write("hwmon/hwmon1/temp3_input", "83500\n");
+    tree.write("hwmon/hwmon2/name", "k10temp\n");
+    tree.write("hwmon/hwmon2/temp1_label", "Tctl\n");
+    tree.write("hwmon/hwmon2/temp1_input", "71250\n");
+    tree.write("hwmon/hwmon2/temp2_label", "Tdie\n");
+    tree.write("hwmon/hwmon2/temp2_input", "44250\n");
+    assert_eq!(read_cpu_temp(&tree.0), Some(55));
+
+    // Without Tdie (e.g. modern Zen 4/5 k10temp), Tctl / Tccd still work as before.
+    let no_tdie = Fixture::new("no-tdie");
+    no_tdie.write("hwmon/hwmon6/name", "k10temp\n");
+    no_tdie.write("hwmon/hwmon6/temp1_label", "Tctl\n");
+    no_tdie.write("hwmon/hwmon6/temp1_input", "66000\n");
+    no_tdie.write("hwmon/hwmon6/temp3_label", "Tccd1\n");
+    no_tdie.write("hwmon/hwmon6/temp3_input", "58375\n");
+    assert_eq!(read_cpu_temp(&no_tdie.0), Some(66));
+
+    // If Tdie is unreadable/out-of-range, fall back to the device's other channels.
+    let bad_tdie = Fixture::new("bad-tdie");
+    bad_tdie.write("hwmon/hwmon1/name", "k10temp\n");
+    bad_tdie.write("hwmon/hwmon1/temp1_label", "Tctl\n");
+    bad_tdie.write("hwmon/hwmon1/temp1_input", "64000\n");
+    bad_tdie.write("hwmon/hwmon1/temp2_label", "Tdie\n");
+    bad_tdie.write("hwmon/hwmon1/temp2_input", "bad\n");
+    assert_eq!(read_cpu_temp(&bad_tdie.0), Some(64));
+}

@@ -316,6 +316,8 @@ pub struct Supervisor {
     ticking: bool,
     /// Native procfs/sysfs roots and command lookup for live inventory.
     roots: witchgrid_agent::inventory::linux::NativeRoots,
+    /// Host NVIDIA/AMD GPU counts for mixed-vendor device env routing.
+    gpu_topology: engine::GpuTopology,
 }
 
 const MAX_RAPID_RESTARTS: u32 = 5;
@@ -380,7 +382,15 @@ impl Supervisor {
             verified_gone: HashSet::new(),
             ticking: false,
             roots: witchgrid_agent::inventory::linux::NativeRoots::production(),
+            gpu_topology: engine::GpuTopology::default(),
         })
+    }
+
+    /// Record the host's NVIDIA/AMD GPU counts probed at boot so mixed-vendor
+    /// and AMD-only nodes set `ROCR_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES`
+    /// with vendor-local indices while masking the unused runtime.
+    pub fn set_gpu_topology(&mut self, topology: engine::GpuTopology) {
+        self.gpu_topology = topology;
     }
 
     /// Shared-LoRA member proxies bind the same address as the agent API:
@@ -744,7 +754,13 @@ impl Supervisor {
                 (false, cwd, program, env)
             }
         };
-        if !gpus.is_empty() {
+        if kind == RowKind::Engine {
+            env.extend(engine::gpu_env_overrides(
+                &gpus,
+                cpu_only(profile),
+                self.gpu_topology,
+            ));
+        } else if !gpus.is_empty() {
             env.push(("CUDA_VISIBLE_DEVICES", gpu_csv(&gpus)));
         } else if cpu_only(profile) || hides_gpus {
             env.push(("CUDA_VISIBLE_DEVICES", String::new()));
@@ -908,7 +924,7 @@ impl Supervisor {
                 model,
                 tensor_split,
             } => (
-                engine::command(plan, &launch.gpus, cpu),
+                engine::command_with_topology(plan, &launch.gpus, cpu, self.gpu_topology),
                 plan.argv.clone(),
                 model.clone(),
                 tensor_split.clone(),
