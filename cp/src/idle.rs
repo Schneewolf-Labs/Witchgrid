@@ -166,6 +166,62 @@ pub fn touch_route(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     ))
 }
 
+/// `GET /api/idle`: inspect idle scale-to-zero timeouts, in-flight request
+/// counts, and remaining idle windows for configured or active profiles.
+pub fn status_route(app: &Arc<App>) -> HResult<Reply> {
+    let timeouts = {
+        let db = app.db();
+        configured_timeouts(&db)
+    };
+    let now = Instant::now();
+    let tracked: HashMap<String, (usize, u64)> = {
+        let state = app.idle.lock();
+        state
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    (
+                        v.in_flight,
+                        now.saturating_duration_since(v.last_activity).as_secs(),
+                    ),
+                )
+            })
+            .collect()
+    };
+    let mut names: Vec<String> = timeouts.keys().cloned().collect();
+    for name in tracked.keys() {
+        if !timeouts.contains_key(name) {
+            names.push(name.clone());
+        }
+    }
+    names.sort();
+    let rows: Vec<Value> = names
+        .into_iter()
+        .map(|name| {
+            let timeout_secs = timeouts.get(&name).map(|d| d.as_secs());
+            let (in_flight, idle_for_secs, is_tracked) = match tracked.get(&name) {
+                Some(&(in_flight, idle_for)) => (in_flight, Some(idle_for), true),
+                None => (0, None, false),
+            };
+            let remaining_secs = match (timeout_secs, in_flight, idle_for_secs) {
+                (Some(t), 0, Some(idle)) => Some(t.saturating_sub(idle)),
+                (Some(t), n, _) if n > 0 => Some(t),
+                _ => None,
+            };
+            serde_json::json!({
+                "profile": name,
+                "idle_timeout_secs": timeout_secs,
+                "in_flight": in_flight,
+                "idle_for_secs": idle_for_secs,
+                "remaining_secs": remaining_secs,
+                "tracked": is_tracked,
+            })
+        })
+        .collect();
+    Ok(Reply::value(200, &serde_json::json!({ "profiles": rows })))
+}
+
 /// Read all profiles that have a valid positive `idle_timeout_secs`.
 fn configured_timeouts(db: &Connection) -> HashMap<String, Duration> {
     let mut out = HashMap::new();

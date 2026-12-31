@@ -374,6 +374,43 @@ pub fn catalog_estimate_mb(
     Ok(total.trunc() as i64)
 }
 
+/// Estimated system RAM (MB) required to run a llama/sabrewing profile on CPU
+/// (`gpus: []`), ignoring `gpu_layers == 0`. Returns `None` if no GGUF metadata
+/// is available for the model on `node_id`.
+pub fn cpu_ram_estimate_mb(
+    db: &Connection,
+    node_id: &Value,
+    profile: &Value,
+) -> HResult<Option<i64>> {
+    let binary = opt(profile, "binary")?;
+    if binary.is_some_and(|b| !matches!(b.as_str(), Some("llama-server" | "sabrewing"))) {
+        return Ok(None);
+    }
+    let row = catalog_row_for(db, node_id, profile)?;
+    let default_model = opt(profile, "default_model")?;
+    let readable = default_model
+        .and_then(Value::as_str)
+        .is_some_and(|p| Path::new(p).exists());
+    if row.is_none() && !readable {
+        return Ok(None);
+    }
+    let ctx = profile_ctx(profile)?;
+    let kv = Value::String(profile_kv(profile)?);
+    let estimate = (|| -> HResult<Option<f64>> {
+        Ok(match &row {
+            Some(row) => gguf::estimate_catalog_row(row, ctx, &kv)?.total_mb(),
+            None => {
+                let path = default_model.and_then(Value::as_str).unwrap_or("");
+                Some(gguf::estimate_model_path(Path::new(path), ctx, &kv)?.total_mb)
+            }
+        })
+    })();
+    match estimate {
+        Ok(Some(total)) if total.is_finite() && total > 0.0 => Ok(Some(total.trunc() as i64)),
+        _ => Ok(None),
+    }
+}
+
 // ── sizing for the planner ────────────────────────────────────────────
 
 /// A sizing: per-GPU MB (as shown), where it came from, and a note when

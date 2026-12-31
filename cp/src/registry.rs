@@ -799,6 +799,77 @@ pub fn patch_node(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     ))
 }
 
+/// `DELETE /api/nodes/{node_id}` (optional `?force=true`): remove a stale or
+/// disabled node and its cached fleet tables from CP. Refuses with 409 if the
+/// node is currently live (`up`) unless `force=true` is passed.
+pub fn delete_node(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let node_id = req
+        .route_path()
+        .get("/api/nodes/".len()..)
+        .unwrap_or_default();
+    if node_id.is_empty() {
+        return Ok(Reply::json(400, r#"{"error":"node_id required"}"#));
+    }
+    let force = req
+        .query()
+        .trim_start_matches('?')
+        .split('&')
+        .any(|pair| matches!(pair, "force=true" | "force=1"));
+    let db = app.db();
+    let row: Option<(String, i64)> = db
+        .query_row(
+            &format!("select state, ({HEARTBEAT_LIVE_SQL}) as up from nodes where node_id = ?"),
+            (stale_window(app.config.stale_node_seconds), node_id),
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?
+                        .unwrap_or_else(|| "active".into()),
+                    r.get(1)?,
+                ))
+            },
+        )
+        .ok();
+    let Some((_state, up)) = row else {
+        return Ok(Reply::value(
+            404,
+            &json!({"error": format!("no such node: {node_id}")}),
+        ));
+    };
+    if up == 1 && !force {
+        return Ok(Reply::value(
+            409,
+            &json!({
+                "error": format!(
+                    "node {node_id} is currently live; stop its agent or pass ?force=true"
+                )
+            }),
+        ));
+    }
+    db.execute_batch("begin immediate")?;
+    let tx_res = (|| -> HResult<()> {
+        for sql in [
+            "delete from node_models where node_id = ?",
+            "delete from node_services_cache where node_id = ?",
+            "delete from node_samples where node_id = ?",
+            "delete from node_unmanaged_procs where node_id = ?",
+            "delete from nodes where node_id = ?",
+        ] {
+            db.execute(sql, [node_id])?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = tx_res {
+        let _ = db.execute_batch("rollback");
+        return Err(err);
+    }
+    db.execute_batch("commit")?;
+    app.target_cache.clear();
+    Ok(Reply::value(
+        200,
+        &json!({"deleted": node_id, "node_id": node_id}),
+    ))
+}
+
 /// `node_is_live`: heartbeating within the stale window, operator state
 /// `active`, and an agent URL. Placement (a later slice) gates on this;
 /// `GET /services` and `/resolve` use `list_all_agents`, which ignores the

@@ -170,6 +170,7 @@ pub enum Handler {
     Register,
     ListNodes,
     PatchNode,
+    DeleteNode,
     NodeSubresource,
     Health,
     ListServices,
@@ -191,6 +192,8 @@ pub enum Handler {
     ScanDirs,
     PlacementPreview,
     Llama,
+    OpenAiModels,
+    OpenAiProxy,
     GetLayout,
     PlanLayout,
     ApplyLayout,
@@ -231,6 +234,8 @@ pub enum Handler {
     UiTargets,
     /// `POST /api/idle/touch/{profile}`: direct-client activity heartbeat.
     IdleTouch,
+    /// `GET /api/idle`: inspect idle timeouts and active request windows.
+    IdleStatus,
 }
 
 pub struct Route {
@@ -269,6 +274,7 @@ pub const ROUTES: &[Route] = &[
     route("POST", "/register", Control, Register),
     route("GET", "/nodes", Read, ListNodes),
     prefix("PATCH", "/api/nodes/", Control, PatchNode),
+    prefix("DELETE", "/api/nodes/", Control, DeleteNode),
     prefix("*", "/api/nodes/", Control, NodeSubresource),
     route("GET", "/healthz", Public, Health),
     route("GET", "/metrics", Read, Metrics),
@@ -339,7 +345,12 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/ui/stats", Read, UiStats),
     // C91 (#61): the live nodes the dashboard's pickers offer as targets.
     route("GET", "/ui/targets", Read, UiTargets),
+    route("GET", "/api/idle", Read, IdleStatus),
     prefix("POST", "/api/idle/touch/", Inference, IdleTouch),
+    route("GET", "/v1/models", Inference, OpenAiModels),
+    route("POST", "/v1/chat/completions", Inference, OpenAiProxy),
+    route("POST", "/v1/completions", Inference, OpenAiProxy),
+    route("POST", "/v1/embeddings", Inference, OpenAiProxy),
     prefix("*", crate::llama::LLAMA_PREFIX, Inference, Llama),
 ];
 
@@ -385,6 +396,17 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         Register => crate::registry::register(app, req),
         ListNodes => crate::registry::list_nodes(app),
         PatchNode => crate::registry::patch_node(app, req),
+        DeleteNode => {
+            let rest = req
+                .route_path()
+                .get("/api/nodes/".len()..)
+                .unwrap_or_default();
+            if rest.contains('/') {
+                crate::proxies::node_subresource(app, req).await
+            } else {
+                crate::registry::delete_node(app, req)
+            }
+        }
         NodeSubresource => crate::proxies::node_subresource(app, req).await,
         Health => Ok(crate::registry::health()),
         ListServices => crate::services::list_services(app).await,
@@ -392,6 +414,7 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         Resolve => crate::services::resolve(app, req).await,
         Ready => crate::services::ready(app, req).await,
         IdleTouch => crate::idle::touch_route(app, req),
+        IdleStatus => crate::idle::status_route(app),
         Spawn => crate::placement::spawn(app, req).await,
         KillUnmanaged => crate::proxies::kill_unmanaged(app, req).await,
         ServiceLog => crate::proxies::service_log(app, req).await,
@@ -407,6 +430,8 @@ pub async fn dispatch(app: &Arc<App>, req: &Req) -> Reply {
         ScanDirs => crate::proxies::scan_dirs(app, req).await,
         PlacementPreview => crate::placement::preview(app, req),
         Llama => crate::llama::handle(app, req).await,
+        OpenAiModels => crate::llama::openai_models(app),
+        OpenAiProxy => crate::llama::handle_openai(app, req).await,
         GetLayout => crate::layout_api::get_layout(app).await,
         PlanLayout => crate::layout_api::plan(app, req).await,
         ApplyLayout => crate::layout_api::apply(app, req).await,
@@ -833,9 +858,31 @@ mod tests {
                 .tier,
             Inference
         );
-        // 70 base routes plus 3 vendored frontend assets (`/assets/vendor/*`)
-        // plus `POST /api/idle/touch/{profile}`.
-        assert_eq!(ROUTES.len(), 74);
+        assert_eq!(
+            find_route("DELETE", "/api/nodes/mac-mini").unwrap().handler,
+            DeleteNode
+        );
+        assert_eq!(
+            find_route("DELETE", "/api/nodes/mac-mini").unwrap().tier,
+            Control
+        );
+        assert_eq!(find_route("GET", "/api/idle").unwrap().handler, IdleStatus);
+        assert_eq!(find_route("GET", "/api/idle").unwrap().tier, Read);
+        assert_eq!(
+            find_route("GET", "/v1/models").unwrap().handler,
+            OpenAiModels
+        );
+        assert_eq!(find_route("GET", "/v1/models").unwrap().tier, Inference);
+        for ep in ["/v1/chat/completions", "/v1/completions", "/v1/embeddings"] {
+            let route = find_route("POST", ep).unwrap();
+            assert_eq!(route.handler, OpenAiProxy, "{ep}");
+            assert_eq!(route.tier, Inference, "{ep}");
+        }
+        // 70 base routes + 3 vendored frontend assets (`/assets/vendor/*`)
+        // + idle routes (`POST /api/idle/touch/*`, `GET /api/idle`)
+        // + `DELETE /api/nodes/*` + 4 OpenAI root endpoints (`/v1/models`,
+        // `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`).
+        assert_eq!(ROUTES.len(), 80);
         for (path, _, _) in crate::dashboard::STATIC {
             let route = find_route("GET", path).unwrap();
             assert_eq!(route.handler, Page, "{path}");

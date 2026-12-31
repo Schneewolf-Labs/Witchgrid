@@ -35,12 +35,19 @@ use crate::hval::{HResult, Internal};
 /// `DEFAULT_PROTOCOL_VERSION`: answered when `initialize` pins none.
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 
-/// The `tools` array exactly as v0.9.7 serializes `tools_catalog(mcp_tools())`
-/// (captured from the release binary's `tools/list` answer).
+/// Concise operator guidance advertised in `initialize.result.instructions`.
+pub const SERVER_INSTRUCTIONS: &str = "Witchgrid inference cluster control plane. \
+Start with fleet_status or get_layout (or read witchgrid://status, witchgrid://layout, or resource templates like witchgrid://profiles/{name}). \
+Always dry-run before mutating: call preview_placement before spawn_service, and plan_layout before apply_layout (confirm: true). \
+Use get_service_logs, check_ready, and probe_inference to diagnose or verify services; use restart_service for in-place restarts and engine_status to inspect node runtimes. \
+Drain nodes with set_node_state(state=\"draining\") before maintenance.";
+
+/// The `tools` array advertised by `tools/list`.
 pub const TOOLS_JSON: &str = include_str!("mcp_tools.json");
 
-/// Tool names in `mcp_tools()` order.
-pub const TOOL_NAMES: [&str; 12] = [
+/// Tool names in `mcp_tools.json` order.
+pub const TOOL_NAMES: [&str; 49] = [
+    // Core 12 (preserved original order)
     "list_nodes",
     "list_services",
     "list_profiles",
@@ -53,6 +60,225 @@ pub const TOOL_NAMES: [&str; 12] = [
     "apply_layout",
     "get_layout_run",
     "stop_service",
+    // Fleet diagnostics, readiness, preview, config
+    "check_ready",
+    "preview_placement",
+    "get_service_logs",
+    "list_capabilities",
+    "list_transfers",
+    "get_config",
+    "update_settings",
+    // Node operations & hygiene
+    "set_node_state",
+    "set_node_auto_restart",
+    "kill_unmanaged",
+    "manage_scan_dirs",
+    // Profiles & aliases
+    "get_profile",
+    "create_profile",
+    "update_profile",
+    "delete_profile",
+    "list_aliases",
+    "upsert_alias",
+    "delete_alias",
+    // Models, distribution, HuggingFace
+    "distribute_model",
+    "delete_model",
+    "hf_search",
+    "hf_files",
+    "pull_hf_model",
+    // Benchmarking
+    "run_bench",
+    "get_bench",
+    // Fleet lifecycle, engines, HF discovery, idle, verification & metrics
+    "delete_node",
+    "rescan_node",
+    "engine_status",
+    "install_engine",
+    "activate_engine",
+    "hf_discover",
+    "hf_card",
+    "touch_idle",
+    "get_idle_status",
+    "restart_service",
+    "probe_inference",
+    "get_metrics",
+];
+
+/// Read-only live resources exposed via `resources/list` and `resources/read`.
+pub struct ResourceSpec {
+    pub uri: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub mime_type: &'static str,
+}
+
+pub const RESOURCES: &[ResourceSpec] = &[
+    ResourceSpec {
+        uri: "witchgrid://status",
+        name: "fleet-status",
+        description: "Live fleet snapshot: registered nodes, running services, and recent events.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://nodes",
+        name: "nodes",
+        description: "Registered fleet nodes with GPU/VRAM/RAM/CPU hardware, liveness, and operator state.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://services",
+        name: "services",
+        description: "Running inference services across all nodes with profile, port, pid, device, and liveness.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://layout",
+        name: "layout",
+        description: "Measured per-GPU memory layout and the `desired` array accepted by plan_layout/apply_layout.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://profiles",
+        name: "profiles",
+        description: "All configured service profiles with intent, model_alias, device, and pins.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://aliases",
+        name: "aliases",
+        description: "Profile aliases mapping logical names to target profiles.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://catalog",
+        name: "catalog",
+        description: "GGUF model catalog aggregated across reachable nodes.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://capabilities",
+        name: "capabilities",
+        description: "Which nodes can run which profiles/models given hardware and cached files.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://transfers",
+        name: "transfers",
+        description: "In-flight and recent HuggingFace pulls and LAN peer model transfers.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://config",
+        name: "config",
+        description: "Control-plane version, auth flags, stale window, and runtime settings.",
+        mime_type: "application/json",
+    },
+    ResourceSpec {
+        uri: "witchgrid://metrics",
+        name: "metrics",
+        description: "Prometheus exposition metrics for fleet nodes, GPUs, memory, power, and temperature.",
+        mime_type: "text/plain; version=0.0.4",
+    },
+    ResourceSpec {
+        uri: "witchgrid://idle",
+        name: "idle-status",
+        description: "Idle scale-to-zero timers, in-flight request counts, and remaining idle windows.",
+        mime_type: "application/json",
+    },
+];
+
+/// Parameterized resource templates exposed via `resources/templates/list`.
+pub struct ResourceTemplateSpec {
+    pub uri_template: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub mime_type: &'static str,
+}
+
+pub const RESOURCE_TEMPLATES: &[ResourceTemplateSpec] = &[
+    ResourceTemplateSpec {
+        uri_template: "witchgrid://profiles/{name}",
+        name: "profile-detail",
+        description: "Full JSON definition of a single service profile by name.",
+        mime_type: "application/json",
+    },
+    ResourceTemplateSpec {
+        uri_template: "witchgrid://services/{node_id}/{id}/logs",
+        name: "service-logs",
+        description: "Recent stdout/stderr log output for a running or exited service on a node.",
+        mime_type: "text/plain",
+    },
+    ResourceTemplateSpec {
+        uri_template: "witchgrid://layout/runs/{run_id}",
+        name: "layout-run",
+        description: "Status, step progress, and errors for a declarative layout apply run.",
+        mime_type: "application/json",
+    },
+];
+
+/// Built-in operator workflow prompts exposed via `prompts/list` and `prompts/get`.
+pub struct PromptArgSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub required: bool,
+}
+
+pub struct PromptSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub arguments: &'static [PromptArgSpec],
+}
+
+pub const PROMPTS: &[PromptSpec] = &[
+    PromptSpec {
+        name: "fleet-triage",
+        description: "Diagnose unhealthy or offline nodes, failed or loading services, and stray VRAM hogs.",
+        arguments: &[PromptArgSpec {
+            name: "node_id",
+            description: "Optional node_id to focus triage on.",
+            required: false,
+        }],
+    },
+    PromptSpec {
+        name: "rebalance-layout",
+        description: "Inspect live GPU/RAM layout, draft a safe plan_layout for a desired workload goal, and review before applying.",
+        arguments: &[PromptArgSpec {
+            name: "goal",
+            description: "Desired workload or placement change (e.g. 'run chat on gpu-node-1 GPU 0 with 64k context').",
+            required: true,
+        }],
+    },
+    PromptSpec {
+        name: "deploy-model",
+        description: "End-to-end workflow to locate or pull a GGUF, distribute if needed, configure profile, preview placement, deploy, and verify readiness.",
+        arguments: &[
+            PromptArgSpec {
+                name: "model_or_profile",
+                description: "Target model alias, HuggingFace query/repo, or profile name.",
+                required: true,
+            },
+            PromptArgSpec {
+                name: "target_node",
+                description: "Optional preferred node_id.",
+                required: false,
+            },
+            PromptArgSpec {
+                name: "device",
+                description: "Optional device preference: auto, gpu, or cpu.",
+                required: false,
+            },
+        ],
+    },
+    PromptSpec {
+        name: "drain-node",
+        description: "Safely drain a node, migrate its running services to live peers via declarative layout, and verify zero services remain.",
+        arguments: &[PromptArgSpec {
+            name: "node_id",
+            description: "Node id to drain for maintenance.",
+            required: true,
+        }],
+    },
 ];
 
 /// `mcp_invoke`'s default `wait_s` for `apply_layout`.
@@ -78,13 +304,16 @@ pub enum Step {
         name: &'static str,
         args: HValue,
     },
+    /// `resources/read` of a known `witchgrid://` resource or template URI.
+    ResourceRead { id: HValue, uri: String },
 }
 
-/// JSON-RPC 2.0 error codes.
+/// JSON-RPC 2.0 and MCP error codes.
 pub const PARSE_ERROR: i64 = -32700;
 pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
+pub const RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// Protocol revisions `initialize` echoes; any other string gets
 /// `DEFAULT_PROTOCOL_VERSION` (the spec's version negotiation). The server
@@ -365,7 +594,18 @@ pub fn dispatch(msg: &HValue) -> Step {
             "invalid request: method must be a string",
         ));
     };
-    if !matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") {
+    if !matches!(
+        method,
+        "initialize"
+            | "ping"
+            | "tools/list"
+            | "tools/call"
+            | "resources/list"
+            | "resources/templates/list"
+            | "resources/read"
+            | "prompts/list"
+            | "prompts/get"
+    ) {
         let message = format!("method not found: {method}");
         return Step::Answer(rpc_error(id, METHOD_NOT_FOUND, &message));
     }
@@ -404,10 +644,17 @@ pub fn dispatch(msg: &HValue) -> Step {
                     ("protocolVersion", text(proto)),
                     (
                         "capabilities",
-                        obj(vec![(
-                            "tools",
-                            obj(vec![("listChanged", HValue::Bool(false))]),
-                        )]),
+                        obj(vec![
+                            ("tools", obj(vec![("listChanged", HValue::Bool(false))])),
+                            (
+                                "resources",
+                                obj(vec![
+                                    ("subscribe", HValue::Bool(false)),
+                                    ("listChanged", HValue::Bool(false)),
+                                ]),
+                            ),
+                            ("prompts", obj(vec![("listChanged", HValue::Bool(false))])),
+                        ]),
                     ),
                     (
                         "serverInfo",
@@ -416,11 +663,79 @@ pub fn dispatch(msg: &HValue) -> Step {
                             ("version", text(VERSION)),
                         ]),
                     ),
+                    ("instructions", text(SERVER_INSTRUCTIONS)),
                 ]),
             ))
         }
         "ping" => Step::Answer(rpc_result(id, HValue::Obj(Vec::new()))),
         "tools/list" => Step::Answer(rpc_result(id, obj(vec![("tools", tools().clone())]))),
+        "resources/list" => {
+            Step::Answer(rpc_result(id, obj(vec![("resources", resources_list())])))
+        }
+        "resources/templates/list" => Step::Answer(rpc_result(
+            id,
+            obj(vec![("resourceTemplates", resource_templates_list())]),
+        )),
+        "resources/read" => {
+            let Some(uri) = param("uri") else {
+                return Step::Answer(rpc_error(
+                    id,
+                    INVALID_PARAMS,
+                    "invalid params: resources/read needs a uri",
+                ));
+            };
+            let Some(uri_str) = uri.as_str() else {
+                let message = format!(
+                    "invalid params: uri must be a string (got {})",
+                    schema_type(uri)
+                );
+                return Step::Answer(rpc_error(id, INVALID_PARAMS, &message));
+            };
+            if parse_resource_uri(uri_str).is_none() {
+                let message = format!("resource not found: {uri_str}");
+                return Step::Answer(rpc_error(id, RESOURCE_NOT_FOUND, &message));
+            }
+            Step::ResourceRead {
+                id,
+                uri: uri_str.to_owned(),
+            }
+        }
+        "prompts/list" => Step::Answer(rpc_result(id, obj(vec![("prompts", prompts_list())]))),
+        "prompts/get" => {
+            let Some(name) = param("name") else {
+                return Step::Answer(rpc_error(
+                    id,
+                    INVALID_PARAMS,
+                    "invalid params: prompts/get needs a name",
+                ));
+            };
+            let Some(prompt) = name
+                .as_str()
+                .and_then(|n| PROMPTS.iter().find(|p| p.name == n))
+            else {
+                let message = format!("unknown prompt: {}", name.concat_text());
+                return Step::Answer(rpc_error(id, INVALID_PARAMS, &message));
+            };
+            let args = match param("arguments") {
+                None => HValue::Obj(Vec::new()),
+                Some(args @ HValue::Obj(_)) => args.clone(),
+                Some(other) => {
+                    let message = format!(
+                        "invalid params: {}: arguments must be an object (got {})",
+                        prompt.name,
+                        schema_type(other)
+                    );
+                    return Step::Answer(rpc_error(id, INVALID_PARAMS, &message));
+                }
+            };
+            match render_prompt(prompt, &args) {
+                Ok(result) => Step::Answer(rpc_result(id, result)),
+                Err(problem) => {
+                    let message = format!("invalid params: {}: {problem}", prompt.name);
+                    Step::Answer(rpc_error(id, INVALID_PARAMS, &message))
+                }
+            }
+        }
         _ => {
             let Some(name) = param("name") else {
                 return Step::Answer(rpc_error(
@@ -455,6 +770,189 @@ pub fn dispatch(msg: &HValue) -> Step {
     }
 }
 
+fn resources_list() -> HValue {
+    HValue::Arr(
+        RESOURCES
+            .iter()
+            .map(|r| {
+                obj(vec![
+                    ("uri", text(r.uri)),
+                    ("name", text(r.name)),
+                    ("description", text(r.description)),
+                    ("mimeType", text(r.mime_type)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn resource_templates_list() -> HValue {
+    HValue::Arr(
+        RESOURCE_TEMPLATES
+            .iter()
+            .map(|t| {
+                obj(vec![
+                    ("uriTemplate", text(t.uri_template)),
+                    ("name", text(t.name)),
+                    ("description", text(t.description)),
+                    ("mimeType", text(t.mime_type)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+enum ParsedResource<'a> {
+    Static(&'static ResourceSpec),
+    Profile(&'a str),
+    ServiceLogs { node_id: &'a str, id: &'a str },
+    LayoutRun(&'a str),
+}
+
+fn parse_resource_uri(uri: &str) -> Option<ParsedResource<'_>> {
+    if let Some(spec) = RESOURCES.iter().find(|r| r.uri == uri) {
+        return Some(ParsedResource::Static(spec));
+    }
+    if let Some(name) = uri.strip_prefix("witchgrid://profiles/")
+        && safe_segment("name", name).is_ok()
+    {
+        return Some(ParsedResource::Profile(name));
+    }
+    if let Some(rest) = uri.strip_prefix("witchgrid://services/")
+        && let Some(inner) = rest.strip_suffix("/logs")
+        && let Some((node_id, id)) = inner.split_once('/')
+        && safe_segment("node_id", node_id).is_ok()
+        && safe_segment("id", id).is_ok()
+    {
+        return Some(ParsedResource::ServiceLogs { node_id, id });
+    }
+    if let Some(run_id) = uri.strip_prefix("witchgrid://layout/runs/")
+        && safe_segment("run_id", run_id).is_ok()
+    {
+        return Some(ParsedResource::LayoutRun(run_id));
+    }
+    None
+}
+
+fn prompts_list() -> HValue {
+    HValue::Arr(
+        PROMPTS
+            .iter()
+            .map(|p| {
+                let args = HValue::Arr(
+                    p.arguments
+                        .iter()
+                        .map(|a| {
+                            obj(vec![
+                                ("name", text(a.name)),
+                                ("description", text(a.description)),
+                                ("required", HValue::Bool(a.required)),
+                            ])
+                        })
+                        .collect(),
+                );
+                obj(vec![
+                    ("name", text(p.name)),
+                    ("description", text(p.description)),
+                    ("arguments", args),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn render_prompt(prompt: &PromptSpec, args: &HValue) -> Result<HValue, String> {
+    let mut values: Vec<(&str, String)> = Vec::new();
+    for spec in prompt.arguments {
+        match args.field(spec.name) {
+            None if spec.required => {
+                return Err(format!("arguments.{} is required", spec.name));
+            }
+            None => {}
+            Some(HValue::Str(s)) => values.push((spec.name, s.clone())),
+            Some(other) => {
+                return Err(format!(
+                    "arguments.{} must be a string (got {})",
+                    spec.name,
+                    schema_type(other)
+                ));
+            }
+        }
+    }
+    let get = |k: &str| {
+        values
+            .iter()
+            .find(|(name, _)| *name == k)
+            .map(|(_, v)| v.as_str())
+    };
+    let body = match prompt.name {
+        "fleet-triage" => {
+            let focus = get("node_id")
+                .map(|n| format!(" Focus especially on node `{n}`."))
+                .unwrap_or_default();
+            format!(
+                "Run a failure-first Witchgrid fleet triage.{focus}\n\
+                 1. Call `fleet_status` (or read `witchgrid://status`) and `list_nodes` to identify stale/offline nodes, draining/disabled nodes, high GPU temps/VRAM pressure, and any unmanaged GPU processes.\n\
+                 2. Call `list_services` and check for non-alive or unexpectedly stopped services.\n\
+                 3. For any unhealthy or loading service, call `check_ready` and `get_service_logs` with `tail_lines: 80` to extract the root cause.\n\
+                 4. Summarize findings concisely (healthy vs degraded), and propose exact remediation tool calls (e.g., `kill_unmanaged`, `stop_service`, `plan_layout`, or `set_node_state`) before executing destructive changes."
+            )
+        }
+        "rebalance-layout" => {
+            let goal = get("goal").unwrap_or("");
+            format!(
+                "Plan a safe Witchgrid layout change for this goal: {goal}\n\
+                 1. Call `get_layout`, `list_profiles`, and `list_catalog` to inspect measured per-GPU VRAM, current `desired` entries, and which nodes already hold the required GGUF files.\n\
+                 2. Construct an updated `desired` list (plus `profile_patches` if context/device/model settings need to change; use `gpus: []` for CPU placement).\n\
+                 3. Call `plan_layout` (dry run) and inspect every step, projected GPU headroom, and expected service downtime.\n\
+                 4. If infeasible due to missing files or VRAM overflow, report the exact bottleneck (suggesting `distribute_model`, context adjustment, or GPU move). Once feasible, present the plan and wait for confirmation before calling `apply_layout(confirm: true)`."
+            )
+        }
+        "deploy-model" => {
+            let target = get("model_or_profile").unwrap_or("");
+            let node_hint = get("target_node")
+                .map(|n| format!(" Preferred node: `{n}`."))
+                .unwrap_or_default();
+            let device_hint = get("device")
+                .map(|d| format!(" Preferred device: `{d}`."))
+                .unwrap_or_default();
+            format!(
+                "Deploy `{target}` on Witchgrid.{node_hint}{device_hint}\n\
+                 1. Inspect `list_profiles`, `list_catalog`, and `list_capabilities` to see if a profile and GGUF already exist on the target node.\n\
+                 2. If the GGUF is missing: either `distribute_model` from a LAN peer that has it, or use `hf_search` -> `hf_files` -> `pull_hf_model` and monitor with `list_transfers`.\n\
+                 3. Ensure a profile exists (`get_profile` / `create_profile` / `update_profile`).\n\
+                 4. Run `preview_placement` (or `get_layout` + `plan_layout` if rebalancing existing services) to confirm capacity before spawning.\n\
+                 5. Deploy (`spawn_service` or `apply_layout(confirm: true)`), then verify with `resolve_profile` and `check_ready` (and `get_service_logs` if not ready)."
+            )
+        }
+        "drain-node" => {
+            let node = get("node_id").unwrap_or("");
+            format!(
+                "Safely drain Witchgrid node `{node}` for maintenance.\n\
+                 1. Inspect `list_nodes`, `list_services`, and `get_layout` to see every service currently running on `{node}` and available capacity on live peers.\n\
+                 2. Call `set_node_state(node_id: \"{node}\", state: \"draining\")` so no new workloads land on `{node}`.\n\
+                 3. For any running services on `{node}`, verify target peer nodes have the required GGUFs (`list_catalog`, using `distribute_model` if needed), then run `plan_layout` moving those entries off `{node}`.\n\
+                 4. After review, apply with `apply_layout(confirm: true)` (or `stop_service` if a service should simply stop) and confirm via `list_services` that zero services remain on `{node}`.\n\
+                 5. Note the return-to-service step: `set_node_state(node_id: \"{node}\", state: \"active\")` once maintenance finishes."
+            )
+        }
+        _ => String::new(),
+    };
+    Ok(obj(vec![
+        ("description", text(prompt.description)),
+        (
+            "messages",
+            HValue::Arr(vec![obj(vec![
+                ("role", text("user")),
+                (
+                    "content",
+                    obj(vec![("type", text("text")), ("text", text(&body))]),
+                ),
+            ])]),
+        ),
+    ]))
+}
+
 /// `mcp_req(verb, target, body)`.
 fn synthesized(method: &str, path: String, body: String) -> Req {
     Req {
@@ -467,13 +965,62 @@ fn synthesized(method: &str, path: String, body: String) -> Req {
     }
 }
 
+fn get(path: String) -> Req {
+    synthesized("GET", path, String::new())
+}
+
+fn delete(path: String) -> Req {
+    synthesized("DELETE", path, String::new())
+}
+
 fn post(path: &str, args: &HValue) -> Result<Req, Internal> {
     Ok(synthesized("POST", path.to_owned(), stringify(args)?))
+}
+
+fn put(path: String, body: &HValue) -> Result<Req, Internal> {
+    Ok(synthesized("PUT", path, stringify(body)?))
+}
+
+fn patch(path: String, body: &HValue) -> Result<Req, Internal> {
+    Ok(synthesized("PATCH", path, stringify(body)?))
 }
 
 /// `"" + (args?.key ?? "")`.
 fn arg_text(args: &HValue, key: &str) -> Result<String, Internal> {
     Ok(hrt::opt(args, key)?.map_or_else(String::new, HValue::concat_text))
+}
+
+/// Reject empty or path-injecting identifiers before interpolating into a
+/// synthesized route path.
+fn safe_segment<'a>(label: &str, value: &'a str) -> Result<&'a str, Reply> {
+    if value.is_empty()
+        || value.contains('/')
+        || value.contains('?')
+        || value.contains('#')
+        || value.contains('\0')
+    {
+        return Err(Reply::value(
+            400,
+            &serde_json::json!({"error": format!("invalid {label}: must be a non-empty path segment")}),
+        ));
+    }
+    Ok(value)
+}
+
+/// Keep at most the last `max_lines` lines of `text`.
+fn trim_tail_lines(body: &str, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    if lines.len() <= max_lines {
+        return body.to_owned();
+    }
+    let mut out = lines[lines.len() - max_lines..].join("\n");
+    if body.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 /// `mcp_invoke`: run one tool through the route's own handler.
@@ -501,9 +1048,466 @@ async fn invoke(app: &Arc<App>, name: &str, args: &HValue) -> HResult<Reply> {
         }
         // The argument is a name, not a URL: a `?` in it is kept (C79).
         "get_layout_run" => crate::layout_api::get_run_by_id(app, &arg_text(args, "run_id")?),
+        "check_ready" => {
+            let profile = arg_text(args, "profile")?;
+            let profile = match safe_segment("profile", &profile) {
+                Ok(p) => p,
+                Err(reply) => return Ok(reply),
+            };
+            crate::services::ready(app, &get(format!("/api/ready/{profile}"))).await
+        }
+        "preview_placement" => {
+            crate::placement::preview(app, &post("/api/placement_preview", args)?)
+        }
+        "get_service_logs" => {
+            let node_id = arg_text(args, "node_id")?;
+            let node_id = match safe_segment("node_id", &node_id) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            let id = arg_text(args, "id")?;
+            if id.is_empty() || id.contains('?') || id.contains('\0') {
+                return Ok(Reply::json(400, r#"{"error":"invalid service id"}"#));
+            }
+            let tail_lines = match hrt::opt(args, "tail_lines")? {
+                None => None,
+                Some(HValue::Int(n)) if *n > 0 => Some(*n as usize),
+                Some(HValue::Float(f)) if f.is_finite() && f.fract() == 0.0 && *f > 0.0 => {
+                    Some(*f as usize)
+                }
+                _ => {
+                    return Ok(Reply::json(
+                        400,
+                        r#"{"error":"tail_lines must be a positive integer"}"#,
+                    ));
+                }
+            };
+            let mut reply =
+                crate::proxies::service_log(app, &get(format!("/services/log/{node_id}/{id}")))
+                    .await?;
+            if let Some(limit) = tail_lines
+                && (200..300).contains(&reply.status)
+            {
+                let text = match reply.raw.take() {
+                    Some(raw) => String::from_utf8_lossy(&raw).into_owned(),
+                    None => reply.body,
+                };
+                reply.body = trim_tail_lines(&text, limit);
+            }
+            Ok(reply)
+        }
+        "list_capabilities" => crate::models::list_capabilities(app).await,
+        "list_transfers" => crate::models::list_transfers(app).await,
+        "get_config" => crate::settings::get_config(app),
+        "update_settings" => {
+            let body = hrt::opt(args, "settings")?
+                .cloned()
+                .unwrap_or(HValue::Obj(Vec::new()));
+            crate::settings::update_settings(app, &put("/api/settings".to_owned(), &body)?)
+        }
+        "set_node_state" => {
+            let node_id = arg_text(args, "node_id")?;
+            let node_id = match safe_segment("node_id", &node_id) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            let state = arg_text(args, "state")?;
+            let body = obj(vec![("state", text(&state))]);
+            crate::registry::patch_node(app, &patch(format!("/api/nodes/{node_id}"), &body)?)
+        }
+        "set_node_auto_restart" => {
+            let node_id = arg_text(args, "node_id")?;
+            let node_id = match safe_segment("node_id", &node_id) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            let on = hrt::opt(args, "auto_restart")?
+                .cloned()
+                .unwrap_or(HValue::Null);
+            let body = obj(vec![("auto_restart", on)]);
+            crate::proxies::node_subresource(
+                app,
+                &put(format!("/api/nodes/{node_id}/auto-restart"), &body)?,
+            )
+            .await
+        }
+        "kill_unmanaged" => {
+            crate::proxies::kill_unmanaged(app, &post("/unmanaged/kill", args)?).await
+        }
+        "manage_scan_dirs" => crate::proxies::scan_dirs(app, &post("/api/scan-dirs", args)?).await,
+        "get_profile" => {
+            let name = arg_text(args, "name")?;
+            let name = match safe_segment("name", &name) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            crate::profiles::get_profile(app, &get(format!("/api/profiles/{name}")))
+        }
+        "create_profile" => crate::profiles::create_profile(app, &post("/api/profiles", args)?),
+        "update_profile" => {
+            let name = arg_text(args, "name")?;
+            let name = match safe_segment("name", &name) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            let body = hrt::opt(args, "profile")?
+                .cloned()
+                .unwrap_or(HValue::Obj(Vec::new()));
+            crate::profiles::update_profile(app, &put(format!("/api/profiles/{name}"), &body)?)
+        }
+        "delete_profile" => {
+            let name = arg_text(args, "name")?;
+            let name = match safe_segment("name", &name) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            crate::profiles::delete_profile(app, &delete(format!("/api/profiles/{name}"))).await
+        }
+        "list_aliases" => crate::profiles::list_aliases(app),
+        "upsert_alias" => {
+            crate::profiles::upsert_alias(app, &put("/api/profile-aliases".to_owned(), args)?)
+        }
+        "delete_alias" => {
+            let alias = arg_text(args, "alias")?;
+            let alias = match safe_segment("alias", &alias) {
+                Ok(a) => a,
+                Err(reply) => return Ok(reply),
+            };
+            crate::profiles::delete_alias(app, &delete(format!("/api/profile-aliases/{alias}")))
+        }
+        "distribute_model" => {
+            crate::models::distribute(app, &post("/models/distribute", args)?).await
+        }
+        "delete_model" => crate::proxies::model_delete(app, &post("/models/delete", args)?).await,
+        "hf_search" => crate::hf::search(app, &post("/api/hf/search", args)?).await,
+        "hf_files" => crate::hf::files(app, &post("/api/hf/files", args)?).await,
+        "pull_hf_model" => crate::hf::pull_hf(app, &post("/models/pull_hf", args)?).await,
+        "run_bench" => crate::bench::create(app, &post("/api/bench", args)?),
+        "get_bench" => {
+            let id = arg_text(args, "id")?;
+            if id.is_empty() {
+                crate::bench::list(app)
+            } else {
+                let id = match safe_segment("id", &id) {
+                    Ok(v) => v,
+                    Err(reply) => return Ok(reply),
+                };
+                crate::bench::get(app, &get(format!("/api/bench/{id}")))
+            }
+        }
+        "delete_node" => {
+            let node_id = arg_text(args, "node_id")?;
+            let node_id = match safe_segment("node_id", &node_id) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            let force = matches!(hrt::opt(args, "force")?, Some(HValue::Bool(true)));
+            let path = if force {
+                format!("/api/nodes/{node_id}?force=true")
+            } else {
+                format!("/api/nodes/{node_id}")
+            };
+            crate::registry::delete_node(app, &delete(path))
+        }
+        "rescan_node" => {
+            let node_id = arg_text(args, "node_id")?;
+            let node_id = match safe_segment("node_id", &node_id) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            crate::proxies::node_subresource(
+                app,
+                &synthesized(
+                    "POST",
+                    format!("/api/nodes/{node_id}/rescan"),
+                    String::new(),
+                ),
+            )
+            .await
+        }
+        "engine_status" => Box::pin(invoke_engine_status(app, args)).await,
+        "install_engine" => {
+            let node_id = arg_text(args, "node_id")?;
+            let node_id = match safe_segment("node_id", &node_id) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            let engine = engine_arg(args)?;
+            let tag = arg_text(args, "tag")?;
+            let flavor = arg_text(args, "flavor")?;
+            let body = obj(vec![("tag", text(&tag)), ("flavor", text(&flavor))]);
+            crate::proxies::node_subresource(
+                app,
+                &post(&format!("/api/nodes/{node_id}/{engine}/install"), &body)?,
+            )
+            .await
+        }
+        "activate_engine" => {
+            let node_id = arg_text(args, "node_id")?;
+            let node_id = match safe_segment("node_id", &node_id) {
+                Ok(n) => n,
+                Err(reply) => return Ok(reply),
+            };
+            let engine = engine_arg(args)?;
+            let tag = arg_text(args, "tag")?;
+            let body = obj(vec![("tag", text(&tag))]);
+            crate::proxies::node_subresource(
+                app,
+                &post(&format!("/api/nodes/{node_id}/{engine}/activate"), &body)?,
+            )
+            .await
+        }
+        "hf_discover" => crate::hf::discover(app, &post("/api/hf/discover", args)?).await,
+        "hf_card" => crate::hf::card(app, &post("/api/hf/card", args)?).await,
+        "touch_idle" => {
+            let profile = arg_text(args, "profile")?;
+            let profile = match safe_segment("profile", &profile) {
+                Ok(p) => p,
+                Err(reply) => return Ok(reply),
+            };
+            crate::idle::touch_route(
+                app,
+                &synthesized("POST", format!("/api/idle/touch/{profile}"), String::new()),
+            )
+        }
+        "get_idle_status" => crate::idle::status_route(app),
+        "restart_service" => Box::pin(invoke_restart_service(app, args)).await,
+        "probe_inference" => Box::pin(invoke_probe_inference(app, args)).await,
+        "get_metrics" => crate::metrics::handle(app),
         other => Ok(Reply::value(
             404,
             &serde_json::json!({"error": format!("unknown tool: {other}")}),
+        )),
+    }
+}
+
+fn engine_arg(args: &HValue) -> Result<String, Internal> {
+    let e = arg_text(args, "engine")?;
+    if e.is_empty() {
+        Ok("llama_cpp".to_owned())
+    } else {
+        Ok(e)
+    }
+}
+
+async fn invoke_engine_status(app: &Arc<App>, args: &HValue) -> HResult<Reply> {
+    let node_id = arg_text(args, "node_id")?;
+    let node_id = match safe_segment("node_id", &node_id) {
+        Ok(n) => n,
+        Err(reply) => return Ok(reply),
+    };
+    let engine = engine_arg(args)?;
+    let installed_reply = crate::proxies::node_subresource(
+        app,
+        &get(format!("/api/nodes/{node_id}/{engine}/installed")),
+    )
+    .await?;
+    let flavor_reply = crate::proxies::node_subresource(
+        app,
+        &get(format!("/api/nodes/{node_id}/{engine}/flavor")),
+    )
+    .await?;
+    let inst_ok = (200..300).contains(&installed_reply.status);
+    let flav_ok = (200..300).contains(&flavor_reply.status);
+    if !inst_ok && !flav_ok {
+        return Ok(installed_reply);
+    }
+    let parse_reply = |r: &Reply| -> serde_json::Value {
+        let text = match &r.raw {
+            Some(raw) => String::from_utf8_lossy(raw).into_owned(),
+            None => r.body.clone(),
+        };
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
+    };
+    let inst_val = if inst_ok {
+        parse_reply(&installed_reply)
+    } else {
+        serde_json::json!({"status": installed_reply.status, "error": parse_reply(&installed_reply)})
+    };
+    let flav_val = if flav_ok {
+        parse_reply(&flavor_reply)
+    } else {
+        serde_json::json!({"status": flavor_reply.status, "error": parse_reply(&flavor_reply)})
+    };
+    let installed_list = inst_val
+        .get("installed")
+        .cloned()
+        .unwrap_or_else(|| inst_val.clone());
+    let current_path = inst_val
+        .get("current_path")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    Ok(Reply::value(
+        200,
+        &serde_json::json!({
+            "node_id": node_id,
+            "engine": engine,
+            "installed": installed_list,
+            "current_path": current_path,
+            "flavor": flav_val,
+        }),
+    ))
+}
+
+async fn invoke_restart_service(app: &Arc<App>, args: &HValue) -> HResult<Reply> {
+    let id = arg_text(args, "id")?;
+    let node_id = arg_text(args, "node_id")?;
+    if id.is_empty() || node_id.is_empty() {
+        return Ok(Reply::json(
+            400,
+            r#"{"error":"id and node_id are required"}"#,
+        ));
+    }
+    let collected = crate::services::collect_services(app).await?;
+    let Some(svc) = collected.services.iter().find(|s| {
+        s.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str())
+            && s.get("node_id").and_then(serde_json::Value::as_str) == Some(node_id.as_str())
+    }) else {
+        return Ok(Reply::value(
+            404,
+            &serde_json::json!({"error": format!("service '{id}' not found on node '{node_id}'")}),
+        ));
+    };
+    let Some(profile) = svc.get("profile").and_then(serde_json::Value::as_str) else {
+        return Ok(Reply::value(
+            500,
+            &serde_json::json!({"error": format!("service '{id}' has no profile name")}),
+        ));
+    };
+    let mut stop_fields = vec![("id", text(&id)), ("node_id", text(&node_id))];
+    if let Some(grace) = hrt::opt(args, "grace_s")? {
+        stop_fields.push(("grace_s", grace.clone()));
+    }
+    let stop_body = obj(stop_fields);
+    let stop_reply =
+        crate::services::stop_service(app, &post("/services/stop", &stop_body)?).await?;
+    if !(200..300).contains(&stop_reply.status) {
+        return Ok(stop_reply);
+    }
+    let mut spawn_fields = vec![("profile", text(profile)), ("node_id", text(&node_id))];
+    if let Some(port) = svc.get("port").and_then(serde_json::Value::as_i64) {
+        spawn_fields.push(("port", HValue::Int(port)));
+    }
+    let is_cpu = match svc.get("gpus") {
+        Some(serde_json::Value::Array(arr)) if !arr.is_empty() => {
+            let gpus: Vec<HValue> = arr
+                .iter()
+                .filter_map(|v| v.as_i64().map(HValue::Int))
+                .collect();
+            if !gpus.is_empty() {
+                spawn_fields.push(("gpus", HValue::Arr(gpus)));
+                false
+            } else {
+                true
+            }
+        }
+        Some(serde_json::Value::String(s)) if !s.is_empty() => {
+            spawn_fields.push(("gpus", text(s)));
+            false
+        }
+        _ => true,
+    };
+    if is_cpu || svc.get("device").and_then(serde_json::Value::as_str) == Some("cpu") {
+        spawn_fields.push(("device", text("cpu")));
+    }
+    let spawn_body = obj(spawn_fields);
+    let spawn_reply = crate::placement::spawn(app, &post("/services", &spawn_body)?).await?;
+    if !(200..300).contains(&spawn_reply.status) {
+        return Ok(spawn_reply);
+    }
+    let spawned: serde_json::Value = serde_json::from_str(&spawn_reply.body)
+        .unwrap_or_else(|_| serde_json::Value::String(spawn_reply.body.clone()));
+    Ok(Reply::value(
+        spawn_reply.status,
+        &serde_json::json!({
+            "restarted": true,
+            "stopped_id": id,
+            "service": spawned,
+        }),
+    ))
+}
+
+async fn invoke_probe_inference(app: &Arc<App>, args: &HValue) -> HResult<Reply> {
+    let profile = arg_text(args, "profile")?;
+    let profile = match safe_segment("profile", &profile) {
+        Ok(p) => p,
+        Err(reply) => return Ok(reply),
+    };
+    let prompt_in = arg_text(args, "prompt")?;
+    let prompt = if prompt_in.is_empty() {
+        "Reply with OK".to_owned()
+    } else {
+        prompt_in
+    };
+    let max_tokens = match hrt::opt(args, "max_tokens")? {
+        Some(HValue::Int(n)) => (*n).clamp(1, 128),
+        Some(HValue::Float(f)) if f.is_finite() => (*f as i64).clamp(1, 128),
+        _ => 8,
+    };
+    let payload = serde_json::json!({
+        "model": profile,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "stream": false,
+    })
+    .to_string();
+    let mut req = synthesized("POST", "/v1/chat/completions".to_owned(), payload);
+    req.headers.insert(
+        "content-type",
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Box::pin(crate::llama::handle_for_profile(
+        app,
+        &req,
+        profile,
+        "/v1/chat/completions",
+    ))
+    .await
+}
+
+/// Read one live `witchgrid://` resource or template URI through its matching
+/// route handler, returning `(reply, mime_type)`.
+async fn read_resource(app: &Arc<App>, uri: &str) -> HResult<(Reply, &'static str)> {
+    match parse_resource_uri(uri) {
+        Some(ParsedResource::Static(spec)) => {
+            let reply = match spec.uri {
+                "witchgrid://status" => crate::events::handle_state(app).await?,
+                "witchgrid://nodes" => crate::registry::list_nodes(app)?,
+                "witchgrid://services" => crate::services::list_services(app).await?,
+                "witchgrid://layout" => crate::layout_api::get_layout(app).await?,
+                "witchgrid://profiles" => crate::profiles::list_profiles(app)?,
+                "witchgrid://aliases" => crate::profiles::list_aliases(app)?,
+                "witchgrid://catalog" => crate::models::list_catalog(app)?,
+                "witchgrid://capabilities" => crate::models::list_capabilities(app).await?,
+                "witchgrid://transfers" => crate::models::list_transfers(app).await?,
+                "witchgrid://config" => crate::settings::get_config(app)?,
+                "witchgrid://metrics" => crate::metrics::handle(app)?,
+                "witchgrid://idle" => crate::idle::status_route(app)?,
+                other => Reply::value(
+                    404,
+                    &serde_json::json!({"error": format!("unknown resource: {other}")}),
+                ),
+            };
+            Ok((reply, spec.mime_type))
+        }
+        Some(ParsedResource::Profile(name)) => Ok((
+            crate::profiles::get_profile(app, &get(format!("/api/profiles/{name}")))?,
+            "application/json",
+        )),
+        Some(ParsedResource::ServiceLogs { node_id, id }) => Ok((
+            crate::proxies::service_log(app, &get(format!("/services/log/{node_id}/{id}"))).await?,
+            "text/plain",
+        )),
+        Some(ParsedResource::LayoutRun(run_id)) => Ok((
+            crate::layout_api::get_run_by_id(app, run_id)?,
+            "application/json",
+        )),
+        None => Ok((
+            Reply::value(
+                404,
+                &serde_json::json!({"error": format!("unknown resource: {uri}")}),
+            ),
+            "application/json",
         )),
     }
 }
@@ -548,8 +1552,35 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         Step::Refuse(error) => return Ok(json_reply(400, error.stringify())),
         Step::Answer(response) => response,
         Step::Call { id, name, args } => {
-            let (status, body) = outcome(name, invoke(app, name, &args).await);
+            let (status, body) = outcome(name, Box::pin(invoke(app, name, &args)).await);
             rpc_result(id, tool_result(status, &body))
+        }
+        Step::ResourceRead { id, uri } => {
+            let (status, mime, body) = match read_resource(app, &uri).await {
+                Ok((reply, mime)) => {
+                    let (status, body) = outcome(&uri, Ok(reply));
+                    (status, mime, body)
+                }
+                Err(err) => {
+                    let (status, body) = outcome(&uri, Err(err));
+                    (status, "application/json", body)
+                }
+            };
+            if (200..300).contains(&status) {
+                rpc_result(
+                    id,
+                    obj(vec![(
+                        "contents",
+                        HValue::Arr(vec![obj(vec![
+                            ("uri", text(&uri)),
+                            ("mimeType", text(mime)),
+                            ("text", text(&body)),
+                        ])]),
+                    )]),
+                )
+            } else {
+                rpc_error(id, RESOURCE_NOT_FOUND, &body)
+            }
         }
     };
     Ok(json_reply(200, stringify(&response).map_err(Internal)?))
@@ -721,14 +1752,26 @@ mod tests {
 
     #[test]
     fn initialize_negotiates_the_protocol_version_c76() {
+        let init_raw = answer(r#"{"id":"x","method":"initialize"}"#);
+        let init = hjson::parse_str(&init_raw).unwrap();
+        assert_eq!(init.get("id"), Some(&text("x")));
+        let result = init.get("result").unwrap();
         assert_eq!(
-            answer(r#"{"id":"x","method":"initialize"}"#),
-            concat!(
-                r#"{"jsonrpc":"2.0","id":"x","result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"witchgrid-cp","version":""#,
-                env!("CARGO_PKG_VERSION"),
-                r#""}}}"#
-            )
+            result.get("protocolVersion"),
+            Some(&text(DEFAULT_PROTOCOL_VERSION))
         );
+        assert_eq!(
+            result.get("serverInfo"),
+            Some(&obj(vec![
+                ("name", text("witchgrid-cp")),
+                ("version", text(env!("CARGO_PKG_VERSION"))),
+            ]))
+        );
+        assert_eq!(result.get("instructions"), Some(&text(SERVER_INSTRUCTIONS)));
+        let caps = result.get("capabilities").unwrap();
+        assert!(caps.get("tools").is_some());
+        assert!(caps.get("resources").is_some());
+        assert!(caps.get("prompts").is_some());
         // Rule 4: a supported version is echoed...
         for asked in SUPPORTED_PROTOCOL_VERSIONS {
             let body = format!(
@@ -786,7 +1829,20 @@ mod tests {
                 HValue::Obj(fields) => fields.iter().map(|(k, _)| k.as_str()).collect(),
                 _ => panic!("tool must be an object"),
             };
-            assert_eq!(keys, ["name", "description", "inputSchema"]);
+            assert_eq!(keys, ["name", "description", "inputSchema", "annotations"]);
+            let ann = item.get("annotations").unwrap();
+            for hint in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(
+                    matches!(ann.get(hint), Some(HValue::Bool(_))),
+                    "missing boolean {hint} on {}",
+                    item.get("name").and_then(HValue::as_str).unwrap_or("?")
+                );
+            }
         }
         // Round-trips byte for byte through the release writer.
         assert_eq!(tools.stringify(), TOOLS_JSON);
@@ -797,6 +1853,122 @@ mod tests {
         );
         assert!(TOOLS_JSON.contains(r#""apply_layout","description":"Execute plan_layout's plan"#));
         assert!(TOOLS_JSON.contains(r#""required":["desired","confirm"]"#));
+    }
+
+    #[test]
+    fn resources_and_prompts_dispatch_and_validate() {
+        // resources/list advertises all live witchgrid:// URIs.
+        let rlist = hjson::parse_str(&answer(r#"{"id":1,"method":"resources/list"}"#)).unwrap();
+        let HValue::Arr(res_items) = rlist.get("result").unwrap().get("resources").unwrap() else {
+            panic!("resources must be an array");
+        };
+        assert_eq!(res_items.len(), RESOURCES.len());
+        let tlist =
+            hjson::parse_str(&answer(r#"{"id":1,"method":"resources/templates/list"}"#)).unwrap();
+        let HValue::Arr(tmpl_items) = tlist
+            .get("result")
+            .unwrap()
+            .get("resourceTemplates")
+            .unwrap()
+        else {
+            panic!("resourceTemplates must be an array");
+        };
+        assert_eq!(tmpl_items.len(), RESOURCE_TEMPLATES.len());
+        assert_eq!(
+            step(r#"{"id":2,"method":"resources/read","params":{"uri":"witchgrid://status"}}"#),
+            Step::ResourceRead {
+                id: HValue::Int(2),
+                uri: "witchgrid://status".to_owned(),
+            }
+        );
+        assert_eq!(
+            step(
+                r#"{"id":2,"method":"resources/read","params":{"uri":"witchgrid://profiles/chat"}}"#
+            ),
+            Step::ResourceRead {
+                id: HValue::Int(2),
+                uri: "witchgrid://profiles/chat".to_owned(),
+            }
+        );
+        assert_eq!(
+            step(
+                r#"{"id":2,"method":"resources/read","params":{"uri":"witchgrid://services/sabre/svc1/logs"}}"#
+            ),
+            Step::ResourceRead {
+                id: HValue::Int(2),
+                uri: "witchgrid://services/sabre/svc1/logs".to_owned(),
+            }
+        );
+        assert_eq!(
+            step(
+                r#"{"id":2,"method":"resources/read","params":{"uri":"witchgrid://layout/runs/run-1"}}"#
+            ),
+            Step::ResourceRead {
+                id: HValue::Int(2),
+                uri: "witchgrid://layout/runs/run-1".to_owned(),
+            }
+        );
+        assert_eq!(
+            code(
+                r#"{"id":2,"method":"resources/read","params":{"uri":"witchgrid://profiles/bad/path"}}"#
+            ),
+            RESOURCE_NOT_FOUND
+        );
+        assert_eq!(
+            code(r#"{"id":2,"method":"resources/read","params":{"uri":"witchgrid://nope"}}"#),
+            RESOURCE_NOT_FOUND
+        );
+        assert_eq!(
+            code(r#"{"id":2,"method":"resources/read","params":{}}"#),
+            INVALID_PARAMS
+        );
+        assert_eq!(
+            code(r#"{"id":2,"method":"resources/read","params":{"uri":42}}"#),
+            INVALID_PARAMS
+        );
+
+        // prompts/list + prompts/get.
+        let plist = hjson::parse_str(&answer(r#"{"id":3,"method":"prompts/list"}"#)).unwrap();
+        let HValue::Arr(p_items) = plist.get("result").unwrap().get("prompts").unwrap() else {
+            panic!("prompts must be an array");
+        };
+        assert_eq!(p_items.len(), PROMPTS.len());
+        let triage = answer(
+            r#"{"id":4,"method":"prompts/get","params":{"name":"fleet-triage","arguments":{"node_id":"sabre"}}}"#,
+        );
+        assert!(
+            triage.contains("Focus especially on node `sabre`."),
+            "{triage}"
+        );
+        let drain = answer(
+            r#"{"id":5,"method":"prompts/get","params":{"name":"drain-node","arguments":{"node_id":"kuzure"}}}"#,
+        );
+        assert!(
+            drain.contains("Safely drain Witchgrid node `kuzure`"),
+            "{drain}"
+        );
+        assert_eq!(
+            code(r#"{"id":6,"method":"prompts/get","params":{"name":"drain-node"}}"#),
+            INVALID_PARAMS
+        );
+        assert_eq!(
+            code(
+                r#"{"id":7,"method":"prompts/get","params":{"name":"drain-node","arguments":{"node_id":9}}}"#
+            ),
+            INVALID_PARAMS
+        );
+        assert_eq!(
+            code(r#"{"id":8,"method":"prompts/get","params":{"name":"unknown-prompt"}}"#),
+            INVALID_PARAMS
+        );
+
+        // Helpers: safe_segment and trim_tail_lines.
+        assert!(safe_segment("node_id", "sabre").is_ok());
+        assert!(safe_segment("node_id", "").is_err());
+        assert!(safe_segment("node_id", "a/b").is_err());
+        assert!(safe_segment("node_id", "a?b=1").is_err());
+        assert_eq!(trim_tail_lines("a\nb\nc\nd\n", 2), "c\nd\n");
+        assert_eq!(trim_tail_lines("a\nb", 5), "a\nb");
     }
 
     #[test]

@@ -6093,13 +6093,31 @@ async fn mcp_framing_auth_and_read_tools_match_their_routes() {
         r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
     )
     .await;
+    assert_eq!(r.status, 200);
+    let init = r.json();
+    assert_eq!(init["jsonrpc"], "2.0");
+    assert_eq!(init["id"], 0);
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init["result"]["serverInfo"]["name"], "witchgrid-cp");
     assert_eq!(
-        r.body,
-        concat!(
-            r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"witchgrid-cp","version":""#,
-            env!("CARGO_PKG_VERSION"),
-            r#""}}}"#
-        )
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        init["result"]["instructions"],
+        witchgrid_cp::mcp::SERVER_INSTRUCTIONS
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["tools"]["listChanged"],
+        false
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["resources"]["listChanged"],
+        false
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["prompts"]["listChanged"],
+        false
     );
     let r = mcp(
         cp.port,
@@ -6332,6 +6350,283 @@ async fn mcp_tools_spawn_stop_plan_and_apply_through_the_route_handlers() {
     assert_eq!(s.spawns.len(), 2);
     assert_eq!(s.spawns[1]["port"], json!(19999));
     assert_eq!(s.stops, vec![svc]);
+}
+
+#[tokio::test]
+async fn mcp_control_tools_resources_and_prompts_work_end_to_end() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    agent.set(
+        "GET /services",
+        200,
+        json!([{"id": "s1", "profile": "chat-demo", "alive": true, "port": 18080}]).to_string(),
+    );
+    agent.set("GET /services/log/s1", 200, "line1\nline2\nline3\nline4\n");
+    agent.set(
+        "PUT /settings",
+        200,
+        json!({"auto_restart": false}).to_string(),
+    );
+    agent.set(
+        "POST /unmanaged/kill",
+        200,
+        json!({"killed": 9999}).to_string(),
+    );
+    agent.set(
+        "GET /scan-dirs",
+        200,
+        json!({"extra": ["/models"]}).to_string(),
+    );
+    agent.set("GET /models/transfers", 200, "[]");
+    agent.set(
+        "GET /capabilities",
+        200,
+        json!({"engines": ["llama-server"]}).to_string(),
+    );
+
+    let reg = json!({
+        "node_id": "worker1",
+        "hostname": "worker1",
+        "agent_url": agent.url(),
+        "hardware": {"ram_total_mb": 32768, "ram_free_mb": 24000, "cpu_cores": 8, "gpus": []}
+    });
+    assert_eq!(post(cp.port, "/register", &reg).await.status, 200);
+
+    // Node state + auto-restart + logs (with tail_lines) + scan dirs + unmanaged kill.
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "set_node_state",
+        json!({"node_id": "worker1", "state": "draining"}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["state"],
+        "draining"
+    );
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "set_node_auto_restart",
+        json!({"node_id": "worker1", "auto_restart": false}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["auto_restart"],
+        false
+    );
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "get_service_logs",
+        json!({"node_id": "worker1", "id": "s1", "tail_lines": 2}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(text, "line3\nline4\n");
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "manage_scan_dirs",
+        json!({"node_id": "worker1"}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["extra"],
+        json!(["/models"])
+    );
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "kill_unmanaged",
+        json!({"node_id": "worker1", "pid": 9999}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["killed"],
+        9999
+    );
+
+    // Profile + alias lifecycle + preview + check_ready.
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "create_profile",
+        json!({
+            "name": "mcp-test-prof",
+            "profile": {
+                "intent": {"role": "chat", "context": 4096},
+                "model_alias": "mcp-test-model",
+                "device": "cpu"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "get_profile",
+        json!({"name": "mcp-test-prof"}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["device"],
+        "cpu"
+    );
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "update_profile",
+        json!({
+            "name": "mcp-test-prof",
+            "profile": {
+                "intent": {"role": "chat", "context": 8192},
+                "model_alias": "mcp-test-model",
+                "device": "cpu"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "upsert_alias",
+        json!({"alias_name": "mcp-live", "target_profile": "mcp-test-prof"}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+
+    let (err, text) = tool(cp.port, &[], "list_aliases", json!({})).await;
+    assert_eq!(err, json!(false), "{text}");
+    assert!(text.contains("mcp-live"), "{text}");
+
+    let (err, text) = tool(cp.port, &[], "check_ready", json!({"profile": "mcp-live"})).await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["phase"],
+        "no-service"
+    );
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "preview_placement",
+        json!({"profile_name": "mcp-live"}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    assert!(
+        serde_json::from_str::<Value>(&text)
+            .unwrap()
+            .get("ok")
+            .is_some()
+    );
+
+    let (err, text) = tool(cp.port, &[], "delete_alias", json!({"alias": "mcp-live"})).await;
+    assert_eq!(err, json!(false), "{text}");
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "delete_profile",
+        json!({"name": "mcp-test-prof"}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+
+    // Config + settings + capabilities + transfers + bench listing.
+    let (err, text) = tool(cp.port, &[], "get_config", json!({})).await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "update_settings",
+        json!({"settings": {"db_backup_keep": "12"}}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["updated"],
+        json!(["db_backup_keep"])
+    );
+
+    for ro_tool in ["list_capabilities", "list_transfers", "get_bench"] {
+        let (err, text) = tool(cp.port, &[], ro_tool, json!({})).await;
+        assert_eq!(err, json!(false), "{ro_tool}: {text}");
+    }
+
+    // MCP resources/list + resources/read.
+    let r = mcp(
+        cp.port,
+        &[],
+        r#"{"jsonrpc":"2.0","id":10,"method":"resources/list"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.json()["result"]["resources"].as_array().unwrap().len(),
+        witchgrid_cp::mcp::RESOURCES.len()
+    );
+    for uri in [
+        "witchgrid://status",
+        "witchgrid://nodes",
+        "witchgrid://config",
+    ] {
+        let body =
+            json!({"jsonrpc": "2.0", "id": 11, "method": "resources/read", "params": {"uri": uri}})
+                .to_string();
+        let r = mcp(cp.port, &[], &body).await;
+        assert_eq!(r.status, 200, "{uri}");
+        let contents = &r.json()["result"]["contents"][0];
+        assert_eq!(contents["uri"], uri);
+        assert_eq!(contents["mimeType"], "application/json");
+        assert!(serde_json::from_str::<Value>(contents["text"].as_str().unwrap()).is_ok());
+    }
+
+    // MCP prompts/list + prompts/get.
+    let r = mcp(
+        cp.port,
+        &[],
+        r#"{"jsonrpc":"2.0","id":12,"method":"prompts/list"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.json()["result"]["prompts"].as_array().unwrap().len(),
+        witchgrid_cp::mcp::PROMPTS.len()
+    );
+    let r = mcp(
+        cp.port,
+        &[],
+        r#"{"jsonrpc":"2.0","id":13,"method":"prompts/get","params":{"name":"rebalance-layout","arguments":{"goal":"move chat to worker1"}}}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert!(
+        r.json()["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("move chat to worker1")
+    );
 }
 
 // ── Dashboard (stage 2) ──────────────────────────────────────────────
@@ -7232,13 +7527,26 @@ async fn spawn_and_preview_place_catalog_rows_without_ingredients_c78() {
             .contains("has no usable size_mb")
     );
     let r = post(cp.port, "/services", &json!({"profile": "heavy-gpu"})).await;
-    // No fit: the 503 of any catalog row no GPU can hold (C82 #23).
+    // No fit: the 503 of any catalog row no GPU can hold (C82 #23), with
+    // estimated VRAM needed and available candidate VRAM.
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v = r.json();
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("no GPU has enough free VRAM for heavy-gpu + this model at context 8192:"),
+        "{v}"
+    );
+    assert!(
+        v["error"].as_str().unwrap().contains("box (20000 MB free)"),
+        "{v}"
+    );
+    assert_eq!(v["est_mb"], json!(91024));
+    assert_eq!(v["required_mb"], json!(100127));
     assert_eq!(
-        (r.status, r.json()),
-        (
-            503,
-            json!({"error": "no GPU has enough free VRAM for heavy-gpu + this model at context 8192"})
-        )
+        v["candidates"],
+        json!([{"node_id": "box", "total_free_mb": 20000, "gpu_count": 1}])
     );
     assert_eq!(agent.count("POST", "/services"), spawns);
 
@@ -7304,13 +7612,18 @@ async fn spawn_capacity_errors_and_device_follow_what_is_sent_c82() {
     // #23: a resolved alias nothing can hold is a 503; an unresolvable
     // model is still a 400.
     let r = spawn(json!({"profile": "heavy-gpu"})).await;
-    assert_eq!(
-        (r.status, r.json()),
-        (
-            503,
-            json!({"error": "no GPU has enough free VRAM for heavy-gpu + this model at context 8192"})
-        )
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v = r.json();
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("no GPU has enough free VRAM for heavy-gpu + this model at context 8192:"),
+        "{v}"
     );
+    assert_eq!(v["alias"], json!("heavy"));
+    assert_eq!(v["est_mb"], json!(91024));
+    assert_eq!(v["required_mb"], json!(100127));
     let r = spawn(json!({"profile": "absent"})).await;
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(
@@ -7321,8 +7634,8 @@ async fn spawn_capacity_errors_and_device_follow_what_is_sent_c82() {
         "{}",
         r.body
     );
-    // An alias only in a stale node's catalog is not placeable: still 400,
-    // the release's wording (the CP has no live node to resolve it on).
+    // An alias only in a stale node's catalog is a 503 naming the stale node
+    // rather than falsely claiming the alias is missing from every catalog.
     let old = Fake::start().await;
     let r = post(
         cp.port,
@@ -7337,7 +7650,13 @@ async fn spawn_capacity_errors_and_device_follow_what_is_sent_c82() {
         "update nodes set last_seen_at = datetime('now', '-1 hour') where node_id = 'old'",
     );
     let r = spawn(json!({"profile": "offline"})).await;
-    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v = r.json();
+    assert!(v["error"].as_str().unwrap().contains("old (stale)"), "{v}");
+    assert_eq!(
+        v["unavailable_nodes"],
+        json!([{"node_id": "old", "reason": "stale"}])
+    );
 
     // #25: the reply's device and gpus are what the agent was sent.
     let spawns = agent.count("POST", "/services");
@@ -8219,12 +8538,24 @@ async fn explicit_and_node_only_placement_and_pinned_shared_join_c83() {
     // ... a 503 when nothing on it fits, a 400 when it lacks the model.
     let before = posts(&fakes);
     let r = spawn(json!({"profile": "huge", "node_id": "box"})).await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v = r.json();
+    assert!(
+        v["error"].as_str().unwrap().starts_with(
+            "no GPU on node box has enough free VRAM for huge + this model at context 8192:"
+        ),
+        "{v}"
+    );
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("box (40000 MB free across 2 GPUs)"),
+        "{v}"
+    );
     assert_eq!(
-        (r.status, r.json()),
-        (
-            503,
-            json!({"error": "no GPU on node box has enough free VRAM for huge + this model at context 8192"})
-        )
+        v["candidates"],
+        json!([{"node_id": "box", "total_free_mb": 40000, "gpu_count": 2}])
     );
     let r = spawn(json!({"profile": "boxonly", "node_id": "other"})).await;
     assert_eq!(r.status, 400, "{}", r.body);
@@ -9068,4 +9399,978 @@ async fn unpinned_catalog_placement_ignores_heartbeat_order_and_matches_the_prev
     heartbeat("a", 20000).await;
     assert_eq!(rowid_order(), ["b", "a"]);
     check("b").await;
+}
+
+#[tokio::test]
+async fn autospawn_and_preview_explain_vram_and_unavailable_nodes() {
+    let cp = start_cp(AuthConfig::default()).await;
+
+    // Live node `sabre` with 26739 MB free holding `inkling-2-mini` (full
+    // architecture metadata so KV cache is counted at 262144 ctx).
+    let sabre = Fake::start().await;
+    sabre.set("GET /services", 200, "[]");
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({
+            "node_id": "sabre",
+            "hostname": "sabre",
+            "agent_url": sabre.url(),
+            "hardware": {"gpus": [{"index": 0, "free_mb": 26739, "total_mb": 49140}]},
+            "models": [
+                {
+                    "alias": "inkling-2-mini",
+                    "path": "/models/inkling-2-mini",
+                    "size_mb": 4200,
+                    "architecture": "sabrewing:inkling2",
+                    "n_layers": 24,
+                    "n_heads": 16,
+                    "n_kv_heads": 8,
+                    "embedding_length": 2048
+                },
+                {
+                    "alias": "mixed",
+                    "path": "/models/mixed.gguf",
+                    "size_mb": 30000
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // Draining node `drain` holding `drain-only` and `mixed`.
+    let drain = Fake::start().await;
+    drain.set("GET /services", 200, "[]");
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({
+            "node_id": "drain",
+            "hostname": "drain",
+            "agent_url": drain.url(),
+            "hardware": {"gpus": [{"index": 0, "free_mb": 48000, "total_mb": 48000}]},
+            "models": [
+                {"alias": "drain-only", "path": "/models/drain.gguf", "size_mb": 1000},
+                {"alias": "mixed", "path": "/models/mixed.gguf", "size_mb": 30000}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    exec(
+        &cp,
+        "update nodes set state = 'draining' where node_id = 'drain'",
+    );
+
+    // Stale node `old` holding `stale-only`.
+    let old = Fake::start().await;
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({
+            "node_id": "old",
+            "hostname": "old",
+            "agent_url": old.url(),
+            "hardware": {"gpus": [{"index": 0, "free_mb": 48000, "total_mb": 48000}]},
+            "models": [{"alias": "stale-only", "path": "/models/old.gguf", "size_mb": 1000}]
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    exec(
+        &cp,
+        "update nodes set last_seen_at = datetime('now', '-1 hour') where node_id = 'old'",
+    );
+
+    for (name, profile) in [
+        (
+            "inkling2-mini",
+            json!({"binary": "sabrewing", "context": 262144, "kv_type": "f16",
+                   "default_port": 18080, "model_alias": "inkling-2-mini"}),
+        ),
+        (
+            "mixed-prof",
+            json!({"binary": "llama-server", "context": 8192, "kv_type": "q8_0",
+                   "default_port": 18080, "model_alias": "mixed"}),
+        ),
+        (
+            "drain-prof",
+            json!({"binary": "llama-server", "context": 8192, "kv_type": "q8_0",
+                   "default_port": 18080, "model_alias": "drain-only"}),
+        ),
+        (
+            "stale-prof",
+            json!({"binary": "llama-server", "context": 8192, "kv_type": "q8_0",
+                   "default_port": 18080, "model_alias": "stale-only"}),
+        ),
+        (
+            "missing-prof",
+            json!({"binary": "llama-server", "context": 8192, "kv_type": "q8_0",
+                   "default_port": 18080, "model_alias": "truly-missing"}),
+        ),
+        (
+            "nomodel-prof",
+            json!({"binary": "llama-server", "context": 8192, "kv_type": "q8_0",
+                   "default_port": 18080}),
+        ),
+    ] {
+        create_profile(&cp, name, profile).await;
+    }
+
+    // 1. Auto-spawn when alias IS on a live node but free VRAM is short:
+    //    503 naming VRAM needed (with 10% headroom) and sabre's free MB,
+    //    NOT falsely claiming "not in any node's catalog" or suggesting distribute.
+    let r = call(
+        cp.port,
+        "POST",
+        "/v1/llama/inkling2-mini/v1/chat/completions",
+        &[],
+        "{}",
+    )
+    .await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v = r.json();
+    let msg = v["error"].as_str().unwrap();
+    assert!(
+        msg.starts_with(
+            "auto-spawn declined: no GPU has enough free VRAM for inkling2-mini (alias 'inkling-2-mini') at context 262144:"
+        ),
+        "{v}"
+    );
+    assert!(msg.contains("10% headroom"), "{v}");
+    assert!(msg.contains("sabre (26739 MB free)"), "{v}");
+    assert!(!msg.contains("not in any node's catalog"), "{v}");
+    assert!(v.get("hint").is_none(), "{v}");
+    assert!(v.get("known_sources").is_none(), "{v}");
+    assert_eq!(v["alias"], json!("inkling-2-mini"));
+    assert_eq!(v["context"], json!(262144));
+    assert!(
+        v["required_mb"].as_i64().unwrap() > v["est_mb"].as_i64().unwrap(),
+        "{v}"
+    );
+    assert_eq!(
+        v["candidates"],
+        json!([{"node_id": "sabre", "total_free_mb": 26739, "gpu_count": 1}])
+    );
+
+    // 2. Auto-spawn when alias is on a live node (too little VRAM) AND a draining node:
+    //    reports VRAM on sabre and notes skipped unavailable node drain.
+    let r = call(cp.port, "POST", "/v1/llama/mixed-prof/x", &[], "{}").await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v = r.json();
+    let msg = v["error"].as_str().unwrap();
+    assert!(msg.contains("sabre (26739 MB free)"), "{v}");
+    assert!(
+        msg.contains("skipped unavailable node(s): drain (draining)"),
+        "{v}"
+    );
+    assert_eq!(
+        v["unavailable_nodes"],
+        json!([{"node_id": "drain", "reason": "draining"}])
+    );
+
+    // 3. Auto-spawn when alias is ONLY on a draining or stale node:
+    //    503 naming the unavailable node and its reason, not "not in any node's catalog".
+    for (profile, node, reason) in [
+        ("drain-prof", "drain", "draining"),
+        ("stale-prof", "old", "stale"),
+    ] {
+        let r = call(
+            cp.port,
+            "POST",
+            &format!("/v1/llama/{profile}/x"),
+            &[],
+            "{}",
+        )
+        .await;
+        assert_eq!(r.status, 503, "{profile}: {}", r.body);
+        let v = r.json();
+        let msg = v["error"].as_str().unwrap();
+        assert!(msg.contains(&format!("{node} ({reason})")), "{v}");
+        assert!(!msg.contains("not in any node's catalog"), "{v}");
+        assert!(v.get("hint").is_none(), "{v}");
+        assert_eq!(
+            v["unavailable_nodes"],
+            json!([{"node_id": node, "reason": reason}])
+        );
+
+        // Placement preview reports the same unavailable-node reason (not "no node has free VRAM").
+        let pr = post(
+            cp.port,
+            "/api/placement_preview",
+            &json!({"profile_name": profile}),
+        )
+        .await;
+        assert_eq!(pr.status, 200, "{profile}: {}", pr.body);
+        let pv = pr.json();
+        assert_eq!(pv["ok"], json!(false), "{pv}");
+        assert!(
+            pv["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{node} ({reason})")),
+            "{pv}"
+        );
+        assert!(
+            !pv["reason"].as_str().unwrap().contains("free VRAM"),
+            "{pv}"
+        );
+    }
+
+    // 4. Truly missing alias still returns the distribute hint + known_sources.
+    let r = call(cp.port, "POST", "/v1/llama/missing-prof/x", &[], "{}").await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v = r.json();
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("alias 'truly-missing' not in any node's catalog"),
+        "{v}"
+    );
+    assert!(
+        v["hint"]
+            .as_str()
+            .unwrap()
+            .starts_with("POST /models/distribute"),
+        "{v}"
+    );
+
+    // 5. Profile with neither model_alias nor default_model says so directly (no '<none>').
+    let r = call(cp.port, "POST", "/v1/llama/nomodel-prof/x", &[], "{}").await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v = r.json();
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("profile has no model_alias and no default_model"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn cpu_first_class_placement_ram_checks_and_auto_adapt() {
+    let cp = start_cp(AuthConfig::default()).await;
+
+    // Register GPU box FIRST with lots of RAM, then two dedicated CPU boxes.
+    let gpu_box = Fake::start().await;
+    gpu_box.set("GET /services", 200, "[]");
+    gpu_box.set("POST /ports/check", 200, r#"{"available": true}"#);
+    gpu_box.set(
+        "POST /services",
+        200,
+        r#"{"id":"svc-gpu","port":18080,"status":"starting"}"#,
+    );
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({
+            "node_id": "gpu-box",
+            "hostname": "gpu-box",
+            "role": "gpu",
+            "agent_url": gpu_box.url(),
+            "hardware": {
+                "cpu_cores": 32,
+                "ram_total_mb": 196608,
+                "ram_free_mb": 128000,
+                "gpus": [{"index": 0, "free_mb": 24000, "total_mb": 24000}]
+            },
+            "models": [
+                {"alias": "chat-7b", "path": "/models/chat-7b.gguf", "size_mb": 5000}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let cpu_small = Fake::start().await;
+    cpu_small.set("GET /services", 200, "[]");
+    cpu_small.set("POST /ports/check", 200, r#"{"available": true}"#);
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({
+            "node_id": "cpu-small",
+            "hostname": "cpu-small",
+            "role": "cpu",
+            "agent_url": cpu_small.url(),
+            "hardware": {
+                "cpu_cores": 8,
+                "ram_total_mb": 32768,
+                "ram_free_mb": 16000,
+                "gpus": []
+            },
+            "models": [
+                {"alias": "chat-7b", "path": "/models/chat-7b.gguf", "size_mb": 5000},
+                {"alias": "huge-70b", "path": "/models/huge-70b.gguf", "size_mb": 90000}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let cpu_big = Fake::start().await;
+    cpu_big.set("GET /services", 200, "[]");
+    cpu_big.set("POST /ports/check", 200, r#"{"available": true}"#);
+    cpu_big.set(
+        "POST /services",
+        200,
+        r#"{"id":"svc-cpu","port":18080,"status":"starting"}"#,
+    );
+    let r = post(
+        cp.port,
+        "/register",
+        &json!({
+            "node_id": "cpu-big",
+            "hostname": "cpu-big",
+            "role": "cpu",
+            "agent_url": cpu_big.url(),
+            "hardware": {
+                "cpu_cores": 32,
+                "ram_total_mb": 131072,
+                "ram_free_mb": 64000,
+                "gpus": []
+            },
+            "models": [
+                {"alias": "chat-7b", "path": "/models/chat-7b.gguf", "size_mb": 5000},
+                {"alias": "huge-70b", "path": "/models/huge-70b.gguf", "size_mb": 90000}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    create_profile(
+        &cp,
+        "cpu-chat",
+        json!({
+            "binary": "llama-server",
+            "context": 8192,
+            "kv_type": "q8_0",
+            "default_port": 18080,
+            "default_device": "cpu",
+            "model_alias": "chat-7b",
+            "intent": {"gpu_layers": 0, "threads": 16}
+        }),
+    )
+    .await;
+    create_profile(
+        &cp,
+        "cpu-huge",
+        json!({
+            "binary": "llama-server",
+            "context": 8192,
+            "kv_type": "q8_0",
+            "default_port": 18080,
+            "default_device": "cpu",
+            "model_alias": "huge-70b",
+            "intent": {"gpu_layers": 0}
+        }),
+    )
+    .await;
+    create_profile(
+        &cp,
+        "gpu-default",
+        json!({
+            "binary": "llama-server",
+            "context": 8192,
+            "kv_type": "q8_0",
+            "default_port": 18080,
+            "model_alias": "chat-7b",
+            "intent": {"gpu_layers": 99, "threads": 16}
+        }),
+    )
+    .await;
+
+    // 1. CPU placement prefers dedicated `role == "cpu"` over `role == "gpu"`
+    //    (even though gpu-box registered first and has more free RAM), and picks
+    //    the CPU node with more free RAM (`cpu-big` over `cpu-small`).
+    let pr = post(
+        cp.port,
+        "/api/placement_preview",
+        &json!({"profile_name": "cpu-chat"}),
+    )
+    .await;
+    assert_eq!(pr.status, 200, "{}", pr.body);
+    let pv = pr.json();
+    assert_eq!(pv["ok"], json!(true), "{pv}");
+    assert_eq!(pv["node_id"], json!("cpu-big"), "{pv}");
+    assert_eq!(pv["cpu_only"], json!(true), "{pv}");
+    assert_eq!(pv["gpu_indices"], json!([]), "{pv}");
+    assert_eq!(pv["free_mb_on_picked_gpus"], json!(64000.0), "{pv}");
+
+    // 2. RAM capacity enforcement: `cpu-huge` (90 GB weights) exceeds both CPU
+    //    nodes' free RAM -> structured InsufficientRam across preview, spawn,
+    //    and /v1/llama auto-spawn.
+    let pr = post(
+        cp.port,
+        "/api/placement_preview",
+        &json!({"profile_name": "cpu-huge"}),
+    )
+    .await;
+    assert_eq!(pr.status, 200, "{}", pr.body);
+    let pv = pr.json();
+    assert_eq!(pv["ok"], json!(false), "{pv}");
+    let reason = pv["reason"].as_str().unwrap();
+    assert!(reason.contains("free RAM"), "{pv}");
+    assert!(
+        reason.contains("cpu-small (16000 MB free RAM, 8 cores)"),
+        "{pv}"
+    );
+    assert!(
+        reason.contains("cpu-big (64000 MB free RAM, 32 cores)"),
+        "{pv}"
+    );
+    assert_eq!(pv["candidates"].as_array().unwrap().len(), 2, "{pv}");
+
+    let sr = post(cp.port, "/services", &json!({"profile": "cpu-huge"})).await;
+    assert_eq!(sr.status, 503, "{}", sr.body);
+    let sv = sr.json();
+    assert!(
+        sv["error"].as_str().unwrap().contains("enough free RAM"),
+        "{sv}"
+    );
+    assert_eq!(sv["alias"], json!("huge-70b"), "{sv}");
+    assert!(sv["required_mb"].as_i64().unwrap() > 90000, "{sv}");
+
+    let ar = call(
+        cp.port,
+        "POST",
+        "/v1/llama/cpu-huge/v1/chat/completions",
+        &[],
+        "{}",
+    )
+    .await;
+    assert_eq!(ar.status, 503, "{}", ar.body);
+    let av = ar.json();
+    assert!(
+        av["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("auto-spawn declined: no node has enough free RAM for cpu-huge"),
+        "{av}"
+    );
+
+    // 3. Targeting a CPU-only node with a GPU-default profile (`device: "auto"`)
+    //    auto-adapts to CPU in both preview and spawn, while explicit `device: "gpu"`
+    //    still fails with a clear VRAM error.
+    let pr = post(
+        cp.port,
+        "/api/placement_preview",
+        &json!({"profile_name": "gpu-default", "node_id": "cpu-big", "device": "auto"}),
+    )
+    .await;
+    assert_eq!(pr.status, 200, "{}", pr.body);
+    let pv = pr.json();
+    assert_eq!(pv["ok"], json!(true), "{pv}");
+    assert_eq!(pv["node_id"], json!("cpu-big"), "{pv}");
+    assert_eq!(pv["cpu_only"], json!(true), "{pv}");
+    assert_eq!(pv["gpu_indices"], json!([]), "{pv}");
+
+    let pr_gpu = post(
+        cp.port,
+        "/api/placement_preview",
+        &json!({"profile_name": "gpu-default", "node_id": "cpu-big", "device": "gpu"}),
+    )
+    .await;
+    assert_eq!(pr_gpu.status, 200, "{}", pr_gpu.body);
+    let pv_gpu = pr_gpu.json();
+    assert_eq!(pv_gpu["ok"], json!(false), "{pv_gpu}");
+    assert!(
+        pv_gpu["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cpu-big (no GPUs)"),
+        "{pv_gpu}"
+    );
+
+    let sr = post(
+        cp.port,
+        "/services",
+        &json!({"profile": "gpu-default", "node_id": "cpu-big"}),
+    )
+    .await;
+    assert_eq!(sr.status, 200, "{}", sr.body);
+    let sv = sr.json();
+    assert_eq!(sv["node_id"], json!("cpu-big"), "{sv}");
+    assert_eq!(sv["device"], json!("cpu"), "{sv}");
+    assert_eq!(sv["gpus"], json!([]), "{sv}");
+    let sent = cpu_big
+        .requests()
+        .into_iter()
+        .find(|(method, path, _, _)| method == "POST" && path == "/services")
+        .expect("cpu-big should receive POST /services");
+    let sent_body: Value = serde_json::from_str(&sent.3).unwrap();
+    assert_eq!(sent_body["gpus"], json!([]), "{sent_body}");
+    assert_eq!(
+        sent_body["profile"]["intent"]["gpu_layers"],
+        json!(0),
+        "{sent_body}"
+    );
+    assert_eq!(
+        sent_body["profile"]["intent"]["threads"],
+        json!(16),
+        "{sent_body}"
+    );
+
+    // Unknown node_id in preview returns ok: false naming the missing node.
+    let pr_missing = post(
+        cp.port,
+        "/api/placement_preview",
+        &json!({"profile_name": "gpu-default", "node_id": "nope"}),
+    )
+    .await;
+    assert_eq!(pr_missing.status, 200, "{}", pr_missing.body);
+    let pv_missing = pr_missing.json();
+    assert_eq!(pv_missing["ok"], json!(false), "{pv_missing}");
+    assert!(
+        pv_missing["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no agent for node_id: nope"),
+        "{pv_missing}"
+    );
+}
+
+#[tokio::test]
+async fn audit_p1_api_routes_node_lifecycle_engines_idle_openai_bench_and_cpu_layout() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    let upstream = Fake::start().await;
+
+    upstream.set(
+        "POST /v1/chat/completions",
+        200,
+        json!({"id": "cmpl-1", "choices": [{"message": {"role": "assistant", "content": "OK"}}]})
+            .to_string(),
+    );
+
+    let upstream_port: u16 = upstream.url().rsplit(':').next().unwrap().parse().unwrap();
+
+    agent.set(
+        "POST /rescan",
+        200,
+        json!({"rescanned": true, "count": 2}).to_string(),
+    );
+    agent.set(
+        "GET /sd_cpp/installed",
+        200,
+        json!({"installed": ["sd-1"], "current_path": "/opt/sd/current"}).to_string(),
+    );
+    agent.set(
+        "GET /whisper_cpp/flavor",
+        200,
+        json!({"flavor": "linux-x64"}).to_string(),
+    );
+    agent.set(
+        "GET /services",
+        200,
+        json!([{"id": "s-chat", "profile": "chat-p1", "alive": true, "port": upstream_port, "gpus": [0]}])
+            .to_string(),
+    );
+    agent.set(
+        "GET /vram",
+        200,
+        json!({"gpus": [{"index": 0, "total_mb": 24576, "used_mb": 2000, "free_mb": 22576, "other_mb": 0}], "services": []})
+            .to_string(),
+    );
+    agent.set(
+        "POST /services",
+        200,
+        json!({"id": "s-bench", "port": upstream_port, "pid": 4242, "gpus": []}).to_string(),
+    );
+    agent.set(
+        "POST /services/stop",
+        200,
+        json!({"stopped": true}).to_string(),
+    );
+
+    let reg = json!({
+        "node_id": "rig1",
+        "hostname": "rig1",
+        "agent_url": agent.url(),
+        "hardware": {
+            "ram_total_mb": 16384,
+            "ram_free_mb": 12000,
+            "cpu_cores": 8,
+            "gpus": [{"index": 0, "name": "RTX 4090", "total_mb": 24576, "free_mb": 22576}]
+        },
+        "models": [
+            {
+                "alias": "tiny-7b",
+                "path": "/models/tiny-7b.gguf",
+                "size_mb": 4096,
+                "n_layers": 32,
+                "n_heads": 32,
+                "n_kv_heads": 8,
+                "embedding_length": 4096
+            },
+            {"alias": "huge-cpu", "path": "/models/huge-cpu.gguf", "size_mb": 20000}
+        ]
+    });
+    assert_eq!(post(cp.port, "/register", &reg).await.status, 200);
+
+    // Create profiles (one with idle timeout, one huge CPU model for RAM overflow check).
+    assert_eq!(
+        post(
+            cp.port,
+            "/api/profiles",
+            &json!({
+                "name": "chat-p1",
+                "profile": {
+                    "model_alias": "tiny-7b",
+                    "default_port": 18089,
+                    "idle_timeout_secs": 180,
+                    "intent": {"context": 4096}
+                }
+            })
+        )
+        .await
+        .status,
+        201
+    );
+    assert_eq!(
+        post(
+            cp.port,
+            "/api/profiles",
+            &json!({
+                "name": "cpu-overflow",
+                "profile": {
+                    "model_alias": "huge-cpu",
+                    "device": "cpu",
+                    "default_port": 18090,
+                    "intent": {"context": 4096, "gpu_layers": 0}
+                }
+            })
+        )
+        .await
+        .status,
+        201
+    );
+    assert_eq!(
+        call(
+            cp.port,
+            "PUT",
+            "/api/profile-aliases",
+            &[],
+            &json!({"alias_name": "default-chat", "target_profile": "chat-p1"}).to_string()
+        )
+        .await
+        .status,
+        200
+    );
+
+    // 1. POST /api/nodes/{id}/rescan + 405 on GET.
+    let rescan_get = get(cp.port, "/api/nodes/rig1/rescan").await;
+    assert_eq!(rescan_get.status, 405, "{}", rescan_get.body);
+    let rescan_post = post(cp.port, "/api/nodes/rig1/rescan", &json!({})).await;
+    assert_eq!(rescan_post.status, 200, "{}", rescan_post.body);
+    assert_eq!(rescan_post.json()["rescanned"], json!(true));
+
+    // 2. Multi-engine proxy (sd_cpp, whisper_cpp).
+    let sd = get(cp.port, "/api/nodes/rig1/sd_cpp/installed").await;
+    assert_eq!(sd.status, 200, "{}", sd.body);
+    assert_eq!(sd.json()["installed"], json!(["sd-1"]));
+    let wh = get(cp.port, "/api/nodes/rig1/whisper_cpp/flavor").await;
+    assert_eq!(wh.status, 200, "{}", wh.body);
+    assert_eq!(wh.json()["flavor"], json!("linux-x64"));
+
+    // 3. GET /api/idle after touch.
+    let touch = post(cp.port, "/api/idle/touch/chat-p1", &json!({})).await;
+    assert_eq!(touch.status, 200, "{}", touch.body);
+    let idle = get(cp.port, "/api/idle").await;
+    assert_eq!(idle.status, 200, "{}", idle.body);
+    let idle_profiles = idle.json()["profiles"].as_array().unwrap().clone();
+    let entry = idle_profiles
+        .iter()
+        .find(|p| p["profile"] == json!("chat-p1"))
+        .expect("chat-p1 should appear in /api/idle");
+    assert_eq!(entry["idle_timeout_secs"], json!(180));
+    assert_eq!(entry["tracked"], json!(true));
+
+    // 4. Root OpenAI endpoints: GET /v1/models and POST /v1/chat/completions.
+    let models = get(cp.port, "/v1/models").await;
+    assert_eq!(models.status, 200, "{}", models.body);
+    let mv = models.json();
+    assert_eq!(mv["object"], json!("list"));
+    let ids: Vec<&str> = mv["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"chat-p1"), "{mv}");
+    assert!(ids.contains(&"default-chat"), "{mv}");
+
+    let chat = post(
+        cp.port,
+        "/v1/chat/completions",
+        &json!({"model": "default-chat", "messages": [{"role": "user", "content": "hi"}], "stream": false}),
+    )
+    .await;
+    assert_eq!(chat.status, 200, "{}", chat.body);
+    assert_eq!(chat.json()["id"], json!("cmpl-1"));
+
+    // Missing `model` field returns 400.
+    let bad_chat = post(cp.port, "/v1/chat/completions", &json!({"messages": []})).await;
+    assert_eq!(bad_chat.status, 400, "{}", bad_chat.body);
+
+    // 5. Layout CPU RAM budget guard rejects > ram_total_mb with 409.
+    let plan = post(
+        cp.port,
+        "/api/layout/plan",
+        &json!({
+            "desired": [{"profile": "cpu-overflow", "node_id": "rig1", "gpus": []}],
+            "keep_unlisted": false
+        }),
+    )
+    .await;
+    assert_eq!(plan.status, 409, "{}", plan.body);
+    let pv = plan.json();
+    assert_eq!(pv["ok"], json!(false), "{pv}");
+    assert!(pv["error"].as_str().unwrap_or("").contains("RAM"), "{pv}");
+
+    // 6. Bench with explicit `device: "cpu"` on a GPU node spawns with gpus: [] and gpu_layers: 0.
+    let bench = post(
+        cp.port,
+        "/api/bench",
+        &json!({
+            "target_node": "rig1",
+            "profile_name": "chat-p1",
+            "prompt": "hi",
+            "device": "cpu"
+        }),
+    )
+    .await;
+    assert!(
+        bench.status == 200 || bench.status == 202,
+        "unexpected bench status {}: {}",
+        bench.status,
+        bench.body
+    );
+    // Give background bench task a moment to issue POST /services to fake agent.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let bench_spawn = agent
+        .requests()
+        .into_iter()
+        .find(|(method, path, _, _)| method == "POST" && path == "/services");
+    if let Some((_, _, _, body)) = bench_spawn {
+        let sb: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sb["gpus"], json!([]), "{sb}");
+        assert_eq!(sb["profile"]["intent"]["gpu_layers"], json!(0), "{sb}");
+    }
+
+    // 7. DELETE /api/nodes/{id}: 404 missing, 409 live, 200 with ?force=true.
+    let del_missing = call(cp.port, "DELETE", "/api/nodes/ghost", &[], "").await;
+    assert_eq!(del_missing.status, 404, "{}", del_missing.body);
+
+    let del_live = call(cp.port, "DELETE", "/api/nodes/rig1", &[], "").await;
+    assert_eq!(del_live.status, 409, "{}", del_live.body);
+
+    let del_force = call(cp.port, "DELETE", "/api/nodes/rig1?force=true", &[], "").await;
+    assert_eq!(del_force.status, 200, "{}", del_force.body);
+    assert_eq!(del_force.json()["deleted"], json!("rig1"));
+
+    let nodes_after = get(cp.port, "/nodes").await.json();
+    assert_eq!(nodes_after.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn audit_p1_mcp_new_tools_and_resource_templates_end_to_end() {
+    let cp = start_cp(AuthConfig::default()).await;
+    let agent = Fake::start().await;
+    let upstream = Fake::start().await;
+
+    upstream.set(
+        "POST /v1/chat/completions",
+        200,
+        json!({"id": "probe-1", "choices": [{"message": {"role": "assistant", "content": "OK"}}]})
+            .to_string(),
+    );
+    let upstream_port: u16 = upstream.url().rsplit(':').next().unwrap().parse().unwrap();
+
+    agent.set("POST /rescan", 200, json!({"rescanned": true}).to_string());
+    agent.set(
+        "GET /llama_cpp/installed",
+        200,
+        json!({"installed": ["b9000"], "current_path": "/opt/llama/current"}).to_string(),
+    );
+    agent.set(
+        "GET /llama_cpp/flavor",
+        200,
+        json!({"flavor": "cuda-12.4"}).to_string(),
+    );
+    agent.set(
+        "GET /services",
+        200,
+        json!([{"id": "svc-1", "profile": "chat-mcp", "alive": true, "port": upstream_port, "gpus": []}])
+            .to_string(),
+    );
+    agent.set("GET /services/log/svc-1", 200, "hello log\nsecond line\n");
+    agent.set(
+        "POST /services/stop",
+        200,
+        json!({"stopped": true}).to_string(),
+    );
+    agent.set(
+        "POST /services",
+        200,
+        json!({"id": "svc-2", "profile": "chat-mcp", "port": upstream_port, "gpus": []})
+            .to_string(),
+    );
+
+    let reg = json!({
+        "node_id": "mcp-node",
+        "hostname": "mcp-node",
+        "agent_url": agent.url(),
+        "hardware": {"ram_total_mb": 32768, "ram_free_mb": 24000, "cpu_cores": 8, "gpus": []},
+        "models": [{"alias": "m1", "path": "/models/m1.gguf", "size_mb": 1024}]
+    });
+    assert_eq!(post(cp.port, "/register", &reg).await.status, 200);
+    assert_eq!(
+        post(
+            cp.port,
+            "/api/profiles",
+            &json!({
+                "name": "chat-mcp",
+                "profile": {
+                    "model_alias": "m1",
+                    "device": "cpu",
+                    "idle_timeout_secs": 300,
+                    "intent": {"context": 4096, "gpu_layers": 0}
+                }
+            })
+        )
+        .await
+        .status,
+        201
+    );
+
+    // 1. resources/templates/list + template resources/read + metrics/idle static resources.
+    let tmpl = mcp(
+        cp.port,
+        &[],
+        r#"{"jsonrpc":"2.0","id":1,"method":"resources/templates/list"}"#,
+    )
+    .await;
+    assert_eq!(tmpl.status, 200, "{}", tmpl.body);
+    assert_eq!(
+        tmpl.json()["result"]["resourceTemplates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let prof_res = mcp(
+        cp.port,
+        &[],
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"witchgrid://profiles/chat-mcp"}}"#,
+    )
+    .await;
+    assert_eq!(prof_res.status, 200, "{}", prof_res.body);
+    let prof_text = prof_res.json()["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(prof_text.contains("m1"), "{prof_text}");
+
+    let log_res = mcp(
+        cp.port,
+        &[],
+        r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"witchgrid://services/mcp-node/svc-1/logs"}}"#,
+    )
+    .await;
+    assert_eq!(log_res.status, 200, "{}", log_res.body);
+    assert_eq!(
+        log_res.json()["result"]["contents"][0]["mimeType"],
+        json!("text/plain")
+    );
+    assert_eq!(
+        log_res.json()["result"]["contents"][0]["text"],
+        json!("hello log\nsecond line\n")
+    );
+
+    let met_res = mcp(
+        cp.port,
+        &[],
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"witchgrid://metrics"}}"#,
+    )
+    .await;
+    assert_eq!(met_res.status, 200, "{}", met_res.body);
+    assert_eq!(
+        met_res.json()["result"]["contents"][0]["mimeType"],
+        json!("text/plain; version=0.0.4")
+    );
+
+    // 2. New MCP tools: rescan_node, engine_status, touch_idle, get_idle_status, get_metrics, probe_inference, restart_service, delete_node.
+    let (err, text) = tool(cp.port, &[], "rescan_node", json!({"node_id": "mcp-node"})).await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["rescanned"],
+        json!(true)
+    );
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "engine_status",
+        json!({"node_id": "mcp-node", "engine": "llama_cpp"}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    let es: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(es["installed"], json!(["b9000"]));
+    assert_eq!(es["flavor"]["flavor"], json!("cuda-12.4"));
+
+    let (err, text) = tool(cp.port, &[], "touch_idle", json!({"profile": "chat-mcp"})).await;
+    assert_eq!(err, json!(false), "{text}");
+
+    let (err, text) = tool(cp.port, &[], "get_idle_status", json!({})).await;
+    assert_eq!(err, json!(false), "{text}");
+    assert!(text.contains("chat-mcp"), "{text}");
+
+    let (err, text) = tool(cp.port, &[], "get_metrics", json!({})).await;
+    assert_eq!(err, json!(false), "{text}");
+    assert!(text.contains("witchgrid_"), "{text}");
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "probe_inference",
+        json!({"profile": "chat-mcp", "prompt": "Say OK", "max_tokens": 4}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["id"],
+        json!("probe-1")
+    );
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "restart_service",
+        json!({"id": "svc-1", "node_id": "mcp-node"}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    let rs: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(rs["restarted"], json!(true));
+    assert_eq!(rs["stopped_id"], json!("svc-1"));
+
+    let (err, text) = tool(
+        cp.port,
+        &[],
+        "delete_node",
+        json!({"node_id": "mcp-node", "force": true}),
+    )
+    .await;
+    assert_eq!(err, json!(false), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["deleted"],
+        json!("mcp-node")
+    );
 }

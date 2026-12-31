@@ -720,7 +720,7 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
         let free = ram_free.unwrap_or(&HValue::Null);
         let kind = util_class(free, total)?;
         html.push_str(&format!(
-            "<div class=\"hw-row\"><span class=\"hw-name\">RAM</span><div class=\"gpu-bar\"><div class=\"bar-{kind}\" style=\"width: {}%;\"></div></div><span class=\"gpu-mem\">{} / {}</span></div>",
+            "<div class=\"hw-row\"><span class=\"hw-name\">RAM</span><div class=\"gpu-bar\"><div class=\"bar-{kind}\" style=\"width: {}%;\"></div></div><span class=\"gpu-mem\">{} /<br>{}</span></div>",
             fcat(pct),
             fmt_mb(free)?,
             fmt_mb(total)?
@@ -740,7 +740,7 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
         let key = cat(get(g, "index")?);
         let series_vals = series(&bundle.gpu, &key);
         html.push_str(&format!(
-            "<div class=\"hw-row\"><span class=\"hw-name\">GPU {} <span class=\"meta\">{}</span></span><div class=\"gpu-bar\"><div class=\"bar-{kind}\" style=\"width: {}%;\"></div></div><span class=\"gpu-mem\">{} / {}</span></div>",
+            "<div class=\"hw-row\"><span class=\"hw-name\">GPU {} <span class=\"meta\">{}</span></span><div class=\"gpu-bar\"><div class=\"bar-{kind}\" style=\"width: {}%;\"></div></div><span class=\"gpu-mem\">{} /<br>{}</span></div>",
             raw(get(g, "index")?),
             // A GPU without `name` draws an empty name (C56).
             esc(g.get("name")),
@@ -760,7 +760,7 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
             let limit_i = to_i32(limit)?;
             let kind = util_class(&HValue::Int(headroom), &HValue::Int(limit_i))?;
             html.push_str(&format!(
-                "<div class=\"hw-row hw-row-sub\"><span class=\"hw-name\">↳ power</span><div class=\"gpu-bar\"><div class=\"bar-{kind}\" style=\"width: {}%;\"></div></div><span class=\"gpu-mem\">{} / {} W</span></div>",
+                "<div class=\"hw-row hw-row-sub\"><span class=\"hw-name\">↳ power</span><div class=\"gpu-bar\"><div class=\"bar-{kind}\" style=\"width: {}%;\"></div></div><span class=\"gpu-mem\">{} W /<br>{} W</span></div>",
                 fcat(pct),
                 to_i32(draw)?,
                 limit_i
@@ -809,7 +809,7 @@ fn node_card(v: &NodeView<'_>, stale_seconds: i64) -> R<String> {
         }
         let path = get(d, "path")?;
         html.push_str(&format!(
-            "<div class=\"hw-row\"><span class=\"hw-name\">disk {role_badge} <code class=\"meta\">{}</code></span><div class=\"gpu-bar\"><div class=\"bar-{kind}\" style=\"width: {}%;\"></div></div><span class=\"gpu-mem\">{} / {}</span></div>",
+            "<div class=\"hw-row\"><span class=\"hw-name\">disk {role_badge} <code class=\"meta\">{}</code></span><div class=\"gpu-bar\"><div class=\"bar-{kind}\" style=\"width: {}%;\"></div></div><span class=\"gpu-mem\">{} /<br>{}</span></div>",
             esc(Some(path)),
             fcat(pct),
             fmt_mb(free)?,
@@ -2215,6 +2215,37 @@ mod tests {
                     .trim_start_matches("<div class=\"node-cards\">\n")
                     .trim_end_matches("</div>")
             )
+        );
+    }
+
+    #[test]
+    fn hw_row_ratios_break_after_slash_for_ram_vram_power_and_disk() {
+        let samples = Samples::default();
+        let node = dash_node(
+            "n",
+            r#"{
+                "ram_free_mb": 2048,
+                "ram_total_mb": 16282,
+                "gpus": [{"index": 0, "name": "RTX", "free_mb": 4096, "total_mb": 24576, "power_draw_w": 6, "power_limit_w": 165}],
+                "disks": [{"path": "/models", "role": "canonical", "free_mb": 102400, "total_mb": 204800}]
+            }"#,
+        );
+        let html = render_nodes(&[view(&node, &samples, None)], 90).unwrap();
+        assert!(
+            html.contains("<span class=\"gpu-mem\">2.0 GB /<br>15.9 GB</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<span class=\"gpu-mem\">4.0 GB /<br>24.0 GB</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<span class=\"gpu-mem\">6 W /<br>165 W</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<span class=\"gpu-mem\">100.0 GB /<br>200.0 GB</span>"),
+            "{html}"
         );
     }
 

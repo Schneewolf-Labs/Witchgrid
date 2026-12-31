@@ -216,6 +216,7 @@ struct Checked {
     prompt: String,
     n_predict: i64,
     repetitions: i64,
+    device: Option<String>,
 }
 
 /// Everything the task would otherwise only find out after the 202: the
@@ -228,17 +229,29 @@ fn check(
     prompt: &HValue,
     n_predict: &HValue,
     repetitions: &HValue,
+    device: Option<&HValue>,
 ) -> HResult<Result<Checked, String>> {
     let text = |value: &HValue, key: &str| {
         to_string_param(value).map_err(|_| format!("{key} must be a string"))
     };
     let checked = (|| -> Result<Checked, String> {
+        let device = match device {
+            None | Some(HValue::Null) => None,
+            Some(v) => {
+                let d = text(v, "device")?;
+                if !matches!(d.as_str(), "auto" | "cpu" | "gpu") {
+                    return Err("device must be one of: auto, cpu, gpu".into());
+                }
+                Some(d)
+            }
+        };
         Ok(Checked {
             node: text(target_node, "target_node")?,
             profile: text(profile_name, "profile_name")?,
             prompt: text(prompt, "prompt")?,
             n_predict: bounded(n_predict, "n_predict", N_PREDICT_MIN, N_PREDICT_MAX)?,
             repetitions: bounded(repetitions, "repetitions", REPETITIONS_MIN, REPETITIONS_MAX)?,
+            device,
         })
     })();
     let checked = match checked {
@@ -273,7 +286,7 @@ fn check(
     Ok(Ok(checked))
 }
 
-/// `POST /api/bench {target_node, profile_name, prompt, n_predict?, repetitions?}`.
+/// `POST /api/bench {target_node, profile_name, prompt, n_predict?, repetitions?, device?}`.
 pub fn create(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let Ok(payload) = hjson::parse_str(&req.body) else {
         return Ok(Reply::json(400, r#"{"error":"bad json"}"#));
@@ -291,6 +304,7 @@ pub fn create(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let repetitions = get("repetitions")
         .map_err(Internal)?
         .unwrap_or(HValue::Int(3));
+    let device = get("device").map_err(Internal)?;
     let (Some(target_node), Some(profile_name), Some(prompt)) = (target_node, profile_name, prompt)
     else {
         return Ok(Reply::json(
@@ -305,6 +319,7 @@ pub fn create(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         &prompt,
         &n_predict,
         &repetitions,
+        device.as_ref(),
     )? {
         Ok(checked) => checked,
         Err(message) => return Ok(bad_request(message)),
@@ -337,6 +352,7 @@ pub fn create(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         prompt: checked.prompt,
         n_predict: checked.n_predict,
         repetitions: checked.repetitions,
+        device: checked.device,
     };
     tokio::spawn(async move {
         let outcome = run.execute().await;
@@ -417,6 +433,7 @@ struct Run {
     prompt: String,
     n_predict: i64,
     repetitions: i64,
+    device: Option<String>,
 }
 
 /// Per-rep samples.
@@ -548,9 +565,13 @@ impl Run {
     async fn execute(&self) -> Result<(), String> {
         let name = Value::String(self.profile.clone());
         let stored = fetch_profile_by_name(&self.app.db(), &name).map_err(e)?;
-        let Some(profile_h) = stored else {
+        let Some(mut profile_h) = stored else {
             return self.set_error(&format!("unknown profile: {}", self.profile));
         };
+        let req_device = self.device.as_deref().map(|d| Value::String(d.to_owned()));
+        let resolved_device =
+            placement::resolve_device(req_device.as_ref(), &profile_h.to_serde()).map_err(e)?;
+        placement::apply_device(&mut profile_h, &resolved_device).map_err(e)?;
         let profile = profile_h.to_serde();
         let node_key = Sql::Text(self.node.clone());
         let agent_url = lookup_agent(&self.app.db(), &node_key).map_err(e)?;
@@ -568,7 +589,7 @@ impl Run {
                     self.profile, self.node
                 ));
             };
-            let placed = pick_gpus(&db, &profile, &self.node).map_err(e)?;
+            let placed = pick_gpus(&db, &profile, &self.node, &resolved_device).map_err(e)?;
             (model, placed.0, placed.1)
         };
         let Some(gpus) = gpus else {
@@ -748,7 +769,12 @@ fn resolve_model(db: &Connection, profile: &Value, node: &str) -> HResult<Option
 
 /// The GPU subset on the target (`None` when nothing fits or the node has
 /// no row) and its tensor split (only for more than one GPU).
-fn pick_gpus(db: &Connection, profile: &Value, node: &str) -> HResult<(Option<Value>, Value)> {
+fn pick_gpus(
+    db: &Connection,
+    profile: &Value,
+    node: &str,
+    device: &Value,
+) -> HResult<(Option<Value>, Value)> {
     let rows = placement::rows(
         db,
         "select hardware_json from nodes where node_id = ?",
@@ -757,6 +783,12 @@ fn pick_gpus(db: &Connection, profile: &Value, node: &str) -> HResult<(Option<Va
     let Some(row) = rows.first() else {
         return Ok((None, Value::Null));
     };
+    let gpu_layers_zero = hval::opt(profile, "intent")?
+        .and_then(|intent| hval::opt(intent, "gpu_layers").ok().flatten())
+        .is_some_and(|v| matches!(v, Value::Number(n) if n.as_f64() == Some(0.0)));
+    if device.as_str() == Some("cpu") || (device.as_str() != Some("gpu") && gpu_layers_zero) {
+        return Ok((Some(Value::Array(Vec::new())), Value::Null));
+    }
     let hw_text = hval::concat(hval::req(row, "hardware_json")?);
     let hw = hjson::parse_str(&hw_text).map_err(Internal)?.to_serde();
     let gpus = hval::opt(&hw, "gpus")?
@@ -764,8 +796,12 @@ fn pick_gpus(db: &Connection, profile: &Value, node: &str) -> HResult<(Option<Va
         .unwrap_or(Value::Array(Vec::new()));
     // C88 (#67): a node with no GPUs runs the bench on CPU (no GPU set,
     // no split), as placement does for a CPU-only node; v0.9.7 refuses it
-    // with "no GPU subset ... fits".
+    // with "no GPU subset ... fits". If the caller explicitly demanded
+    // `device: "gpu"`, refuse instead of silently falling back to CPU.
     if gpus.as_array().is_some_and(Vec::is_empty) {
+        if device.as_str() == Some("gpu") {
+            return Ok((None, Value::Null));
+        }
         return Ok((Some(Value::Array(Vec::new())), Value::Null));
     }
     let est = estimate_or_fallback(db, profile, node)?;

@@ -361,7 +361,76 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     if alias.is_empty() {
         return Ok(Reply::json(400, PROFILE_REQUIRED));
     }
-    let profile_name = resolve_profile_name(&app.db(), &alias)?;
+    handle_for_profile(app, req, &alias, &suffix).await
+}
+
+/// Standard OpenAI-compatible `GET /v1/models` listing all configured profiles
+/// and profile aliases so standard OpenAI SDKs can discover routable model IDs.
+pub fn openai_models(app: &Arc<App>) -> HResult<Reply> {
+    let db = app.db();
+    let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let HValue::Obj(profiles) = all_profiles_map(&db)? {
+        for (name, _) in profiles {
+            ids.insert(name);
+        }
+    }
+    if let Ok(mut stmt) = db.prepare("select alias_name from profile_aliases")
+        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        for alias in rows.flatten() {
+            ids.insert(alias);
+        }
+    }
+    let data: Vec<Value> = ids
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "witchgrid",
+            })
+        })
+        .collect();
+    Ok(Reply::value(
+        200,
+        &json!({ "object": "list", "data": data }),
+    ))
+}
+
+/// Standard OpenAI-compatible root endpoints (`/v1/chat/completions`,
+/// `/v1/completions`, `/v1/embeddings`): reads `model` from the JSON request
+/// body and delegates to [`handle_for_profile`] so alias resolution, auto-spawn,
+/// idle tracking, header forwarding, and SSE streaming work identically to
+/// `/v1/llama/{profile}/*`.
+pub async fn handle_openai(app: &Arc<App>, req: &Req) -> HResult<Reply> {
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&req.raw) else {
+        return Ok(Reply::json(
+            400,
+            r#"{"error":"JSON object body with 'model' field required"}"#,
+        ));
+    };
+    let Some(model) = map
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(Reply::json(
+            400,
+            r#"{"error":"'model' string field required in JSON body"}"#,
+        ));
+    };
+    handle_for_profile(app, req, model, &req.path).await
+}
+
+pub async fn handle_for_profile(
+    app: &Arc<App>,
+    req: &Req,
+    alias: &str,
+    suffix: &str,
+) -> HResult<Reply> {
+    let profile_name = resolve_profile_name(&app.db(), alias)?;
     let body = without_auth_token(&req.raw);
     let client = Client {
         headers: &req.headers,
@@ -373,7 +442,7 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         .get(&profile_name, app.tuning.target_cache_ttl)
     {
         let guard = app.idle.begin_request(app, &profile_name);
-        match forward_guarded_checked(&cached, &suffix, &req.method, &body, &client, Some(guard))
+        match forward_guarded_checked(&cached, suffix, &req.method, &body, &client, Some(guard))
             .await
         {
             ForwardResult::Reply(reply) => return Ok(reply),
@@ -400,7 +469,7 @@ pub async fn handle(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     };
     let guard = app.idle.begin_request(app, &profile_name);
     Ok(
-        forward_guarded_checked(&target, &suffix, &req.method, &body, &client, Some(guard))
+        forward_guarded_checked(&target, suffix, &req.method, &body, &client, Some(guard))
             .await
             .into_reply(),
     )
@@ -1139,14 +1208,43 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
         if let Some(p) = &pick {
             resolved_model = Some(p.model_path.clone());
         }
-        if pick.is_none()
-            && opt(&profile, "default_model")?.is_none()
-            && let Some(reason) = placement::unsized_alias_reason(app, alias, &profile, None)?
-        {
-            return Ok(Err(error_reply(
-                503,
-                format!("auto-spawn declined: {reason}"),
-            )));
+        if pick.is_none() && opt(&profile, "default_model")?.is_none() {
+            match placement::diagnose_alias_miss(app, alias, &profile, None)? {
+                placement::AliasPlacementMiss::NotInCatalog => {}
+                placement::AliasPlacementMiss::Unsized { reason } => {
+                    return Ok(Err(error_reply(
+                        503,
+                        format!("auto-spawn declined: {reason}"),
+                    )));
+                }
+                placement::AliasPlacementMiss::NoLiveNode { unavailable } => {
+                    return Ok(Err(placement::alias_unavailable_reply(
+                        profile_name,
+                        alias,
+                        &unavailable,
+                        None,
+                        true,
+                    )));
+                }
+                miss @ placement::AliasPlacementMiss::InsufficientVram { .. } => {
+                    return Ok(Err(placement::alias_insufficient_vram_reply(
+                        profile_name,
+                        alias,
+                        &miss,
+                        None,
+                        true,
+                    )));
+                }
+                miss @ placement::AliasPlacementMiss::InsufficientRam { .. } => {
+                    return Ok(Err(placement::alias_insufficient_ram_reply(
+                        profile_name,
+                        alias,
+                        &miss,
+                        None,
+                        true,
+                    )));
+                }
+            }
         }
     }
     if pick.is_none() {
@@ -1160,13 +1258,14 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
         }
     }
     let Some(pick) = pick else {
-        return Ok(Err(error_reply(
-            503,
-            format!(
-                "auto-spawn declined: no GPU has free VRAM for {profile_name} at context {}",
-                crate::profile_vram::profile_ctx(&profile)?
-            ),
-        )));
+        return Ok(Err(placement::path_no_capacity_reply(
+            app,
+            profile_name,
+            resolved_model.as_ref(),
+            &profile,
+            None,
+            true,
+        )?));
     };
     let default_port = field(&profile, "default_port")?.clone();
     let port = pick_port(app, &pick.agent_url, &default_port).await?;
@@ -1215,13 +1314,18 @@ async fn auto_spawn(app: &Arc<App>, profile_name: &str) -> HResult<Spawned> {
 /// `default_model`, with the release's hunt hints when an alias is set.
 fn no_model_reply(app: &App, profile_name: &str, profile: &Value) -> HResult<Reply> {
     let alias = opt(profile, "model_alias")?;
-    let shown = alias.map_or_else(|| "<none>".to_owned(), concat);
+    let detail = match alias {
+        Some(a) => format!(
+            "alias '{}' not in any node's catalog and no default_model",
+            concat(a)
+        ),
+        None => "profile has no model_alias and no default_model".to_owned(),
+    };
     let mut body = serde_json::Map::new();
     body.insert(
         "error".into(),
         Value::String(format!(
-            "no running service for profile {profile_name} and no model resolvable (alias \
-             '{shown}' not in any node's catalog and no default_model)"
+            "no running service for profile {profile_name} and no model resolvable ({detail})"
         )),
     );
     if let Some(alias) = alias {

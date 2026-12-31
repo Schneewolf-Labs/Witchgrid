@@ -115,17 +115,24 @@ fn agent_for(app: &App, node_id: &Value) -> HResult<Option<String>> {
     lookup_agent(&app.db(), &bind(node_id)?)
 }
 
-/// `/api/nodes/{id}/...` for every method but PATCH.
+/// Engine install prefixes exposed by the agent (`agent/src/engine_install.rs`).
+const ENGINE_PREFIXES: &[&str] = &["llama_cpp", "sd_cpp", "whisper_cpp", "piper_cpp"];
+
+/// `/api/nodes/{id}/...` for every method but PATCH (and single-segment DELETE).
 pub async fn node_subresource(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     let path = req.route_path();
-    if path.contains("/llama_cpp/") {
-        return node_llama_cpp(app, req).await;
+    for engine in ENGINE_PREFIXES {
+        let marker = format!("/{engine}/");
+        if path.contains(&marker) {
+            return node_engine(app, req, engine).await;
+        }
     }
     let rest = path.get("/api/nodes/".len()..).unwrap_or("");
     match rest.split_once('/') {
         Some((node_id, "auto-restart")) if !node_id.is_empty() => {
             node_auto_restart(app, req, node_id).await
         }
+        Some((node_id, "rescan")) if !node_id.is_empty() => node_rescan(app, req, node_id).await,
         // No node id (v0.9.7's own 404 for a missing segment).
         None if rest == "auto-restart" => Ok(expected_auto_restart()),
         Some(("", "auto-restart")) => Ok(expected_auto_restart()),
@@ -137,8 +144,21 @@ fn expected_auto_restart() -> Reply {
     Reply::json(404, r#"{"error":"expected /api/nodes/{id}/auto-restart"}"#)
 }
 
+/// Parse `/api/nodes/{node_id}/{engine}/{action}` into `(node_id, action)`.
+fn parse_node_engine_path(path: &str, engine: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("/api/nodes/")?;
+    let (node_id, after) = rest.split_once('/')?;
+    if node_id.is_empty() {
+        return None;
+    }
+    let prefix = format!("{engine}/");
+    let action = after.strip_prefix(&prefix)?;
+    Some((node_id.to_owned(), action.to_owned()))
+}
+
 /// `parse_node_lcpp_path` of the path without its query: `(node_id,
 /// action)` or `None`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_node_lcpp_path(path: &str) -> Option<(String, String)> {
     let rest = path.strip_prefix("/api/nodes/")?;
     let (node_id, after) = rest.split_once('/')?;
@@ -146,24 +166,22 @@ fn parse_node_lcpp_path(path: &str) -> Option<(String, String)> {
     Some((node_id.to_owned(), action.to_owned()))
 }
 
-/// `/api/nodes/{id}/llama_cpp/{action}`: the dashboard's node editor
-/// (`GET installed`, `GET flavor`, `POST install {tag, flavor}`, `POST
-/// activate {tag}`) through to the agent's `/llama_cpp/*` routes.
+/// `/api/nodes/{id}/{engine}/{action}`: proxies `GET installed`, `GET flavor`,
+/// `POST install {tag, flavor}`, and `POST activate {tag}` for any supported
+/// engine (`llama_cpp`, `sd_cpp`, `whisper_cpp`, `piper_cpp`) through to the
+/// owning agent.
 ///
-/// Fixed release defect C79 (#29). v0.9.7 forwards every non-GET method as
-/// a POST, answers an unparsable body `502 agent unreachable`, and with a
-/// secret set writes `_auth_token` over an array body's first element. Here
-/// the request's own method is forwarded (GET and HEAD without a body;
-/// PATCH never gets here: `PATCH /api/nodes/` is the node-state route); a
-/// non-empty body must be JSON, else `400 {"error":"bad json: …"}` without
-/// calling the agent; an object body gets `_auth_token` as before (agents
-/// older than the bearer header read it); any other JSON value and an empty
-/// body are forwarded untouched, authenticated by the bearer header alone.
-async fn node_llama_cpp(app: &Arc<App>, req: &Req) -> HResult<Reply> {
-    let Some((node_id, action)) = parse_node_lcpp_path(req.route_path()) else {
-        return Ok(Reply::json(
+/// Fixed release defect C79 (#29) is preserved identically across all engines.
+async fn node_engine(app: &Arc<App>, req: &Req, engine: &str) -> HResult<Reply> {
+    let parsed = if engine == "llama_cpp" {
+        parse_node_lcpp_path(req.route_path())
+    } else {
+        parse_node_engine_path(req.route_path(), engine)
+    };
+    let Some((node_id, action)) = parsed else {
+        return Ok(Reply::value(
             404,
-            r#"{"error":"expected /api/nodes/{id}/llama_cpp/{action}"}"#,
+            &json!({"error": format!("expected /api/nodes/{{id}}/{engine}/{{action}}")}),
         ));
     };
     let Some(agent_url) = agent_for(app, &Value::String(node_id.clone()))? else {
@@ -173,13 +191,35 @@ async fn node_llama_cpp(app: &Arc<App>, req: &Req) -> HResult<Reply> {
         Ok(body) => body,
         Err(reply) => return Ok(reply),
     };
-    let target = format!("{agent_url}/llama_cpp/{action}{}", req.query());
+    let target = format!("{agent_url}/{engine}/{action}{}", req.query());
     let method = req.method.as_str();
     Ok(passthrough(match body {
         LcppBody::Object(object) => rpc::send_json(app, method, &target, &object).await,
         LcppBody::Raw(raw) => rpc::send_raw(app, method, &target, Some(raw)).await,
         LcppBody::None => rpc::send_raw(app, method, &target, None).await,
     }))
+}
+
+/// `POST /api/nodes/{id}/rescan`: trigger an immediate GGUF catalog rescan on
+/// the owning agent (`POST {agent_url}/rescan`).
+async fn node_rescan(app: &Arc<App>, req: &Req, node_id: &str) -> HResult<Reply> {
+    if req.method != "POST" {
+        return Ok(Reply::value(
+            405,
+            &json!({"error": format!(
+                "method not allowed: {} /api/nodes/{{id}}/rescan; use POST",
+                req.method
+            )}),
+        )
+        .header("allow", "POST"));
+    }
+    let Some(agent_url) = agent_for(app, &Value::String(node_id.to_owned()))? else {
+        return Ok(no_agent("node_id", node_id));
+    };
+    let body = HValue::Obj(Vec::new());
+    Ok(passthrough(
+        rpc::post_json(app, &format!("{agent_url}/rescan"), &body).await,
+    ))
 }
 
 /// What the llama_cpp proxy sends on (C79, #29).

@@ -124,6 +124,12 @@ pub struct Subset {
     pub tensor_split: Vec<Value>,
 }
 
+/// Effective VRAM threshold `pick_gpu_subset` enforces: `est_mb` plus the
+/// 10% headroom margin.
+fn required_vram_mb(est_mb: f64) -> f64 {
+    est_mb * (1.0 + MULTI_GPU_OVERHEAD_FRACTION)
+}
+
 /// `pick_gpu_subset(gpus, needed_mb)`: the smallest set of GPUs whose free
 /// memory covers `needed_mb` + 10%; within a size, the largest total, and
 /// on a tie the first in bitmask order.
@@ -140,7 +146,7 @@ pub fn pick_gpu_subset(gpus: &Value, needed_mb: f64) -> HResult<Option<Subset>> 
         let free = field(g, "free_mb")?.clone();
         entries.push((index, free.clone(), number(&free)?.trunc()));
     }
-    let needed = needed_mb * (1.0 + MULTI_GPU_OVERHEAD_FRACTION);
+    let needed = required_vram_mb(needed_mb);
     let chosen = if n <= EXHAUSTIVE_GPU_LIMIT {
         exhaustive(&entries, needed)
     } else {
@@ -270,10 +276,11 @@ pub fn pick_placement_via_alias(
         return Ok(None);
     }
     let cpu_only = is_zero(gpu_layers(profile)?.as_ref());
+    let mut best_cpu: Option<((bool, i64), Pick)> = None;
     for cand in candidates {
         let nodes = rows(
             &db,
-            "select agent_url, hardware_json from nodes where node_id = ? \
+            "select role, agent_url, hardware_json from nodes where node_id = ? \
              and agent_url is not null and state = 'active' \
              and last_seen_at > datetime('now', ?)",
             vec![bind(field(&cand, "node_id")?)?, stale_window(app)],
@@ -287,7 +294,13 @@ pub fn pick_placement_via_alias(
         let agent_url = concat(field(n, "agent_url")?);
         let model_path = field(&cand, "path")?.clone();
         if cpu_only {
-            return Ok(Some(Pick {
+            let role = n.get("role").map(concat).unwrap_or_default();
+            let summary = node_ram_summary(concat(&node_id), role, field(n, "hardware_json")?)?;
+            if !fits_ram(&summary, est.total_mb()) {
+                continue;
+            }
+            let rank = cpu_candidate_rank(&summary);
+            let pick = Pick {
                 node_id,
                 agent_url,
                 gpu_indices: json!([]),
@@ -295,7 +308,14 @@ pub fn pick_placement_via_alias(
                 est_mb: est.total_mb().map_or(Value::Null, f64_value),
                 model_path,
                 decl: Value::Null,
-            }));
+            };
+            if best_cpu
+                .as_ref()
+                .is_none_or(|(best_rank, _)| rank > *best_rank)
+            {
+                best_cpu = Some((rank, pick));
+            }
+            continue;
         }
         // An unsized row cannot be fitted to a GPU: try the next one.
         let Some(total_mb) = est.total_mb() else {
@@ -309,37 +329,497 @@ pub fn pick_placement_via_alias(
             )));
         }
     }
-    Ok(None)
+    Ok(best_cpu.map(|(_, pick)| pick))
 }
 
-/// C78 (#24): for a GPU profile whose alias is in some catalog but whose
-/// every row lacks a usable `size_mb` (so `pick_placement_via_alias` could
-/// size none of them), the 503 reason; `None` otherwise.
-pub fn unsized_alias_reason(
+/// Summary of a live node's total free GPU VRAM for placement diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeVramSummary {
+    pub node_id: String,
+    pub total_free_mb: i64,
+    pub gpu_count: usize,
+}
+
+/// Summary of a live node's free system RAM and CPU count for CPU placement
+/// ranking and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRamSummary {
+    pub node_id: String,
+    pub role: String,
+    pub ram_free_mb: Option<i64>,
+    pub ram_total_mb: Option<i64>,
+    pub cpu_cores: Option<i64>,
+}
+
+/// Why [`pick_placement_via_alias`] returned `None`.
+#[derive(Debug, Clone)]
+pub enum AliasPlacementMiss {
+    /// No node (matching `only`, if given) has `alias` in `node_models`.
+    NotInCatalog,
+    /// `alias` is in `node_models`, but every matching node is unavailable
+    /// (stale heartbeat, not `active`, or no `agent_url`).
+    NoLiveNode { unavailable: Vec<(String, String)> },
+    /// At least one live active node has `alias`, and every live active row
+    /// lacks a usable `size_mb` (on a GPU profile).
+    Unsized { reason: String },
+    /// At least one live active node has `alias` with a usable size estimate,
+    /// but no GPU subset on any live active candidate fits.
+    InsufficientVram {
+        context: i64,
+        est_mb: f64,
+        required_mb: f64,
+        weights_only: bool,
+        candidates: Vec<NodeVramSummary>,
+        unavailable: Vec<(String, String)>,
+    },
+    /// At least one live active node has `alias` with a usable size estimate,
+    /// but no live active candidate has enough free RAM for CPU placement.
+    InsufficientRam {
+        context: i64,
+        est_mb: f64,
+        required_mb: f64,
+        weights_only: bool,
+        candidates: Vec<NodeRamSummary>,
+        unavailable: Vec<(String, String)>,
+    },
+}
+
+fn node_gpu_summary(node_id: String, hw_json: &Value) -> HResult<NodeVramSummary> {
+    let hw = parse_json(hw_json)?;
+    let gpus = opt(&hw, "gpus")?.cloned().unwrap_or_else(|| json!([]));
+    let list = as_list(&gpus)?;
+    let mut total_free_mb: i64 = 0;
+    for g in list {
+        total_free_mb += number(field(g, "free_mb")?)?.trunc() as i64;
+    }
+    Ok(NodeVramSummary {
+        node_id,
+        total_free_mb,
+        gpu_count: list.len(),
+    })
+}
+
+fn node_ram_summary(node_id: String, role: String, hw_json: &Value) -> HResult<NodeRamSummary> {
+    let hw = parse_json(hw_json)?;
+    let opt_i64 = |key: &str| -> HResult<Option<i64>> {
+        Ok(opt(&hw, key)?
+            .and_then(|v| number(v).ok())
+            .map(|n| n.trunc() as i64))
+    };
+    Ok(NodeRamSummary {
+        node_id,
+        role,
+        ram_free_mb: opt_i64("ram_free_mb")?,
+        ram_total_mb: opt_i64("ram_total_mb")?,
+        cpu_cores: opt_i64("cpu_cores")?,
+    })
+}
+
+fn fits_ram(summary: &NodeRamSummary, est_mb: Option<f64>) -> bool {
+    let (Some(est), Some(free_mb)) = (est_mb, summary.ram_free_mb) else {
+        return true;
+    };
+    (free_mb as f64) >= required_vram_mb(est)
+}
+
+/// Rank CPU candidates: dedicated `role == "cpu"` nodes first (keeping GPU
+/// boxes free for GPU workloads), then higher free RAM.
+fn cpu_candidate_rank(summary: &NodeRamSummary) -> (bool, i64) {
+    (
+        summary.role == "cpu",
+        summary.ram_free_mb.unwrap_or(i64::MIN),
+    )
+}
+
+/// Whether `node_id` is a CPU-only node (`role == "cpu"` or no GPUs in its
+/// reported hardware). Used to auto-adapt `device: "auto"` when a caller
+/// explicitly targets a CPU-only node.
+fn node_is_cpu_only(db: &Connection, node_id: &Value) -> HResult<bool> {
+    let found = rows(
+        db,
+        "select role, hardware_json from nodes where node_id = ?",
+        vec![bind(node_id)?],
+    )?;
+    let Some(row) = found.first() else {
+        return Ok(false);
+    };
+    if row.get("role").and_then(Value::as_str) == Some("cpu") {
+        return Ok(true);
+    }
+    let Some(hw_json) = row.get("hardware_json").filter(|v| !v.is_null()) else {
+        return Ok(false);
+    };
+    let Ok(hw) = parse_json(hw_json) else {
+        return Ok(false);
+    };
+    Ok(match opt(&hw, "gpus")? {
+        Some(Value::Array(list)) => list.is_empty(),
+        _ => false,
+    })
+}
+
+fn format_node_vram(c: &NodeVramSummary) -> String {
+    match c.gpu_count {
+        0 => format!("{} (no GPUs)", c.node_id),
+        1 => format!("{} ({} MB free)", c.node_id, c.total_free_mb),
+        n => format!(
+            "{} ({} MB free across {n} GPUs)",
+            c.node_id, c.total_free_mb
+        ),
+    }
+}
+
+fn format_node_ram(c: &NodeRamSummary) -> String {
+    let cores = c
+        .cpu_cores
+        .map(|n| format!(", {n} cores"))
+        .unwrap_or_default();
+    match c.ram_free_mb {
+        Some(free) => format!("{} ({free} MB free RAM{cores})", c.node_id),
+        None => format!("{} (RAM unknown{cores})", c.node_id),
+    }
+}
+
+fn format_unavailable_nodes(nodes: &[(String, String)]) -> String {
+    nodes
+        .iter()
+        .map(|(node, reason)| format!("{node} ({reason})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_vram_need(est_mb: f64, required_mb: f64, weights_only: bool) -> String {
+    let est = est_mb.trunc() as i64;
+    let req = required_mb.ceil() as i64;
+    if weights_only {
+        format!("need ~{req} MB ({est} MB weights + 10% headroom; KV cache not counted)")
+    } else {
+        format!("need ~{req} MB ({est} MB + 10% headroom)")
+    }
+}
+
+fn candidates_json(candidates: &[NodeVramSummary]) -> Value {
+    Value::Array(
+        candidates
+            .iter()
+            .map(|c| {
+                json!({
+                    "node_id": c.node_id,
+                    "total_free_mb": c.total_free_mb,
+                    "gpu_count": c.gpu_count,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn ram_candidates_json(candidates: &[NodeRamSummary]) -> Value {
+    Value::Array(
+        candidates
+            .iter()
+            .map(|c| {
+                json!({
+                    "node_id": c.node_id,
+                    "role": c.role,
+                    "ram_free_mb": c.ram_free_mb,
+                    "ram_total_mb": c.ram_total_mb,
+                    "cpu_cores": c.cpu_cores,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn unavailable_json(unavailable: &[(String, String)]) -> Value {
+    Value::Array(
+        unavailable
+            .iter()
+            .map(|(node, reason)| json!({"node_id": node, "reason": reason}))
+            .collect(),
+    )
+}
+
+/// Explain why [`pick_placement_via_alias`] returned `None`, distinguishing
+/// between a truly missing alias, catalog rows only on unavailable
+/// (stale/draining/disabled) nodes, unsized catalog entries, and insufficient
+/// free VRAM or RAM on live candidate nodes.
+pub fn diagnose_alias_miss(
     app: &App,
     alias: &Value,
     profile: &Value,
     only: Option<&Value>,
-) -> HResult<Option<String>> {
-    if is_zero(gpu_layers(profile)?.as_ref()) {
-        return Ok(None);
+) -> HResult<AliasPlacementMiss> {
+    let db = app.db();
+    let mut rows_for_alias = nodes_with_alias(&db, alias)?;
+    rows_for_alias.retain(|c| c.get("node_id").is_some_and(|n| on_node(only, n)));
+    if rows_for_alias.is_empty() {
+        return Ok(AliasPlacementMiss::NotInCatalog);
     }
-    let mut candidates = nodes_with_alias(&app.db(), alias)?;
-    candidates.retain(|c| c.get("node_id").is_some_and(|n| on_node(only, n)));
-    let cannot_size = |row: &Value| {
-        matches!(
-            gguf::estimate_catalog_row(row, 0, &json!("f16")),
-            Ok(gguf::RowEstimate::Unsized)
+    let cpu_only = is_zero(gpu_layers(profile)?.as_ref());
+    let (context, kv) = gguf::profile_context_and_kv(profile)?;
+
+    let mut unavailable = Vec::new();
+    let mut vram_candidates = Vec::new();
+    let mut ram_candidates = Vec::new();
+    let mut unsized_live = 0usize;
+    let mut sized_est: Option<(f64, bool)> = None;
+
+    for cand in rows_for_alias {
+        let node_id = field(&cand, "node_id")?;
+        let node_id_s = concat(node_id);
+        let found = rows(
+            &db,
+            "select role, agent_url, state, hardware_json, last_seen_at > datetime('now', ?) as fresh \
+             from nodes where node_id = ?",
+            vec![stale_window(app), bind(node_id)?],
+        )?;
+        let Some(n) = found
+            .first()
+            .filter(|r| r.get("agent_url").is_some_and(|u| !u.is_null()))
+        else {
+            unavailable.push((node_id_s, "no agent_url".into()));
+            continue;
+        };
+        let state = n.get("state").map(concat).unwrap_or_default();
+        if state != "active" {
+            unavailable.push((node_id_s, state));
+            continue;
+        }
+        if !n.get("fresh").is_some_and(|f| same(f, &json!(1))) {
+            unavailable.push((node_id_s, "stale".into()));
+            continue;
+        }
+        match gguf::estimate_catalog_row(&cand, context, &kv)? {
+            gguf::RowEstimate::Unsized => {
+                unsized_live += 1;
+            }
+            gguf::RowEstimate::Full(est) => {
+                if sized_est.is_none() {
+                    sized_est = Some((est.total_mb, false));
+                }
+                if cpu_only {
+                    let role = n.get("role").map(concat).unwrap_or_default();
+                    ram_candidates.push(node_ram_summary(
+                        node_id_s,
+                        role,
+                        field(n, "hardware_json")?,
+                    )?);
+                } else {
+                    vram_candidates.push(node_gpu_summary(node_id_s, field(n, "hardware_json")?)?);
+                }
+            }
+            gguf::RowEstimate::WeightsOnly(est) => {
+                if sized_est.is_none() {
+                    sized_est = Some((est.total_mb, true));
+                }
+                if cpu_only {
+                    let role = n.get("role").map(concat).unwrap_or_default();
+                    ram_candidates.push(node_ram_summary(
+                        node_id_s,
+                        role,
+                        field(n, "hardware_json")?,
+                    )?);
+                } else {
+                    vram_candidates.push(node_gpu_summary(node_id_s, field(n, "hardware_json")?)?);
+                }
+            }
+        }
+    }
+
+    if cpu_only {
+        if ram_candidates.is_empty() {
+            return Ok(AliasPlacementMiss::NoLiveNode { unavailable });
+        }
+        let (est_mb, weights_only) = sized_est.unwrap_or((0.0, false));
+        let required_mb = required_vram_mb(est_mb);
+        return Ok(AliasPlacementMiss::InsufficientRam {
+            context,
+            est_mb,
+            required_mb,
+            weights_only,
+            candidates: ram_candidates,
+            unavailable,
+        });
+    }
+
+    if vram_candidates.is_empty() && unsized_live == 0 {
+        return Ok(AliasPlacementMiss::NoLiveNode { unavailable });
+    }
+    if vram_candidates.is_empty() {
+        return Ok(AliasPlacementMiss::Unsized {
+            reason: format!(
+                "the catalog entry for alias '{}' has no usable size_mb, so the CP cannot size it \
+                 for a GPU; re-scan the node's models or run the profile on CPU (device: cpu)",
+                concat(alias)
+            ),
+        });
+    }
+    let (est_mb, weights_only) = sized_est.unwrap_or((0.0, false));
+    let required_mb = required_vram_mb(est_mb);
+    Ok(AliasPlacementMiss::InsufficientVram {
+        context,
+        est_mb,
+        required_mb,
+        weights_only,
+        candidates: vram_candidates,
+        unavailable,
+    })
+}
+
+/// The 503 reply when an alias exists in the catalog only on unavailable
+/// (stale / non-active / URL-less) node(s).
+pub fn alias_unavailable_reply(
+    profile_name: &str,
+    alias: &Value,
+    unavailable: &[(String, String)],
+    only: Option<&Value>,
+    auto_spawn: bool,
+) -> Reply {
+    let prefix = if auto_spawn {
+        "auto-spawn declined: "
+    } else {
+        ""
+    };
+    let on = only.map_or(String::new(), |n| format!(" on node {}", concat(n)));
+    let msg = format!(
+        "{prefix}alias '{}' for profile {profile_name}{on} is only on unavailable node(s): {}",
+        concat(alias),
+        format_unavailable_nodes(unavailable),
+    );
+    Reply::value(
+        503,
+        &json!({
+            "error": msg,
+            "alias": alias,
+            "unavailable_nodes": unavailable_json(unavailable),
+        }),
+    )
+}
+
+/// The 503 reply when an alias resolves on live active node(s) but no GPU
+/// subset has enough free VRAM.
+pub fn alias_insufficient_vram_reply(
+    profile_name: &str,
+    alias: &Value,
+    miss: &AliasPlacementMiss,
+    only: Option<&Value>,
+    auto_spawn: bool,
+) -> Reply {
+    let AliasPlacementMiss::InsufficientVram {
+        context,
+        est_mb,
+        required_mb,
+        weights_only,
+        candidates,
+        unavailable,
+    } = miss
+    else {
+        return error_reply(
+            503,
+            format!("no GPU has enough free VRAM for {profile_name}"),
+        );
+    };
+    let on = only.map_or(String::new(), |n| format!(" on node {}", concat(n)));
+    let need = format_vram_need(*est_mb, *required_mb, *weights_only);
+    let avail = candidates
+        .iter()
+        .map(format_node_vram)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let skipped = if unavailable.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; skipped unavailable node(s): {}",
+            format_unavailable_nodes(unavailable)
         )
     };
-    if candidates.is_empty() || !candidates.iter().all(cannot_size) {
-        return Ok(None);
+    let msg = if auto_spawn {
+        format!(
+            "auto-spawn declined: no GPU{on} has enough free VRAM for {profile_name} (alias '{}') \
+             at context {context}: {need}; available on node(s) with model: {avail}{skipped}",
+            concat(alias),
+        )
+    } else {
+        format!(
+            "no GPU{on} has enough free VRAM for {profile_name} + this model at context {context}: \
+             {need}; available on node(s) with model: {avail}{skipped}",
+        )
+    };
+    let mut body = Map::new();
+    body.insert("error".into(), Value::String(msg));
+    body.insert("alias".into(), alias.clone());
+    body.insert("context".into(), json!(context));
+    body.insert("est_mb".into(), json!(est_mb.trunc() as i64));
+    body.insert("required_mb".into(), json!(required_mb.ceil() as i64));
+    body.insert("candidates".into(), candidates_json(candidates));
+    if !unavailable.is_empty() {
+        body.insert("unavailable_nodes".into(), unavailable_json(unavailable));
     }
-    Ok(Some(format!(
-        "the catalog entry for alias '{}' has no usable size_mb, so the CP cannot size it for a GPU; \
-         re-scan the node's models or run the profile on CPU (device: cpu)",
-        concat(alias)
-    )))
+    Reply::value(503, &Value::Object(body))
+}
+
+/// The 503 reply when an alias resolves on live active node(s) for a CPU
+/// placement, but no candidate has enough free RAM.
+pub fn alias_insufficient_ram_reply(
+    profile_name: &str,
+    alias: &Value,
+    miss: &AliasPlacementMiss,
+    only: Option<&Value>,
+    auto_spawn: bool,
+) -> Reply {
+    let AliasPlacementMiss::InsufficientRam {
+        context,
+        est_mb,
+        required_mb,
+        weights_only,
+        candidates,
+        unavailable,
+    } = miss
+    else {
+        return error_reply(
+            503,
+            format!("no node has enough free RAM for {profile_name}"),
+        );
+    };
+    let on = only.map_or(String::new(), |n| format!(" on node {}", concat(n)));
+    let need = format_vram_need(*est_mb, *required_mb, *weights_only);
+    let avail = candidates
+        .iter()
+        .map(format_node_ram)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let skipped = if unavailable.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; skipped unavailable node(s): {}",
+            format_unavailable_nodes(unavailable)
+        )
+    };
+    let msg = if auto_spawn {
+        format!(
+            "auto-spawn declined: no node{on} has enough free RAM for {profile_name} (alias '{}') \
+             at context {context}: {need}; available on node(s) with model: {avail}{skipped}",
+            concat(alias),
+        )
+    } else {
+        format!(
+            "no node{on} has enough free RAM for {profile_name} + this model at context {context}: \
+             {need}; available on node(s) with model: {avail}{skipped}",
+        )
+    };
+    let mut body = Map::new();
+    body.insert("error".into(), Value::String(msg));
+    body.insert("alias".into(), alias.clone());
+    body.insert("context".into(), json!(context));
+    body.insert("est_mb".into(), json!(est_mb.trunc() as i64));
+    body.insert("required_mb".into(), json!(required_mb.ceil() as i64));
+    body.insert("candidates".into(), ram_candidates_json(candidates));
+    if !unavailable.is_empty() {
+        body.insert("unavailable_nodes".into(), unavailable_json(unavailable));
+    }
+    Reply::value(503, &Value::Object(body))
 }
 
 /// `pick_placement(model_path, profile)`: `Err((status, message))` for the
@@ -370,11 +850,12 @@ pub fn pick_placement(
     let db = app.db();
     let nodes = rows(
         &db,
-        "select node_id, agent_url, hardware_json from nodes where agent_url is not null \
+        "select node_id, role, agent_url, hardware_json from nodes where agent_url is not null \
          and state = 'active' and last_seen_at > datetime('now', ?) \
          order by registered_at desc",
         vec![stale_window(app)],
     )?;
+    let mut best_cpu: Option<((bool, i64), Pick)> = None;
     for row in nodes {
         let node_id = field(&row, "node_id")?.clone();
         if !on_node(only, &node_id) {
@@ -382,7 +863,13 @@ pub fn pick_placement(
         }
         let agent_url = concat(field(&row, "agent_url")?);
         if cpu_only {
-            return Ok(Ok(Some(Pick {
+            let role = row.get("role").map(concat).unwrap_or_default();
+            let summary = node_ram_summary(concat(&node_id), role, field(&row, "hardware_json")?)?;
+            if !fits_ram(&summary, Some(needed)) {
+                continue;
+            }
+            let rank = cpu_candidate_rank(&summary);
+            let pick = Pick {
                 node_id,
                 agent_url,
                 gpu_indices: json!([]),
@@ -390,7 +877,14 @@ pub fn pick_placement(
                 est_mb: f64_value(needed),
                 model_path: Value::Null,
                 decl: Value::Null,
-            })));
+            };
+            if best_cpu
+                .as_ref()
+                .is_none_or(|(best_rank, _)| rank > *best_rank)
+            {
+                best_cpu = Some((rank, pick));
+            }
+            continue;
         }
         let hw = parse_json(field(&row, "hardware_json")?)?;
         let gpus = opt(&hw, "gpus")?.cloned().unwrap_or_else(|| json!([]));
@@ -404,7 +898,7 @@ pub fn pick_placement(
             ))));
         }
     }
-    Ok(Ok(None))
+    Ok(Ok(best_cpu.map(|(_, pick)| pick)))
 }
 
 // ── shared-LoRA joins ─────────────────────────────────────────────────
@@ -902,22 +1396,6 @@ pub(crate) fn stored_device_error(
     )))
 }
 
-/// C82 (#23): whether the alias is in the catalog of a node placement can
-/// use (agent URL, `active`, heartbeat within the window): the rows
-/// `pick_placement_via_alias` walks.
-fn alias_on_live_node(app: &App, alias: &Value, only: Option<&Value>) -> HResult<bool> {
-    let found = rows(
-        &app.db(),
-        "select m.node_id from node_models m join nodes n on n.node_id = m.node_id \
-         where m.alias = ? and n.agent_url is not null and n.state = 'active' \
-         and n.last_seen_at > datetime('now', ?)",
-        vec![bind(alias)?, stale_window(app)],
-    )?;
-    Ok(found
-        .iter()
-        .any(|r| r.get("node_id").is_some_and(|n| on_node(only, n))))
-}
-
 fn invalid_device(device: &Value) -> Reply {
     Reply::value(
         400,
@@ -929,23 +1407,169 @@ fn error_reply(status: u16, message: String) -> Reply {
     Reply::value(status, &json!({"error": message}))
 }
 
-/// The 503 for a spawn whose model resolved but that no GPU can hold.
-fn no_vram_reply(profile_name: &Value, profile: &Value, only: Option<&Value>) -> HResult<Reply> {
-    let on = only.map_or(String::new(), |n| format!(" on node {}", concat(n)));
-    Ok(error_reply(
-        503,
-        format!(
-            "no GPU{on} has enough free VRAM for {} + this model at context {}",
-            concat(profile_name),
-            crate::profile_vram::profile_ctx(profile)?
-        ),
-    ))
+/// GPU free-VRAM summaries across all live active nodes (filtered by `only`).
+fn live_nodes_vram(app: &App, only: Option<&Value>) -> HResult<Vec<NodeVramSummary>> {
+    let nodes = rows(
+        &app.db(),
+        "select node_id, hardware_json from nodes where agent_url is not null \
+         and state = 'active' and last_seen_at > datetime('now', ?) \
+         order by registered_at asc, node_id asc",
+        vec![stale_window(app)],
+    )?;
+    let mut out = Vec::new();
+    for row in nodes {
+        let node_id = field(&row, "node_id")?;
+        if !on_node(only, node_id) {
+            continue;
+        }
+        out.push(node_gpu_summary(
+            concat(node_id),
+            field(&row, "hardware_json")?,
+        )?);
+    }
+    Ok(out)
 }
 
-/// C83 (#26): the refusal for a requested `node_id` placement cannot use:
-/// unknown or URL-less is v0.9.7's `404 no agent for node_id`; a node that
-/// is stale or not `active` (draining, disabled) is a 503 naming why.
-fn requested_node_error(app: &App, node: &Value) -> HResult<Option<Reply>> {
+/// System RAM summaries across all live active nodes (filtered by `only`).
+fn live_nodes_ram(app: &App, only: Option<&Value>) -> HResult<Vec<NodeRamSummary>> {
+    let nodes = rows(
+        &app.db(),
+        "select node_id, role, hardware_json from nodes where agent_url is not null \
+         and state = 'active' and last_seen_at > datetime('now', ?) \
+         order by registered_at asc, node_id asc",
+        vec![stale_window(app)],
+    )?;
+    let mut out = Vec::new();
+    for row in nodes {
+        let node_id = field(&row, "node_id")?;
+        if !on_node(only, node_id) {
+            continue;
+        }
+        let role = row.get("role").map(concat).unwrap_or_default();
+        out.push(node_ram_summary(
+            concat(node_id),
+            role,
+            field(&row, "hardware_json")?,
+        )?);
+    }
+    Ok(out)
+}
+
+/// The 503 for a spawn/auto-spawn whose model path resolved (via
+/// `default_model` or explicit `model`) but that no live node's GPUs (or RAM
+/// for CPU placement) can hold, or when no live active node exists.
+pub fn path_no_capacity_reply(
+    app: &App,
+    profile_name: &str,
+    model_path: Option<&Value>,
+    profile: &Value,
+    only: Option<&Value>,
+    auto_spawn: bool,
+) -> HResult<Reply> {
+    let on = only.map_or(String::new(), |n| format!(" on node {}", concat(n)));
+    let cpu_only = is_zero(gpu_layers(profile)?.as_ref());
+    let (context, kv) = gguf::profile_context_and_kv(profile)?;
+    let est_mb = match model_path.and_then(Value::as_str) {
+        Some(p) if Path::new(p).exists() => gguf::estimate_model_path(Path::new(p), context, &kv)
+            .ok()
+            .map(|e| e.total_mb),
+        _ => None,
+    };
+    if cpu_only {
+        let candidates = live_nodes_ram(app, only)?;
+        if candidates.is_empty() {
+            let prefix = if auto_spawn {
+                "auto-spawn declined: "
+            } else {
+                ""
+            };
+            return Ok(error_reply(
+                503,
+                format!("{prefix}no live active node{on} is available for {profile_name}"),
+            ));
+        }
+        let avail = candidates
+            .iter()
+            .map(format_node_ram)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let base = if auto_spawn {
+            format!(
+                "auto-spawn declined: no node{on} has enough free RAM for {profile_name} at \
+                 context {context}"
+            )
+        } else {
+            format!(
+                "no node{on} has enough free RAM for {profile_name} + this model at context \
+                 {context}"
+            )
+        };
+        let mut body = Map::new();
+        let msg = if let Some(est) = est_mb {
+            let req = required_vram_mb(est);
+            body.insert("est_mb".into(), json!(est.trunc() as i64));
+            body.insert("required_mb".into(), json!(req.ceil() as i64));
+            format!(
+                "{base}: {}; available: {avail}",
+                format_vram_need(est, req, false),
+            )
+        } else {
+            format!("{base}; available: {avail}")
+        };
+        body.insert("error".into(), Value::String(msg));
+        body.insert("context".into(), json!(context));
+        body.insert("candidates".into(), ram_candidates_json(&candidates));
+        return Ok(Reply::value(503, &Value::Object(body)));
+    }
+    let candidates = live_nodes_vram(app, only)?;
+    if candidates.is_empty() {
+        let prefix = if auto_spawn {
+            "auto-spawn declined: "
+        } else {
+            ""
+        };
+        return Ok(error_reply(
+            503,
+            format!("{prefix}no live active node{on} is available for {profile_name}"),
+        ));
+    }
+    let avail = candidates
+        .iter()
+        .map(format_node_vram)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let base = if auto_spawn {
+        format!(
+            "auto-spawn declined: no GPU{on} has enough free VRAM for {profile_name} at context \
+             {context}"
+        )
+    } else {
+        format!(
+            "no GPU{on} has enough free VRAM for {profile_name} + this model at context {context}"
+        )
+    };
+    let mut body = Map::new();
+    let msg = if let Some(est) = est_mb {
+        let req = required_vram_mb(est);
+        body.insert("est_mb".into(), json!(est.trunc() as i64));
+        body.insert("required_mb".into(), json!(req.ceil() as i64));
+        format!(
+            "{base}: {}; available: {avail}",
+            format_vram_need(est, req, false),
+        )
+    } else {
+        format!("{base}; available: {avail}")
+    };
+    body.insert("error".into(), Value::String(msg));
+    body.insert("context".into(), json!(context));
+    body.insert("candidates".into(), candidates_json(&candidates));
+    Ok(Reply::value(503, &Value::Object(body)))
+}
+
+/// C83 (#26): why a requested `node_id` cannot be placed on, as `(status, message)`.
+/// Unknown or URL-less is v0.9.7's `404 no agent for node_id`; a node that is
+/// stale or not `active` (draining, disabled) is a 503 naming why.
+fn requested_node_reason(app: &App, node: &Value) -> HResult<Option<(u16, String)>> {
     let found = rows(
         &app.db(),
         "select agent_url, state, last_seen_at > datetime('now', ?) as fresh \
@@ -956,14 +1580,14 @@ fn requested_node_error(app: &App, node: &Value) -> HResult<Option<Reply>> {
         .first()
         .filter(|r| r.get("agent_url").is_some_and(|u| !u.is_null()))
     else {
-        return Ok(Some(error_reply(
+        return Ok(Some((
             404,
             format!("no agent for node_id: {}", concat(node)),
         )));
     };
     let state = row.get("state").map(concat).unwrap_or_default();
     if state != "active" {
-        return Ok(Some(error_reply(
+        return Ok(Some((
             503,
             format!(
                 "node {} is {state}, not active: placement skips it (set it active, or omit \
@@ -973,7 +1597,7 @@ fn requested_node_error(app: &App, node: &Value) -> HResult<Option<Reply>> {
         )));
     }
     if !row.get("fresh").is_some_and(|f| same(f, &json!(1))) {
-        return Ok(Some(error_reply(
+        return Ok(Some((
             503,
             format!(
                 "node {} is stale (no heartbeat within {} s): placement skips it (omit node_id \
@@ -984,6 +1608,10 @@ fn requested_node_error(app: &App, node: &Value) -> HResult<Option<Reply>> {
         )));
     }
     Ok(None)
+}
+
+fn requested_node_error(app: &App, node: &Value) -> HResult<Option<Reply>> {
+    Ok(requested_node_reason(app, node)?.map(|(status, msg)| error_reply(status, msg)))
 }
 
 /// C83 (#26): the port for an explicit spawn on `node`: `pick_port` from
@@ -1041,9 +1669,9 @@ pub(crate) async fn spawn_reporting_port(
     {
         return Ok(error_reply(400, reason));
     }
-    let device = resolve_device(req_device, &profile_h.to_serde())?;
+    let mut device = resolve_device(req_device, &profile_h.to_serde())?;
     apply_device(&mut profile_h, &device)?;
-    let profile = profile_h.to_serde();
+    let mut profile = profile_h.to_serde();
 
     // C83 (#26): `gpus` names GPUs of a node, so it needs `node_id`;
     // v0.9.7 ignores a lone `gpus` and places as if neither were given.
@@ -1069,6 +1697,19 @@ pub(crate) async fn spawn_reporting_port(
         None
     };
     let explicit = node_id.is_some() && gpus.is_some();
+    // Auto-adapt `device: "auto"` to CPU when targeting a CPU-only node so
+    // an operator can deploy a GPU-default profile onto a CPU box without
+    // overriding `device` manually. Explicit `device: "gpu"` still fails with
+    // a clear VRAM error.
+    if let Some(target) = &only
+        && opt(&profile, "binary")?.and_then(Value::as_str) != Some("local")
+        && device.as_str() == Some("auto")
+        && node_is_cpu_only(&app.db(), target)?
+    {
+        device = Value::String("cpu".into());
+        apply_device(&mut profile_h, &device)?;
+        profile = profile_h.to_serde();
+    }
 
     let mut pinned_by_profile = false;
     let mut joined = false;
@@ -1195,19 +1836,40 @@ pub(crate) async fn spawn_reporting_port(
             if let Some(p) = &pick {
                 resolved_model = Some(p.model_path.clone());
             }
-            if pick.is_none()
-                && opt(&profile, "default_model")?.is_none()
-                && let Some(reason) = unsized_alias_reason(app, alias, &profile, only.as_ref())?
-            {
-                return Ok(error_reply(503, reason));
-            }
-            // C82 (#23): the alias resolves on a live node but nothing
-            // fits; v0.9.7 calls that `400 no model resolved`.
-            if pick.is_none()
-                && opt(&profile, "default_model")?.is_none()
-                && alias_on_live_node(app, alias, only.as_ref())?
-            {
-                return no_vram_reply(&profile_name, &profile, only.as_ref());
+            if pick.is_none() && opt(&profile, "default_model")?.is_none() {
+                match diagnose_alias_miss(app, alias, &profile, only.as_ref())? {
+                    AliasPlacementMiss::NotInCatalog => {}
+                    AliasPlacementMiss::Unsized { reason } => {
+                        return Ok(error_reply(503, reason));
+                    }
+                    AliasPlacementMiss::NoLiveNode { unavailable } => {
+                        return Ok(alias_unavailable_reply(
+                            &concat(&profile_name),
+                            alias,
+                            &unavailable,
+                            only.as_ref(),
+                            false,
+                        ));
+                    }
+                    miss @ AliasPlacementMiss::InsufficientVram { .. } => {
+                        return Ok(alias_insufficient_vram_reply(
+                            &concat(&profile_name),
+                            alias,
+                            &miss,
+                            only.as_ref(),
+                            false,
+                        ));
+                    }
+                    miss @ AliasPlacementMiss::InsufficientRam { .. } => {
+                        return Ok(alias_insufficient_ram_reply(
+                            &concat(&profile_name),
+                            alias,
+                            &miss,
+                            only.as_ref(),
+                            false,
+                        ));
+                    }
+                }
             }
         }
         if pick.is_none() {
@@ -1215,14 +1877,21 @@ pub(crate) async fn spawn_reporting_port(
                 resolved_model = opt(&profile, "default_model")?.cloned();
             }
             let Some(path) = resolved_model.as_ref() else {
-                return Ok(error_reply(
-                    400,
+                let message = if let Some(node) = only.as_ref() {
+                    format!(
+                        "no model resolved for {} on node {} (request had no model, profile's \
+                         model_alias isn't in that node's catalog, and no default_model)",
+                        concat(&profile_name),
+                        concat(node)
+                    )
+                } else {
                     format!(
                         "no model resolved for {} (request had no model, profile has no \
                          model_alias in catalog, and no default_model)",
                         concat(&profile_name)
-                    ),
-                ));
+                    )
+                };
+                return Ok(error_reply(400, message));
             };
             match pick_placement(app, path, &profile, only.as_ref())? {
                 Err((status, message)) => return Ok(error_reply(status, message)),
@@ -1230,7 +1899,14 @@ pub(crate) async fn spawn_reporting_port(
             }
         }
         let Some(pick) = pick else {
-            return no_vram_reply(&profile_name, &profile, only.as_ref());
+            return path_no_capacity_reply(
+                app,
+                &concat(&profile_name),
+                resolved_model.as_ref(),
+                &profile,
+                only.as_ref(),
+                false,
+            );
         };
         node_id = Some(pick.node_id.clone());
         gpus = Some(pick.gpu_indices.clone());
@@ -1429,13 +2105,30 @@ pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
     {
         return Ok(error_reply(400, reason));
     }
+    let only = opt(&payload, "node_id")?
+        .cloned()
+        .filter(|v| !v.is_null() && v.as_str() != Some(""));
     let device = resolve_device(req_device, &profile_h.to_serde())?;
     apply_device(&mut profile_h, &device)?;
-    let profile = profile_h.to_serde();
+    let mut profile = profile_h.to_serde();
     let failed = |reason: String| Reply::value(200, &json!({"ok": false, "reason": reason}));
 
+    if let Some(node) = &only
+        && let Some((_, reason)) = requested_node_reason(app, node)?
+    {
+        return Ok(failed(reason));
+    }
+    if let Some(target) = &only
+        && opt(&profile, "binary")?.and_then(Value::as_str) != Some("local")
+        && device.as_str() == Some("auto")
+        && node_is_cpu_only(&app.db(), target)?
+    {
+        apply_device(&mut profile_h, &Value::String("cpu".into()))?;
+        profile = profile_h.to_serde();
+    }
+
     if opt(&profile, "binary")?.and_then(Value::as_str) == Some("local") {
-        return Ok(match pick_placement_local(app, &profile, None)? {
+        return Ok(match pick_placement_local(app, &profile, only.as_ref())? {
             Err((_, reason)) => failed(reason),
             Ok(lp) => Reply::value(
                 200,
@@ -1459,80 +2152,207 @@ pub fn preview(app: &Arc<App>, req: &Req) -> HResult<Reply> {
                 concat(&profile_name)
             )));
         };
-        return match pick_placement(app, &default_model, &profile, None)? {
+        return match pick_placement(app, &default_model, &profile, only.as_ref())? {
             Err((_, reason)) => Ok(failed(reason)),
             Ok(Some(mut pick)) => {
                 pick.model_path = default_model;
                 placed_preview(app, &pick)
             }
             Ok(None) => {
-                let parsed =
-                    gguf::read_metadata(Path::new(&concat(&default_model))).map_err(Internal)?;
                 let (context, kv) = gguf::profile_context_and_kv(&profile)?;
-                let needed = gguf::estimate_vram_mb(&parsed, context, &kv)?.total_mb;
+                let needed =
+                    gguf::estimate_model_path(Path::new(&concat(&default_model)), context, &kv)?
+                        .total_mb;
+                let required = required_vram_mb(needed);
+                let on = only
+                    .as_ref()
+                    .map_or(String::new(), |n| format!(" on node {}", concat(n)));
+                if is_zero(gpu_layers(&profile)?.as_ref()) {
+                    let live = live_nodes_ram(app, only.as_ref())?;
+                    let reason = if live.is_empty() {
+                        format!(
+                            "no live active node{on} is available for {}",
+                            concat(&profile_name)
+                        )
+                    } else {
+                        let avail = live
+                            .iter()
+                            .map(format_node_ram)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "no node{on} has free RAM to fit the model + KV cache ({}; available: \
+                             {avail})",
+                            format_vram_need(needed, required, false),
+                        )
+                    };
+                    return Ok(Reply::value(
+                        200,
+                        &json!({
+                            "ok": false,
+                            "reason": reason,
+                            "est_mb": f64_value(needed),
+                            "required_mb": json!(required.ceil() as i64),
+                            "candidates": ram_candidates_json(&live),
+                        }),
+                    ));
+                }
+                let live = live_nodes_vram(app, only.as_ref())?;
+                let reason = if live.is_empty() {
+                    format!(
+                        "no live active node{on} is available for {}",
+                        concat(&profile_name)
+                    )
+                } else {
+                    let avail = live
+                        .iter()
+                        .map(format_node_vram)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "no node{on} has free VRAM to fit the model + KV cache ({}; available: \
+                         {avail})",
+                        format_vram_need(needed, required, false),
+                    )
+                };
                 Ok(Reply::value(
                     200,
                     &json!({
                         "ok": false,
-                        "reason": format!(
-                            "no node has free VRAM to fit the model + KV cache (~{} MB needed)",
-                            needed.trunc() as i64
-                        ),
+                        "reason": reason,
                         "est_mb": f64_value(needed),
+                        "required_mb": json!(required.ceil() as i64),
+                        "candidates": candidates_json(&live),
                     }),
                 ))
             }
         };
     };
-    let Some(pick) = pick_placement_via_alias(app, &alias, &profile, None)? else {
-        let candidates = nodes_with_alias(&app.db(), &alias)?;
-        let Some(first) = candidates.first() else {
-            return Ok(failed(format!(
-                "alias '{}' is not on any node's disk. Pull it via the catalog page first.",
-                concat(&alias)
-            )));
-        };
-        let (context, kv) = gguf::profile_context_and_kv(&profile)?;
-        // C78 (#24): a row without ingredients is reported, not a 500; the
-        // first row that can be sized is the one reported.
-        let sized = |row: &&Value| {
-            !matches!(
-                gguf::estimate_catalog_row(row, context, &kv),
-                Ok(gguf::RowEstimate::Unsized)
-            )
-        };
-        let first = candidates.iter().find(sized).unwrap_or(first);
-        let (reason, est_mb) = match gguf::estimate_catalog_row(first, context, &kv)? {
-            gguf::RowEstimate::Full(est) => (
-                format!(
-                    "no node has free VRAM to fit the model + KV cache (~{} MB needed)",
-                    est.total_mb.trunc() as i64
+    let Some(pick) = pick_placement_via_alias(app, &alias, &profile, only.as_ref())? else {
+        return match diagnose_alias_miss(app, &alias, &profile, only.as_ref())? {
+            AliasPlacementMiss::NotInCatalog => Ok(failed(match only.as_ref() {
+                Some(node) => format!(
+                    "alias '{}' is not on node {}'s disk. Pull it via the catalog page first.",
+                    concat(&alias),
+                    concat(node),
                 ),
-                f64_value(est.total_mb),
-            ),
-            gguf::RowEstimate::WeightsOnly(est) => (
-                format!(
-                    "no node has free VRAM to fit the model (~{} MB needed; the catalog entry \
-                     has no architecture metadata, so the KV cache is not counted)",
-                    est.total_mb.trunc() as i64
+                None => format!(
+                    "alias '{}' is not on any node's disk. Pull it via the catalog page first.",
+                    concat(&alias)
                 ),
-                f64_value(est.total_mb),
-            ),
-            gguf::RowEstimate::Unsized => (
-                unsized_alias_reason(app, &alias, &profile, None)?.unwrap_or_else(|| {
-                    format!(
-                        "the catalog entry for alias '{}' has no usable size_mb, so the CP cannot \
-                         size it for a GPU",
-                        concat(&alias)
-                    )
+            })),
+            AliasPlacementMiss::NoLiveNode { unavailable } => Ok(Reply::value(
+                200,
+                &json!({
+                    "ok": false,
+                    "reason": format!(
+                        "alias '{}' is only on unavailable node(s): {}",
+                        concat(&alias),
+                        format_unavailable_nodes(&unavailable),
+                    ),
+                    "est_mb": Value::Null,
+                    "unavailable_nodes": unavailable_json(&unavailable),
                 }),
-                Value::Null,
-            ),
+            )),
+            AliasPlacementMiss::Unsized { reason } => Ok(Reply::value(
+                200,
+                &json!({"ok": false, "reason": reason, "est_mb": Value::Null}),
+            )),
+            AliasPlacementMiss::InsufficientVram {
+                est_mb,
+                required_mb,
+                weights_only,
+                candidates,
+                unavailable,
+                ..
+            } => {
+                let avail = candidates
+                    .iter()
+                    .map(format_node_vram)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let skipped = if unavailable.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; skipped unavailable node(s): {}",
+                        format_unavailable_nodes(&unavailable),
+                    )
+                };
+                let reason = if weights_only {
+                    format!(
+                        "no node has free VRAM to fit the model (~{} MB weights, ~{} MB with 10% \
+                         headroom; the catalog entry has no architecture metadata, so the KV \
+                         cache is not counted; available: {avail}{skipped})",
+                        est_mb.trunc() as i64,
+                        required_mb.ceil() as i64,
+                    )
+                } else {
+                    format!(
+                        "no node has free VRAM to fit the model + KV cache ({}; available: \
+                         {avail}{skipped})",
+                        format_vram_need(est_mb, required_mb, false),
+                    )
+                };
+                let mut body = Map::new();
+                body.insert("ok".into(), json!(false));
+                body.insert("reason".into(), Value::String(reason));
+                body.insert("est_mb".into(), f64_value(est_mb));
+                body.insert("required_mb".into(), json!(required_mb.ceil() as i64));
+                body.insert("candidates".into(), candidates_json(&candidates));
+                if !unavailable.is_empty() {
+                    body.insert("unavailable_nodes".into(), unavailable_json(&unavailable));
+                }
+                Ok(Reply::value(200, &Value::Object(body)))
+            }
+            AliasPlacementMiss::InsufficientRam {
+                est_mb,
+                required_mb,
+                weights_only,
+                candidates,
+                unavailable,
+                ..
+            } => {
+                let avail = candidates
+                    .iter()
+                    .map(format_node_ram)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let skipped = if unavailable.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; skipped unavailable node(s): {}",
+                        format_unavailable_nodes(&unavailable),
+                    )
+                };
+                let reason = if weights_only {
+                    format!(
+                        "no node has free RAM to fit the model (~{} MB weights, ~{} MB with 10% \
+                         headroom; the catalog entry has no architecture metadata, so the KV \
+                         cache is not counted; available: {avail}{skipped})",
+                        est_mb.trunc() as i64,
+                        required_mb.ceil() as i64,
+                    )
+                } else {
+                    format!(
+                        "no node has free RAM to fit the model + KV cache ({}; available: \
+                         {avail}{skipped})",
+                        format_vram_need(est_mb, required_mb, false),
+                    )
+                };
+                let mut body = Map::new();
+                body.insert("ok".into(), json!(false));
+                body.insert("reason".into(), Value::String(reason));
+                body.insert("est_mb".into(), f64_value(est_mb));
+                body.insert("required_mb".into(), json!(required_mb.ceil() as i64));
+                body.insert("candidates".into(), ram_candidates_json(&candidates));
+                if !unavailable.is_empty() {
+                    body.insert("unavailable_nodes".into(), unavailable_json(&unavailable));
+                }
+                Ok(Reply::value(200, &Value::Object(body)))
+            }
         };
-        return Ok(Reply::value(
-            200,
-            &json!({"ok": false, "reason": reason, "est_mb": est_mb}),
-        ));
     };
     placed_preview(app, &pick)
 }

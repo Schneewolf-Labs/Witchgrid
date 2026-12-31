@@ -103,6 +103,8 @@ pub struct SnapNode {
     /// `{index, name, total_mb, used_mb, free_mb, other_mb}` objects.
     pub gpus: Vec<Value>,
     pub services: Vec<Value>,
+    pub ram_total_mb: Option<i64>,
+    pub ram_free_mb: Option<i64>,
 }
 
 impl SnapNode {
@@ -255,6 +257,12 @@ pub async fn snapshot(app: &Arc<App>) -> HResult<Snapshot> {
                 }));
             }
         }
+        let ram_total_mb = opt(&hw, "ram_total_mb")?
+            .and_then(|v| hval::to_i64(v).ok())
+            .filter(|&mb| mb > 0);
+        let ram_free_mb = opt(&hw, "ram_free_mb")?
+            .and_then(|v| hval::to_i64(v).ok())
+            .filter(|&mb| mb >= 0);
         nodes.push(SnapNode {
             node_id,
             agent_url,
@@ -262,6 +270,8 @@ pub async fn snapshot(app: &Arc<App>) -> HResult<Snapshot> {
             measured: vram.is_some(),
             gpus,
             services,
+            ram_total_mb,
+            ram_free_mb,
         });
     }
     Ok(Snapshot { nodes })
@@ -579,6 +589,7 @@ fn build(db: &Connection, body: &HValue, snap: &Snapshot) -> HResult<Result<Buil
     let mut groups: OMap<SharedGroup> = OMap::new();
     let mut estimates = Vec::new();
     let mut notes = Vec::new();
+    let mut cpu_ram_needed: OMap<i64> = OMap::new();
     for e in &desired {
         let name = concat(&e["profile"]);
         let node_name = concat(&e["node_id"]);
@@ -718,6 +729,12 @@ fn build(db: &Connection, body: &HValue, snap: &Snapshot) -> HResult<Result<Buil
         if let Some(note) = &est.note {
             notes.push(note.clone());
         }
+        if gs.is_empty()
+            && let Some(ram_mb) = crate::profile_vram::cpu_ram_estimate_mb(db, &n.node_id, &pv)?
+        {
+            let prev = cpu_ram_needed.get(&node_name).copied().unwrap_or(0);
+            cpu_ram_needed.set(&node_name, prev + ram_mb);
+        }
         estimates.push(json!({
             "profiles": [name], "node_id": node_name, "gpus": gs, "mb": est.mb,
             "total_mb": layout::mb_total(&est.mb), "source": est.source,
@@ -733,6 +750,33 @@ fn build(db: &Connection, body: &HValue, snap: &Snapshot) -> HResult<Result<Buil
             group: Value::Null,
             members: vec![member],
         });
+    }
+    // Guard against OOM-ing CPU-only or unified-memory nodes when desired
+    // `gpus: []` workloads exceed reported system RAM (minus margin).
+    for (node_name, needed_mb) in cpu_ram_needed.iter() {
+        if let Some(n) = snap.node(node_name)
+            && let Some(ram_total_mb) = n.ram_total_mb
+        {
+            let budget = (ram_total_mb - margin).max(0);
+            if *needed_mb > budget {
+                return Ok(Err((
+                    409,
+                    format!(
+                        "CPU RAM overflow on {node_name}: desired CPU workloads need ~{needed_mb} MB \
+                         but node has {ram_total_mb} MB RAM ({budget} MB usable after {margin} MB margin)"
+                    ),
+                )));
+            }
+            if let Some(ram_free_mb) = n.ram_free_mb {
+                let free_budget = (ram_free_mb - margin).max(0);
+                if *needed_mb > free_budget {
+                    notes.push(format!(
+                        "{node_name} CPU workloads need ~{needed_mb} MB vs {ram_free_mb} MB currently free RAM \
+                         (total {ram_total_mb} MB; existing processes may free memory during stops)"
+                    ));
+                }
+            }
+        }
     }
     for (key, g) in groups.iter() {
         let members: Vec<SharedMember> = g
